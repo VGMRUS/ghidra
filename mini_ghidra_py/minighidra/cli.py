@@ -14,18 +14,19 @@ from .analysis import Analyzer
 from .image import BinaryImage, LoadError
 from .project import ProjectState
 
-
 HELP_TEXT = """Comandos disponibles:
   info                              resumen del binario y del análisis
   sections                          secciones y permisos
   functions [filtro]                funciones recuperadas y origen
-  patterns [filtro]                 inicios recuperados por firmas x86
+  patterns [filtro]                 inicios recuperados por firmas/prologos
   thunks                            saltos simples a funciones/imports
   tables [filtro]                   tablas de punteros a instrucciones
   unwind <funcion>                  metadata UNWIND_INFO de PE x64
   noreturn                          funciones/imports no-return detectados
   function <direccion|nombre>       desensamblar una función
   disasm [direccion] [cantidad]     desensamblar desde una dirección
+  pcode <direccion> [cantidad]      traducir instrucciones con SLEIGH/p-code
+  ssa <direccion|nombre>            construir SSA/heritage desde p-code (incluye ARM)
   pseudo <direccion|nombre>         pseudocódigo semántico x86/x64 (experimental)
   emit <direccion|nombre> [opciones]  emisión completa con el motor Emit/PrintC de Ghidra
                                     --markup (XML <clang_document>), --packed (PackedEncode),
@@ -55,12 +56,17 @@ Las direcciones aceptan notación decimal o hexadecimal (0x...)."""
 
 class Console:
     def __init__(
-        self, image: BinaryImage, state: ProjectState, project_path: Path
+        self,
+        image: BinaryImage,
+        state: ProjectState,
+        project_path: Path,
+        *,
+        analysis_ranges: list[tuple[int, int]] | None = None,
     ) -> None:
         self.image = image
         self.state = state
         self.project_path = project_path
-        self.analyzer = Analyzer(image, state)
+        self.analyzer = Analyzer(image, state, analysis_ranges=analysis_ranges)
 
     def execute(self, line: str) -> bool:
         """Run one command. Return False when the console should exit."""
@@ -97,6 +103,10 @@ class Console:
             self._function(rest)
         elif command in {"disasm", "dis"}:
             self._disasm(rest)
+        elif command in {"pcode", "sleigh"}:
+            self._pcode(rest)
+        elif command in {"ssa", "heritage"}:
+            self._ssa(rest)
         elif command in {"pseudo", "decompile"}:
             self._pseudo(rest)
         elif command in {"emit", "print", "printc"}:
@@ -143,7 +153,16 @@ class Console:
         info = self.analyzer.summary()
         print(f"Archivo       : {info['file']}")
         print(f"Formato       : {info['format']}")
+        if info["container_member"] is not None:
+            print(f"Miembro       : {info['container_member']}")
         print(f"Arquitectura  : {info['architecture']} ({info['bits']} bits)")
+        if info["arm_float_abi"] is not None:
+            print(f"ABI float ARM : {info['arm_float_abi']}")
+        if info["analysis_ranges"] is not None:
+            ranges = ", ".join(
+                f"{start:#x}:{end:#x}" for start, end in info["analysis_ranges"]
+            )
+            print(f"Rangos analizados: {ranges}")
         print(f"Base          : {self.image.image_base:#x}")
         print(
             f"Punto entrada : {hex(info['entrypoint']) if info['entrypoint'] is not None else 'no disponible'}"
@@ -158,7 +177,7 @@ class Console:
         print(f"Saltos resueltos: {info['computed_jumps']}")
         print(f"Por patrones  : {info['pattern_functions']}")
         print(f"Mach-O starts : {info['macho_function_starts']}")
-        print(f"PE .pdata     : {info['pe_exception_functions']} rangos x64")
+        print(f"PE .pdata     : {info['pe_exception_functions']} rangos de función")
         print(f"PE unwind    : {info['pe_unwind_functions']} funciones con metadata")
         print(f"PE TLS        : {info['pe_tls_callbacks']} callbacks")
         print(
@@ -246,11 +265,12 @@ class Console:
             for item in self.analyzer.function_start_candidates
             if query in f"{item.address:x}" or query in item.pattern.casefold()
         ]
-        print(f"Inicios recuperados por patrones Ghidra/x86: {len(candidates)}")
+        print(f"Inicios recuperados por patrones/prologos Ghidra: {len(candidates)}")
         for item in candidates[:500]:
             label = f" -> {item.label}" if item.label else ""
+            architecture = self.image.architecture.upper()
             print(
-                f"{item.address:#018x}  x86-{item.bits}  confianza {item.confidence:<5} "
+                f"{item.address:#018x}  {architecture:<12} confianza {item.confidence:<5} "
                 f"{item.pattern}{label}"
             )
         if len(candidates) > 500:
@@ -405,6 +425,77 @@ class Console:
         for instruction in instructions:
             print(self.analyzer.format_instruction(instruction))
 
+    def _pcode(self, args: list[str]) -> None:
+        if len(args) not in {1, 2}:
+            raise ValueError("Uso: pcode <direccion> [cantidad]")
+        start = self.analyzer.resolve_address(args[0])
+        count = int(args[1], 0) if len(args) == 2 else 1
+        if count < 1 or count > 100_000:
+            raise ValueError("La cantidad debe estar entre 1 y 100000.")
+        translations = self.analyzer.translate_sleigh(start, count)
+        if not translations:
+            print(f"No hay instrucciones decodificadas desde {start:#x}.")
+            return
+        for instruction in translations:
+            print(
+                f"{instruction.address:#x}: {instruction.mnemonic} "
+                f"{instruction.assembly[len(instruction.mnemonic):].strip()}"
+            )
+            if instruction.error:
+                print(f"  ! {instruction.error}")
+                continue
+            for operation in instruction.ops:
+                output = f"{operation.output.display} = " if operation.output else ""
+                inputs = ", ".join(node.display for node in operation.inputs)
+                print(f"  {operation.opcode:<16} {output}{inputs}".rstrip())
+
+    def _ssa(self, args: list[str]) -> None:
+        if len(args) != 1:
+            raise ValueError("Uso: ssa <direccion|nombre>")
+        function = self.analyzer.function_at(args[0])
+        result = self.analyzer.ssa(function)
+        state = "válido" if result.valid else "inválido"
+        completeness = "completo" if result.complete else "parcial"
+        print(
+            f"SSA {function.name} @ {function.address:#x}: {state}, {completeness}; "
+            f"{len(result.blocks)} bloques, {len(result.phis)} phi, "
+            f"{len(result.operations)} operaciones p-code"
+        )
+        for diagnostic in result.diagnostics:
+            print(f"  ! {diagnostic}")
+        values = result.value_by_id
+        for block in result.blocks:
+            predecessors = ",".join(f"BB{item}" for item in block.predecessors)
+            print(
+                f"  BB{block.identifier} @ {block.instruction_address:#x} "
+                f"{block.instruction_mnemonic} <- [{predecessors}]"
+            )
+            for operation in block.operations:
+                output = ""
+                if operation.output_value is not None:
+                    value = values.get(operation.output_value)
+                    if value is not None:
+                        output = f"{value.name} = "
+                operands = []
+                for operand in operation.inputs:
+                    if operand.constant is not None:
+                        operands.append(f"0x{operand.constant:x}")
+                    elif operand.address is not None:
+                        operands.append(f"@{operand.address:#x}")
+                    else:
+                        operands.append(
+                            ",".join(
+                                values[value_id].name
+                                for value_id in operand.values
+                                if value_id in values
+                            )
+                            or operand.kind
+                        )
+                print(
+                    f"    {operation.instruction_address:#x} "
+                    f"{operation.opcode:<12} {output}{', '.join(operands)}".rstrip()
+                )
+
     def _pseudo(self, args: list[str]) -> None:
         if len(args) != 1:
             raise ValueError("Uso: pseudo <direccion|nombre>")
@@ -510,7 +601,9 @@ class Console:
         if isinstance(emitted, bytes):
             if output is not None:
                 output.write_bytes(emitted)
-                print(f"Marcado empaquetado ({len(emitted)} bytes) guardado en {output}")
+                print(
+                    f"Marcado empaquetado ({len(emitted)} bytes) guardado en {output}"
+                )
             else:
                 from .gui import hex_dump
 
@@ -821,8 +914,10 @@ class Console:
 
     def _export_pseudo(self, args: list[str]) -> None:
         if not args:
-            raise ValueError("Uso: export-pseudo --all <archivo.c> | export-pseudo <0xaddr> <archivo.c>")
-        
+            raise ValueError(
+                "Uso: export-pseudo --all <archivo.c> | export-pseudo <0xaddr> <archivo.c>"
+            )
+
         all_funcs = False
         target_file = None
         func_addr_str = None
@@ -848,15 +943,20 @@ class Console:
 
         if all_funcs:
             print("Decompilando todas las funciones (puede tardar un rato)...")
-            functions = sorted(self.analyzer.functions.values(), key=lambda f: f.address)
+            functions = sorted(
+                self.analyzer.functions.values(), key=lambda f: f.address
+            )
         else:
             address = self.analyzer.resolve_address(func_addr_str)
             function = self.analyzer.function_at(address)
             if function is None:
-                raise ValueError(f"No hay ninguna función detectada en la dirección {address:#x}.")
+                raise ValueError(
+                    f"No hay ninguna función detectada en la dirección {address:#x}."
+                )
             functions = [function]
 
         from .decompiler import SemanticDecompiler
+
         for function in functions:
             decompiler = SemanticDecompiler(self.analyzer)
             try:
@@ -891,6 +991,21 @@ def _parse_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"dirección no válida: {value}") from exc
 
 
+def _parse_range(value: str) -> tuple[int, int]:
+    try:
+        start_text, end_text = value.split(":", 1)
+        start, end = int(start_text, 0), int(end_text, 0)
+    except (ValueError, TypeError) as exc:
+        raise argparse.ArgumentTypeError(
+            "rango ARM no válido; usa INICIO:FIN con FIN exclusivo, por ejemplo 0x1000:0x2000"
+        ) from exc
+    if start < 0 or end <= start:
+        raise argparse.ArgumentTypeError(
+            "el rango requiere 0 <= INICIO < FIN (FIN exclusivo)"
+        )
+    return start, end
+
+
 def _positive_int(args: list[str], index: int, option: str) -> int:
     """Read the integer argument of a console option such as ``--width``."""
     if index >= len(args):
@@ -907,19 +1022,46 @@ def _positive_int(args: list[str], index: int, option: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="minighidra",
-        description="Analizador estático pequeño para binarios x86 y x86-64.",
+        description="Analizador estático pequeño para binarios x86, ARM y AArch64.",
     )
     parser.add_argument("binary", help="archivo ELF/PE o volcado crudo")
     parser.add_argument(
         "--raw-arch",
-        choices=("x86", "x86_64"),
+        choices=(
+            "x86",
+            "x86_64",
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        ),
         help="trata el archivo como bytes crudos con esta arquitectura",
+    )
+    parser.add_argument(
+        "--arm-float-abi",
+        choices=("hard", "soft"),
+        help="fija el perfil ARM hard-float o soft/softfp (útil para volcados crudos)",
+    )
+    parser.add_argument(
+        "--member",
+        dest="archive_member",
+        help="biblioteca .so a seleccionar en un APK/XAPK (nombre o ruta interna)",
     )
     parser.add_argument(
         "--base",
         type=_parse_int,
         default=0,
         help="base virtual para un volcado crudo (default: 0)",
+    )
+    parser.add_argument(
+        "--range",
+        dest="analysis_ranges",
+        action="append",
+        type=_parse_range,
+        metavar="INICIO:FIN",
+        help="limita ARM/AArch64 a rangos virtuales [INICIO, FIN); se puede repetir",
     )
     parser.add_argument(
         "--project", help="archivo JSON de anotaciones (default: junto al binario)"
@@ -941,7 +1083,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.gui and args.command is not None:
         parser.error("--gui y --command no se pueden usar al mismo tiempo")
     try:
-        image = BinaryImage.load(args.binary, raw_arch=args.raw_arch, base=args.base)
+        image = BinaryImage.load(
+            args.binary,
+            raw_arch=args.raw_arch,
+            base=args.base,
+            arm_float_abi=args.arm_float_abi,
+            archive_member=args.archive_member,
+        )
         if args.project:
             project_path = Path(args.project).expanduser().resolve()
         else:
@@ -950,7 +1098,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             state = ProjectState.load(project_path, image)
         else:
             state = ProjectState()
-        console = Console(image, state, project_path)
+        console = Console(
+            image, state, project_path, analysis_ranges=args.analysis_ranges
+        )
     except (LoadError, ValueError, RuntimeError) as exc:
         print(f"minighidra: error: {exc}", file=sys.stderr)
         return 2

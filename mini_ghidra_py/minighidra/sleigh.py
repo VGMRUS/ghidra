@@ -1,10 +1,10 @@
 """Real SLEIGH translation through the pypcode bindings.
 
 The surrounding analyzer and pseudocode renderer are Python. This module
-uses pypcode's native SLEIGH runtime with compiled x86 language definitions
-from this repository's Ghidra 12.3 checkout. It obtains real,
-instruction-addressed p-code instead of pretending the reduced
-symbolic-expression graph is SLEIGH output.
+uses pypcode's native SLEIGH runtime with compiled x86 definitions from this
+repository's Ghidra checkout and the ARM/AArch64 language definitions bundled
+with pypcode. It obtains real, instruction-addressed p-code instead of
+pretending the reduced symbolic-expression graph is SLEIGH output.
 """
 
 from __future__ import annotations
@@ -79,37 +79,71 @@ class SleighInstruction:
 
 
 class SleighTranslator:
-    """Translate x86/x86-64 instructions using Ghidra's SLEIGH specifications."""
+    """Translate x86, ARM, and AArch64 instructions into real SLEIGH p-code."""
 
-    _LANGUAGES: ClassVar[dict[int, tuple[str, str, str]]] = {
-        32: ("x86:LE:32:default", "x86.sla", "x86.pspec"),
-        64: ("x86:LE:64:default", "x86-64.sla", "x86-64.pspec"),
+    _LANGUAGES: ClassVar[dict[tuple[str, int], tuple[str, str, str]]] = {
+        ("x86", 32): ("x86:LE:32:default", "x86.sla", "x86.pspec"),
+        ("x86", 64): ("x86:LE:64:default", "x86-64.sla", "x86-64.pspec"),
+    }
+    _BUILTIN_LANGUAGES: ClassVar[dict[tuple[str, int, bool], str]] = {
+        ("arm", 32, False): "ARM:LE:32:v8",
+        ("arm", 32, True): "ARM:BE:32:v8",
+        ("aarch64", 64, False): "AARCH64:LE:64:v8A",
+        ("aarch64", 64, True): "AARCH64:BE:64:v8A",
     }
 
-    def __init__(self, bits: int) -> None:
-        try:
-            self.language_id, slafile, processorspec = self._LANGUAGES[bits]
-        except KeyError as exc:
-            raise ValueError(f"SLEIGH x86 no admite {bits} bits") from exc
+    def __init__(
+        self, bits: int, architecture: str = "x86", *, big_endian: bool = False
+    ) -> None:
+        architecture = architecture.lower()
+        thumb_default = architecture in {"arm_thumb", "arm_thumb_be", "thumb"}
+        big_endian = big_endian or architecture.endswith("_be")
+        architecture = architecture.removesuffix("_be")
+        if architecture in {"arm_thumb", "thumb"}:
+            architecture = "arm"
         self.bits = bits
-        specs_dir = Path(__file__).resolve().parent / "data" / "sleigh"
-        slafile_path = specs_dir / slafile
-        pspec_path = specs_dir / processorspec
-        if not slafile_path.is_file() or not pspec_path.is_file():
-            raise RuntimeError(
-                f"Faltan definiciones SLEIGH empaquetadas para x86-{bits}: "
-                f"{slafile_path}"
+        self.architecture = architecture
+        self.big_endian = big_endian
+        self._arm_thumb_context = architecture == "arm"
+        self._arm_thumb_default = thumb_default
+        if architecture in {"arm", "aarch64"}:
+            try:
+                self.language_id = self._BUILTIN_LANGUAGES[
+                    (architecture, bits, big_endian)
+                ]
+            except KeyError as exc:
+                raise ValueError(
+                    f"SLEIGH {architecture} no admite {bits} bits"
+                ) from exc
+            language = pypcode.ArchLanguage.from_id(self.language_id)
+            self._context = pypcode.Context(language)
+        else:
+            try:
+                self.language_id, slafile, processorspec = self._LANGUAGES[
+                    (architecture, bits)
+                ]
+            except KeyError as exc:
+                raise ValueError(
+                    f"SLEIGH {architecture} no admite {bits} bits"
+                ) from exc
+            specs_dir = Path(__file__).resolve().parent / "data" / "sleigh"
+            slafile_path = specs_dir / slafile
+            pspec_path = specs_dir / processorspec
+            if not slafile_path.is_file() or not pspec_path.is_file():
+                raise RuntimeError(
+                    f"Faltan definiciones SLEIGH empaquetadas para {architecture}-{bits}: "
+                    f"{slafile_path}"
+                )
+            language_definition = Element(
+                "language",
+                {
+                    "id": self.language_id,
+                    "slafile": slafile,
+                    "processorspec": processorspec,
+                },
             )
-        language_definition = Element(
-            "language",
-            {
-                "id": self.language_id,
-                "slafile": slafile,
-                "processorspec": processorspec,
-            },
-        )
-        language = pypcode.ArchLanguage(str(specs_dir), language_definition)
-        self._context = pypcode.Context(language)
+            language = pypcode.ArchLanguage(str(specs_dir), language_definition)
+            self._context = pypcode.Context(language)
         self.registers: dict[str, SleighVarnode] = {
             name.lower(): SleighVarnode(
                 "register",
@@ -132,6 +166,7 @@ class SleighTranslator:
         mnemonic: str = "",
         op_str: str = "",
         expected_length: int | None = None,
+        thumb: bool | None = None,
     ) -> SleighInstruction:
         """Translate one instruction, preserving unsupported cases as evidence."""
         assembly = " ".join(part for part in (mnemonic, op_str) if part).strip()
@@ -146,10 +181,22 @@ class SleighTranslator:
             )
         try:
             with self._lock:
+                if self._arm_thumb_context:
+                    selected_thumb = self._arm_thumb_default if thumb is None else thumb
+                    self._context.setVariableDefault("TMode", int(selected_thumb))
+                code = raw
+                if self.architecture == "aarch64" and self.big_endian and len(raw) >= 4:
+                    # pypcode's AARCH64:BE decoder consumes instruction words
+                    # in little-byte order even though data accesses remain BE.
+                    # Normalize only the fetched instruction word, not p-code
+                    # addresses or the architecture's memory endianness.
+                    code = b"".join(
+                        raw[index : index + 4][::-1] for index in range(0, len(raw), 4)
+                    )
                 translation = self._context.translate(
-                    raw,
+                    code,
                     base_address=address,
-                    max_bytes=len(raw),
+                    max_bytes=len(code),
                     max_instructions=1,
                 )
                 native_operations = translation.ops
@@ -213,6 +260,7 @@ class SleighTranslator:
                 mnemonic=instruction.mnemonic,
                 op_str=instruction.op_str,
                 expected_length=instruction.size,
+                thumb=instruction.thumb,
             )
             for instruction in sorted(instructions, key=lambda item: item.address)
         )

@@ -54,12 +54,10 @@ def hex_dump(data: bytes, row: int = 16) -> str:
     """Offset/hex/ASCII dump of a byte string (used for the packed markup)."""
     lines = []
     for offset in range(0, len(data), row):
-        chunk = data[offset:offset + row]
+        chunk = data[offset : offset + row]
         hexed = " ".join(f"{byte:02x}" for byte in chunk)
         ascii_text = "".join(chr(byte) if 32 <= byte < 127 else "." for byte in chunk)
-        lines.append(
-            f"{offset:08x}  {hexed:<{row * 3 - 1}}  |{ascii_text:<{row}}|"
-        )
+        lines.append(f"{offset:08x}  {hexed:<{row * 3 - 1}}  |{ascii_text:<{row}}|")
     return "\n".join(lines)
 
 
@@ -94,7 +92,9 @@ def launch_gui(console) -> None:
         import tkinter as tk
         from tkinter import filedialog, messagebox, simpledialog, ttk
     except ImportError as exc:  # pragma: no cover - platform-specific
-        raise RuntimeError("Tkinter no está disponible en esta instalación de Python.") from exc
+        raise RuntimeError(
+            "Tkinter no está disponible en esta instalación de Python."
+        ) from exc
 
     root = tk.Tk()
     root.title(f"MiniGhidraPy — {console.image.path.name}")
@@ -109,7 +109,7 @@ def launch_gui(console) -> None:
     style.configure("Treeview", rowheight=23)
     style.configure("Treeview.Heading", font=("TkDefaultFont", 9, "bold"))
 
-    status = tk.StringVar(value="Análisis estático x86/x86-64")
+    status = tk.StringVar(value="Análisis estático multi-arquitectura")
     filter_text = tk.StringVar()
     address_text = tk.StringVar()
     current_function = {"value": None}
@@ -128,7 +128,9 @@ def launch_gui(console) -> None:
     menubar.add_cascade(label="Archivo", menu=file_menu)
 
     edit_menu = tk.Menu(menubar, tearoff=False)
-    edit_menu.add_command(label="Renombrar selección…", command=lambda: rename_selected())
+    edit_menu.add_command(
+        label="Renombrar selección…", command=lambda: rename_selected()
+    )
     edit_menu.add_command(label="Añadir comentario…", command=lambda: comment_address())
     menubar.add_cascade(label="Editar", menu=edit_menu)
     root.configure(menu=menubar)
@@ -141,8 +143,12 @@ def launch_gui(console) -> None:
     ttk.Label(toolbar, text="Ir a dirección/símbolo").pack(side="left")
     address_entry = ttk.Entry(toolbar, textvariable=address_text, width=20)
     address_entry.pack(side="left", padx=5)
-    ttk.Button(toolbar, text="Ir", command=lambda: go_to_address()).pack(side="left", padx=(0, 6))
-    ttk.Button(toolbar, text="Guardar", command=lambda: save_project()).pack(side="left")
+    ttk.Button(toolbar, text="Ir", command=lambda: go_to_address()).pack(
+        side="left", padx=(0, 6)
+    )
+    ttk.Button(toolbar, text="Guardar", command=lambda: save_project()).pack(
+        side="left"
+    )
 
     panes = ttk.Panedwindow(root, orient="horizontal")
     panes.pack(fill="both", expand=True, padx=8, pady=4)
@@ -156,7 +162,9 @@ def launch_gui(console) -> None:
 
     def create_tree(tab_name, columns, headings, widths):
         frame = ttk.Frame(left_tabs)
-        tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        tree = ttk.Treeview(
+            frame, columns=columns, show="headings", selectmode="browse"
+        )
         for column, heading, width in zip(columns, headings, widths):
             tree.heading(column, text=heading)
             tree.column(column, width=width, anchor="w")
@@ -172,11 +180,33 @@ def launch_gui(console) -> None:
         trees[tab_name] = tree
         return tree
 
-    function_tree = create_tree("Funciones", ("address", "name", "size"), ("Dirección", "Nombre", "Bytes"), (105, 190, 55))
-    string_tree = create_tree("Cadenas", ("address", "text", "encoding"), ("Dirección", "Texto", "Codificación"), (105, 205, 75))
-    import_tree = create_tree("Imports", ("address", "name", "library"), ("Dirección", "Importación", "Biblioteca"), (105, 185, 95))
-    export_tree = create_tree("Exports", ("address", "name"), ("Dirección", "Exportación"), (105, 250))
-    section_tree = create_tree("Secciones", ("address", "name", "flags"), ("Dirección", "Sección", "R/W/X"), (105, 180, 45))
+    function_tree = create_tree(
+        "Funciones",
+        ("address", "name", "size"),
+        ("Dirección", "Nombre", "Bytes"),
+        (105, 190, 55),
+    )
+    string_tree = create_tree(
+        "Cadenas",
+        ("address", "text", "encoding"),
+        ("Dirección", "Texto", "Codificación"),
+        (105, 205, 75),
+    )
+    import_tree = create_tree(
+        "Imports",
+        ("address", "name", "library"),
+        ("Dirección", "Importación", "Biblioteca"),
+        (105, 185, 95),
+    )
+    export_tree = create_tree(
+        "Exports", ("address", "name"), ("Dirección", "Exportación"), (105, 250)
+    )
+    section_tree = create_tree(
+        "Secciones",
+        ("address", "name", "flags"),
+        ("Dirección", "Sección", "R/W/X"),
+        (105, 180, 45),
+    )
 
     right_tabs = ttk.Notebook(right)
     right_tabs.pack(fill="both", expand=True)
@@ -186,7 +216,9 @@ def launch_gui(console) -> None:
         widget = tk.Text(frame, wrap="none", font=("TkFixedFont", 10), undo=False)
         yscroll = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
         xscroll = ttk.Scrollbar(frame, orient="horizontal", command=widget.xview)
-        widget.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set, state="disabled")
+        widget.configure(
+            yscrollcommand=yscroll.set, xscrollcommand=xscroll.set, state="disabled"
+        )
         widget.grid(row=0, column=0, sticky="nsew")
         yscroll.grid(row=0, column=1, sticky="ns")
         xscroll.grid(row=1, column=0, sticky="ew")
@@ -326,9 +358,7 @@ def launch_gui(console) -> None:
         options = print_view_options()
         try:
             if mode == "marcado XML":
-                markup = console.analyzer.print_function(
-                    target, markup=True, **options
-                )
+                markup = console.analyzer.print_function(target, markup=True, **options)
                 widget.insert("1.0", markup)
                 status.set(
                     f"{target.name}: marcado <clang_document> ({len(markup)} caracteres)"
@@ -342,9 +372,7 @@ def launch_gui(console) -> None:
                 )
                 widget.insert("1.0", packed_report(packed, unpacked), "notice")
                 widget.insert("end", hex_dump(packed))
-                status.set(
-                    f"{target.name}: {len(packed)} bytes de marcado empaquetado"
-                )
+                status.set(f"{target.name}: {len(packed)} bytes de marcado empaquetado")
             else:
                 document = console.analyzer.clang_document(target, **options)
                 for piece, colour in document.spans():
@@ -405,8 +433,12 @@ def launch_gui(console) -> None:
             "",
             "El programa no se ejecuta. El pseudocódigo usa propagación simbólica experimental; aún no equivale al decompilador completo de Ghidra.",
         ]
+        if info["arm_float_abi"] is not None:
+            lines.insert(3, f"ABI float ARM: {info['arm_float_abi']}")
         if console.image.libraries:
-            lines.extend(["", "Bibliotecas:", *[f"  {name}" for name in console.image.libraries]])
+            lines.extend(
+                ["", "Bibliotecas:", *[f"  {name}" for name in console.image.libraries]]
+            )
         set_text(summary_view, "\n".join(lines))
 
     def populate_lists(query: str = "") -> None:
@@ -414,47 +446,100 @@ def launch_gui(console) -> None:
         for tree in trees.values():
             for item in tree.get_children():
                 tree.delete(item)
-        for function in sorted(console.analyzer.functions.values(), key=lambda item: item.address):
-            if folded and folded not in function.name.casefold() and folded not in f"{function.address:x}":
+        for function in sorted(
+            console.analyzer.functions.values(), key=lambda item: item.address
+        ):
+            if (
+                folded
+                and folded not in function.name.casefold()
+                and folded not in f"{function.address:x}"
+            ):
                 continue
             iid = f"f_{function.address:x}"
-            function_tree.insert("", "end", iid=iid, values=(f"{function.address:#x}", function.name, function.size))
+            function_tree.insert(
+                "",
+                "end",
+                iid=iid,
+                values=(f"{function.address:#x}", function.name, function.size),
+            )
         for item in console.analyzer.strings:
-            if folded and folded not in item.text.casefold() and folded not in f"{item.address:x}":
+            if (
+                folded
+                and folded not in item.text.casefold()
+                and folded not in f"{item.address:x}"
+            ):
                 continue
             iid = f"s_{item.address:x}_{len(string_tree.get_children())}"
             text = item.text.encode("unicode_escape").decode("ascii")
-            string_tree.insert("", "end", iid=iid, values=(f"{item.address:#x}", text, item.encoding))
+            string_tree.insert(
+                "", "end", iid=iid, values=(f"{item.address:#x}", text, item.encoding)
+            )
         for symbol in console.image.imports:
             if folded and folded not in symbol.name.casefold():
                 continue
             iid = f"i_{symbol.address:x}_{len(import_tree.get_children())}"
-            import_tree.insert("", "end", iid=iid, values=(f"{symbol.address:#x}" if symbol.address else "—", symbol.name, symbol.library or ""))
+            import_tree.insert(
+                "",
+                "end",
+                iid=iid,
+                values=(
+                    f"{symbol.address:#x}" if symbol.address else "—",
+                    symbol.name,
+                    symbol.library or "",
+                ),
+            )
         for symbol in console.image.exports:
             if folded and folded not in symbol.name.casefold():
                 continue
             iid = f"e_{symbol.address:x}_{len(export_tree.get_children())}"
-            export_tree.insert("", "end", iid=iid, values=(f"{symbol.address:#x}", symbol.name))
+            export_tree.insert(
+                "", "end", iid=iid, values=(f"{symbol.address:#x}", symbol.name)
+            )
         for section in console.image.sections:
             if folded and folded not in section.name.casefold():
                 continue
-            flags = "".join(letter if enabled else "-" for letter, enabled in (("R", section.readable), ("W", section.writable), ("X", section.executable)))
+            flags = "".join(
+                letter if enabled else "-"
+                for letter, enabled in (
+                    ("R", section.readable),
+                    ("W", section.writable),
+                    ("X", section.executable),
+                )
+            )
             iid = f"sec_{section.start:x}_{len(section_tree.get_children())}"
-            section_tree.insert("", "end", iid=iid, values=(f"{section.start:#x}", section.name, flags))
+            section_tree.insert(
+                "", "end", iid=iid, values=(f"{section.start:#x}", section.name, flags)
+            )
 
     def display_function(function) -> None:
         current_function["value"] = function
         set_text(listing_view, console.analyzer.format_function(function))
-        set_text(pseudo_view, console.analyzer.pseudocode(function))
+        try:
+            pseudo = console.analyzer.pseudocode(function)
+        except NotImplementedError as exc:
+            pseudo = f"/* {exc} */"
+        set_text(pseudo_view, pseudo)
         render_print_view(function)
         set_text(graph_view, console.analyzer.cfg_dot(function))
         refs = []
         for instruction in function.instructions:
             for xref in console.analyzer.xrefs_from(instruction.address):
                 target_name = console.analyzer.name_at(xref.target)
-                refs.append(f"{xref.source:#x} -> {xref.target:#x}  {xref.kind}" + (f" ({target_name})" if target_name else ""))
-        set_text(xrefs_view, "\n".join(refs) if refs else "No hay referencias salientes desde la primera instrucción.")
-        status.set(f"{function.name} @ {function.address:#x} — {len(function.instructions)} instrucciones")
+                refs.append(
+                    f"{xref.source:#x} -> {xref.target:#x}  {xref.kind}"
+                    + (f" ({target_name})" if target_name else "")
+                )
+        set_text(
+            xrefs_view,
+            (
+                "\n".join(refs)
+                if refs
+                else "No hay referencias salientes desde la primera instrucción."
+            ),
+        )
+        status.set(
+            f"{function.name} @ {function.address:#x} — {len(function.instructions)} instrucciones"
+        )
         right_tabs.select(0)
 
     def show_address(address: int) -> None:
@@ -469,7 +554,12 @@ def launch_gui(console) -> None:
         if not instructions:
             raise ValueError(f"No hay instrucciones decodificadas desde {address:#x}.")
         current_function["value"] = None
-        set_text(listing_view, "\n".join(console.analyzer.format_instruction(item) for item in instructions))
+        set_text(
+            listing_view,
+            "\n".join(
+                console.analyzer.format_instruction(item) for item in instructions
+            ),
+        )
         right_tabs.select(0)
         status.set(f"Desensamblado desde {address:#x}")
 
@@ -568,10 +658,16 @@ def launch_gui(console) -> None:
             function = current_function["value"]
             address = function.address if function is not None else None
         if address is None:
-            messagebox.showinfo("Renombrar", "Selecciona una función o indica una dirección.", parent=root)
+            messagebox.showinfo(
+                "Renombrar",
+                "Selecciona una función o indica una dirección.",
+                parent=root,
+            )
             return
         old_name = console.analyzer.name_at(address) or f"FUN_{address:X}"
-        new_name = simpledialog.askstring("Renombrar etiqueta", "Nuevo nombre:", initialvalue=old_name, parent=root)
+        new_name = simpledialog.askstring(
+            "Renombrar etiqueta", "Nuevo nombre:", initialvalue=old_name, parent=root
+        )
         if not new_name:
             return
         console.state.labels[address] = new_name
@@ -592,10 +688,19 @@ def launch_gui(console) -> None:
             except ValueError:
                 address = None
         if address is None:
-            messagebox.showinfo("Comentario", "Selecciona una dirección o escríbela en la barra superior.", parent=root)
+            messagebox.showinfo(
+                "Comentario",
+                "Selecciona una dirección o escríbela en la barra superior.",
+                parent=root,
+            )
             return
         old = console.state.comments.get(address, "")
-        comment = simpledialog.askstring("Comentario", f"Comentario para {address:#x}:", initialvalue=old, parent=root)
+        comment = simpledialog.askstring(
+            "Comentario",
+            f"Comentario para {address:#x}:",
+            initialvalue=old,
+            parent=root,
+        )
         if comment is None:
             return
         console.state.comments[address] = comment
@@ -613,7 +718,10 @@ def launch_gui(console) -> None:
 
     def export_json() -> None:
         destination = filedialog.asksaveasfilename(
-            parent=root, title="Exportar informe", defaultextension=".json", filetypes=[("JSON", "*.json"), ("Todos", "*")]
+            parent=root,
+            title="Exportar informe",
+            defaultextension=".json",
+            filetypes=[("JSON", "*.json"), ("Todos", "*")],
         )
         if not destination:
             return
@@ -624,7 +732,10 @@ def launch_gui(console) -> None:
 
     def export_asm() -> None:
         destination = filedialog.asksaveasfilename(
-            parent=root, title="Exportar desensamblado", defaultextension=".asm", filetypes=[("Ensamblador", "*.asm"), ("Todos", "*")]
+            parent=root,
+            title="Exportar desensamblado",
+            defaultextension=".asm",
+            filetypes=[("Ensamblador", "*.asm"), ("Todos", "*")],
         )
         if not destination:
             return
@@ -669,5 +780,7 @@ def launch_gui(console) -> None:
         except ValueError:
             pass
 
-    ttk.Label(root, textvariable=status, anchor="w", relief="sunken", padding=(6, 3)).pack(fill="x", side="bottom")
+    ttk.Label(
+        root, textvariable=status, anchor="w", relief="sunken", padding=(6, 3)
+    ).pack(fill="x", side="bottom")
     root.mainloop()

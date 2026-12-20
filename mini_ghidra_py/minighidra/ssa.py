@@ -44,7 +44,7 @@ _FLAG_REGISTERS = frozenset(
 )
 
 
-def _register_family(display: str) -> str:
+def _register_family(display: str, *, arm_vectors: bool = False) -> str:
     """Canonicalize SLEIGH register aliases for ABI call-clobber handling."""
     name = display.strip().lower()
     if name in _GPR_FAMILIES:
@@ -57,6 +57,14 @@ def _register_family(display: str) -> str:
     vector = re.fullmatch(r"(?:xmm|ymm|zmm)(\d+)", name)
     if vector:
         return f"xmm{vector.group(1)}"
+    arm_vector = re.fullmatch(r"([vqds])(\d+)", name) if arm_vectors else None
+    if arm_vector:
+        prefix, number = arm_vector.groups()
+        index = int(number)
+        lane_group = (
+            index // (4 if prefix == "s" else 2) if prefix in {"s", "d"} else index
+        )
+        return f"arm_vec{lane_group}"
     return name
 
 
@@ -258,25 +266,28 @@ class SSAHeritage:
         call_argument_registers: Iterable[tuple[str, str]] = (),
         no_return_calls: Iterable[int] = (),
         registers: Mapping[str, SleighVarnode] | None = None,
+        implicit_return_uses: bool = False,
     ) -> None:
         self.function = function
         self.translations = {item.address: item for item in translations}
         self._abi_registers = {
             name.lower(): varnode for name, varnode in (registers or {}).items()
         }
+        self._arm_vector_aliases = "q0" in self._abi_registers
         self._caller_saved_families = {
-            _register_family(register) for register in caller_saved_registers
+            _register_family(register, arm_vectors=self._arm_vector_aliases)
+            for register in caller_saved_registers
         } | {"__flags__"}
         self._return_register_names = tuple(
             dict.fromkeys(register.lower() for register in return_registers)
         )
         self._call_argument_registers = tuple(
-            (name, register.lower())
-            for name, register in call_argument_registers
+            (name, register.lower()) for name, register in call_argument_registers
         )
         self._return_register_order = tuple(
             dict.fromkeys(
-                _register_family(register) for register in self._return_register_names
+                _register_family(register, arm_vectors=self._arm_vector_aliases)
+                for register in self._return_register_names
             )
         )
         self._return_families = set(self._return_register_order)
@@ -284,6 +295,7 @@ class SSAHeritage:
             self._caller_saved_families | self._return_families
         )
         self._no_return_calls = frozenset(no_return_calls)
+        self._implicit_return_uses = implicit_return_uses
         self._call_register_families: dict[SSALocation, str] = {}
         self._call_stack_locations: dict[int, set[SSALocation]] = defaultdict(set)
         self._call_entry_values: dict[int, dict[SSALocation, int]] = defaultdict(dict)
@@ -351,7 +363,7 @@ class SSAHeritage:
             varnode = self._abi_registers.get(name)
             if varnode is None or varnode.space != "register":
                 continue
-            family = _register_family(name)
+            family = _register_family(name, arm_vectors=self._arm_vector_aliases)
             for location in self._locations_for_varnode(varnode, self.function.address):
                 self._call_register_families[location] = family
 
@@ -379,7 +391,9 @@ class SSAHeritage:
                 for varnode in varnodes:
                     if varnode.space != "register":
                         continue
-                    family = _register_family(varnode.display)
+                    family = _register_family(
+                        varnode.display, arm_vectors=self._arm_vector_aliases
+                    )
                     locations = self._locations_for_varnode(varnode, address)
                     if family in self._call_clobber_families:
                         for location in locations:
@@ -496,9 +510,11 @@ class SSAHeritage:
                     [
                         (
                             start,
-                            starts[index + 1]
-                            if index + 1 < len(starts)
-                            else len(pcode),
+                            (
+                                starts[index + 1]
+                                if index + 1 < len(starts)
+                                else len(pcode)
+                            ),
                         )
                         for index, start in enumerate(starts)
                     ]
@@ -789,6 +805,17 @@ class SSAHeritage:
             for operation in item.operations:
                 if operation.opcode == "IMARK":
                     continue
+                if operation.opcode == "RETURN" and self._implicit_return_uses:
+                    # Some SLEIGH language specs model RETURN with only the
+                    # control-transfer target (not implicit ABI result values).
+                    # Treat configured result registers as live uses so branch
+                    # merges feeding a return receive their required phis.
+                    for location, family in self._call_register_families.items():
+                        if (
+                            family in self._return_families
+                            and location not in seen_definitions
+                        ):
+                            self._uses[item.identifier].add(location)
                 for index, varnode in enumerate(operation.inputs):
                     if varnode.space == "const" or self._branch_target_input(
                         operation, index
@@ -1010,13 +1037,10 @@ class SSAHeritage:
             varnode = self._abi_registers.get(register)
             if varnode is None or varnode.space != "register":
                 continue
-            for location in self._locations_for_varnode(
-                varnode, instruction_address
-            ):
+            for location in self._locations_for_varnode(varnode, instruction_address):
                 grouped[name].append(self._current_value(location))
         return tuple(
-            (name, tuple(dict.fromkeys(values)))
-            for name, values in grouped.items()
+            (name, tuple(dict.fromkeys(values))) for name, values in grouped.items()
         )
 
     def _return_register_values(self) -> tuple[tuple[str, SSAOperand], ...]:
@@ -1262,9 +1286,11 @@ class SSAHeritage:
                     instruction_mnemonic=(
                         item.sleigh.mnemonic
                         if item.sleigh is not None
-                        else item.instruction.mnemonic
-                        if item.instruction is not None
-                        else ""
+                        else (
+                            item.instruction.mnemonic
+                            if item.instruction is not None
+                            else ""
+                        )
                     ),
                     sequence=operation.sequence,
                     opcode=operation.opcode,
@@ -1348,11 +1374,15 @@ class SSAHeritage:
                         item.identifier,
                         item.machine_block.start,
                         item.instruction_address,
-                        item.sleigh.mnemonic
-                        if item.sleigh is not None
-                        else item.instruction.mnemonic
-                        if item.instruction is not None
-                        else "",
+                        (
+                            item.sleigh.mnemonic
+                            if item.sleigh is not None
+                            else (
+                                item.instruction.mnemonic
+                                if item.instruction is not None
+                                else ""
+                            )
+                        ),
                         item.operation_start,
                         item.operation_end,
                         tuple(sorted(item.predecessors)),
@@ -1375,11 +1405,15 @@ class SSAHeritage:
                     item.identifier,
                     item.machine_block.start,
                     item.instruction_address,
-                    item.sleigh.mnemonic
-                    if item.sleigh is not None
-                    else item.instruction.mnemonic
-                    if item.instruction is not None
-                    else "",
+                    (
+                        item.sleigh.mnemonic
+                        if item.sleigh is not None
+                        else (
+                            item.instruction.mnemonic
+                            if item.instruction is not None
+                            else ""
+                        )
+                    ),
                     item.operation_start,
                     item.operation_end,
                     tuple(sorted(item.predecessors)),
