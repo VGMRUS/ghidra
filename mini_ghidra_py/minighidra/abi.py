@@ -231,9 +231,7 @@ def abi_argument_registers(
             (f"param_{index}", register)
             for index, register in enumerate(convention.argument_registers, start=1)
         )
-        for index, register in enumerate(
-            convention.vector_argument_registers, start=1
-        ):
+        for index, register in enumerate(convention.vector_argument_registers, start=1):
             result.append(
                 (
                     convention.vector_parameter_name(register)
@@ -246,6 +244,24 @@ def abi_argument_registers(
 
 def default_calling_convention(analyzer: Any) -> CallingConvention:
     """Return the ABI selected by Ghidra's architecture/compiler-spec defaults."""
+    architecture = analyzer.image.architecture
+    if architecture in {
+        "arm",
+        "arm_be",
+        "arm_thumb",
+        "arm_thumb_be",
+        "aarch64",
+        "aarch64_be",
+    }:
+        from .arm_abi import arm_calling_convention
+
+        return arm_calling_convention(
+            analyzer.image.bits,
+            architecture,
+            floating_abi=getattr(analyzer.image, "arm_float_abi", None),
+        )
+    if architecture not in {"x86", "x86_64"}:
+        raise NotImplementedError(f"No hay perfil ABI para {architecture}.")
     bits = int(analyzer.image.bits)
     format_name = str(getattr(analyzer.image, "format", ""))
     if bits == 64:
@@ -313,6 +329,9 @@ def calling_convention_for(analyzer: Any, function: Any) -> CallingConvention:
             return selected
 
     default = default_calling_convention(analyzer)
+    if analyzer.image.architecture not in {"x86", "x86_64"}:
+        cache[function.address] = default
+        return default
     if int(analyzer.image.bits) == 64:
         selected = (
             WINDOWS_X64_THISCALL
@@ -614,8 +633,7 @@ def callsite_stack_writes(
                 and len(operands) >= 2
                 and operands[0].type == X86_OP_REG
                 and operands[1].type == X86_OP_REG
-                and raw.reg_name(operands[0].reg).lower()
-                in {"ebp", "rbp"}
+                and raw.reg_name(operands[0].reg).lower() in {"ebp", "rbp"}
                 and raw.reg_name(operands[1].reg).lower() == stack_register
             ):
                 break

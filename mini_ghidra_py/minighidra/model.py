@@ -24,7 +24,9 @@ class Section:
         # se calculan una sola vez.  El dataclass es congelado, así que se
         # escribe por la vía baja; no son campos y no afectan a eq/hash.
         data_length = len(self.data)
-        object.__setattr__(self, "_end", self.start + max(self.virtual_size, data_length))
+        object.__setattr__(
+            self, "_end", self.start + max(self.virtual_size, data_length)
+        )
         object.__setattr__(self, "_data_end", self.start + data_length)
 
     @property
@@ -75,8 +77,34 @@ class AddressTable:
         return self.address + self.entry_size * len(self.targets)
 
 
-_TRAP_MNEMONICS = frozenset({"int3", "ud2", "hlt"})
-_UNCONDITIONAL_JUMPS = frozenset({"jmp", "ljmp"})
+_TRAP_MNEMONICS = frozenset({"int3", "ud2", "hlt", "udf", "bkpt", "brk"})
+_UNCONDITIONAL_JUMPS = frozenset(
+    {
+        "jmp",
+        "ljmp",
+        "b",
+        "b.w",
+        "bx",
+        "bxj",
+        "br",
+        "braa",
+        "brab",
+        "eret",
+        "jr",
+        "j",
+        "jal",
+        "jirl",
+        "ldr",
+        "tbb",
+        "tbh",
+        "mov",
+        "movs",
+        "ldm",
+        "ldmia",
+        "ldmfd",
+        "ldmdb",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -92,6 +120,7 @@ class Instruction:
     indexed_memory_references: tuple[int, ...] = ()
     scalar_references: tuple[int, ...] = ()
     computed_targets: tuple[int, ...] = ()
+    thumb: bool = False
 
     def __post_init__(self) -> None:
         # Clasificación calculada una vez: el mnemónico normalizado y las

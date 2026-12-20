@@ -1,4 +1,4 @@
-"""MiniGhidraPy: an educational x86/x86-64 static analyzer."""
+"""MiniGhidraPy: an educational multi-architecture static analyzer."""
 
 from .abi import (
     CallingConvention,
@@ -137,6 +137,13 @@ from .printlanguage import (
 )
 from .project import ProjectState
 from .prototype import PrototypeLayout, PrototypeResolver
+from .arm_abi import (
+    AARCH64_AAPCS,
+    ARM_AAPCS,
+    ARM_AAPCS_SOFTFP,
+    ArmPrototypeResolver,
+    arm_calling_convention,
+)
 from .printlanguage_rpn import (
     OpTokenKind,
     PcodeExpression,
@@ -176,6 +183,10 @@ __all__ = [
     "ActionActiveReturn",
     "ActionReturnRecovery",
     "Analyzer",
+    "AARCH64_AAPCS",
+    "ARM_AAPCS",
+    "ARM_AAPCS_SOFTFP",
+    "ArmPrototypeResolver",
     "Atom",
     "AttributeId",
     "BinaryImage",
@@ -312,6 +323,7 @@ __all__ = [
     "XmlEncoder",
     "build_clang_tree",
     "build_printable_function",
+    "arm_calling_convention",
     "calling_convention_by_name",
     "calling_convention_for",
     "construct_float_extension_location",

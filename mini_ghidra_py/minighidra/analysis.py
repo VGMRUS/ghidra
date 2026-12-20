@@ -78,11 +78,17 @@ class Analyzer:
     @classmethod
     def from_path(cls, path: str, project_state=None, **kwargs):
         from .image import BinaryImage
+
         img = BinaryImage.load(path)
         return cls(img, project_state=project_state, **kwargs)
 
     def __init__(
-        self, image, project_state=None, *, noreturn_evidence_threshold: int = 3
+        self,
+        image,
+        project_state=None,
+        *,
+        noreturn_evidence_threshold: int = 3,
+        analysis_ranges: Iterable[tuple[int, int]] | None = None,
     ) -> None:
         if (
             not isinstance(noreturn_evidence_threshold, int)
@@ -94,6 +100,56 @@ class Analyzer:
             )
         self.image = image
         self.project_state = project_state
+        if analysis_ranges is None:
+            self.analysis_ranges = None
+        else:
+            normalized_ranges = []
+            for start, end in analysis_ranges:
+                if (
+                    not isinstance(start, int)
+                    or isinstance(start, bool)
+                    or not isinstance(end, int)
+                    or isinstance(end, bool)
+                    or start < 0
+                    or end <= start
+                ):
+                    raise ValueError(
+                        "Cada rango de análisis debe ser [inicio, fin), con enteros no negativos"
+                    )
+                normalized_ranges.append((start, end))
+            if not normalized_ranges:
+                raise ValueError("Indica al menos un rango de análisis")
+            self.analysis_ranges = tuple(sorted(normalized_ranges))
+        arm_architectures = {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }
+        if (
+            self.analysis_ranges is not None
+            and image.architecture not in arm_architectures
+        ):
+            raise NotImplementedError(
+                "Los rangos de análisis sólo se admiten para ARM/AArch64"
+            )
+        if image.architecture in {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }:
+            # ARM's control-flow and register conventions are not x86 variants;
+            # keep the architecture-specific decoder, and do not send it through
+            # the x86 semantic lifter.
+            from .arm_backend import initialize_arm_analyzer
+
+            initialize_arm_analyzer(self, noreturn_evidence_threshold)
+            return
         self.type_database = TypeDatabase(image.bits, image.format)
         self._calling_convention_overrides = {}
         self.noreturn_evidence_threshold = noreturn_evidence_threshold
@@ -162,7 +218,12 @@ class Analyzer:
     def _index_names(self) -> None:
         # Prefer user names, then exports/functions, then other symbols.
         for symbol in self.image.symbols:
-            if symbol.address > 0 and symbol.name:
+            is_arm_mapping = symbol.name in {
+                "$a",
+                "$t",
+                "$d",
+            } or symbol.name.startswith(("$a.", "$t.", "$d."))
+            if symbol.address > 0 and symbol.name and not is_arm_mapping:
                 self._name_by_address.setdefault(symbol.address, symbol.name)
         for symbol in self.image.exports:
             if symbol.address > 0 and symbol.name:
@@ -273,7 +334,6 @@ class Analyzer:
         self.xrefs_by_target[target].append(xref)
         self.xrefs_by_source[source].append(xref)
 
-
     def _record_instruction_xrefs(self, instruction: Instruction) -> None:
         if instruction.branch_target is not None:
             if instruction.is_call:
@@ -283,7 +343,6 @@ class Analyzer:
             else:
                 kind = "jump"
             self._record_xref(instruction.address, instruction.branch_target, kind)
-            
 
         for target in (
             *instruction.memory_references,
@@ -419,7 +478,10 @@ class Analyzer:
                 if section is None:
                     continue
                 if section.executable:
-                    if target not in self.function_seeds and target not in self._name_by_address:
+                    if (
+                        target not in self.function_seeds
+                        and target not in self._name_by_address
+                    ):
                         # If it points to an instruction we disassembled (or can), it might be a function pointer
                         if target in self.instructions or target > instruction.address:
                             self._add_seed(target, "", "scalar")
@@ -435,9 +497,9 @@ class Analyzer:
         offset = address - section.start
         if offset < 0 or offset >= len(section.data):
             return
-        
+
         # Disassemble a small chunk and add to instructions until we resync
-        chunk = section.data[offset:offset + 128]
+        chunk = section.data[offset : offset + 128]
         try:
             decoded = self._md.disasm(chunk, address)
             for raw_instruction in decoded:
@@ -452,7 +514,6 @@ class Analyzer:
         except Exception:
             pass
         self.instruction_addresses.sort()
-
 
     def _call_boundaries(self) -> set[int]:
         """Destinos de ``call`` directo: fronteras donde el barrido debe cuadrar.
@@ -495,11 +556,13 @@ class Analyzer:
         ``/bin/bash``, 23.415 fronteras de flujo y 0 desalineadas) el método
         devuelve 0 sin modificar el mapa de instrucciones.
         """
-        pending = deque(sorted(
-            boundary
-            for boundary in self._call_boundaries()
-            if boundary not in self.instructions
-        ))
+        pending = deque(
+            sorted(
+                boundary
+                for boundary in self._call_boundaries()
+                if boundary not in self.instructions
+            )
+        )
         if not pending:
             return 0
         dropped: set[int] = set()
@@ -560,7 +623,7 @@ class Analyzer:
             offset = pc - section.start
             if offset < 0 or offset >= len(section.data):
                 return
-            chunk = section.data[offset:offset + 16]
+            chunk = section.data[offset : offset + 16]
             decoded = next(self._md.disasm(chunk, pc), None)
             if decoded is None or not decoded.id:
                 return
@@ -762,18 +825,22 @@ class Analyzer:
         for section in self.image.sections:
             if not section.data or section.executable:
                 continue
-                
+
             data = section.data
             for offset in range(0, len(data) - pointer_size + 1, pointer_size):
-                target = int.from_bytes(data[offset:offset + pointer_size], "little")
+                target = int.from_bytes(data[offset : offset + pointer_size], "little")
                 if target == 0:
                     continue
-                    
+
                 target_section = self.image.section_at(target)
                 if target_section is not None:
                     # If it points to an executable section, it could be a function pointer
                     if target_section.executable:
-                        if target in self.instructions or target in self.function_seeds or target in self._name_by_address:
+                        if (
+                            target in self.instructions
+                            or target in self.function_seeds
+                            or target in self._name_by_address
+                        ):
                             self._record_xref(section.start + offset, target, "data")
                     else:
                         # Data pointer to data
@@ -817,7 +884,7 @@ class Analyzer:
                     break
                 target = int.from_bytes(section.data[entry_offset:entry_end], "little")
                 target_section = self.image.section_at(target, file_backed=True)
-                
+
                 if target not in self.instructions:
                     self._disassemble_from(target)
 
@@ -1383,10 +1450,13 @@ class Analyzer:
                 body.append(instruction)
                 address = instruction.next_address
                 continue
-            if (
-                mnemonic in {"mov", "lea", "xor", "movzx", "movsx"}
-                and not self._writes_memory(instruction)
-            ):
+            if mnemonic in {
+                "mov",
+                "lea",
+                "xor",
+                "movzx",
+                "movsx",
+            } and not self._writes_memory(instruction):
                 # Thunk ajustador de ``this`` (VC6): ``mov ecx, <global>`` o
                 # ``mov ecx, [eax+4]`` seguido de ``jmp <impl>``. Ghidra los
                 # acepta como thunks porque sólo cargan registros: no escriben
@@ -1637,12 +1707,13 @@ class Analyzer:
     ) -> list[Instruction]:
         """
         Devuelve las instrucciones a partir de una dirección o dentro de una función.
-        
+
         Si 'start' es una Function, devuelve las instrucciones de esa función.
         Si 'start' es una dirección, devuelve las instrucciones secuenciales
         (ignorando los límites de las funciones).
         """
         from .model import Function
+
         if isinstance(start, Function):
             if count is not None:
                 return start.instructions[: max(0, count)]
@@ -1655,6 +1726,22 @@ class Analyzer:
         if count is not None:
             addresses = addresses[: max(0, count)]
         return [self.instructions[address] for address in addresses]
+
+    def translate_sleigh(
+        self, start: int | Function | None = None, count: int | None = None
+    ):
+        """Translate decoded instructions to native SLEIGH p-code operations."""
+        from .sleigh import SleighTranslator
+
+        architecture = self.image.architecture
+        big_endian = architecture.endswith("_be")
+        architecture = architecture.removesuffix("_be")
+        if architecture == "x86_64":
+            architecture = "x86"
+        translator = SleighTranslator(
+            self.image.bits, architecture, big_endian=big_endian
+        )
+        return translator.translate_instructions(self.iter_instructions(start, count))
 
     def xrefs_to(self, address: int) -> list[Xref]:
         """
@@ -1768,11 +1855,39 @@ class Analyzer:
         hidden-sret, and variadic metadata. Registered aggregate types can be
         declared through ``analyzer.type_database`` before this call.
         """
+        architecture = self.image.architecture
+        arm_architecture = architecture in {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }
+        if architecture not in {"x86", "x86_64"} and not arm_architecture:
+            raise NotImplementedError(f"No hay perfiles ABI para {architecture}.")
         target = self.functions.get(function) if isinstance(function, int) else function
         if target is None:
             raise KeyError(f"No existe función en {function:#x}")
 
-        if isinstance(calling_convention, CallingConvention):
+        if arm_architecture:
+            from .arm_abi import arm_calling_convention
+
+            if isinstance(calling_convention, CallingConvention):
+                convention = calling_convention
+            else:
+                name = (
+                    calling_convention
+                    if isinstance(calling_convention, str)
+                    else signature.calling_convention
+                )
+                convention = arm_calling_convention(
+                    self.image.bits,
+                    architecture,
+                    name,
+                    floating_abi=getattr(self.image, "arm_float_abi", None),
+                )
+        elif isinstance(calling_convention, CallingConvention):
             convention = calling_convention
         elif isinstance(calling_convention, str):
             convention = calling_convention_by_name(
@@ -1829,11 +1944,25 @@ class Analyzer:
             inference_confidence=None,
             inference_evidence=(),
         )
-        resolved = (
-            PrototypeResolver(self.type_database, self.image.bits)
-            .resolve(requested, convention)
-            .signature
-        )
+        if arm_architecture:
+            from .arm_abi import ArmPrototypeResolver
+
+            resolved = (
+                ArmPrototypeResolver(
+                    self.type_database,
+                    self.image.bits,
+                    architecture,
+                    big_endian=architecture.endswith("_be"),
+                )
+                .resolve(requested, convention)
+                .signature
+            )
+        else:
+            resolved = (
+                PrototypeResolver(self.type_database, self.image.bits)
+                .resolve(requested, convention)
+                .signature
+            )
         target.calling_convention = convention.name
         target.signature = resolved
         self._calling_convention_overrides[target.address] = convention
@@ -1853,6 +1982,10 @@ class Analyzer:
 
     def pseudocode(self, function: Function) -> str:
         """Return experimental semantic pseudocode for a recovered function."""
+        if self.image.architecture not in {"x86", "x86_64"}:
+            raise NotImplementedError(
+                "El pseudocódigo ARM todavía no está portado; usa disasm/function para inspeccionar el flujo."
+            )
         from .decompiler import SemanticDecompiler
 
         return SemanticDecompiler(self).decompile(function)
@@ -1892,6 +2025,10 @@ class Analyzer:
         ``PackedEncode`` (Ghidra's binary marshaling format) instead of XML and
         returns ``bytes``; it requires ``markup=True``.
         """
+        if self.image.architecture not in {"x86", "x86_64"}:
+            raise NotImplementedError(
+                "La impresión de pseudocódigo ARM todavía no está portada."
+            )
         import io
 
         from .decompiler import SemanticDecompiler
@@ -1899,13 +2036,13 @@ class Analyzer:
         from .printc import PrintC
         from .printdoc import build_printable_function
 
-        target = (
-            self.functions.get(function) if isinstance(function, int) else function
-        )
+        target = self.functions.get(function) if isinstance(function, int) else function
         if target is None:
             raise KeyError(f"No existe función en {function:#x}")
         if packed and not markup:
-            raise ValueError("La salida empaquetada (PackedEncode) necesita markup=True")
+            raise ValueError(
+                "La salida empaquetada (PackedEncode) necesita markup=True"
+            )
 
         artifacts = SemanticDecompiler(self).decompile_artifacts(target)
         printable = build_printable_function(artifacts)
@@ -1975,9 +2112,7 @@ class Analyzer:
         """
         from .clangdoc import ClangDocument
 
-        target = (
-            self.functions.get(function) if isinstance(function, int) else function
-        )
+        target = self.functions.get(function) if isinstance(function, int) else function
         markup = self.print_function(
             target,
             markup=True,
@@ -1999,13 +2134,25 @@ class Analyzer:
 
     def ssa(self, function: int | Function) -> SSAFunction:
         """Return the p-code SSA/heritage graph for a recovered function."""
+        architecture = self.image.architecture
+        big_endian = architecture.endswith("_be")
+        architecture = architecture.removesuffix("_be")
+        if architecture not in {"x86", "x86_64", "arm", "arm_thumb", "aarch64"}:
+            raise NotImplementedError(
+                f"El pipeline SSA/heritage no admite {self.image.architecture}."
+            )
         from .sleigh import SleighTranslator
 
         target = self.functions.get(function) if isinstance(function, int) else function
         if target is None:
             raise KeyError(f"No existe función en {function:#x}")
         convention = calling_convention_for(self, target)
-        translator = SleighTranslator(self.image.bits)
+        translator_architecture = "x86" if architecture == "x86_64" else architecture
+        translator = SleighTranslator(
+            self.image.bits,
+            translator_architecture,
+            big_endian=big_endian,
+        )
         translations = translator.translate_instructions(target.instructions)
         return SSAHeritage(
             target,
@@ -2023,6 +2170,7 @@ class Analyzer:
                 and instruction.branch_target != instruction.next_address
             ),
             registers=translator.registers,
+            implicit_return_uses=architecture in {"arm", "arm_thumb", "aarch64"},
         ).build()
 
     def cfg_dot(self, function: Function) -> str:
@@ -2051,8 +2199,11 @@ class Analyzer:
         return {
             "file": str(self.image.path),
             "format": self.image.format,
+            "container_member": getattr(self.image, "container_member", None),
             "architecture": self.image.architecture,
             "bits": self.image.bits,
+            "arm_float_abi": getattr(self.image, "arm_float_abi", None),
+            "analysis_ranges": getattr(self, "_active_analysis_ranges", None),
             "entrypoint": self.image.entrypoint,
             "sections": len(self.image.sections),
             "executable_sections": len(self.image.executable_sections),

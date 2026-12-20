@@ -986,10 +986,7 @@ class MiniGhidraTests(unittest.TestCase):
     def test_semantic_pseudocode_structures_x86_conditional_return(self) -> None:
         path = self.root / "x86-conditional-return.bin"
         path.write_bytes(
-            bytes.fromhex(
-                "83 7c 24 04 00 74 06 b8 01 00 00 00 c3 "
-                "b8 00 00 00 00 c3"
-            )
+            bytes.fromhex("83 7c 24 04 00 74 06 b8 01 00 00 00 c3 " "b8 00 00 00 00 c3")
         )
         image = BinaryImage.load(path, raw_arch="x86", base=0x9A00)
         analyzer = Analyzer(image)
@@ -1005,9 +1002,7 @@ class MiniGhidraTests(unittest.TestCase):
 
     def test_semantic_pseudocode_structures_single_sided_if(self) -> None:
         path = self.root / "if-only.bin"
-        path.write_bytes(
-            bytes.fromhex("85 ff 74 0a c7 05 00 20 00 00 01 00 00 00 c3")
-        )
+        path.write_bytes(bytes.fromhex("85 ff 74 0a c7 05 00 20 00 00 01 00 00 00 c3"))
         image = BinaryImage.load(path, raw_arch="x86_64", base=0x9F00)
         analyzer = Analyzer(image)
 
@@ -1019,11 +1014,7 @@ class MiniGhidraTests(unittest.TestCase):
 
     def test_semantic_pseudocode_structures_single_block_do_while(self) -> None:
         path = self.root / "do-while.bin"
-        path.write_bytes(
-            bytes.fromhex(
-                "85 ff c7 05 00 20 00 00 01 00 00 00 75 f4 c3"
-            )
-        )
+        path.write_bytes(bytes.fromhex("85 ff c7 05 00 20 00 00 01 00 00 00 75 f4 c3"))
         image = BinaryImage.load(path, raw_arch="x86_64", base=0xA000)
         analyzer = Analyzer(image)
 
@@ -1317,11 +1308,18 @@ class MiniGhidraTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             ProjectState.load(project_path, other)
 
-    def test_raw_architecture_is_validated(self) -> None:
+    def test_raw_architecture_accepts_arm64_alias(self) -> None:
         path = self.root / "sample.bin"
-        path.write_bytes(b"\x90")
+        path.write_bytes(bytes.fromhex("c0035fd6"))
+        image = BinaryImage.load(path, raw_arch="arm64")
+        self.assertEqual(image.architecture, "aarch64")
+        self.assertEqual(image.bits, 64)
+
+    def test_raw_architecture_rejects_unknown_architecture(self) -> None:
+        path = self.root / "sample.bin"
+        path.write_bytes(b"\\x90")
         with self.assertRaisesRegex(ValueError, "Arquitectura no válida"):
-            BinaryImage.load(path, raw_arch="arm64")
+            BinaryImage.load(path, raw_arch="mips")
 
 
 class FlowResyncAndBoundaryTests(unittest.TestCase):
@@ -1362,30 +1360,37 @@ class FlowResyncAndBoundaryTests(unittest.TestCase):
 
     def test_linear_sweep_without_desync_is_left_untouched(self) -> None:
         # Todo destino de ``call`` cuadra: la resincronización no toca nada.
-        analyzer = self._analyze("alineado.bin", "5548 89e5 e802000000 5d c3 90 c3".replace(" ", ""), 0x9400)
+        analyzer = self._analyze(
+            "alineado.bin", "5548 89e5 e802000000 5d c3 90 c3".replace(" ", ""), 0x9400
+        )
         self.assertEqual(analyzer.resynced_flow_boundaries, 0)
 
     def test_unconditional_jump_target_after_return_is_its_own_function(self) -> None:
         # 9100: jmp 0x9103 ; 9102: ret ; 9103: push rbp ; 9104: ret
         analyzer = self._analyze("frontera.bin", "eb01" "c3" "55" "c3", 0x9100)
         self.assertIn(0x9103, analyzer.functions)
-        self.assertEqual(
-            analyzer.function_seeds[0x9103][1], "after-return jump target"
-        )
+        self.assertEqual(analyzer.function_seeds[0x9103][1], "after-return jump target")
         # El salto de cola no absorbe el cuerpo del destino.
-        self.assertNotIn(0x9103, {i.address for i in analyzer.functions[0x9100].instructions})
+        self.assertNotIn(
+            0x9103, {i.address for i in analyzer.functions[0x9100].instructions}
+        )
 
     def test_conditional_jump_target_is_not_split_off(self) -> None:
         # Un salto condicional hacia delante no crea frontera: sigue siendo una
         # sola función (si no, la regla partiría bucles y bloques compartidos).
-        analyzer = self._analyze("condicional.bin", "85ff" "7401" "c3" "90" "c3", 0x9150)
+        analyzer = self._analyze(
+            "condicional.bin", "85ff" "7401" "c3" "90" "c3", 0x9150
+        )
         self.assertEqual(len(analyzer.functions), 1)
         self.assertNotIn(0x9154, analyzer.function_seeds)
 
     def test_this_adjustor_thunk_promotes_its_target(self) -> None:
         # 9200: mov ecx, 0x3e8 ; 9205: jmp 0x920b ; 920a: nop ; 920b: push ebp ; ret
         analyzer = self._analyze(
-            "thunk-this.bin", "b9e8030000" "e901000000" "90" "55" "c3", 0x9200, arch="x86"
+            "thunk-this.bin",
+            "b9e8030000" "e901000000" "90" "55" "c3",
+            0x9200,
+            arch="x86",
         )
         thunk = analyzer.functions[0x9200]
         self.assertTrue(thunk.is_thunk)
@@ -1397,7 +1402,10 @@ class FlowResyncAndBoundaryTests(unittest.TestCase):
     def test_thunk_prefix_that_writes_memory_is_not_a_thunk(self) -> None:
         # ``mov dword [ecx], 1`` escribe memoria: no es un thunk, es una función.
         analyzer = self._analyze(
-            "no-thunk.bin", "c70101000000" "e901000000" "90" "55" "c3", 0x9250, arch="x86"
+            "no-thunk.bin",
+            "c70101000000" "e901000000" "90" "55" "c3",
+            0x9250,
+            arch="x86",
         )
         self.assertFalse(analyzer.functions[0x9250].is_thunk)
 
@@ -1425,7 +1433,9 @@ class FlowResyncAndBoundaryTests(unittest.TestCase):
         self.assertIn(orphan, analyzer.functions)
         self.assertEqual(analyzer.function_seeds[orphan][1], "data pointer")
         # La función que apunta no absorbe el cuerpo huérfano.
-        self.assertNotIn(orphan, {i.address for i in analyzer.functions[base].instructions})
+        self.assertNotIn(
+            orphan, {i.address for i in analyzer.functions[base].instructions}
+        )
 
     def test_ambiguous_fallthrough_evidence_does_not_mark_a_returning_target(
         self,
@@ -1446,12 +1456,18 @@ class FlowResyncAndBoundaryTests(unittest.TestCase):
         # el indicador ambiguo que provocaba el falso positivo.
         code = (
             "e82c000000"  # 0x9000 sitio 1: call helper (0x9031)
-            "b801000000" "c3"  # 0x9005 entrada real 1
+            "b801000000"
+            "c3"  # 0x9005 entrada real 1
             "e821000000"  # 0x900b sitio 2
-            "b802000000" "c3"  # 0x9010 entrada real 2
+            "b802000000"
+            "c3"  # 0x9010 entrada real 2
             "e816000000"  # 0x9016 sitio 3
-            "b803000000" "c3"  # 0x901b entrada real 3
-            "e8dfffffff" "e8e5ffffff" "e8ebffffff" "c3"  # 0x9021 despachador
+            "b803000000"
+            "c3"  # 0x901b entrada real 3
+            "e8dfffffff"
+            "e8e5ffffff"
+            "e8ebffffff"
+            "c3"  # 0x9021 despachador
             "c3"  # 0x9031 helper: ret
         )
         analyzer = self._analyze("throw-layout.bin", code, base, arch="x86")
@@ -1476,9 +1492,12 @@ class FlowResyncAndBoundaryTests(unittest.TestCase):
         base = 0x9100
         helper_offset = 0x12
         code = (
-            "e80d000000" "cc"  # 0x9100 sitio 1: call helper (0x9112) + INT3
-            "e807000000" "cc"  # 0x9106 sitio 2 + INT3
-            "e801000000" "cc"  # 0x910c sitio 3 + INT3
+            "e80d000000"
+            "cc"  # 0x9100 sitio 1: call helper (0x9112) + INT3
+            "e807000000"
+            "cc"  # 0x9106 sitio 2 + INT3
+            "e801000000"
+            "cc"  # 0x910c sitio 3 + INT3
             "c3"  # 0x9112 helper: ret
         )
         analyzer = self._analyze("strong-evidence.bin", code, base, arch="x86")
@@ -1499,11 +1518,16 @@ class FlowResyncAndBoundaryTests(unittest.TestCase):
         helper_offset = 0x2B
         orphan_offset = 0x17
         code = (
-            "e826000000" "cc"  # 0x9200 sitio 1 + INT3
-            "e820000000" "cc"  # 0x9206 sitio 2 + INT3
-            "e81a000000" "cc"  # 0x920c sitio 3 + INT3
+            "e826000000"
+            "cc"  # 0x9200 sitio 1 + INT3
+            "e820000000"
+            "cc"  # 0x9206 sitio 2 + INT3
+            "e81a000000"
+            "cc"  # 0x920c sitio 3 + INT3
             "e814000000"  # 0x9212 sitio 4: su fall-through es código huérfano
-            "b801000000" "b802000000" "c3"  # 0x9217 cuerpo huérfano
+            "b801000000"
+            "b802000000"
+            "c3"  # 0x9217 cuerpo huérfano
             + "90" * 9  # relleno hasta 0x922b
             + "c3"  # helper
         )
@@ -1514,9 +1538,7 @@ class FlowResyncAndBoundaryTests(unittest.TestCase):
         self.assertTrue(analyzer.functions[helper].no_return)
         self.assertIn(orphan, analyzer.instructions)
         self.assertIn(orphan, analyzer.functions)
-        self.assertEqual(
-            analyzer.function_seeds[orphan][1], "noreturn fall-through"
-        )
+        self.assertEqual(analyzer.function_seeds[orphan][1], "noreturn fall-through")
         self.assertEqual(
             [item.mnemonic for item in analyzer.functions[orphan].instructions],
             ["mov", "mov", "ret"],

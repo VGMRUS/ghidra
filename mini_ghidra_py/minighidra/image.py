@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import zipfile
 from bisect import bisect_right
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -11,11 +13,11 @@ from .model import PEUnwindInfo, PEUnwindOperation
 
 
 class LoadError(ValueError):
-    """Raised when a file cannot be loaded as a supported x86 image."""
+    """Raised when a file cannot be loaded as a supported binary image."""
 
 
 class BinaryImage:
-    """A lightweight, read-only view of a PE/ELF/Mach-O or raw x86 image."""
+    """A lightweight, read-only view of a PE/ELF/Mach-O or raw image."""
 
     def __init__(
         self,
@@ -40,6 +42,8 @@ class BinaryImage:
         pe_exception_function_ranges: Optional[list[tuple[int, int]]] = None,
         pe_tls_callbacks: Optional[list[int]] = None,
         pe_unwind_infos: Optional[dict[int, PEUnwindInfo]] = None,
+        arm_float_abi: Optional[str] = None,
+        container_member: Optional[str] = None,
     ) -> None:
         self.path = path
         self.raw = raw
@@ -47,6 +51,13 @@ class BinaryImage:
         self.format = format_name
         self.architecture = architecture
         self.bits = bits
+        self.arm_float_abi = _normalize_arm_float_abi(arm_float_abi)
+        self.container_member = container_member
+        if self.arm_float_abi is not None and architecture.removesuffix("_be") not in {
+            "arm",
+            "arm_thumb",
+        }:
+            raise LoadError("arm_float_abi sólo aplica a ARM de 32 bits")
         self.image_base = image_base
         self.entrypoint = entrypoint
         self.sections = sections
@@ -59,7 +70,9 @@ class BinaryImage:
         self.plt_stubs = dict(plt_stubs or {})
         self.import_slots = dict(import_slots or {})
         self.macho_function_starts = sorted(set(macho_function_starts or []))
-        self.pe_exception_function_ranges = sorted(set(pe_exception_function_ranges or []))
+        self.pe_exception_function_ranges = sorted(
+            set(pe_exception_function_ranges or [])
+        )
         self.pe_tls_callbacks = sorted(set(pe_tls_callbacks or []))
         self.pe_unwind_infos = dict(pe_unwind_infos or {})
         self.sha256 = hashlib.sha256(raw).hexdigest()
@@ -67,6 +80,7 @@ class BinaryImage:
         if self.format == "PE":
             try:
                 import pefile
+
                 self.pe = pefile.PE(str(path))
             except ImportError:
                 pass
@@ -80,6 +94,8 @@ class BinaryImage:
         *,
         raw_arch: Optional[str] = None,
         base: int = 0,
+        arm_float_abi: Optional[str] = None,
+        archive_member: Optional[str] = None,
     ) -> "BinaryImage":
         path = Path(file_path).expanduser().resolve()
         if not path.is_file():
@@ -92,8 +108,20 @@ class BinaryImage:
         if not raw:
             raise LoadError("El archivo está vacío.")
 
+        container_member = None
+        is_archive = zipfile.is_zipfile(io.BytesIO(raw))
+        if archive_member is not None or (is_archive and raw_arch is None):
+            if raw_arch is not None:
+                raise LoadError("--raw-arch no se combina con --member de APK/XAPK")
+            raw, container_member = _select_android_native_library(raw, archive_member)
+
         if raw_arch:
             architecture, bits = _normalize_architecture(raw_arch)
+            selected_float_abi = _normalize_arm_float_abi(arm_float_abi)
+            if selected_float_abi is not None and architecture.removesuffix(
+                "_be"
+            ) not in {"arm", "arm_thumb"}:
+                raise LoadError("arm_float_abi sólo aplica a ARM de 32 bits")
             from .model import Section
 
             section = Section(
@@ -119,27 +147,47 @@ class BinaryImage:
                 imports=[],
                 exports=[],
                 libraries=[],
+                arm_float_abi=selected_float_abi,
             )
 
         try:
             import lief
-        except ImportError as exc:  # pragma: no cover - dependency declared by the package
-            raise LoadError("Falta LIEF. Instálalo con: python -m pip install lief") from exc
+        except (
+            ImportError
+        ) as exc:  # pragma: no cover - dependency declared by the package
+            raise LoadError(
+                "Falta LIEF. Instálalo con: python -m pip install lief"
+            ) from exc
 
         try:
-            parsed = lief.parse(str(path))
+            parsed = lief.parse(raw if container_member is not None else str(path))
         except Exception as exc:
             raise LoadError(
-                f"LIEF no pudo reconocer el formato. Para un volcado crudo, usa --raw-arch x86 o x86_64. ({exc})"
+                f"LIEF no pudo reconocer el formato. Para un volcado crudo, usa --raw-arch x86, x86_64, arm o aarch64. ({exc})"
             ) from exc
         if parsed is None:
             raise LoadError(
-                "Formato no reconocido. Para un volcado crudo, usa --raw-arch x86 o x86_64."
+                "Formato no reconocido. Para un volcado crudo, usa --raw-arch x86, x86_64, arm o aarch64."
             )
 
         parsed, is_fat_macho = _choose_macho_slice(parsed)
         format_name = _format_name(parsed)
         architecture, bits = _detect_architecture(parsed, format_name)
+        if architecture in {"arm", "arm_thumb", "aarch64"} and _is_big_endian(
+            parsed, format_name
+        ):
+            architecture += "_be"
+        detected_float_abi = _detect_arm_float_abi(parsed, format_name, architecture)
+        selected_float_abi = (
+            _normalize_arm_float_abi(arm_float_abi)
+            if arm_float_abi is not None
+            else detected_float_abi
+        )
+        if selected_float_abi is not None and architecture.removesuffix("_be") not in {
+            "arm",
+            "arm_thumb",
+        }:
+            raise LoadError("arm_float_abi sólo aplica a ARM de 32 bits")
         image_base = _image_base(parsed, format_name)
 
         from .model import Section, Symbol
@@ -156,7 +204,11 @@ class BinaryImage:
                 virtual_address = 0
             try:
                 virtual_size = int(
-                    getattr(raw_section, "virtual_size", getattr(raw_section, "size", len(data)))
+                    getattr(
+                        raw_section,
+                        "virtual_size",
+                        getattr(raw_section, "size", len(data)),
+                    )
                 )
             except (AttributeError, TypeError, ValueError):
                 virtual_size = len(data)
@@ -166,7 +218,9 @@ class BinaryImage:
                 file_offset = _first_int_attr(
                     raw_section, ("pointerto_raw_data", "offset"), default=None
                 )
-                flags = _first_int_attr(raw_section, ("characteristics",), default=0) or 0
+                flags = (
+                    _first_int_attr(raw_section, ("characteristics",), default=0) or 0
+                )
                 executable = bool(flags & 0x20000000)
                 readable = bool(flags & 0x40000000)
                 writable = bool(flags & 0x80000000)
@@ -175,7 +229,9 @@ class BinaryImage:
                 file_offset = _first_int_attr(raw_section, ("offset",), default=None)
                 flags = _first_int_attr(raw_section, ("flags",), default=0) or 0
                 executable = bool(flags & 0x4)  # SHF_EXECINSTR
-                readable = bool(flags & 0x2)  # SHF_ALLOC (best available section-level proxy)
+                readable = bool(
+                    flags & 0x2
+                )  # SHF_ALLOC (best available section-level proxy)
                 writable = bool(flags & 0x1)  # SHF_WRITE
             else:  # Mach-O
                 start = virtual_address
@@ -186,7 +242,9 @@ class BinaryImage:
                 file_offset = None
             if file_offset is not None and file_offset < 0:
                 file_offset = None
-            if not executable and _looks_like_code_section(str(getattr(raw_section, "name", ""))):
+            if not executable and _looks_like_code_section(
+                str(getattr(raw_section, "name", ""))
+            ):
                 executable = True
             if virtual_size <= 0:
                 virtual_size = len(data)
@@ -205,21 +263,27 @@ class BinaryImage:
             )
 
         if not sections:
-            raise LoadError("El archivo se reconoció, pero no contiene secciones analizables.")
+            raise LoadError(
+                "El archivo se reconoció, pero no contiene secciones analizables."
+            )
 
         entrypoint = _entrypoint(parsed, format_name, image_base)
-        symbols, imports, exports = _collect_symbols(parsed, format_name, image_base, sections)
+        symbols, imports, exports = _collect_symbols(
+            parsed, format_name, image_base, sections
+        )
         plt_stubs, import_slots = _collect_elf_plt_metadata(parsed, format_name)
         for address, name in plt_stubs.items():
             if not _inside_any_section(address, sections):
                 continue
-            if not any(symbol.address == address and symbol.name == name for symbol in symbols):
+            if not any(
+                symbol.address == address and symbol.name == name for symbol in symbols
+            ):
                 symbols.append(Symbol(name, address, kind="thunk", imported=True))
         symbols.sort(key=lambda item: (item.address, item.name.lower()))
         libraries = _collect_libraries(parsed)
         macho_function_starts = _collect_macho_function_starts(parsed, format_name)
         pe_exception_function_ranges = _collect_pe_exception_function_ranges(
-            parsed, format_name, bits, image_base, sections
+            parsed, format_name, bits, image_base, sections, architecture
         )
         pe_tls_callbacks = _collect_pe_tls_callbacks(parsed, format_name, image_base)
         pe_unwind_infos = _collect_pe_unwind_infos(
@@ -252,6 +316,8 @@ class BinaryImage:
             pe_exception_function_ranges=pe_exception_function_ranges,
             pe_tls_callbacks=pe_tls_callbacks,
             pe_unwind_infos=pe_unwind_infos,
+            arm_float_abi=selected_float_abi,
+            container_member=container_member,
         )
 
     @property
@@ -266,7 +332,9 @@ class BinaryImage:
 
     @property
     def executable_sections(self):
-        return [section for section in self.sections if section.executable and section.data]
+        return [
+            section for section in self.sections if section.executable and section.data
+        ]
 
     def read_memory(self, address: int, size: int) -> bytes:
         section = self.section_at(address, file_backed=True)
@@ -275,7 +343,7 @@ class BinaryImage:
         offset = address - section.start
         if offset + size > len(section.data):
             raise ValueError(f"Read out of bounds at {address:#x}")
-        return bytes(section.data[offset:offset+size])
+        return bytes(section.data[offset : offset + size])
 
     def _section_index(self, file_backed: bool):
         """Índice ordenado de secciones para ``section_at`` (P1 del informe).
@@ -290,8 +358,7 @@ class BinaryImage:
             return cached
         sections = self.sections
         ends = [
-            section.data_end if file_backed else section.end
-            for section in sections
+            section.data_end if file_backed else section.end for section in sections
         ]
         order = sorted(range(len(sections)), key=lambda i: sections[i].start)
         starts = [sections[i].start for i in order]
@@ -322,27 +389,39 @@ class BinaryImage:
             position -= 1
         return None if best is None else self.sections[best]
 
-    def patch_to_file(self, address: int, patch: bytes, output_path: str | Path) -> Path:
+    def patch_to_file(
+        self, address: int, patch: bytes, output_path: str | Path
+    ) -> Path:
         """Write a patched copy; never modifies the input image."""
         if not patch:
             raise ValueError("No hay bytes que parchear.")
         if self.is_fat_macho:
-            raise ValueError("El parcheo de archivos Mach-O universales todavía no está soportado.")
+            raise ValueError(
+                "El parcheo de archivos Mach-O universales todavía no está soportado."
+            )
         output = Path(output_path).expanduser().resolve()
         if output == self.path:
-            raise ValueError("La salida no puede ser el archivo original; elige otra ruta.")
+            raise ValueError(
+                "La salida no puede ser el archivo original; elige otra ruta."
+            )
 
         section = self.section_at(address, file_backed=True)
         if section is None:
-            raise ValueError(f"La dirección {address:#x} no pertenece a bytes cargados de una sección.")
+            raise ValueError(
+                f"La dirección {address:#x} no pertenece a bytes cargados de una sección."
+            )
         if section.file_offset is None:
-            raise ValueError("LIEF no proporcionó el desplazamiento de archivo para esta sección.")
+            raise ValueError(
+                "LIEF no proporcionó el desplazamiento de archivo para esta sección."
+            )
         relative = address - section.start
         if relative + len(patch) > len(section.data):
             raise ValueError("El parche cruza el final de los bytes de esta sección.")
         file_offset = section.file_offset + relative
         if file_offset < 0 or file_offset + len(patch) > len(self.raw):
-            raise ValueError("El rango del parche no corresponde a bytes existentes en el archivo.")
+            raise ValueError(
+                "El rango del parche no corresponde a bytes existentes en el archivo."
+            )
 
         updated = bytearray(self.raw)
         updated[file_offset : file_offset + len(patch)] = patch
@@ -354,13 +433,58 @@ class BinaryImage:
         return output
 
 
+def _normalize_arm_float_abi(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    normalized = str(value).strip().lower().replace("-", "_")
+    if normalized in {"hard", "hardfloat", "hard_float", "hardfp", "vfp"}:
+        return "hard"
+    if normalized in {"soft", "softfloat", "soft_float", "softfp", "soft_float_abi"}:
+        return "soft"
+    raise LoadError("arm_float_abi debe ser 'hard' o 'soft'/'softfp'")
+
+
+def _detect_arm_float_abi(
+    binary: Any, format_name: str, architecture: str
+) -> Optional[str]:
+    """Read ARM ELF EABI float flags when LIEF exposes ``e_flags``."""
+    if format_name != "ELF" or architecture.removesuffix("_be") not in {
+        "arm",
+        "arm_thumb",
+    }:
+        return None
+    header = getattr(binary, "header", None)
+    flags = _first_int_attr(header, ("processor_flag",), default=None)
+    if flags is None:
+        return None
+    if flags & 0x400:  # EF_ARM_ABI_FLOAT_HARD
+        return "hard"
+    if flags & 0x200:  # EF_ARM_ABI_FLOAT_SOFT
+        return "soft"
+    return None
+
+
 def _normalize_architecture(value: str) -> tuple[str, int]:
-    normalized = value.strip().lower().replace("-", "_")
+    normalized = value.strip().lower().replace("-", "_").replace(" ", "")
     if normalized in {"x86", "i386", "i486", "i586", "i686", "32", "x86_32"}:
         return "x86", 32
     if normalized in {"x86_64", "amd64", "x64", "64", "x8664"}:
         return "x86_64", 64
-    raise LoadError("Arquitectura no válida. Usa x86 (32 bits) o x86_64 (64 bits).")
+    if normalized in {"thumb", "thumb32", "arm_thumb", "arm32_thumb"}:
+        return "arm_thumb", 32
+    if normalized in {"thumb_be", "arm_thumb_be", "arm32_thumb_be"}:
+        return "arm_thumb_be", 32
+    if normalized in {"arm", "arm32", "armv7", "armv7l", "armv8l", "arm_le"}:
+        return "arm", 32
+    if normalized in {"arm_be", "armeb", "arm32_be"}:
+        return "arm_be", 32
+    if normalized in {"aarch64", "arm64", "arm64_v8a", "aarch64_le"}:
+        return "aarch64", 64
+    if normalized in {"aarch64_be", "arm64_be", "aarch64eb"}:
+        return "aarch64_be", 64
+    raise LoadError(
+        "Arquitectura no válida. Usa x86, x86_64, arm/arm_be/arm_thumb o aarch64/aarch64_be."
+    )
 
 
 def _enum_name(value: Any) -> str:
@@ -404,10 +528,41 @@ def _choose_macho_slice(binary: Any) -> tuple[Any, bool]:
         except LoadError:
             continue
     if not supported:
-        raise LoadError("El Mach-O universal no contiene una variante x86/x86-64.")
-    # Prefer x86-64, which is the common host slice, while keeping both modes supported.
-    chosen = next((item for item in supported if _detect_architecture(item, "Mach-O")[1] == 64), supported[0])
+        raise LoadError(
+            "El Mach-O universal no contiene una variante x86/x86-64/ARM/AArch64 compatible."
+        )
+    # Preserve x86-64 preference where present; otherwise select a 64-bit slice
+    # (normally AArch64) before falling back to ARM32.
+    chosen = next(
+        (
+            item
+            for item in supported
+            if _detect_architecture(item, "Mach-O")[0] == "x86_64"
+        ),
+        next(
+            (
+                item
+                for item in supported
+                if _detect_architecture(item, "Mach-O")[1] == 64
+            ),
+            supported[0],
+        ),
+    )
     return chosen, True
+
+
+def _is_big_endian(binary: Any, format_name: str) -> bool:
+    """Best-effort endian query for LIEF formats (PE is always little-endian)."""
+    if format_name == "PE":
+        return False
+    header = getattr(binary, "header", None)
+    candidates = (
+        getattr(header, "identity_data", None),
+        getattr(header, "endianness", None),
+        getattr(binary, "endianness", None),
+    )
+    text = " ".join(_enum_name(value) for value in candidates if value is not None)
+    return any(marker in text for marker in ("MSB", "BIG", "BE"))
 
 
 def _detect_architecture(binary: Any, format_name: str) -> tuple[str, int]:
@@ -420,13 +575,24 @@ def _detect_architecture(binary: Any, format_name: str) -> tuple[str, int]:
         raw_arch = getattr(header, "cpu_type", None)
 
     machine = _enum_name(raw_arch)
-    # Test 64-bit names first: X86_64 also contains the substring X86.
+    # Test specific names before substrings: AARCH64 contains ARM and X86_64
+    # contains X86. LIEF enum spellings differ slightly between object formats.
+    if any(token in machine for token in ("AARCH64", "ARM64", "ARM64EC")):
+        return "aarch64", 64
     if any(token in machine for token in ("X86_64", "AMD64", "EM64T")):
         return "x86_64", 64
-    if any(token in machine for token in ("I386", "I486", "I586", "I686", "386", "X86")):
+    if any(
+        token in machine for token in ("I386", "I486", "I586", "I686", "386", "X86")
+    ):
         return "x86", 32
+    if "ARMNT" in machine:
+        # IMAGE_FILE_MACHINE_ARMNT denotes the Thumb-2 Windows ABI.
+        return "arm_thumb", 32
+    if any(token in machine for token in ("ARM", "EM_ARM")):
+        return "arm", 32
     raise LoadError(
-        f"Arquitectura no compatible ({machine or 'desconocida'}). Solo se admite x86 de 32 bits o x86-64."
+        f"Arquitectura no compatible ({machine or 'desconocida'})."
+        " Se admite x86/x86-64, ARM de 32 bits y AArch64."
     )
 
 
@@ -457,7 +623,9 @@ def _entrypoint(binary: Any, format_name: str, image_base: int) -> Optional[int]
     return value or None
 
 
-def _first_int_attr(obj: Any, names: Iterable[str], *, default: Optional[int]) -> Optional[int]:
+def _first_int_attr(
+    obj: Any, names: Iterable[str], *, default: Optional[int]
+) -> Optional[int]:
     for name in names:
         try:
             value = getattr(obj, name)
@@ -473,7 +641,11 @@ def _macho_permissions(section: Any) -> tuple[bool, bool, bool]:
     protection = _first_int_attr(segment, ("init_protection",), default=0) or 0
     name = str(getattr(section, "name", "")).lower()
     segment_name = str(getattr(section, "segment_name", "")).lower()
-    executable = bool(protection & 0x4) or name in {"__text", "__stubs", "__stub_helper"}
+    executable = bool(protection & 0x4) or name in {
+        "__text",
+        "__stubs",
+        "__stub_helper",
+    }
     readable = bool(protection & 0x1) or segment_name == "__text"
     writable = bool(protection & 0x2)
     return executable, readable, writable
@@ -544,21 +716,32 @@ def _collect_pe_exception_function_ranges(
     bits: int,
     image_base: int,
     sections: Iterable = (),
+    architecture: str | None = None,
 ) -> list[tuple[int, int]]:
-    """Read x64 PE RUNTIME_FUNCTION entries, following Ghidra's PE loader.
+    """Read PE runtime-function entries for supported x86-64 and ARM32 forms.
 
-    LIEF exposes parsed exception functions on some binaries/versions. When it
-    returns none, fall back to the PE exception data directory: each x64
-    RUNTIME_FUNCTION is three little-endian DWORD RVAs in ``.pdata``.
+    x64 entries are three little-endian DWORD RVAs. Ghidra's ARM32 loader uses
+    two DWORDs: BeginAddress and packed UnwindData. Only packed entries expose
+    a bounded function length without decoding ARM xdata, so xdata references
+    are deliberately skipped here.
     """
-    if format_name != "PE" or bits != 64:
+    if format_name != "PE":
+        return []
+    if bits == 32 and architecture in {"arm", "arm_thumb"}:
+        return _collect_pe_arm32_exception_ranges(binary, image_base, sections)
+    if bits != 64 or architecture not in {None, "x86_64"}:
         return []
 
     ranges = set()
     for entry in _iter_attr(binary, "exception_functions"):
         start_rva = _first_int_attr(entry, ("rva_start", "begin_address"), default=None)
         end_rva = _first_int_attr(entry, ("rva_end", "end_address"), default=None)
-        if start_rva is None or end_rva is None or start_rva <= 0 or end_rva <= start_rva:
+        if (
+            start_rva is None
+            or end_rva is None
+            or start_rva <= 0
+            or end_rva <= start_rva
+        ):
             continue
         if _has_chained_pe_unwind_info(entry):
             continue
@@ -586,6 +769,41 @@ def _collect_pe_exception_function_ranges(
     return sorted(ranges)
 
 
+def _collect_pe_arm32_exception_ranges(
+    binary: Any, image_base: int, sections: Iterable
+) -> list[tuple[int, int]]:
+    """Recover ARM32 packed-function lengths from the PE exception table.
+
+    Ghidra's ``ImageRuntimeFunctionEntries_ARM`` layout has a Thumb-mode bit in
+    BeginAddress and a two-bit UnwindData discriminator. For packed entries,
+    bits 2..12 hold FunctionLength in halfword units. Entries pointing to ARM
+    xdata (low discriminator bits zero) are not guessed or treated as packed.
+    """
+    directory_rva, directory_size = _pe_exception_directory(binary)
+    if directory_rva is None or directory_size < 8:
+        return []
+    table = _read_pe_rva(sections, image_base, directory_rva, directory_size)
+    if table is None:
+        return []
+    ranges = set()
+    for offset in range(0, min(len(table) - 7, 8 * 200_000), 8):
+        begin_rva = int.from_bytes(table[offset : offset + 4], "little") & ~1
+        unwind_data = int.from_bytes(table[offset + 4 : offset + 8], "little")
+        if begin_rva == 0 or (unwind_data & 0x3) == 0:
+            continue
+        function_length = (unwind_data >> 2) & 0x7FF
+        if function_length == 0:
+            continue
+        start = image_base + begin_rva
+        end = start + function_length * 2
+        if any(
+            section.executable and section.start <= start < end <= section.end
+            for section in sections
+        ):
+            ranges.add((start, end))
+    return sorted(ranges)
+
+
 def _pe_exception_directory(binary: Any) -> tuple[Optional[int], int]:
     for directory in _iter_attr(binary, "data_directories"):
         if "EXCEPTION" not in _enum_name(getattr(directory, "type", None)):
@@ -605,7 +823,9 @@ def _pe_exception_directory(binary: Any) -> tuple[Optional[int], int]:
     return None, 0
 
 
-def _read_pe_rva(sections: Iterable, image_base: int, rva: int, size: int) -> Optional[bytes]:
+def _read_pe_rva(
+    sections: Iterable, image_base: int, rva: int, size: int
+) -> Optional[bytes]:
     if rva < 0 or size < 0:
         return None
     for section in sections:
@@ -678,8 +898,22 @@ def _parse_pe_unwind_info(
         return None
 
     registers = (
-        "RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI",
-        "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
+        "RAX",
+        "RCX",
+        "RDX",
+        "RBX",
+        "RSP",
+        "RBP",
+        "RSI",
+        "RDI",
+        "R8",
+        "R9",
+        "R10",
+        "R11",
+        "R12",
+        "R13",
+        "R14",
+        "R15",
     )
     frame_register = registers[frame_register_id] if frame_register_id else None
     operations: list[PEUnwindOperation] = []
@@ -852,7 +1086,9 @@ def _has_chained_pe_unwind_info(entry: Any) -> bool:
     return "CHAININFO" in flag_text or "CHAINED" in flag_text
 
 
-def _collect_pe_tls_callbacks(binary: Any, format_name: str, image_base: int) -> list[int]:
+def _collect_pe_tls_callbacks(
+    binary: Any, format_name: str, image_base: int
+) -> list[int]:
     """Return PE TLS callback VAs, bounded like Ghidra's TLS markup loop."""
     if format_name != "PE":
         return []
@@ -992,7 +1228,9 @@ def _collect_symbols(binary: Any, format_name: str, image_base: int, sections: l
     return symbols, imports, exports
 
 
-def _collect_elf_plt_metadata(binary: Any, format_name: str) -> tuple[dict[int, str], dict[int, str]]:
+def _collect_elf_plt_metadata(
+    binary: Any, format_name: str
+) -> tuple[dict[int, str], dict[int, str]]:
     """Map ELF PLT entries/GOT slots back to dynamic symbols when possible.
 
     This is deliberately limited to the common x86 layout: one resolver entry
@@ -1005,7 +1243,9 @@ def _collect_elf_plt_metadata(binary: Any, format_name: str) -> tuple[dict[int, 
     if not relocations:
         return {}, {}
     sections = _iter_attr(binary, "sections")
-    section_by_name = {str(getattr(section, "name", "")): section for section in sections}
+    section_by_name = {
+        str(getattr(section, "name", "")): section for section in sections
+    }
     plt_section = section_by_name.get(".plt.sec")
     has_reserved_entry = plt_section is None
     if plt_section is None:
@@ -1049,6 +1289,72 @@ def _collect_libraries(binary: Any) -> list[str]:
         if text and text not in libraries:
             libraries.append(text)
     return sorted(libraries, key=str.lower)
+
+
+def _select_android_native_library(
+    archive_bytes: bytes, requested_member: Optional[str]
+) -> tuple[bytes, str]:
+    """Select an ELF ``lib/<abi>/*.so`` from an APK/XAPK container."""
+    candidates: list[tuple[str, bytes, str, int]] = []
+    maximum_member_size = 128 * 1024 * 1024
+
+    def collect(data: bytes, prefix: str, depth: int) -> None:
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(data))
+        except (OSError, zipfile.BadZipFile) as exc:
+            raise LoadError(f"Contenedor Android ZIP no válido: {exc}") from exc
+        with archive:
+            for info in archive.infolist():
+                name = info.filename
+                if info.is_dir() or info.file_size > maximum_member_size:
+                    continue
+                if name.lower().endswith(".apk") and depth < 1:
+                    nested = archive.read(info)
+                    collect(nested, f"{prefix}{name}!", depth + 1)
+                    continue
+                parts = name.split("/")
+                if (
+                    len(parts) < 3
+                    or parts[0] != "lib"
+                    or not name.lower().endswith(".so")
+                ):
+                    continue
+                qualified_name = f"{prefix}{name}"
+                if requested_member is not None:
+                    wanted = requested_member.casefold()
+                    if not (
+                        qualified_name.casefold() == wanted
+                        or qualified_name.casefold().endswith("!" + wanted)
+                        or parts[-1].casefold() == wanted
+                    ):
+                        continue
+                candidates.append((qualified_name, data, name, info.file_size))
+
+    collect(archive_bytes, "", 0)
+    if not candidates:
+        qualifier = (
+            f" que coincida con {requested_member!r}" if requested_member else ""
+        )
+        raise LoadError(
+            "No se encontró ninguna biblioteca ELF nativa en APK/XAPK" + qualifier
+        )
+    if len(candidates) > 1:
+        listing = ", ".join(candidate[0] for candidate in candidates[:12])
+        if len(candidates) > 12:
+            listing += ", …"
+        raise LoadError(
+            "El contenedor incluye varias bibliotecas nativas; seleccione --member "
+            f"(candidatas: {listing})"
+        )
+    member_name, source_archive, inner_name, _size = candidates[0]
+    try:
+        with zipfile.ZipFile(io.BytesIO(source_archive)) as archive:
+            member_bytes = archive.read(inner_name)
+    except (OSError, KeyError, zipfile.BadZipFile) as exc:
+        raise LoadError(f"No se pudo leer {member_name}: {exc}") from exc
+    if not member_bytes.startswith(b"\x7fELF"):
+        raise LoadError(f"El miembro seleccionado no es ELF: {member_name}")
+    return member_bytes, member_name
 
 
 def _iter_attr(obj: Any, name: str):

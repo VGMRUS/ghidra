@@ -1,9 +1,9 @@
-"""Small C type system used by the x86 prototype resolver.
+"""Small C type system used by explicit prototype resolvers.
 
-The model intentionally separates source-level types from ABI storage.  It is
-sufficient for scalar, pointer, array, enum, vector, structure, and union
-layouts used by the x86 compiler specifications; it is not a replacement for
-Ghidra's complete data-type manager or DWARF/PDB type importers.
+The model intentionally separates source-level types from ABI storage. It
+supports common scalar, pointer, array, enum, vector, structure, and union
+layouts used by the current x86 and partial ARM resolvers; it is not a
+replacement for Ghidra's complete data-type manager or DWARF/PDB importers.
 """
 
 from __future__ import annotations
@@ -255,11 +255,14 @@ def construct_float_extension_location(
 class TypeDatabase:
     """Architecture-aware registry for explicit and inferred C data types."""
 
-    def __init__(self, bits: int, format_name: str = "") -> None:
+    def __init__(
+        self, bits: int, format_name: str = "", architecture: str = ""
+    ) -> None:
         if bits not in {32, 64}:
-            raise ValueError("TypeDatabase solo admite x86 de 32 y 64 bits")
+            raise ValueError("TypeDatabase solo admite arquitecturas de 32 y 64 bits")
         self.bits = bits
         self.format = format_name.upper()
+        self.architecture = architecture.lower()
         self.pointer_size = bits // 8
         self._types: dict[str, CType] = {}
         self._install_builtins()
@@ -316,7 +319,15 @@ class TypeDatabase:
         add("unsigned __int64", TypeKind.INTEGER, 8, signed=False)
         add("float", TypeKind.FLOAT, 4)
         add("double", TypeKind.FLOAT, 8)
-        if self.format == "PE":
+        if self.format == "PE" and self.architecture in {"aarch64", "aarch64_be"}:
+            long_double_size = 16
+            long_double_alignment = 16
+        elif self.format == "PE" or self.architecture in {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+        }:
             long_double_size = 8
             long_double_alignment = 8
         elif self.bits == 64:

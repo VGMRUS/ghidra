@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mini-ghidra-py"
 version = "0.1.0"
-description = "Analizador estatico educativo para binarios x86/x86-64, inspirado en Ghidra"
+description = "Analizador estático educativo para binarios x86, ARM y AArch64, inspirado en Ghidra"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
