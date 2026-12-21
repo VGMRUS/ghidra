@@ -1761,7 +1761,6 @@ class ArmSupportTests(unittest.TestCase):
         sub_sp = bytes.fromhex("10d04de2")
         str_lr = bytes.fromhex("04e02de5")
         mov = bytes.fromhex("0040a0e1")
-
         # push {r4,lr}; <instr>; sub sp,sp,#imm (ARM_LE_patterns.xml form).
         analyzer = self.analyze(bx + push_lr + mov + sub_sp + mov + bx, "arm")
         self.assertIn(0x1004, analyzer.functions)
@@ -1781,14 +1780,17 @@ class ArmSupportTests(unittest.TestCase):
             analyzer.function_seeds[0x1008][1], "data function pointer"
         )
 
-        # cpy ip,sp; stmdb sp!,{...,lr} frame prelude (ARM_LE_patterns.xml).
+        # cpy ip,sp; stmdb sp!,{...,lr} frame prelude (ARM_LE_patterns.xml L72).
+        # El post del XML exige los bits altos 0xC0 del rlist (pc+lr); con
+        # push {r4,lr} (0x4010) Ghidra NO marca — verificado con Ghidra 12.2.
         mov_ip_sp = bytes.fromhex("0dc0a0e1")
-        analyzer = self.analyze(bx + mov_ip_sp + push_lr + mov + bx, "arm")
+        push_lr_ip = bytes.fromhex("30c02de9")  # stmdb sp!,{r4,r5,lr,pc}
+        analyzer = self.analyze(bx + mov_ip_sp + push_lr_ip + mov + bx, "arm")
         self.assertIn(0x1004, analyzer.functions)
         analyzer = self.analyze(bx + mov_ip_sp + mov + mov + bx, "arm")
         self.assertNotIn(0x1004, analyzer.functions)
         analyzer = self.analyze(
-            bx + pool + mov_ip_sp + push_lr + mov + bx, "arm"
+            bx + pool + mov_ip_sp + push_lr_ip + mov + bx, "arm"
         )
         self.assertEqual(
             analyzer.function_seeds[0x1008][1], "data function pointer"
@@ -1818,11 +1820,13 @@ class ArmSupportTests(unittest.TestCase):
             analyzer.function_seeds[0x1008][1], "data function pointer"
         )
 
-        # Thumb-2 wide forms (push.w) follow the same combo rules.
-        push_w_rr = bytes.fromhex("2de93000")  # push.w {r4, r5}
-        push_w_lr = bytes.fromhex("4df804ed")  # push.w lr (str lr,[sp,#-4]!)
+        # Thumb-2 wide push.w: el post del XML (0x2de9........0100....) exige
+        # lr en el rlist; push.w {r4,r5} solo NO marca (verificado con
+        # Ghidra 12.2, que sí marca push.w {r4,r5,lr}).
+        push_w_rr = bytes.fromhex("2de93000")  # push.w {r4, r5} (sin lr)
+        push_w_rlr = bytes.fromhex("2de93040")  # push.w {r4, r5, lr}
         analyzer = self.analyze(
-            bx_thumb + push_w_rr + push_w_lr + nop + bx_thumb, "thumb"
+            bx_thumb + push_w_rlr + nop + bx_thumb, "thumb"
         )
         self.assertIn(0x1002, analyzer.functions)
         analyzer = self.analyze(
@@ -1830,19 +1834,25 @@ class ArmSupportTests(unittest.TestCase):
         )
         self.assertNotIn(0x1002, analyzer.functions)
 
-        # Terminal prepatterns followed by up to two fillers (bx lr; nop; ...).
+        # Rellenos entre el fin de función y el marco.  Los prepatterns del
+        # XML cubren la palabra 0x00000000 y "mov r0,r0"; este último también
+        # matchea con una cadena arbitraria de movs (el pre de 4 bytes) —
+        # verificado con Ghidra 12.2 (marca incluso con tres movs).
         arm_nop = bytes.fromhex("00f020e3")
         mov_r0 = bytes.fromhex("0000a0e1")
-        analyzer = self.analyze(bx + arm_nop + push_lr + mov + mov + bx, "arm")
+        analyzer = self.analyze(bx + mov_r0 + push_lr + mov + mov + bx, "arm")
         self.assertIn(0x1008, analyzer.functions)
         analyzer = self.analyze(
             bx + mov_r0 + mov_r0 + push_lr + mov + mov + bx, "arm"
         )
         self.assertIn(0x100c, analyzer.functions)
         analyzer = self.analyze(
-            bx + mov_r0 + mov_r0 + mov_r0 + push_lr + mov + mov, "arm"
+            bx + mov_r0 + mov_r0 + mov_r0 + push_lr + mov + mov + bx, "arm"
         )
-        self.assertNotIn(0x100c, analyzer.functions)
+        self.assertIn(0x1010, analyzer.functions)
+        # La palabra nop (0xe320f000) NO es relleno del XML; Ghidra no marca.
+        analyzer = self.analyze(bx + arm_nop + push_lr + mov + mov + bx, "arm")
+        self.assertNotIn(0x1008, analyzer.functions)
 
         # The same combos hold for the big-endian twin (ARM_BE_patterns.xml).
         analyzer = self.analyze(
@@ -2998,13 +3008,15 @@ class ArmSupportTests(unittest.TestCase):
             )
         )
         self.assertTrue(
-            matches(_ARM_BE_SIGNATURES, "thumb (BE, tras fn): push", "b5 10")
+            matches(_ARM_BE_SIGNATURES, "thumb (BE, tras fn flojo): push", "b5 10")
         )
         self.assertTrue(
-            matches(_ARM_BE_SIGNATURES, "thumb (BE, tras fn): push sin lr", "b4 10")
+            matches(
+                _ARM_BE_SIGNATURES, "thumb (BE, tras fn flojo): push sin lr", "b4 10"
+            )
         )
         self.assertFalse(
-            matches(_ARM_BE_SIGNATURES, "thumb (BE, tras fn): push", "10 b5")
+            matches(_ARM_BE_SIGNATURES, "thumb (BE, tras fn flojo): push", "10 b5")
         )
 
         # Engine: LE ARM — two fillers avoid the section-start bypass for
@@ -3139,7 +3151,8 @@ class ArmSupportTests(unittest.TestCase):
             )
         candidates = find_function_start_candidates(image, instructions)
         self.assertEqual([c.address for c in candidates], [0x1002])
-        self.assertIn("thumb (BE): push; movs", candidates[0].pattern)
+        # Puede salir la pareja G1' o el standalone (misma dirección).
+        self.assertIn("push; movs", candidates[0].pattern)
 
     def test_x86_win_pattern_signatures(self) -> None:
         from types import SimpleNamespace
@@ -3444,26 +3457,39 @@ class ArmSupportTests(unittest.TestCase):
         )
         from minighidra.model import Instruction, Section
 
-        # ARM_BE_patterns.xml: the thumb pair postpatterns carry a bare
-        # <funcstart validcode="3"/> (strong, solid).
+        # ARM_BE_patterns.xml: the thumb pair postpatterns G1' carry a bare
+        # <funcstart validcode="3"/> (strong, solid); el grupo "Loosened" G3'
+        # (16/8) usa possiblefuncstart after="function" validcode="4".
         strong = [
             signature
             for signature in _ARM_BE_SIGNATURES
             if signature.name.startswith("thumb (BE, tras fn)")
         ]
-        self.assertEqual(len(strong), 17)
+        self.assertEqual(len(strong), 14)
         for signature in strong:
             self.assertEqual(signature.validcode, 3)
             self.assertTrue(signature.solid)
             self.assertEqual(signature.after, "function")
+            self.assertEqual(signature.pair_flavor, "start")
+        loose = [
+            signature
+            for signature in _ARM_BE_SIGNATURES
+            if signature.name.startswith("thumb (BE, tras fn flojo)")
+        ]
+        self.assertEqual(len(loose), 17)
+        for signature in loose:
+            self.assertEqual(signature.validcode, 4)
+            self.assertEqual(signature.pair_flavor, "function")
+            self.assertEqual((signature.pair_total_bits, signature.pair_post_bits), (16, 8))
 
         # Engine: three valid instructions after the candidate satisfy
-        # validcode=3 and the solid flag yields "alta" confidence.
+        # validcode=3 and the solid flag yields "alta" confidence.  Ojo al
+        # storage BE del thumb: bx lr = `47 70` (como el pre del XML BE).
         code = (
-            bytes.fromhex("70 47")  # bx lr (function end)
+            bytes.fromhex("47 70")  # bx lr (function end)
             + bytes.fromhex("b5 10 b0 82")  # push {r4,lr}; sub sp, #8
             + bytes.fromhex("00 bf") * 3
-        ) + bytes.fromhex("70 47") * 4
+        ) + bytes.fromhex("47 70") * 4
         image = SimpleNamespace(
             bits=32,
             architecture="arm_thumb_be",
@@ -4023,10 +4049,13 @@ class ArmSupportTests(unittest.TestCase):
             [0x100C],
         )
 
-        # after="function": loosened Thumb prologue behind a function end
-        # form (return or unconditional branch), the pattern-pair prepattern.
+        # after="function" (grupo "Loosened" 16/8): el pre es un contexto de
+        # BYTES con el filtro totalbits del grupo y el possiblefuncstart exige
+        # además una función que termine justo encima (getFunctionAbove).  El
+        # pre `.......0 bd` (pop) exige bit0=0 en el primer byte (reglist sin
+        # r0): `02 bd` = pop {r1,pc} sí es pre; `01 bd` = pop {r0,pc} no.
         thumb = bytearray(0x20)
-        thumb[0:2] = bytes.fromhex("01 bd")  # pop {r0, pc}
+        thumb[0:2] = bytes.fromhex("02 bd")  # pop {r1, pc} (pre válido)
         thumb[2:4] = bytes.fromhex("10 b5")  # push {r4, lr}
         for offset in range(4, 0x20, 2):
             thumb[offset : offset + 2] = bytes.fromhex("00 bf")
@@ -4042,31 +4071,72 @@ class ArmSupportTests(unittest.TestCase):
                 result[address] = Instruction(address, 2, bytes(2), "nop", "")
             return result
 
-        ret = Instruction(0x1000, 2, bytes(2), "pop", "{r0, pc}", "ret")
-        jump = Instruction(
-            0x1000, 2, bytes(2), "b", "#0x1100", "jump", branch_target=0x1100
-        )
+        ret = Instruction(0x1000, 2, bytes(2), "pop", "{r1, pc}", "ret")
         move = Instruction(0x1000, 2, bytes(2), "mov", "r0, r0")
+        bodies = ((0x1000, 0x1001),)
 
         candidates = find_function_start_candidates(
-            thumb_image, thumb_instructions(ret)
+            thumb_image, thumb_instructions(ret), function_bodies=bodies
         )
         self.assertEqual([c.address for c in candidates], [0x1002])
         self.assertIn("tras fn", candidates[0].pattern)
-        candidates = find_function_start_candidates(
-            thumb_image, thumb_instructions(jump)
-        )
-        self.assertEqual([c.address for c in candidates], [0x1002])
-        # Not a function-ending form before: rejected.
+        # Ramas: el pre "short branch up" (`........ 111001..`, 6 bits fijos)
+        # NO arma pareja con el post "push" (9 fijos) — el filtro 16/8 exige
+        # 7 de pre —; la b.w larga (8 fijos) sí.  La b.w larga ocupa 4 bytes,
+        # así que el push vive en 0x1004.
+        short = bytearray(thumb)
+        short[0:2] = bytes.fromhex("02 e7")  # b corto hacia atrás
+        short_image = build(bytes(short), "arm", 32)
         self.assertEqual(
-            find_function_start_candidates(thumb_image, thumb_instructions(move)),
+            find_function_start_candidates(
+                short_image, thumb_instructions(ret), function_bodies=bodies
+            ),
+            [],
+        )
+        long_branch = bytearray(0x20)
+        long_branch[0:4] = bytes.fromhex("00 f0 00 b8")  # b.w #0 (pre largo)
+        long_branch[4:6] = bytes.fromhex("10 b5")  # push {r4, lr}
+        for offset in range(6, 0x20, 2):
+            long_branch[offset : offset + 2] = bytes.fromhex("00 bf")
+        long_image = build(bytes(long_branch), "arm", 32)
+
+        def thumb_instructions_long(first):
+            result = {
+                0x1000: first,
+                0x1004: Instruction(0x1004, 2, bytes(2), "push", "{r4, lr}"),
+            }
+            for index in range(13):
+                address = 0x1006 + 2 * index
+                result[address] = Instruction(address, 2, bytes(2), "nop", "")
+            return result
+
+        candidates = find_function_start_candidates(
+            long_image,
+            thumb_instructions_long(ret),
+            function_bodies=((0x1000, 0x1003),),
+        )
+        self.assertEqual([c.address for c in candidates], [0x1004])
+        self.assertIn("tras fn", candidates[0].pattern)
+        # Sin pre válido delante (ni fin de función ni nada): rechazado.  Los
+        # bytes mandan: `c0 46` (mov r0,r0) no es pre de ningún grupo.
+        move_data = bytearray(0x20)
+        move_data[0:2] = bytes.fromhex("c0 46")  # mov r0, r0 (no pre)
+        move_data[2:4] = bytes.fromhex("10 b5")  # push {r4, lr}
+        for offset in range(4, 0x20, 2):
+            move_data[offset : offset + 2] = bytes.fromhex("00 bf")
+        move_image = build(bytes(move_data), "arm", 32)
+        self.assertEqual(
+            find_function_start_candidates(
+                move_image, thumb_instructions(move), function_bodies=bodies
+            ),
             [],
         )
 
-        # Pattern-pair prepatterns tolerate up to two filler/nop halfwords
-        # between the end form and the candidate ("bxlr, nop", ...).
+        # El pre "pop; nop" del grupo cubre un filler entre el fin y el
+        # candidato, y la comprobación es sobre BYTES (Ghidra busca en
+        # memoria, no en la desensamblación).
         gap_data = bytearray(0x20)
-        gap_data[0:2] = bytes.fromhex("01 bd")  # pop {r0, pc}
+        gap_data[0:2] = bytes.fromhex("02 bd")  # pop {r1, pc}
         gap_data[2:4] = bytes.fromhex("00 bf")  # nop (gap)
         gap_data[4:6] = bytes.fromhex("10 b5")  # push {r4, lr}
         for offset in range(6, 0x20, 2):
@@ -4084,30 +4154,31 @@ class ArmSupportTests(unittest.TestCase):
                 result[address] = Instruction(address, 2, bytes(2), "nop", "")
             return result
 
+        gap_bodies = ((0x1000, 0x1003),)
         nop_gap = Instruction(0x1002, 2, bytes(2), "nop", "")
         candidates = find_function_start_candidates(
-            gap_image, thumb_instructions_gap(ret, nop_gap)
+            gap_image, thumb_instructions_gap(ret, nop_gap),
+            function_bodies=gap_bodies,
         )
         self.assertEqual([c.address for c in candidates], [0x1004])
         self.assertIn("tras fn", candidates[0].pattern)
-        # A non-filler instruction in the gap rejects the candidate.  La
-        # comprobación de prepatterns es sobre BYTES (Ghidra busca en memoria,
-        # no en la desensamblación): el gap debe llevar bytes que no sean un
-        # prepattern (`08 46` = mov r0,r1).
+        # Un gap con bytes que no son prepattern rechaza (`08 46` = mov r0,r1).
         real_gap_data = bytearray(gap_data)
         real_gap_data[2:4] = bytes.fromhex("08 46")
         real_gap_image = build(bytes(real_gap_data), "arm", 32)
         real_gap = Instruction(0x1002, 2, bytes(2), "mov", "r0, r1")
         self.assertEqual(
             find_function_start_candidates(
-                real_gap_image, thumb_instructions_gap(ret, real_gap)
+                real_gap_image, thumb_instructions_gap(ret, real_gap),
+                function_bodies=gap_bodies,
             ),
             [],
         )
-        # An identity move counts as a filler halfword.
+        # Los bytes del gap mandan (la instrucción fabricada da igual).
         identity_gap = Instruction(0x1002, 2, bytes(2), "movs", "r0, r0")
         candidates = find_function_start_candidates(
-            gap_image, thumb_instructions_gap(ret, identity_gap)
+            gap_image, thumb_instructions_gap(ret, identity_gap),
+            function_bodies=gap_bodies,
         )
         self.assertEqual([c.address for c in candidates], [0x1004])
 
@@ -4157,9 +4228,11 @@ class ArmSupportTests(unittest.TestCase):
             self.assertTrue(matches(name, hexbytes), name)
         self.assertFalse(matches("aarch64 (tras fn): pacibsp", "7f 23 03 d6"))
 
-        # Engine-level: brk is a prepattern end form (trap) for the pair.
+        # Engine-level: el pre "brk" de A64 son los bytes literales del XML
+        # (0x20 0x00 0x20 0xd4, pese al comentario "brk #1"): la pareja solo
+        # arma con esos bytes.
         a64_gap = bytearray(0x18)
-        a64_gap[0:4] = bytes.fromhex("00 00 20 d4")  # brk #1
+        a64_gap[0:4] = bytes.fromhex("20 00 20 d4")  # pre brk (bytes del XML)
         a64_gap[4:8] = bytes.fromhex("fd 7b bf a9")  # stp x29, x30, [sp, #-0x10]!
         for offset in range(8, 0x18, 4):
             a64_gap[offset : offset + 4] = bytes.fromhex("1f 20 03 d5")
@@ -4176,13 +4249,25 @@ class ArmSupportTests(unittest.TestCase):
         )
         self.assertEqual([c.address for c in candidates], [0x1004])
         self.assertIn("aarch64 (tras fn): stp x29,x30", candidates[0].pattern)
-        # A non-end form before the A64 candidate rejects the pair.
+        # Un brk #1 real (0x01 00 20 d4) NO es el pre del XML: rechazado.
+        wrong_brk = bytearray(a64_gap)
+        wrong_brk[0:4] = bytes.fromhex("01 00 20 d4")
+        self.assertEqual(
+            find_function_start_candidates(
+                build(bytes(wrong_brk), "aarch64", 64), gap_a64_instructions
+            ),
+            [],
+        )
+        # Un pre que no es delante rechaza la pareja: los bytes mandan (una
+        # instrucción fabricada distinta no cambia nada).
+        not_pre = bytearray(a64_gap)
+        not_pre[0:4] = bytes.fromhex("1f 20 03 d5")  # nop (no es pre del XML)
         gap_a64_instructions[0x1000] = Instruction(
             0x1000, 4, bytes(4), "mov", "x1, x2"
         )
         self.assertEqual(
             find_function_start_candidates(
-                gap_a64_image, gap_a64_instructions
+                build(bytes(not_pre), "aarch64", 64), gap_a64_instructions
             ),
             [],
         )
@@ -5124,7 +5209,9 @@ class ArmSupportTests(unittest.TestCase):
         )
         self.assertTrue(arm.function_start_candidates)
 
-        str_lr_code = bytes.fromhex("1eff2fe1 04e02de5 0100a0e3 011080e2 1eff2fe1")
+        # str lr,[sp,#-8]! (el post solitario del XML es solo inm=-8; con
+        # inm=-4 Ghidra NO marca — verificado con Ghidra 12.2).
+        str_lr_code = bytes.fromhex("1eff2fe1 08e02de5 0100a0e3 011080e2 1eff2fe1")
         str_lr = self.analyze(str_lr_code, "arm")
         self.assertIn(0x1004, str_lr.functions)
         self.assertEqual(

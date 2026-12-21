@@ -12,7 +12,7 @@ import re
 from collections import defaultdict, deque
 from dataclasses import replace
 
-from .function_starts import FunctionStartCandidate
+from .function_starts import FunctionStartCandidate, pattern_pair_context_allows
 
 from capstone import (
     CS_ARCH_ARM,
@@ -2212,43 +2212,12 @@ def _discover_arm_prologues(analyzer) -> None:
                 )
                 confidence = "medium"
                 minimum_run = 4
-        # The previous instruction must end exactly here and be terminal; this
-        # filters most mid-function stack saves without rejecting section starts.
-        previous = analyzer.instructions[addresses[index - 1]]
-        if previous.next_address != address:
-            continue
-        terminal_previous = (
-            previous.is_return
-            or previous.is_trap
-            or (previous.is_jump and not previous.is_conditional_jump)
-        )
-        if not terminal_previous:
-            # ARM_LE_patterns.xml admits terminal prepatterns followed by up
-            # to two filler instructions (``bx lr; nop`` and friends).
-            back = previous
-            terminal_previous = False
-            for _ in range(3):
-                if back.is_return or back.is_trap or (
-                    back.is_jump and not back.is_conditional_jump
-                ):
-                    terminal_previous = True
-                    break
-                filler_text = (
-                    f"{back.mnemonic.lower()}{back.op_str.lower().replace(' ', '')}"
-                )
-                if not (
-                    back.mnemonic.lower().removesuffix(".w") == "nop"
-                    or filler_text in {"movr0,r0", "movsr0,r0", "movr8,r8"}
-                ):
-                    break
-                back_index = addresses.index(back.address) - 1
-                if back_index < 0:
-                    break
-                candidate = analyzer.instructions[addresses[back_index]]
-                if candidate.next_address != back.address:
-                    break
-                back = candidate
-        if not terminal_previous:
+        # Ghidra: el contexto delante es el PRE de un patternpair (bytes
+        # previos con el filtro totalbits del grupo).  La aproximación legacy
+        # por instrucción ("fin de función + hasta dos rellenos")
+        # sobre-disparaba frente al diferencial (tras pop{pc}/b sin pre
+        # válido); el contexto por bytes la sustituye.
+        if not pattern_pair_context_allows(analyzer.image, address):
             continue
         cursor = address
         valid = 0

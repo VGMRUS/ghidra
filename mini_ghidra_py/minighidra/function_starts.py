@@ -65,8 +65,22 @@ class X86StartSignature:
     section_pattern: Optional[str] = None
     # Ghidra pattern-pair prepatterns (``PatternPairSet``): uno de estos
     # patrones de bytes debe coincidir inmediatamente ANTES del inicio de la
-    # firma (concatenación pre+post, marca al inicio del post).
+    # firma (concatenación pre+post, marca al inicio del post).  La lista ya
+    # viene filtrada por el ``totalbits`` del grupo: solo quedan los pre cuyos
+    # bits fijos suman con los del post lo exigido
+    # (``fixed(pre) + fixed(post) >= totalbits``).
     pre_patterns: tuple[tuple[bytes, bytes], ...] = ()
+    # Bits de control de ``PatternPairSet.createFinalPatterns`` (parejas
+    # transcritas): (totalbits, postbits) del grupo y bits fijos del post.
+    # Un post con ``post_fixed_bits < pair_post_bits`` no genera patrón final
+    # (Ghidra lo descarta al parse); se elimina al seleccionar candidatos.
+    pair_total_bits: int = 0
+    pair_post_bits: int = 0
+    post_fixed_bits: int = 0
+    # Acción del postpattern: "start" = funcstart/possiblefuncstart plano
+    # (G1/G2/A64/delphi); "function" = possiblefuncstart after="function"
+    # (grupo "Loosened" 16/8): exige una función que termine justo encima.
+    pair_flavor: str = ""
 
     def matches(self, data: bytes, offset: int) -> bool:
         if offset < 0 or offset + len(self.pattern) > len(data):
@@ -139,28 +153,44 @@ def _parse_byte_token(token: str) -> tuple[int, int]:
     return value, mask
 
 
+def _spec_fixed_bits(spec: str) -> int:
+    """Bits no comodín de una especificación de bytes (``"55 8b ec"``)."""
+    return sum(bin(_parse_byte_token(token)[1]).count("1") for token in spec.split())
+
+
 # Prepatterns de los patternpairs de ARM_LE_patterns.xml / AARCH64_LE_patterns.xml
 # (grupos "16 bit Thumb", "32 bit ARM" y AARCH64).  Ghidra concatena pre+post:
 # el post (prólogo) solo cuenta si uno de estos contextos termina justo antes.
-_PRE_THUMB = (
-    ".......0 bd",  # pop {...,pc}
+# G1 = grupo 32/16 con ``<funcstart/>`` (o possiblefuncstart plano).
+_PRE_THUMB_G1 = (
+    ".......0 bd",  # pop
     ".......0 bd 00 00",  # pop; filler
     ".......0 bd 00 bf",  # pop; nop
     ".......0 bd c0 46",  # pop; filler
     "ff ff",  # filler
     "c0 46",  # filler
-    "70 47",  # bx lr
+    "70 47",  # bxlr
     "70 47 00 00",
     "70 47 c0 46",
     "70 47 00 bf",
     "000..... b0 ....0000 bd",  # add sp; pop
     "00 bf",  # nop
     "af f3 00 80",  # nop.w
-    "bd e8 ........ 1000....",  # pop.w {rlist, pc}
+    "bd e8 ........ 1000....",  # pop.w {rlist, pc !lr !sp !r12}
     "46 f7",  # mov pc,lr
     "5d f8 0....... fb",  # ldr.w pc,[sp],#..
     "5d f8 04 fb",  # pop.w pc
     "bd e8 ........ 100.....",  # pop.w {rlist, pc...}
+)
+# G3 = grupo "Loosened" 16/8 (possiblefuncstart after="function" validcode=4).
+_PRE_THUMB_G3 = (
+    ".......0 bd",  # pop
+    ".......0 bd 00 bf",  # pop; nop
+    "bd e8 ........ 100.....",  # pop.w {pc, ...}
+    "70 47",  # bxlr
+    "70 47 00 bf",  # bxlr; nop
+    "........ 11110... ........ 10.1....",  # b.w long
+    "........ 111001..",  # short branch up
 )
 _PRE_ARM32 = (
     "1. ff 2f e1",  # bx r?
@@ -181,12 +211,73 @@ _PRE_A64 = (
     "c0 03 5f d6 1f 20 03 d5 1f 20 03 d5",  # ret; nop; nop
     "ff 0f 5f d6",  # retab
     "........ ........ ........ 000101..",  # b <xxx>
-    "20 00 20 d4",  # brk #1
+    "20 00 20 d4",  # brk (bytes literales del XML, pese al comentario "brk #1")
 )
+# Prepatterns BE (ARM_BE_patterns.xml): cada halfword/word byte-swapped
+# respecto del LE, con las desviaciones del propio archivo tal cual.
+_PRE_THUMB_BE_G1 = (
+    "bd .......0",  # pop
+    "bd .......0 00 00",  # pop; filler
+    "bd .......0 bf 00",  # pop; filler (nop BE)
+    "bd .......0 46 c0",  # pop; filler
+    "ff ff",  # filler
+    "46 c0",  # filler
+    "47 70",  # bxlr
+    "47 70 00 00",  # bxlr; filler
+    "47 70 46 c0",  # bxlr; filler
+    "b0 000..... bd ....0000",  # add; pop
+    "00 bf",  # nop (bytes literales del archivo BE)
+    "80 00 f3 af",  # nop.w
+    "e8 bd 101..... ........",  # pop.w {rlist, pc}
+    "f7 46",  # mov pc,lr
+    "f8 5d fb 0.......",  # ldr.w pc,[sp],#..
+    "f8 5d fb 04",  # pop.w pc
+    "e8 bd 100..... ........",  # pop.w {pc, ...}
+)
+_PRE_THUMB_BE_G3 = (
+    "bd .......0",  # pop
+    "bd .......0 bf 00",  # pop; nop
+    "e8 bd 100..... ........",  # pop.w {pc, ...}
+    "47 70",  # bxlr
+    "47 70 bf 00",  # bxlr; nop
+    "11110... ........ 10.1.... ........",  # b.w long
+    "111001.. ........",  # short branch up
+)
+_PRE_ARM32_BE = (
+    "e1 2f ff 1.",  # bx r?
+    "e1 2f ff 1e e1 a0 00 00",  # bx lr; filler
+    "e1 2f ff 1e 00 00 00 00",  # bx lr; filler
+    "ea .. .. ..",  # b xxx
+    "e8 10.11101 10.0.... ..",  # ldmia sp!,{pc,...}
+    "e8 10.11101 10.0.... .. e1 a0 00 00",  # ldmia; filler
+    "e8 10.11101 10.0.... .. 00 00 00 00",  # ldmia; filler
+    "e4 9d f0 08",  # ldr pc,[sp],#8
+    "e1 a0 f0 0e",  # mov pc,lr
+    "e3 20 f0 00 e1 a0 00 00",  # nop; mov r0,r0
+    "e1 a0 00 00",  # mov r0,r0 (filler)
+)
+# Prepatterns de x86delphi_patterns.xml (grupo único, 32/16).
+_PRE_DELPHI = (
+    "90 90",  # nop; nop
+    "c3 90",  # ret; nop
+    "5b c3",  # pop ebx; ret
+    "c2 0000..00 00",  # ret 4/8
+    "c2 0000..00 00 90",  # ret 4/8; nop
+    "e8 ........ ........ ........ ........ c3",  # call; ret
+    "eb ..",  # jmp small
+    "e9 .. .. .. ..",  # jmp xxx
+)
+# (prefijo de nombre, prepatterns, (totalbits, postbits), sabor del post).
+# Los nombres "(tras fn)" sin más = grupo de parejas de su XML (ver tabla).
 _PRE_BY_NAME_PREFIX = (
-    ("thumb (tras fn)", _PRE_THUMB),
-    ("arm (tras fn)", _PRE_ARM32),
-    ("aarch64 (tras fn)", _PRE_A64),
+    ("thumb (tras fn)", _PRE_THUMB_G3, (16, 8), "function"),
+    ("thumb (par)", _PRE_THUMB_G1, (32, 16), "start"),
+    ("arm (tras fn)", _PRE_ARM32, (32, 16), "start"),
+    ("aarch64 (tras fn)", _PRE_A64, (32, 16), "start"),
+    ("thumb (BE, tras fn flojo)", _PRE_THUMB_BE_G3, (16, 8), "function"),
+    ("thumb (BE, tras fn)", _PRE_THUMB_BE_G1, (32, 16), "start"),
+    ("arm (BE, tras fn)", _PRE_ARM32_BE, (32, 16), "start"),
+    ("x86 (delphi, tras fn)", _PRE_DELPHI, (32, 16), "start"),
 )
 
 
@@ -211,6 +302,7 @@ def _signature(
     compiler: Optional[str] = None,
     section_pattern: Optional[str] = None,
     pre: Optional[Iterable[str]] = None,
+    pair: Optional[tuple[int, int]] = None,
 ) -> X86StartSignature:
     values = []
     masks = []
@@ -220,21 +312,28 @@ def _signature(
         masks.append(mask)
     if not values:
         raise ValueError("La firma no puede estar vacía.")
+    post_fixed_bits = sum(bin(mask).count("1") for mask in masks)
+    pair_flavor = ""
     if pre is None:
         pre = ()
-        for prefix, pre_table in _PRE_BY_NAME_PREFIX:
+        for prefix, pre_table, group, flavor in _PRE_BY_NAME_PREFIX:
             if name.startswith(prefix):
                 pre = pre_table
+                if pair is None:
+                    pair = group
+                pair_flavor = flavor
                 break
+    pair_total_bits, pair_post_bits = pair or (0, 0)
+    # Filtro de bits de control por pareja: el pre solo arma el par si
+    # ``fixed(pre) + fixed(post) >= totalbits``.
+    min_pre_fixed = max(0, pair_total_bits - post_fixed_bits)
     pre_patterns = tuple(
-        (bytes(parsed_values), bytes(parsed_masks))
-        for parsed_values, parsed_masks in (
-            (
-                [_parse_byte_token(token)[0] for token in pre_item.split()],
-                [_parse_byte_token(token)[1] for token in pre_item.split()],
-            )
-            for pre_item in pre
+        (
+            bytes([_parse_byte_token(token)[0] for token in pre_item.split()]),
+            bytes([_parse_byte_token(token)[1] for token in pre_item.split()]),
         )
+        for pre_item in pre
+        if _spec_fixed_bits(pre_item) >= min_pre_fixed
     )
     return X86StartSignature(
         name=name,
@@ -257,6 +356,10 @@ def _signature(
         compiler=compiler,
         section_pattern=section_pattern,
         pre_patterns=pre_patterns,
+        pair_total_bits=pair_total_bits,
+        pair_post_bits=pair_post_bits,
+        post_fixed_bits=post_fixed_bits,
+        pair_flavor=pair_flavor,
     )
 
 
@@ -1413,6 +1516,33 @@ _ARM_SIGNATURES = (
         after="function",
         validcode=4,
     ),
+    # G1 LE (32/16, ``<funcstart/>`` plano): los 13 posts reales del primer
+    # patternpairs de ARM_LE_patterns.xml.  El gate es el pre de G1 con el
+    # filtro totalbits=32 — sin validcode y sin after="function".
+    *(
+        _signature(
+            f"thumb (par): {suffix}",
+            spec,
+            32,
+            arch="arm",
+            after="function",
+        )
+        for suffix, spec in (
+            ("push; sub", ".. b5 1....... b0"),
+            ("push; movs", ".. b5 00...... 1c"),
+            ("push; mov", ".. b5 .. 46"),
+            ("push; ldr literal", ".. b5 .. 01.01..."),
+            ("push; ldr [reg]", ".. b5 .. 68"),
+            ("push; ldr; sub", ".. b5 .. 01.01... 10...... b0"),
+            ("pop pushr7 addr7sp", "1....... b5 .. af"),
+            ("sub; push", "100..... b0 ....0000 b5"),
+            ("movs; push", "00...... 1c ....0000 b5"),
+            ("ldr literal; push", ".. 01.01... ....0000 b5"),
+            ("ldr [reg]; push", ".. 68 ....0000 b5"),
+            ("push.w {rlist,lr !sp !pc !r12}", "2d e9 .. 0100...."),
+            ("push.w lr", "4d f8 04 11101101"),
+        )
+    ),
     # A64 pattern-pair postpatterns (after ret/retab/b/brk).
     _signature(
         "aarch64 (tras fn): stp x29,x30,[sp,#-0x10]!",
@@ -2004,34 +2134,64 @@ _ARM_BE_SIGNATURES = (
         endian="be",
     ),
     _signature(
-        "thumb (BE, tras fn): push lr,r4",
+        "thumb (BE, tras fn flojo): push lr,r4",
         "b5 ...1....",
         32,
         arch="arm",
         after="function",
-        validcode=3,
+        validcode=4,
         solid=True,
         endian="be",
     ),
     _signature(
-        "thumb (BE, tras fn): push sin lr",
+        "thumb (BE, tras fn flojo): push sin lr",
         "b4 ...1....",
         32,
         arch="arm",
         after="function",
-        validcode=3,
+        validcode=4,
         solid=True,
         endian="be",
     ),
     _signature(
-        "thumb (BE, tras fn): push",
+        "thumb (BE, tras fn flojo): push",
         "b5 .......0",
         32,
         arch="arm",
         after="function",
-        validcode=3,
+        validcode=4,
         solid=True,
         endian="be",
+    ),
+    # G3' BE ("Loosened", 16/8): los 14 posts del grupo G1' repiten aquí con
+    # el gate after="function" (possiblefuncstart after="function" validcode=4).
+    *(
+        _signature(
+            f"thumb (BE, tras fn flojo): {suffix}",
+            spec,
+            32,
+            arch="arm",
+            after="function",
+            validcode=4,
+            solid=True,
+            endian="be",
+        )
+        for suffix, spec in (
+            ("push; sub", "b5 .. b0 8."),
+            ("push; movs", "b5 .. 1c 00......"),
+            ("push; mov", "b5 .. 46 .."),
+            ("push; ldr literal", "b5 .. 01.01... .."),
+            ("push; ldr [reg]", "b5 .. 68 .."),
+            ("push; ldr; sub", "b5 .. 01.01... .. b0 10......"),
+            ("pop pushr7 addr7sp", "b5 1....... af .."),
+            ("sub; push", "b0 8. b5 .0"),
+            ("movs; push", "1c 00...... b5 .0"),
+            ("mov; push", "46 .. b5 .0"),
+            ("ldr literal; push", "01.01... .. b5 .0"),
+            ("ldr [reg]; push", "68 .. b5 .0"),
+            ("push.w {rlist,lr !sp !pc !r12}", "e9 2d 4. .."),
+            ("push.w lr", "f8 4d ed 04"),
+        )
     ),
 )
 
@@ -2112,6 +2272,7 @@ def find_function_start_candidates(
     known_data: Iterable[tuple[int, int]] = (),
     pointer_targets: Iterable[int] = (),
     compiler_hint: Optional[str] = None,
+    function_bodies: Iterable[tuple[int, int]] = (),
 ) -> list[FunctionStartCandidate]:
     """Find likely, as-yet-unknown x86 function starts in executable sections.
 
@@ -2127,6 +2288,12 @@ def find_function_start_candidates(
     the ``after="ptr"`` gate, Ghidra's ``pureDataReferencesOnly``.
     """
     known = set(known_starts)
+    body_ranges = tuple(function_bodies)
+    # En una imagen RAW el patrón se busca sobre un listing VACÍO (verificado
+    # en el diferencial: el patrón crea la función y el flujo de la entrada se
+    # corta después), así que las gates que miran el listing (after="function",
+    # defined/data/ptr) no encuentran nada que mirar.
+    raw_image = str(getattr(image, "format", "") or "").upper() == "RAW"
     data_index = _DataIndex(
         (*_literal_data_ranges(image, instructions), *known_data)
     )
@@ -2158,6 +2325,12 @@ def find_function_start_candidates(
             signature.compiler is None
             or compiler_hint is None
             or signature.compiler == compiler_hint
+        )
+        # PatternPairSet.createFinalPatterns: un post con menos bits fijos
+        # que el ``postbits`` del grupo no genera patrón final.
+        and not (
+            signature.pair_post_bits
+            and signature.post_fixed_bits < signature.pair_post_bits
         )
     ]
     by_first_byte = defaultdict(list)
@@ -2197,54 +2370,86 @@ def find_function_start_candidates(
                 if not _signature_is_instruction_aligned(address, signature, instructions):
                     continue
                 if signature.after in {"defined", "data", "ptr", "function"}:
-                    # Ghidra FunctionStartAnalyzer.checkAfterName: the
-                    # candidate must follow something defined.  "defined" is
-                    # an instruction or a defined data item; "data" is a
-                    # defined data item only.  "ptr" is pureDataReferencesOnly
-                    # (a data pointer to the candidate and no flow/read refs).
-                    # "function" approximates the pattern-pair prepatterns:
-                    # the previous instruction ends a function (return or
-                    # unconditional branch form).  A candidate at the start of
-                    # a memory block cannot come after anything: always passes.
-                    if start != section.start:
+                    # Ghidra FunctionStartAnalyzer.checkAfterName: el
+                    # candidato debe seguir a algo definido.  "defined" es una
+                    # instrucción o dato definido; "data" solo dato definido;
+                    # "ptr" es pureDataReferencesOnly (puntero de datos sin
+                    # refs de flujo/lectura).
+                    if signature.pair_total_bits:
+                        # Pareja transcrita (PatternPairSet): el pre DEBE
+                        # coincidir byte a byte justo antes del post (la lista
+                        # pre_patterns ya viene filtrada por el totalbits del
+                        # grupo).  Sin bypass de comienzo de sección: el
+                        # patrón concatena pre+post y sin pre no hay match.
+                        # Sabor "start" (funcstart/possiblefuncstart plano):
+                        # solo el pre.  Sabor "function" (possiblefuncstart
+                        # after="function" del grupo "Loosened"): además una
+                        # función debe terminar justo encima (getFunctionAbove
+                        # = getFunctionContaining(addr-1)) sin que el candidato
+                        # pertenezca a esa función; en RAW el listing está
+                        # vacío en el momento del patrón (verificado en el
+                        # diferencial), así que esa gate nunca pasa.
+                        if not signature.pre_matches(section.data, offset):
+                            continue
+                        if signature.pair_flavor == "function":
+                            if raw_image:
+                                continue
+                            above = next(
+                                (
+                                    (body_start, body_end)
+                                    for body_start, body_end in body_ranges
+                                    if body_start <= start - 1 <= body_end
+                                ),
+                                None,
+                            )
+                            if above is None or above[0] <= start <= above[1]:
+                                continue
+                    elif start != section.start:
                         if signature.after == "data":
+                            if raw_image:
+                                continue
                             if not data_index.contains(start - 1):
                                 continue
                         elif signature.after == "ptr":
+                            if raw_image:
+                                continue
                             if start not in pointer_targets:
                                 continue
                             if start in flow_targets or start in read_targets:
                                 continue
                         elif signature.after == "function":
-                            # Los prepatterns reales de Ghidra (PatternPairSet)
-                            # son contextos de bytes que deben terminar justo
-                            # antes del candidato (pre+post concatenados).  Si
-                            # la firma los trae transcritos, esa coincidencia
-                            # basta: incluye fillers como el `mov r0,r0` ARM,
-                            # que NO es fin de función pero sí pre válido.
-                            if not signature.pre_matches(section.data, offset):
-                                # Aproximación legacy (pares x86 sin transcribir):
-                                # forma de fin de función + hasta dos rellenos
-                                # entre el fin y el candidato ("bxlr, nop", ...).
-                                previous = previous_by_end.get(start)
-                                hops = 0
-                                while (
-                                    previous is not None
-                                    and hops < 2
-                                    and _is_nop_or_filler(previous)
-                                ):
-                                    previous = previous_by_end.get(previous.address)
-                                    hops += 1
-                                if previous is None or not (
-                                    previous.is_return
-                                    or previous.is_trap
-                                    or (
-                                        previous.is_jump
-                                        and not previous.is_conditional_jump
-                                    )
-                                ):
-                                    continue
+                            # Aproximación legacy (pares x86 sin transcribir):
+                            # forma de fin de función + hasta dos rellenos entre
+                            # el fin y el candidato ("bxlr, nop", ...).  Es una
+                            # aproximación por BYTES de los prepatterns, así
+                            # que también vale en raw (el contexto está en los
+                            # bytes, no en el listing).
+                            previous = previous_by_end.get(start)
+                            hops = 0
+                            while (
+                                previous is not None
+                                and hops < 2
+                                and _is_nop_or_filler(previous)
+                            ):
+                                previous = previous_by_end.get(previous.address)
+                                hops += 1
+                            if previous is None or not (
+                                previous.is_return
+                                or previous.is_trap
+                                or (
+                                    previous.is_jump
+                                    and not previous.is_conditional_jump
+                                )
+                            ):
+                                continue
                         else:  # "defined"
+                            if raw_image:
+                                # checkAfterName sobre un listing VACÍO (raw):
+                                # ni instrucción previa ni dato definido →
+                                # solo el bypass de comienzo de bloque pasa.
+                                # Verificado en el diferencial (fixture
+                                # "thumb push;sub tras b corto").
+                                continue
                             if (
                                 previous_by_end.get(start) is None
                                 and not data_index.contains(start - 1)
@@ -2407,9 +2612,44 @@ def _reachable_instruction_count(
                 target = instruction.branch_target
                 if target is not None and target in instructions:
                     pending.append(target)
-                if instruction.is_conditional_jump:
-                    address = following
-                    continue
+            if instruction.is_conditional_jump:
+                address = following
+                continue
                 break
             address = following
     return len(visited)
+
+
+def pattern_pair_context_allows(image, address: int) -> bool:
+    """¿Algún patternpair del motor de patrones marcaría ``address``?
+
+    Réplica del requisito de Ghidra: el analizador de patrones solo crea
+    inicios de función donde un patternpair casca con su PRE de bytes y
+    supera el filtro de bits del grupo (o donde un patrón con contexto
+    ``defined``/``data``/``ptr`` aplica).  Se usa para acotar las heurísticas
+    de prólogo del backend ARM, cuya aproximación legacy por instrucción
+    ("fin de función + hasta dos rellenos") sobre-disparaba frente al
+    diferencial (tras ``pop{pc}``/``b`` sin pre válido).  Los pares con
+    flavor ``function`` (after="function") se omiten aquí: exigen una función
+    terminando justo arriba y los aplica el motor de patrones por su cuenta.
+    """
+    section = None
+    for candidate in image.executable_sections:
+        if candidate.start <= address < candidate.start + len(candidate.data):
+            section = candidate
+            break
+    if section is None:
+        return False
+    offset = address - section.start
+    data = section.data
+    for signature in (*_SIGNATURES, *_ARM_SIGNATURES, *_ARM_BE_SIGNATURES):
+        if not signature.pair_total_bits:
+            continue
+        if signature.pair_flavor == "function":
+            continue
+        if not signature.matches(data, offset):
+            continue
+        if not signature.pre_matches(data, offset):
+            continue
+        return True
+    return False

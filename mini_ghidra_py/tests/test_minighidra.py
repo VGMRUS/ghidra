@@ -547,9 +547,13 @@ class MiniGhidraTests(unittest.TestCase):
             [item.address for item in analyzer.function_start_candidates], []
         )
         gcc_analyzer = Analyzer(image, compiler_hint="gcc")
+        # En raw el listing está vacío en el momento del patrón: el standalone
+        # "sub rsp,imm8 (tras definido)" (after="defined") no aplica y solo
+        # queda el inicio del prólogo (0x1002), que es donde Ghidra marca el
+        # par x86-64gcc.  El 0x1007 era la aproximación por listing recuperado.
         self.assertEqual(
             [item.address for item in gcc_analyzer.function_start_candidates],
-            [0x1002, 0x1007],
+            [0x1002],
         )
 
     def test_differential_x86_64_endbr64_windows_scope(self) -> None:
