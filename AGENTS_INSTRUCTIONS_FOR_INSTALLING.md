@@ -331,6 +331,15 @@ java -version                                  # openjdk 25.0.5.1
 stat -c%s /home/user/ghidra_dist/ghidra.7z     # 569712878
 ls /home/user/ghidra_dist/extract/ghidra_12.2_PUBLIC/support/analyzeHeadless  # existe y ejecutable
 # smoke test (§6): debe imprimir FUNC 0x1002
+
 ```
 
 Con eso, Ghidra 12.2 original está instalado y listo para análisis reales.
+
+## 11. Diferencial vs el port Python
+
+El harness de verificación Ghidra-vs-mini está en `mini_ghidra_py/tools/differential_ghidra.py`
+con resultados y semántica de patrones documentados en `mini_ghidra_py/DIFFERENTIAL.md`
+(10 fixtures raw, 9/10 iguales a Ghidra 12.2; la divergencia restante son los
+filtros de bits de `PatternPairSet`).  Para correrlo hace falta este mismo entorno
+(JDK con stub `javac`, dist descomprimido) y `pyghidraRun` tal como arriba.
