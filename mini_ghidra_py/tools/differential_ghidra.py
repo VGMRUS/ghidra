@@ -20,6 +20,14 @@ FIXTURES = [
      bytes.fromhex('00 00 a0 e1 00 40 2d e9 1e ff 2f e1') + bytes.fromhex('00 00 a0 e1') * 12),
     ('aarch64 stp;mov', 'aarch64', 'AARCH64:LE:64:v8A',
      bytes.fromhex('1f 20 03 d5 fd 7b bf a9 fd 03 00 91 c0 03 5f d6') + bytes.fromhex('1f 20 03 d5') * 8),
+    ('x86-64 endbr64+frame tras ret;nop', 'x86_64', 'x86:LE:64:default',
+     bytes.fromhex('c3 90 f3 0f 1e fa 55 48 89 e5 5d c3') + bytes.fromhex('90') * 12),
+    ('thumb push;sub tras pop{pc}', 'arm_thumb', 'ARM:LE:32:v8',
+     bytes.fromhex('02 bd 10 b5 82 b0 02 b0 10 bd') + bytes.fromhex('00 bf') * 12),
+    ('arm32 stmdb en inicio de bloque', 'arm', 'ARM:LE:32:v8',
+     bytes.fromhex('00 40 2d e9 1e ff 2f e1') + bytes.fromhex('00 00 a0 e1') * 12),
+    ('a64 pacibsp;sub sp tras ret', 'aarch64', 'AARCH64:LE:64:v8A',
+     bytes.fromhex('c0 03 5f d6 7f 23 03 d5 ff 03 00 d1 c0 03 5f d6') + bytes.fromhex('1f 20 03 d5') * 8),
 ]
 
 def run_ghidra(name, proc, blob):

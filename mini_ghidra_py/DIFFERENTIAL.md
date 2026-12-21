@@ -77,14 +77,31 @@ de integración intencionada, no de patrones.
 - x86 raw 32/64 → compiler "windows"; x86-16 → "default"; AARCH64 raw →
   "default".  Verificado en los logs del headless.
 
-## Restos abiertos (no bloquean los fixtures)
+## Segunda pasada (2026-12-21): 10 fixtures
 
-- Los prepatterns de los pares x86 están aproximados (legacy "function end +
-  fillers"); transcribir los `<prepatterns>` de x86{win,gcc,delphi},
-  x86-64{win,gcc} cuando se necesite.
-- Mini crea función de entrada en raw (Ghidra no): divergencia de integración
-  intencionada, señalada con †.
-- `after="ptr"` usa `pointer_targets` aproximado (ver docstring del engine).
+Los 6 primeros siguen IGUALES. Cuatro añadidos:
+
+| fixture | Ghidra | mini | veredicto |
+|---|---|---|---|
+| x86-64 endbr64+frame tras ret;nop | — | — | IGUAL (endbr = gcc-scope, no aplica en windows) |
+| thumb push;sub tras pop{r1,pc} | — | 0x1002 | **DIFIERE (bits de control)** |
+| arm32 stmdb en inicio de bloque | — | — | IGUAL (sin pre no hay par) |
+| a64 pacibsp;sub sp tras ret | 0x1004 | 0x1004 | IGUAL |
+
+### Divergencia restante caracterizada al bit (próximo trabajo)
+
+`PatternPairSet.createFinalPatterns` descarta parejas por bits de control:
+`fixed(pre) + fixed(post) >= totalbits` y `fixed(post) >= postbits` (thumb:
+32/16).  El pre `.......0 0xbd` (pop) tiene solo **9** bits fijos (los `.`
+son comodines: `.......0` aporta 1 bit), y el post real `........ 0xb5
+1....... 0xb0` aporta 17 → 26 < 32 → **el par (pop, push;sub) no existe en
+Ghidra**.  El pre `70 47` (bx lr, 16 bits fijos) sí arma el par (16+17=33).
+Mini lo marca porque (a) su post simplificado (`.......0 b5`) pierde bits
+fijos y (b) el gate legacy "fin de función" acepta cualquier `pop {...,pc}`.
+Arreglo pendiente: transcribir los posts REALES de los patternpairs y aplicar
+los filtros `totalbits`/`postbits` por grupo (esto sustituye el gate legacy
+`after="function"` en los pares ARM; los pares x86 igual).
+
 
 ## Cómo reproducir
 
