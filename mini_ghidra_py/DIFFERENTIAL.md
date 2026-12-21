@@ -1,6 +1,6 @@
 # Diferencial vs Ghidra Java 12.2 (FunctionStartPatterns)
 
-Estado: **segunda pasada (2026-12-21) — 6/6 fixtures coinciden con Ghidra 12.2.**
+Estado: **tercera pasada (2026-12-21) — 12/12 fixtures coinciden con Ghidra 12.2.**
 Ghidra 12.2 oficial (dist del repositorio `master`, `ghidra_12.2_PUBLIC_20261016`)
 sobre binarios raw, análisis estándar (FunctionStartPatterns activo por defecto),
 volcado de funciones vía postScript PyGhidra (`tools/dump_functions.py`).
@@ -64,8 +64,9 @@ de integración intencionada, no de patrones.
   (si no, la pareja no genera patrón final).  `fixed` = bits no comodín: en
   binario `.......0` aporta 1 bit, en hex cada dígito 4.  Grupos:
   thumb/arm32/a64 `totalbits=32 postbits=16`; x86-64gcc `40/24`.
-  `AlignRule(mark, bits)` = `((matchoffset + mark) & bits) == 0` (ojo: `bits`
-  del XML se usa como MÁSCARA literal: `bits="1"` = alineado a 2).
+  `AlignRule(mark, bits)` = `((matchoffset + mark) & alignmask) == 0` con
+  `alignmask=(1<<bits)-1` (no una máscara literal en la dirección; nuestro
+  `alignmask_for_bits` lo replica).
 - `FunctionStartAction.checkAfterName`: `after` func*/inst*/data*/ptr*/def*;
   addr-1 fuera de memoria o inicio de bloque → pasa.
 - `applyActionToSet`: datos sin definir → crea función SIN comprobar flujo;
@@ -96,19 +97,53 @@ Los 6 primeros siguen IGUALES. Cuatro añadidos:
 | arm32 stmdb en inicio de bloque | — | — | IGUAL (sin pre no hay par) |
 | a64 pacibsp;sub sp tras ret | 0x1004 | 0x1004 | IGUAL |
 
-### Divergencia restante caracterizada al bit (próximo trabajo)
+### Divergencia caracterizada al bit — RESUELTA (2026-12-21)
 
 `PatternPairSet.createFinalPatterns` descarta parejas por bits de control:
 `fixed(pre) + fixed(post) >= totalbits` y `fixed(post) >= postbits` (thumb:
-32/16).  El pre `.......0 0xbd` (pop) tiene solo **9** bits fijos (los `.`
-son comodines: `.......0` aporta 1 bit), y el post real `........ 0xb5
-1....... 0xb0` aporta 17 → 26 < 32 → **el par (pop, push;sub) no existe en
-Ghidra**.  El pre `70 47` (bx lr, 16 bits fijos) sí arma el par (16+17=33).
-Mini lo marca porque (a) su post simplificado (`.......0 b5`) pierde bits
-fijos y (b) el gate legacy "fin de función" acepta cualquier `pop {...,pc}`.
-Arreglo pendiente: transcribir los posts REALES de los patternpairs y aplicar
-los filtros `totalbits`/`postbits` por grupo (esto sustituye el gate legacy
-`after="function"` en los pares ARM; los pares x86 igual).
+32/16; G3 thumb: 16/8; x86-64gcc: 40/24; x86-16: 32/24).  El pre `.......0
+0xbd` (pop) tiene solo **9** bits fijos y el post `........ 0xb5 1.......
+0xb0` aporta 17 → 26 < 32 → **el par (pop, push;sub) no existe en Ghidra**.
+Mini lo marcaba porque (a) su post simplificado perdía bits fijos, (b) el
+gate legacy "fin de función" aceptaba cualquier `pop {...,pc}` y (c) su
+heurística de prólogos ARM ("fin de función + ≤2 rellenos") sobre-disparaba.
+**Reparado**: pares pre+post literales con `pre_patterns`, filtro
+postbits/totalbits por grupo, `after="function"` por `function_bodies`, gates
+de listing vacío en raw y `pattern_pair_context_allows` (PRE de bytes) para
+las heurísticas de prólogo del backend ARM.
+
+## Tercera pasada (2026-12-21): 12 fixtures — 12/12 IGUAL
+
+Dos fixtures de control añadidos (uno por divergencia) y re-corridos los 12
+contra Ghidra 12.2:
+
+| fixture | Ghidra | mini | veredicto |
+|---|---|---|---|
+| x86-32 frame tras ret;nop | 0x1002 | 0x1002 | IGUAL+entry-mini |
+| x86-64 nop*3;sub rsp (mark) | 0x1004 | 0x1004 | IGUAL+entry-mini |
+| x86-64 push r13/r12 | [] | [] | IGUAL+entry-mini |
+| thumb push;sub tras bx lr | 0x1002 | 0x1002 | IGUAL+entry-mini |
+| arm32 stmdb tras mov | 0x1004 | 0x1004 | IGUAL+entry-mini |
+| aarch64 stp;mov | 0x1000, 0x1004 | 0x1004 | IGUAL |
+| x86-64 endbr64+frame tras ret;nop | [] | [] | IGUAL+entry-mini |
+| thumb push;sub tras pop{pc} | [] | [] | IGUAL+entry-mini |
+| arm32 stmdb en inicio de bloque | [] | [] | IGUAL+entry-mini |
+| a64 pacibsp;sub sp tras ret | 0x1004 | 0x1004 | IGUAL+entry-mini |
+| thumb push.w lr tras pop (filtro bits) | 0x1002 | 0x1002 | IGUAL+entry-mini |
+| thumb push;sub tras b corto (sin pre) | [] | [] | IGUAL+entry-mini |
+
+Formas exactas verificadas con Ghidra 12.2 durante la reparación:
+
+- `cpy ip,sp; stmdb sp!,{...}` exige los bits altos **0xC0** del rlist
+  (pc+lr en la lista): `push {r4,lr}` (0x4010) NO marca, `stmdb {r4,r5,lr,pc}`
+  sí.
+- `str lr,[sp,#-imm]!` **solitario** solo existe para inm=-8; inm=-4 no marca.
+- `push.w {rlist}` (post `0x2de9........0100....`) exige **lr en el rlist**.
+- El relleno válido entre fin de función y marco es `mov r0,r0` (y matchea
+  cadenas arbitrarias de movs, porque hay un pre de 4 bytes solo con ese
+  token); la palabra nop (0xe320f000) NO es relleno y no marca.
+- El pre de A64 `0x20 0x00 0x20 0xd4` (el "brk mal" del XML) sí matchea;
+  `brk #1` real (`01 00 20 d4`) no.
 
 
 ## Cómo reproducir
