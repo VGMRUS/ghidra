@@ -284,6 +284,13 @@ class BinaryImage:
         symbols, imports, exports = _collect_symbols(
             parsed, format_name, image_base, sections
         )
+        if format_name == "PE":
+            for symbol in _pe_coff_symbols(path, parsed, image_base):
+                if not any(
+                    item.address == symbol.address and item.name == symbol.name
+                    for item in symbols
+                ):
+                    symbols.append(symbol)
         plt_stubs, import_slots = _collect_elf_plt_metadata(parsed, format_name)
         for address, name in plt_stubs.items():
             if not _inside_any_section(address, sections):
@@ -1817,6 +1824,83 @@ def _collect_pe_tls_callbacks(
         if address > 0 and address not in callbacks:
             callbacks.append(address)
     return callbacks
+
+
+def _pe_coff_symbols(path: Any, binary: Any, image_base: int) -> list:
+    """Lee la tabla de símbolos COFF de un PE (lief 1.0 no la expone).
+
+    Entradas IMAGE_SYMBOL de 18 bytes; las de tipo función (Type=0x20,
+    DT_FUNCTION) con StorageClass EXTERNAL(2)/STATIC(3) apuntan a
+    Value + RVA de la sección.  Necesario para emparejar con Ghidra, que
+    crea funciones con esos nombres (p.ej. ``___report_gsfailure``).
+    """
+    import struct
+
+    from .model import Symbol
+
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return []
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return []
+    (pe_off,) = struct.unpack_from("<I", data, 0x3C)
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\0\0":
+        return []
+    coff = pe_off + 4
+    _machine, num_sections, _ts, sym_ptr, num_syms = struct.unpack_from(
+        "<HHIII", data, coff
+    )
+    if not sym_ptr or not num_syms or sym_ptr + num_syms * 18 > len(data):
+        return []
+    str_off = sym_ptr + num_syms * 18
+
+    def sym_name(offset: int) -> str:
+        raw = data[offset : offset + 8]
+        if raw[:4] == b"\0\0\0\0":
+            (str_at,) = struct.unpack_from("<I", data, offset + 4)
+            if str_off + str_at >= len(data):
+                return ""
+            end = data.index(b"\0", str_off + str_at) if b"\0" in data[str_off + str_at :] else len(data)
+            return data[str_off + str_at : end].decode("latin-1", "replace")
+        return raw.split(b"\0", 1)[0].decode("latin-1", "replace")
+
+    section_rva = []
+    try:
+        section_rva = [
+            int(getattr(section, "virtual_address", 0)) for section in binary.sections
+        ]
+    except (TypeError, RuntimeError):
+        pass
+
+    results = []
+    index = 0
+    while index < num_syms:
+        entry = sym_ptr + index * 18
+        if entry + 18 > len(data):
+            break
+        name = sym_name(entry)
+        (value,) = struct.unpack_from("<I", data, entry + 8)
+        (section_number,) = struct.unpack_from("<h", data, entry + 12)
+        (sym_type,) = struct.unpack_from("<H", data, entry + 14)
+        storage_class = data[entry + 16]
+        aux_count = data[entry + 17]
+        if (
+            name
+            and sym_type == 0x20
+            and storage_class in (2, 3)
+            and 1 <= section_number <= len(section_rva)
+        ):
+            results.append(
+                Symbol(
+                    name,
+                    image_base + section_rva[section_number - 1] + value,
+                    kind="function",
+                )
+            )
+        index += 1 + aux_count
+    return results
 
 
 def _collect_symbols(binary: Any, format_name: str, image_base: int, sections: list):

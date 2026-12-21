@@ -202,3 +202,15 @@ En raw (BinaryLoader) Ghidra **no** crea funciones por referencias:
 añadir funciones (patrones/entry) y crea las referencias NO condicionales
 de cada una (transitivamente).  Próximo paso de porteo: reemplazar el
 seed global de call-targets de mini por ese cierre por función.
+
+### La función perdida de WallaceSrc.exe = FID de Ghidra
+
+La única función que mini no crea en `WallaceSrc.exe` (0x4110a0) es
+`___report_gsfailure`: la tabla COFF del PE está vacía (symptr=0) y no
+es un export.  Los nombres del dump (`terminate`, `FID_conflict:__wsetargv`,
+`__setdefaultprecision`) delatan el mecanismo: los **banco de datos FID**
+(Function ID) que Ghidra distribuye (`Features/FunctionID/data/fidb/*.fidb`)
+reconocen funciones de CRT por hash de bytes y las **crean** con nombre.
+Portear FID queda fuera del alcance actual; el lector de símbolos COFF de
+PE añadido en `image.py` (`_pe_coff_symbols`) cubre los PE que sí llevan
+tabla COFF.
