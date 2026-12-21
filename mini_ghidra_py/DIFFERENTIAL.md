@@ -161,3 +161,44 @@ cd /home/user/ghidra_diff && /home/user/ghidra/.venv/bin/python differential.py
 
 Fixture mínimo de humo (§AGENTS_INSTRUCTIONS_FOR_INSTALLING.md §6): 22 bytes
 x86-32 `c3 90 55 8b ec 83 ec 20 5d c3`+nops → `FUNC 0x1002`.
+
+## 20 fixtures + formatos reales (2026-12-21)
+
+Añadidos los fixtures de la semántica de parejas x86 (verificados con
+Ghidra 12.2, scope windows y `-cspec gcc`):
+
+| fixture | ghidra | mini | verdicto |
+|---|---|---|---|
+| x86win par: c3+sub esp debil (27<32) | [] | [] | IGUAL+entry-mini |
+| x86win par: cccc+sub esp (35>=32) | [0x1003] | [0x1003] | IGUAL+entry-mini |
+| x86win par G3: ccs+push;push;call | [0x1003] | [0x1000, 0x1003] | IGUAL+entry-mini |
+| x86win par G4: pre+mov[esp] sin listing | [] | [0x1000] | IGUAL+entry-mini |
+| x86-64gcc par: c3 90+frame (40>=40) | [0x1002] | [0x1002] | IGUAL+entry-mini |
+| x86-64gcc par: eb+frame debil (32<40) | [] | [] | ghidra<=mini |
+| x86-16 par: c3 90+55 8b ec (40>=32) | [0x1002] | [0x1002] | IGUAL+entry-mini |
+
+("ghidra<=mini" = solo el entry intencional de mini; sin bug.)
+
+### Formatos reales (auto-loader en Ghidra, lief en mini)
+
+| binario | ghidra | mini | común | solo ghidra | solo mini |
+|---|---|---|---|---|---|
+| ELF64 globalRegVars.so | 16 | 12 | (base) | ver nota | ver nota |
+| ELF64 override.so | 17 | 12 | (base) | ver nota | ver nota |
+| PE32 WallaceSrc.exe | 121 | 149 | 120 | 1 | 29 |
+
+- Ghidra carga ET_DYN sin base preferida en **0x100000**; mini usa el
+  vaddr crudo.  Tras normalizar la base, los ELF difieren en los detalles
+  (thunks/símbolos); el PE coincide 120/121 (solo-ghidra 0x4110a0; mini
+  tiene 29 extras de candidatos, material para acotar gates).
+- Los `.so`/`.exe` son ficheros de los ejercicios de la propia Ghidra
+  (`docs/GhidraClass/ExerciseFiles`), copiados a
+  `/home/user/ghidra_diff/files/` (fuera del repo).
+
+### PossibleDelayedFunctionCreator (probado)
+
+En raw (BinaryLoader) Ghidra **no** crea funciones por referencias:
+`call->c3` y `jcc->c3` dan `[]`.  El callback `added()` solo se dispara al
+añadir funciones (patrones/entry) y crea las referencias NO condicionales
+de cada una (transitivamente).  Próximo paso de porteo: reemplazar el
+seed global de call-targets de mini por ese cierre por función.

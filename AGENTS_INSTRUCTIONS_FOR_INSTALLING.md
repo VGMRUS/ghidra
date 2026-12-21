@@ -371,3 +371,31 @@ diferencial:
   solitario solo inm=-8; `push.w {rlist}` exige lr; el pre a64 del XML
   `20 00 20 d4` sí vale pero `brk #1` real no; ids de lenguaje x86-16 =
   `x86:LE:16:Real Mode` (no existe `x86:LE:16:default`).
+
+## 13. Transcripción de parejas x86 + carga de formatos reales (2026-12-21)
+
+- **Parejas x86 transcritas literalmente** (`_PRE_X86WIN_G12/G3/G4`,
+  `_PRE_X86GCC_G1`, `_PRE_X86_64GCC_G1`, `_PRE_X86_16`): pre patterns con
+  sus bitstrings (`0.011... 1100.011`), `pair=(32,16)` win/gcc, `(40,24)`
+  64gcc, `(32,24)` 16.  El filtro de bits del parseo vale igual para
+  parejas y solitarios: `fixed(post) >= postbits` Y `fixed(pre) +
+  fixed(post) >= totalbits`.  La gate de pareja va PRIMERO en
+  `find_function_start_candidates` (los posts `after=` solo aplican a
+  patrones sueltos).
+- **Probado con Ghidra 12.2**: `c3`+`83 ec` (8+19=27<32) NO marca;
+  `cc cc`+`83 ec` (35) marca; sin pre NO marca.  64gcc `c3 90`+`55 89 e5`
+  (40) marca, `eb`+`55 89 e5` (32<40) NO.  `-cspec gcc` funciona en el
+  headless para fixtures de scope gcc.
+- **Formatos reales**: ELF64 (`.so` de los ejercicios de Ghidra) y PE32
+  (WallaceSrc.exe) cargados con auto-loader en Ghidra y con
+  `BinaryImage.load()` (lief) en mini.  Ghidra reubica ET_DYN en 0x100000
+  (delta fijo); PE: 120/121 funciones en común.  Ver
+  `mini_ghidra_py/DIFFERENTIAL.md`.
+- **`PossibleDelayedFunctionCreator`** (FunctionStartAnalyzer.added()):
+  es un callback que se dispara al AÑADIR una función: crea funciones en
+  los targets de sus referencias NO condicionales (skips: refs
+  condicionales, ya existentes).  En raw (BinaryLoader) NO se crea ninguna
+  función por referencias (probado: `call->c3` y `jcc->c3` dan `[]`).
+  Mini siembra call-targets globalmente — aproximación documentada; el
+  modelo fiel (cierre transitivo por función añadida) queda como siguiente
+  paso.
