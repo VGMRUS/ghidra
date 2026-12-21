@@ -267,8 +267,13 @@ class SSAHeritage:
         no_return_calls: Iterable[int] = (),
         registers: Mapping[str, SleighVarnode] | None = None,
         implicit_return_uses: bool = False,
+        nop_userops: Iterable[int] = (),
     ) -> None:
         self.function = function
+        # CALLOTHER ids the SLEIGH cspec turns into NOPs (Ghidra's
+        # ``callotherfixup``), e.g. ARM's setISAMode.  They carry no data
+        # effect and are dropped like the fixed-up NOP body.
+        self._nop_userops = frozenset(nop_userops)
         self.translations = {item.address: item for item in translations}
         self._abi_registers = {
             name.lower(): varnode for name, varnode in (registers or {}).items()
@@ -533,7 +538,15 @@ class SSAHeritage:
                         sleigh,
                         operation_start,
                         operation_end,
-                        tuple(pcode[operation_start:operation_end]),
+                        tuple(
+                            operation
+                            for operation in pcode[operation_start:operation_end]
+                            if not (
+                                operation.opcode == "CALLOTHER"
+                                and self._userop_id(operation)
+                                in self._nop_userops
+                            )
+                        ),
                         set(),
                         set(),
                     )

@@ -14,6 +14,7 @@ try:
         CS_GRP_CALL,
         CS_GRP_JUMP,
         CS_GRP_RET,
+        CS_MODE_16,
         CS_MODE_32,
         CS_MODE_64,
         Cs,
@@ -157,7 +158,14 @@ class Analyzer:
         self._scalar_reference_analysis_enabled = (
             image.format != "ELF" and minimum_address != 0
         )
-        self._md = Cs(CS_ARCH_X86, CS_MODE_32 if image.bits == 32 else CS_MODE_64)
+        self._md = Cs(
+            CS_ARCH_X86,
+            CS_MODE_16
+            if image.bits == 16
+            else CS_MODE_32
+            if image.bits == 32
+            else CS_MODE_64,
+        )
         self._md.detail = True
         self._md.skipdata = True
 
@@ -1036,6 +1044,53 @@ class Analyzer:
         if added:
             self._recover_functions()
 
+    def _detect_compiler_hint(self) -> str | None:
+        """Best-effort compiler scope for the pattern-constraints filter.
+
+        Ghidra's ``patternconstraints.xml`` scopes pattern files per
+        compiler id (msvc/gcc/delphi).  Only strong import/symbol hints
+        restrict the signature set; an inconclusive image keeps every
+        pattern eligible.
+        """
+        names = []
+        for symbol in (*self.image.symbols, *self.image.exports, *self.image.imports):
+            names.append(symbol.name.lower())
+        for name in self._name_by_address.values():
+            names.append(name.lower())
+        for name in names:
+            if (
+                "sysinit" in name
+                or "initunits" in name
+                or "tobject" in name
+                or "borland" in name
+                or "system::" in name
+                or name.startswith("system@")
+                or "@system@" in name
+            ):
+                return "borlanddelphi"
+        for name in names:
+            if "__mingw" in name or "mingw32" in name:
+                return "gcc"
+        for name in names:
+            if (
+                "__gxx_personality" in name
+                or "__gcc_personality" in name
+                or name.startswith("_unwind_")
+                or "__gnu_" in name
+                or "__libc_" in name
+                or "__aeabi_" in name
+            ):
+                return "gcc"
+        for name in names:
+            if (
+                "__security_cookie" in name
+                or "__cxxthrowexception" in name
+                or "__vcrt" in name
+                or "_seh_" in name
+            ):
+                return "windows"
+        return None
+
     def _discover_pattern_function_starts(self) -> None:
         """Apply the conservative x86 signature subset after flow recovery.
 
@@ -1047,6 +1102,13 @@ class Analyzer:
             self.image,
             self.instructions,
             known_starts=self.function_seeds,
+            pointer_targets=(
+                target
+                for table in self.address_tables
+                if not table.jump_sources
+                for target in table.targets
+            ),
+            compiler_hint=self._detect_compiler_hint(),
         )
         owned_instructions = {
             instruction.address
@@ -1062,6 +1124,18 @@ class Analyzer:
             self._add_seed(
                 candidate.address, name, f"Ghidra pattern: {candidate.pattern}"
             )
+            # Pattern-declared noreturn (``noreturn="true"`` in the XML) and
+            # catalog matches for pattern labels seeded after the initial
+            # ``_mark_known_noreturns`` pass (Ghidra's FunctionStartAnalyzer
+            # feeds the same no-return bookkeeping).
+            if candidate.noreturn:
+                self.no_return_addresses.add(candidate.address)
+                self.no_return_matches.setdefault(candidate.address, name)
+            elif name:
+                match = self.noreturn_catalog.match(name)
+                if match is not None:
+                    self.no_return_addresses.add(candidate.address)
+                    self.no_return_matches.setdefault(candidate.address, name)
             added = True
         if added:
             self._recover_functions()
@@ -1825,6 +1899,13 @@ class Analyzer:
             markers.append(
                 f"UNWIND_STACK={allocation}" if allocation is not None else "UNWIND"
             )
+        if function.arm_unwind_info is not None:
+            unwind = function.arm_unwind_info
+            markers.append(f"EHABI_STACK={unwind.stack_allocation_bytes}")
+            if unwind.saved_registers:
+                markers.append("EHABI_SAVES=" + ",".join(unwind.saved_registers))
+            if unwind.landing_pads:
+                markers.append(f"EHABI_LP={len(unwind.landing_pads)}")
         marker_text = f" [{' | '.join(markers)}]" if markers else ""
         lines = [
             f"{function.name} @ {function.address:#x}{marker_text}  "
@@ -1975,6 +2056,18 @@ class Analyzer:
             raise KeyError(f"No existe función en {function:#x}")
         if target.signature is not None and target.signature.locked:
             return target.signature
+        if self.image.architecture in {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }:
+            from .arm_infer import infer_arm_signature
+
+            target.signature = infer_arm_signature(self, target)
+            return target.signature
         self.pseudocode(target)
         if target.signature is None:
             raise RuntimeError("No se pudo generar un candidato de prototipo")
@@ -1982,9 +2075,20 @@ class Analyzer:
 
     def pseudocode(self, function: Function) -> str:
         """Return experimental semantic pseudocode for a recovered function."""
+        if self.image.architecture in {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }:
+            from .arm_decompiler import decompile_arm
+
+            return decompile_arm(self, function)
         if self.image.architecture not in {"x86", "x86_64"}:
             raise NotImplementedError(
-                "El pseudocódigo ARM todavía no está portado; usa disasm/function para inspeccionar el flujo."
+                f"El pseudocódigo de {self.image.architecture} todavía no está portado."
             )
         from .decompiler import SemanticDecompiler
 
@@ -2171,6 +2275,7 @@ class Analyzer:
             ),
             registers=translator.registers,
             implicit_return_uses=architecture in {"arm", "arm_thumb", "aarch64"},
+            nop_userops=translator.nop_userops,
         ).build()
 
     def cfg_dot(self, function: Function) -> str:

@@ -36,6 +36,8 @@ class CField:
     name: str
     type: CType
     offset: int
+    bit_size: int | None = None
+    bit_offset: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +76,14 @@ class CType:
         if base.kind in {TypeKind.STRUCT, TypeKind.UNION}:
             return _align(base.size, base.alignment or 1)
         return base.size
+
+    def has_bitfields(self) -> bool:
+        """Like Ghidra's Datatype::hasBitfields: any declared bitfield member."""
+        return any(field.bit_size is not None for field in self.fields) or any(
+            field.type.has_bitfields()
+            for field in self.fields
+            if field.type.kind in {TypeKind.STRUCT, TypeKind.UNION}
+        )
 
     @property
     def is_aggregate(self) -> bool:
@@ -258,8 +268,10 @@ class TypeDatabase:
     def __init__(
         self, bits: int, format_name: str = "", architecture: str = ""
     ) -> None:
-        if bits not in {32, 64}:
-            raise ValueError("TypeDatabase solo admite arquitecturas de 32 y 64 bits")
+        if bits not in {16, 32, 64}:
+            raise ValueError(
+                "TypeDatabase solo admite arquitecturas de 16, 32 y 64 bits"
+            )
         self.bits = bits
         self.format = format_name.upper()
         self.architecture = architecture.lower()
@@ -293,12 +305,13 @@ class TypeDatabase:
         add("short signed int", TypeKind.INTEGER, 2, signed=True)
         add("unsigned short", TypeKind.INTEGER, 2, signed=False)
         add("unsigned short int", TypeKind.INTEGER, 2, signed=False)
-        add("int", TypeKind.INTEGER, 4, signed=True)
-        add("signed", TypeKind.INTEGER, 4, signed=True)
-        add("signed int", TypeKind.INTEGER, 4, signed=True)
-        add("unsigned", TypeKind.INTEGER, 4, signed=False)
-        add("unsigned int", TypeKind.INTEGER, 4, signed=False)
-        long_size = 4 if self.format == "PE" or self.bits == 32 else 8
+        int_size = 2 if self.bits == 16 else 4
+        add("int", TypeKind.INTEGER, int_size, signed=True)
+        add("signed", TypeKind.INTEGER, int_size, signed=True)
+        add("signed int", TypeKind.INTEGER, int_size, signed=True)
+        add("unsigned", TypeKind.INTEGER, int_size, signed=False)
+        add("unsigned int", TypeKind.INTEGER, int_size, signed=False)
+        long_size = 4 if self.format == "PE" or self.bits in {16, 32} else 8
         add("long", TypeKind.INTEGER, long_size, signed=True)
         add("long int", TypeKind.INTEGER, long_size, signed=True)
         add("signed long", TypeKind.INTEGER, long_size, signed=True)
@@ -354,11 +367,12 @@ class TypeDatabase:
         add("uint32_t", TypeKind.INTEGER, 4, signed=False)
         add("int64_t", TypeKind.INTEGER, 8, signed=True)
         add("uint64_t", TypeKind.INTEGER, 8, signed=False)
-        if self.bits == 64:
-            add("__int128", TypeKind.INTEGER, 16, signed=True, alignment=16)
-            add("__int128_t", TypeKind.INTEGER, 16, signed=True, alignment=16)
-            add("unsigned __int128", TypeKind.INTEGER, 16, signed=False, alignment=16)
-            add("__uint128_t", TypeKind.INTEGER, 16, signed=False, alignment=16)
+        # 128-bit integers are known unconditionally: helper signatures
+        # (e.g. __aeabi_ldivmod's r0-r3 pair) reference them on 32-bit too.
+        add("__int128", TypeKind.INTEGER, 16, signed=True, alignment=16)
+        add("__int128_t", TypeKind.INTEGER, 16, signed=True, alignment=16)
+        add("unsigned __int128", TypeKind.INTEGER, 16, signed=False, alignment=16)
+        add("__uint128_t", TypeKind.INTEGER, 16, signed=False, alignment=16)
         wchar_size = 2 if self.format == "PE" else 4
         add("wchar_t", TypeKind.INTEGER, wchar_size, signed=False)
         for name in ("__m128", "__m128d", "__m128i"):
@@ -545,7 +559,10 @@ class TypeDatabase:
         self,
         name: str,
         fields: Iterable[
-            tuple[str, str | CType] | tuple[str, str | CType, int] | CField
+            tuple[str, str | CType]
+            | tuple[str, str | CType, int]
+            | tuple[str, str | CType, int, int]
+            | CField
         ],
         *,
         packed: bool = False,
@@ -561,12 +578,12 @@ class TypeDatabase:
         cursor = 0
         maximum_alignment = 1
         for item in fields:
+            bit_size, bit_offset = None, 0
             if isinstance(item, CField):
-                field_name, field_type, offset = (
-                    item.name,
-                    self.resolve(item.type),
-                    item.offset,
-                )
+                field_name, field_spec, offset = item.name, item.type, item.offset
+                bit_size, bit_offset = item.bit_size, item.bit_offset
+            elif len(item) == 4:
+                field_name, field_spec, offset, bit_size = item
             elif len(item) == 2:
                 field_name, field_spec = item
                 field_type = self.resolve(field_spec)
@@ -574,14 +591,16 @@ class TypeDatabase:
                 offset = _align(cursor, field_alignment)
             else:
                 field_name, field_spec, offset = item
-                field_type = self.resolve(field_spec)
+            field_type = self.resolve(field_spec)
             if field_type.size is None:
                 raise ValueError("No se puede incluir un tipo incompleto por valor")
             if offset < 0:
                 raise ValueError("El offset de un campo no puede ser negativo")
             field_alignment = 1 if packed else (field_type.alignment or 1)
             maximum_alignment = max(maximum_alignment, field_alignment)
-            built.append(CField(field_name, field_type, int(offset)))
+            built.append(
+                CField(field_name, field_type, int(offset), bit_size, bit_offset)
+            )
             if field_type.align_size is not None:
                 cursor = max(cursor, int(offset) + field_type.align_size)
         alignment = alignment or maximum_alignment

@@ -104,6 +104,9 @@ class SleighTranslator:
         self.bits = bits
         self.architecture = architecture
         self.big_endian = big_endian
+        # CALLOTHER ids removed by the Ghidra cspec callotherfixups (NOP):
+        # ARM's setISAMode (userop 62 in the ARM sla) updates TMode only.
+        self.nop_userops = frozenset({62}) if architecture == "arm" else frozenset()
         self._arm_thumb_context = architecture == "arm"
         self._arm_thumb_default = thumb_default
         if architecture in {"arm", "aarch64"}:
