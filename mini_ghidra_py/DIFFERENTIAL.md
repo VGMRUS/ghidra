@@ -1,6 +1,6 @@
 # Diferencial vs Ghidra Java 12.2 (FunctionStartPatterns)
 
-Estado: **tercera pasada (2026-12-21) — 12/12 fixtures coinciden con Ghidra 12.2.**
+Estado: **tercera pasada (2026-12-21) — 14/14 fixtures coinciden con Ghidra 12.2.**
 Ghidra 12.2 oficial (dist del repositorio `master`, `ghidra_12.2_PUBLIC_20261016`)
 sobre binarios raw, análisis estándar (FunctionStartPatterns activo por defecto),
 volcado de funciones vía postScript PyGhidra (`tools/dump_functions.py`).
@@ -131,6 +131,11 @@ contra Ghidra 12.2:
 | a64 pacibsp;sub sp tras ret | 0x1004 | 0x1004 | IGUAL+entry-mini |
 | thumb push.w lr tras pop (filtro bits) | 0x1002 | 0x1002 | IGUAL+entry-mini |
 | thumb push;sub tras b corto (sin pre) | [] | [] | IGUAL+entry-mini |
+| x86-16 push bp;mov bp,sp tras ret;nop (Real Mode) | 0x1002 | 0x1002 | IGUAL+entry-mini |
+| x86-32 mov ebp,esp SIN pre (pair-only) | [] | [] | IGUAL+entry-mini |
+
+Ojo con los ids de lenguaje: x86-16 es `x86:LE:16:Real Mode` (no hay
+`x86:LE:16:default`; un import fallado devuelve `[]` engañoso en el harness).
 
 Formas exactas verificadas con Ghidra 12.2 durante la reparación:
 
