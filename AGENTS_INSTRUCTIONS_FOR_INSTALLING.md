@@ -340,6 +340,34 @@ Con eso, Ghidra 12.2 original está instalado y listo para análisis reales.
 
 El harness de verificación Ghidra-vs-mini está en `mini_ghidra_py/tools/differential_ghidra.py`
 con resultados y semántica de patrones documentados en `mini_ghidra_py/DIFFERENTIAL.md`
-(10 fixtures raw, 9/10 iguales a Ghidra 12.2; la divergencia restante son los
-filtros de bits de `PatternPairSet`).  Para correrlo hace falta este mismo entorno
-(JDK con stub `javac`, dist descomprimido) y `pyghidraRun` tal como arriba.
+(14 fixtures raw, **14/14 iguales a Ghidra 12.2**).  Para correrlo hace falta
+este mismo entorno (JDK con stub `javac`, dist descomprimido) y `pyghidraRun`
+tal como arriba.
+
+## 12. Semántica de patternpairs verificada contra Ghidra 12.2 (2026-12-21)
+
+El motor de patrones de mini (`function_starts.py`, `X86StartSignature` con
+`pre_patterns`/`pair_*`) replica el `PatternPairSet` de Ghidra validado con el
+diferencial:
+
+- **Filtro de bits**: un pair solo genera patrón final si `fixed(post) ≥
+  postbits` y `fixed(pre)+fixed(post) ≥ totalbits` (grupos 32/16, 16/8, 40/24,
+  32/24).  `fixed` cuenta bits no comodín (`.......0` = 1 bit).
+- **`<align mark="N" bits="B"/>`** = dirección del mark alineada:
+  `((matchoffset+mark) & ((1<<B)-1)) == 0` (no una máscara literal).
+- **Listing vacío en raw**: `after="defined"/"data"/"ptr"` solo aplican en el
+  bypass de comienzo de bloque; en raw los patrones corren sin instrucciones
+  previas definidas.  `after="function"` = `fnContaining(start-1)` no nulo y
+  sin que el candidato esté dentro (campo `function_bodies`).
+- **Pres/post literales por grupo** (`_PRE_BY_NAME_PREFIX`): pre con fillers
+  (`mov r0,r0` matchea cadenas arbitrarias), posts con combos (push;sub,
+  stmdb;mov r4,r0, etc.).  Los grupos ya transcritos: LE G1/G2/G3 (thumb+arm),
+  BE G1'/G2'/G3', AARCH64.  Los x86 conservan la aproximación legacy
+  documentada (converge en los fixtures probados).
+- **Heurísticas de prólogo ARM** (`arm_backend._discover_arm_prologues`)
+  acotadas por `pattern_pair_context_allows` (PRE de bytes con filtro de bits):
+  no inventar inicios donde el motor de patrones no marcaría.
+- Formas exactas: `cpy ip,sp; stmdb` exige rlist 0xC0...; `str lr,[sp,#-imm]!`
+  solitario solo inm=-8; `push.w {rlist}` exige lr; el pre a64 del XML
+  `20 00 20 d4` sí vale pero `brk #1` real no; ids de lenguaje x86-16 =
+  `x86:LE:16:Real Mode` (no existe `x86:LE:16:default`).
