@@ -214,3 +214,27 @@ reconocen funciones de CRT por hash de bytes y las **crean** con nombre.
 Portear FID queda fuera del alcance actual; el lector de símbolos COFF de
 PE añadido en `image.py` (`_pe_coff_symbols`) cubre los PE que sí llevan
 tabla COFF.
+
+### Semántica diferida y desensamblado lazy en raw (probado)
+
+`PossibleDelayedFunctionCreator` es un pase diferido SOLO sobre los
+`possiblefuncstart` de patrones (`potentialFuncResult`, menos los
+definitivos): crea función salvo si el candidato tiene referencias
+CONDICIONALES o ya está dentro de una función.  Los `funcstart`
+definitivos van por `analysisManager.createFunction` sin guardas.
+
+En raw (BinaryLoader) Ghidra solo desensambla por fallout de patrones:
+si el código referenciante NO se desensambló, no hay referencias y la
+guarda no actúa.  Mini decodifica flujos completos, así que tiene las
+refs y aplica la guarda (su "boundary" exige que el flujo no caiga en el
+candidato):
+
+| probe (gcc, 32) | ghidra | mini |
+|---|---|---|
+| `jz` sobre código → `55 89 e5 83 ec` (sin pre de pareja) | [0x100a] (sin ref → crea) | [0x1000] (flujo cae → no) |
+| `jmp` sobre el mismo | [0x1009] | [0x1000, 0x1009] |
+
+Con pre de pareja (`90 90` antes del frame) el par definitivo manda en
+ambos y coinciden ([0x1007]).  El matiz solo aparece en raw con
+`possiblefuncstart` aislado; en formatos reales (desensamplado completo
+en ambos lados) convergen.
