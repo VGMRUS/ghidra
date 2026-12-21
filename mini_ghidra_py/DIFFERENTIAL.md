@@ -58,6 +58,14 @@ de integración intencionada, no de patrones.
 - `PatternPairSet.createFinalPatterns`: concat(pre, post), marca = tamaño del
   pre; filtros `postbits`/`totalbits` (bits fijos mínimos).  El token `*` en
   `<data>` mueve la marca dentro del patrón (mark_offset).
+  **Filtro exacto (el de la divergencia pendiente)**: para cada pareja
+  `(pre, post)` se exige `fixed(post) >= postbits` (los posts que no llegan se
+  descartan al PARSE del patrón) y `fixed(pre) + fixed(post) >= totalbits`
+  (si no, la pareja no genera patrón final).  `fixed` = bits no comodín: en
+  binario `.......0` aporta 1 bit, en hex cada dígito 4.  Grupos:
+  thumb/arm32/a64 `totalbits=32 postbits=16`; x86-64gcc `40/24`.
+  `AlignRule(mark, bits)` = `((matchoffset + mark) & bits) == 0` (ojo: `bits`
+  del XML se usa como MÁSCARA literal: `bits="1"` = alineado a 2).
 - `FunctionStartAction.checkAfterName`: `after` func*/inst*/data*/ptr*/def*;
   addr-1 fuera de memoria o inicio de bloque → pasa.
 - `applyActionToSet`: datos sin definir → crea función SIN comprobar flujo;
