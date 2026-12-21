@@ -140,6 +140,54 @@ class MiniGhidraTests(unittest.TestCase):
 
         self.assertIsNone(analyzer.functions[base].stack_purge_size)
 
+    def test_pe_coff_symbols_are_read_from_the_coff_table(self) -> None:
+        # lief 1.0 no expone la tabla COFF de PE: el lector propio debe
+        # encontrar las entradas IMAGE_SYMBOL de tipo función (Type=0x20).
+        import struct
+
+        from minighidra.image import _pe_coff_symbols
+
+        pe_off = 0x80
+        coff = pe_off + 4
+        sym_ptr = 0x120
+        blob = bytearray(0x200)
+        blob[0:2] = b"MZ"
+        struct.pack_into("<I", blob, 0x3C, pe_off)
+        blob[pe_off : pe_off + 4] = b"PE\0\0"
+        struct.pack_into(
+            "<HHIII", blob, coff, 0x14C, 1, 0, sym_ptr, 2
+        )  # machine, secciones, ts, symptr, nsyms
+        # entrada 0: nombre corto "myFunc", Value=0x10, sección 1, función
+        blob[sym_ptr : sym_ptr + 8] = b"myFunc\0\0"
+        struct.pack_into("<I", blob, sym_ptr + 8, 0x10)
+        struct.pack_into("<h", blob, sym_ptr + 12, 1)
+        struct.pack_into("<H", blob, sym_ptr + 14, 0x20)
+        blob[sym_ptr + 16] = 2
+        blob[sym_ptr + 17] = 0
+        # entrada 1: nombre largo en la string table, función
+        str_off = sym_ptr + 2 * 18
+        struct.pack_into("<I", blob, str_off, 16)  # tamaño total (incluye este u32)
+        blob[str_off + 4 : str_off + 4 + 12] = b"long_name_x\0"
+        entry2 = sym_ptr + 18
+        struct.pack_into("<I", blob, entry2 + 0, 0)  # primeros 4 bytes cero
+        struct.pack_into("<I", blob, entry2 + 4, 4)  # offset en string table
+        struct.pack_into("<I", blob, entry2 + 8, 0x20)
+        struct.pack_into("<h", blob, entry2 + 12, 1)
+        struct.pack_into("<H", blob, entry2 + 14, 0x20)
+        blob[entry2 + 16] = 3
+        blob[entry2 + 17] = 0
+
+        path = Path(self.temporary_directory.name) / "coff-symbols.bin"
+        path.write_bytes(bytes(blob))
+        fake_binary = SimpleNamespace(
+            sections=[SimpleNamespace(virtual_address=0x1000)]
+        )
+        symbols = _pe_coff_symbols(path, fake_binary, image_base=0x400000)
+        self.assertEqual(
+            [(s.name, hex(s.address), s.kind) for s in symbols],
+            [("myFunc", "0x401010", "function"), ("long_name_x", "0x401020", "function")],
+        )
+
     def test_macho_function_start_offsets_are_based_at_text_segment(self) -> None:
         binary = SimpleNamespace(
             segments=[

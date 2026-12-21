@@ -1135,6 +1135,17 @@ class Analyzer:
                 for target in table.targets
             ),
             compiler_hint=self._detect_compiler_hint(),
+            function_bodies=(
+                (
+                    min(item.address for item in function.instructions),
+                    max(
+                        item.address + item.size - 1
+                        for item in function.instructions
+                    ),
+                )
+                for function in self.functions.values()
+                if function.instructions
+            ),
         )
         raw_image = str(getattr(self.image, "format", "") or "").upper() == "RAW"
         owned_instructions = (
