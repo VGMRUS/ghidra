@@ -552,6 +552,21 @@ class MiniGhidraTests(unittest.TestCase):
             [0x1002, 0x1007],
         )
 
+    def test_differential_x86_64_endbr64_windows_scope(self) -> None:
+        # Segundo lote ("x86-64 endbr64+frame tras ret;nop"): las secuencias
+        # endbr64 de x86-64gcc_patterns.xml no aplican en scope "windows"
+        # (raw x86-64).  Ghidra y mini: sin candidatos.
+        path = self.root / "endbr64.bin"
+        path.write_bytes(
+            bytes.fromhex("c3 90 f3 0f 1e fa 55 48 89 e5 5d c3")
+            + bytes.fromhex("90") * 12
+        )
+        image = BinaryImage.load(path, raw_arch="x86_64", base=0x1000)
+        analyzer = Analyzer(image)
+        self.assertEqual(
+            [item.address for item in analyzer.function_start_candidates], []
+        )
+
     def test_ghidra_x86_32_pattern_recovers_unreferenced_function(self) -> None:
         path = self.root / "patterns32.bin"
         path.write_bytes(bytes.fromhex("c3 90 55 89 e5 b8 2a 00 00 00 c9 c3"))

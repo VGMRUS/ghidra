@@ -3577,6 +3577,19 @@ class ArmSupportTests(unittest.TestCase):
         )
         self.assertIn(0x1000, analyzer.functions)
 
+    def test_differential_aarch64_pacibsp_sub_sp(self) -> None:
+        # Segundo lote del diferencial ("a64 pacibsp;sub sp tras ret"):
+        # patrón sólido pacibsp; sub sp tras `ret`.  Ghidra y mini: 0x1004.
+        code = (
+            bytes.fromhex("c0 03 5f d6 7f 23 03 d5 ff 03 00 d1 c0 03 5f d6")
+            + bytes.fromhex("1f 20 03 d5") * 8
+        )
+        analyzer = self.analyze(code, "aarch64")
+        self.assertIn(0x1004, analyzer.functions)
+        self.assertTrue(
+            any(item.address == 0x1004 for item in analyzer.function_start_candidates)
+        )
+
     def test_plt_section_scope(self) -> None:
         from types import SimpleNamespace
 
