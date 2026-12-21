@@ -267,6 +267,86 @@ _PRE_DELPHI = (
     "eb ..",  # jmp small
     "e9 .. .. .. ..",  # jmp xxx
 )
+# x86win_patterns.xml — G1 (funcstart, 32/16): los pres de int3/nop/ret más
+# G2 (jmp), cuyos 5 posts son todos compartidos con G1: la unión de pres con
+# el mismo (totalbits, postbits) es exactamente equivalente a los dos grupos.
+_PRE_X86WIN_G12 = (
+    "cc",  # int3 filler
+    "cc cc",  # multiple int3
+    "90",  # nop filler
+    "c3",  # ret
+    "c9 c3",  # leave; ret
+    "c2 ......00 00",  # ret imm16 (imm16 < 0x100)
+    "e9 ........",  # jmp big (G2)
+    "eb ..",  # jmp small (G2)
+)
+# x86win G3 (possiblefuncstart tras ccs, 32/16).
+_PRE_X86WIN_G3 = (
+    "cc cc",
+    "cc cc cc",
+    "cc cc cc cc",
+)
+# x86win G4 (possiblefuncstart after="defined", 32/16).
+_PRE_X86WIN_G4 = (
+    "cc",
+    "cc cc",
+    "90",
+    "c3",
+    "c9 c3",
+    "c2 ......00 00",
+    "e9 ........",
+    "eb ..",
+)
+# x86gcc_patterns.xml G1 (codeboundary+possiblefuncstart, 32/16).
+_PRE_X86GCC_G1 = (
+    "90",  # nop filler
+    "c3",  # ret
+    "e9 ........",  # jmp big
+    "eb ..",  # jmp small
+    "89 f6",  # nop (mov esi,esi)
+    "8d 76 00",  # nop (lea esi,[esi])
+    "8d 74 26 00",
+    "8d b6 00 00 00 00",
+    "8d bf 00 00 00 00",
+    "8d bc 27 00 00 00 00",
+    "8d b4 26 00 00 00 00",
+)
+# x86-64gcc_patterns.xml G1 (funcstart, 40/24).
+_PRE_X86_64GCC_G1 = (
+    "90 90",  # nop; nop
+    "c3 90",  # ret; nop
+    "66 90",  # two-byte nop
+    "c9 c3",  # leave; ret
+    "e9 ........",  # jmp big
+    "e9 ........ 90",  # jmp big; nop
+    "eb ..",  # jmp small
+    "eb .. 90",  # jmp small; nop
+    "5d c3",  # pop rbp; ret
+    "5b c3",  # pop rbx; ret
+    "41 010111.. c3",  # pop r12-15; ret
+    "31 c0 c3",  # xor eax,eax; ret
+    "48 83 c4 ....1000 c3",  # add rsp,C8; ret
+    "66 66 90",  # three-byte nop
+    "0f 1f 00",
+    "0f 1f 40 00",  # four-byte nop
+    "0f 1f 44 00 00",  # five-byte nop
+    "66 0f 1f 44 00 00",  # six-byte nop
+    "0f 1f 80 00 00 00 00",  # seven-byte nop
+    "0f 1f 84 00 00 00 00 00",  # eight-byte nop
+    "66 0f 1f 84 00 00 00 00 00",  # nine-byte nop
+)
+# x86-16_default_patterns.xml (grupo único, 32/24).
+_PRE_X86_16 = (
+    "c9 c3",  # leave; ret
+    "c9 cb",  # leave; retf
+    "4d cb",  # dec bp; retf
+    "0.011... 1100.011",  # pop bp/bx/ds/si; ret
+    "1100.010 .0.....0 00",  # ret imm16
+    "1100.010 .0.....0 00 90",  # ret imm16; nop
+    "c3 90",  # ret; nop
+    "cb 90",  # retf; nop
+    "c3",  # ret
+)
 # (prefijo de nombre, prepatterns, (totalbits, postbits), sabor del post).
 # Los nombres "(tras fn)" sin más = grupo de parejas de su XML (ver tabla).
 _PRE_BY_NAME_PREFIX = (
@@ -368,45 +448,47 @@ def _signature(
 # x86win_patterns.xml. Pattern-pair rules and the complete XML bit-mask syntax
 # are intentionally not claimed to be ported.
 _SIGNATURES = (
-    # 32-bit GCC/MSVC frame and stack-allocation prologues.
-    # ``55 89 e5`` aparece en x86win_patterns.xml Y x86gcc_patterns.xml:
-    # Ghidra lo aplica con cualquier compiler → sin scope.
+    # 32-bit GCC/MSVC frame and stack-allocation prologues.  Los posts de los
+    # patternpairs de x86win/x86gcc se transcriben con sus prepatterns y el
+    # filtro de bits del grupo (32/16): el mismo post con scopes distintos
+    # lleva su tabla de pres propia.
     _signature("x86: push ebp; mov ebp, esp", "55 89 e5", 32,
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
+    ),
+    _signature("x86: push ebp; mov ebp, esp", "55 89 e5", 32,
+        compiler="gcc", pre=_PRE_X86GCC_G1, pair=(32, 16),
     ),
     # ``55 8b ec`` vive en x86win_patterns.xml (y el twin delphi tiene firma
     # propia): scope windows.
     _signature("x86: push ebp; mov ebp, esp (alternate encoding)", "55 8b ec", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
-    _signature("x86: frame + small stack allocation", "55 89 e5 83 ec ??", 32,
+    # Standalone de x86gcc_patterns.xml (codeboundary+possiblefuncstart).
+    _signature("x86: frame + small stack allocation", "55 89 e5 83 ec", 32,
         compiler="gcc",
     ),
-    _signature("x86: frame + large stack allocation", "55 89 e5 81 ec ?? ?? ?? ??", 32,
-        compiler="gcc",
-    ),
-    _signature("x86: alternate frame + stack allocation", "55 8b ec 83 ec ??", 32,
+    _signature("x86: frame + large stack allocation", "55 89 e5 81 ec .. .. 00 00", 32,
         compiler="gcc",
     ),
     _signature("x86: hotpatch nop + frame", "8b ff 55 8b ec", 32,
-        compiler="gcc",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86: push esi; mov esi, ecx", "56 8b f1", 32,
-        compiler="gcc",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86: save ebx/esi/edi", "53 56 57", 32,
-        compiler="gcc",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86: save ebx/ebp/esi", "53 55 56", 32,
-        compiler="gcc",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86: save ebp/edi/esi/ebx", "55 57 56 53", 32,
-        compiler="gcc",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
-    _signature("x86: stack allocation after boundary", "83 ec ??", 32, min_valid_instructions=2,
-        compiler="gcc",
-    ),
-    _signature("x86: large stack allocation after boundary", "81 ec ?? ?? ?? ??", 32, min_valid_instructions=2,
-        compiler="gcc",
+    # Post ``83ec 0.....00`` del par G1 de x86win (32/16): con un pre débil
+    # (8 bits) el filtro de bits del grupo lo descarta (8+19 < 32).
+    _signature("x86: stack allocation after boundary", "83 ec 0.....00", 32,
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86: get-pc thunk ax", "8b 04 24 c3", 32, label="__i686.get_pc_thunk.ax",
         compiler="gcc",
@@ -425,115 +507,119 @@ _SIGNATURES = (
     ),
 
     # x86-64 GCC/Windows patterns, including the common CET ENDBR64 prefix.
+    # Posts del par G1 de x86-64gcc_patterns.xml (40/24).
     _signature("x86-64: frame pointer", "55 48 89 e5", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
-    _signature("x86-64: frame + small stack allocation", "55 48 89 e5 48 83 ec ??", 64,
-        compiler="gcc",
+    # Post "PUSH RBP; MOV(EBP, ESP) (shared objects)" del par G1 x86-64gcc.
+    _signature("x86-64: frame pointer (32-bit form)", "55 89 e5", 64,
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
-    _signature("x86-64: frame + large stack allocation", "55 48 89 e5 48 81 ec ?? ?? ?? ??", 64,
-        compiler="gcc",
+    _signature("x86-64: frame + small stack allocation", "55 48 89 e5 48 100000.1 ec .....000", 64,
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64: push rbx; mov rbx, rdi", "53 48 89 fb", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64: push rbp; mov rbp, rdi", "55 48 89 fd", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
-    _signature("x86-64: push rbx; allocate stack", "53 48 83 ec ??", 64,
-        compiler="gcc",
+    _signature("x86-64: push rbx; allocate stack", "53 48 83 ec 0....000", 64,
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
-    _signature("x86-64: push rbx; allocate large stack", "53 48 81 ec ?? ?? ?? ??", 64,
-        compiler="gcc",
+    _signature("x86-64: push rbx; allocate large stack", "53 48 81 ec .....000 00...... 00", 64,
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64: save r15/r14/r13", "41 57 41 56 41 55", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64: save r14/r13", "41 56 41 55", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64: save r13/r12", "41 55 41 54", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64: frame + save rbx", "55 48 89 e5 53", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
-    _signature("x86-64: save rbp/rbx + stack", "55 53 48 83 ec ??", 64,
-        compiler="gcc",
+    # Standalone de x86-64gcc (funcstart after="defined"): no es post de par.
+    _signature("x86-64: save rbp/rbx + stack", "55 53 48 83 100000.1 ec .....000", 64,
+        after="defined", compiler="gcc",
     ),
     _signature("x86-64: ENDBR64 + frame", "f3 0f 1e fa 55 48 89 e5", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64: ENDBR64 + rbx prologue", "f3 0f 1e fa 53 48 89 fb", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
-    # Ghidra's stack-allocation-only signatures require longer valid-code runs;
-    # mirror that precaution to suppress mid-function matches.
-    _signature("x86-64: stack allocation + valid body", "48 83 ec ??", 64, min_valid_instructions=10,
-        compiler="gcc",
+    # Standalone de x86-64gcc: funcstart after="defined" validcode="10".
+    _signature("x86-64: stack allocation + valid body", "48 83 ec .....000", 64,
+        after="defined", validcode=10, compiler="gcc",
     ),
-    _signature("x86-64: large stack allocation + valid body", "48 81 ec ?? ?? ?? ??", 64, min_valid_instructions=10,
-        compiler="gcc",
+    _signature("x86-64: large stack allocation + valid body", "48 81 ec .....000 00...... 00", 64,
+        after="defined", validcode=10, compiler="gcc",
     ),
+    # ENDBR32 + frame: post del par G1 de x86gcc_patterns.xml (32/16).
     _signature("x86: ENDBR32 + frame", "f3 0f 1e fb 55 89 e5", 32,
-        compiler="gcc",
-    ),
-    _signature("x86: ENDBR32 + alternate frame", "f3 0f 1e fb 55 8b ec", 32,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86GCC_G1, pair=(32, 16),
     ),
     # Windows compiler patterns (x86win_patterns.xml, compiler=windows;
     # the ``compiler`` scope filters them to windows-detected images).
-    # validcode="function" entries use ``function_only``.
+    # validcode="function" entries use ``function_only``.  Posts de los pares
+    # G1/G2 (32/16, funcstart) con la unión de sus prepatterns.
     _signature("x86 (win): push ebx; mov ebx, r32", "53 8b 110110..", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86 (win): push ebx; push esi; push ecx", "53 56 51", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86 (win): push ebx; push esi; mov esi, edx", "53 56 8b f2", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86 (win): push ebx; push esi; mov ebx, eax", "53 56 8b d8", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86 (win): push ebx; push esi; mov esi, ecx", "53 56 8b f1", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86 (win): push ebx; push esi; mov ebx, edx", "53 56 8b da", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86 (win): push ebx; push esi; mov esi, eax", "53 56 8b f0", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86 (win): push esi; push edi; mov edi, ecx", "56 57 8b f9", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86 (win): push esi; push edi; mov esi, ecx", "56 57 8b f1", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature(
         "x86 (win): SEH prologue",
         "6a ff 68 .. .. .. .. 64 a1 00 00 00 00",
         32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature("x86 (win): mov eax,imm; call", "b8 .. .. .. .. e8", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
     _signature(
         "x86 (win): mov eax,imm; call; sub esp",
         "b8 .. .. .. .. e8 .. .. .. .. 100000.1 ec",
         32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G12, pair=(32, 16),
     ),
+    # Par G4 de x86win (possiblefuncstart after="defined"): además del pre
+    # (cc/90/c3/jmp...) el listing debe tener algo definido justo antes.
     _signature(
         "x86 (win): push; mov [esp+#],reg",
         "01010... 8b 01...100 ..100100 000...00",
         32,
-        compiler="windows",
+        after="defined", compiler="windows", pre=_PRE_X86WIN_G4, pair=(32, 16),
     ),
+    # Par G3 de x86win (possiblefuncstart tras varios cc).
     _signature("x86 (win): push imm8; push imm32; call", "6a .. 68 .. .. .. .. e8", 32,
-        compiler="windows",
+        compiler="windows", pre=_PRE_X86WIN_G3, pair=(32, 16),
     ),
     _signature("x86 (win): __alloca_probe",
         "51 8d 4c 24 04 2b c8 1b c0 f7 d0 23 c8 8b c4 25 00 f0 ff ff "
@@ -830,172 +916,172 @@ _SIGNATURES = (
         "x86-64 (gcc): mov [rsp+#],rbx; mov [rsp+#],rbp",
         "48 89 5c 24 11...000 48 89 6c 24 11...000",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): mov [rsp+#],rbx; mov [rsp+#],r12",
         "48 89 5c 24 11...000 4c 89 64 24 111..000",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): mov [rsp+#],rbp; mov [rsp+#],r12",
         "48 89 6c 24 11...000 4c 89 64 24 111..000",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): push rbx; sub rsp,imm8", "53 48 83 ec 0....000", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): push rbx; sub rsp,imm32",
         "53 48 81 ec .....000 00...... 00",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): push rbp; mov rbp,rsp; sub rsp",
         "55 48 89 e5 48 100000.1 ec .....000",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): push rbp; mov rbp,rsp; push rbx", "55 48 89 e5 53", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): push rbp; mov rbp,rdi; push rbx", "55 48 89 fd 53", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): push rbp; mov rbp,rsp; mov [rbp-8],rdi",
         "55 48 89 e5 48 89 7d f8",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): push rbx; mov rbx,rdi; call",
         "53 48 89 fb e8 .. .. .. .. .. .. ff ff",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): push r12; push rbp; mov r12..,r..",
         "41 54 55 0100100. 89 11......",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): push r12; push rbp; push rbx; mov r12..,r..",
         "41 54 55 53 0100100. 89 11......",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): push r14; push r13", "41 56 41 55", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): push r13; push r12", "41 55 41 54", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): push r12..; mov r12..,r..; push rbp",
         "41 010101.. 0100100. 89 11...... 55",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): endbr64 + frame", "f3 0f 1e fa 55 48 89 e5", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): endbr64 + push rbx; mov rbx,rdi", "f3 0f 1e fa 53 48 89 fb", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): endbr64 + push r15/r14/r13", "f3 0f 1e fa 41 57 41 56 41 55", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): endbr64 + frame; sub rsp",
         "f3 0f 1e fa 55 48 89 e5 48 100000.1 ec .....000",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): endbr64 + push rbp; mov rbp,rdi", "f3 0f 1e fa 55 48 89 fd", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): endbr64 + push rbx; sub rsp,imm8", "f3 0f 1e fa 53 48 83 ec 0....000", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): endbr64 + push rbx; sub rsp,imm32",
         "f3 0f 1e fa 53 48 81 ec .....000 00...... 00",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): endbr64 + frame; push rbx", "f3 0f 1e fa 55 48 89 e5 53", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): endbr64 + mov rbp,rdi; push rbx", "f3 0f 1e fa 55 48 89 fd 53", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): endbr64 + frame; mov [rbp-8],rdi",
         "f3 0f 1e fa 55 48 89 e5 48 89 7d f8",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): endbr64 + push rbx; mov rbx,rdi; call",
         "f3 0f 1e fa 53 48 89 fb e8 .. .. .. .. .. .. ff ff",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): endbr64 + push r12; push rbp; mov r12..,r..",
         "f3 0f 1e fa 41 54 55 0100100. 89 11......",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): endbr64 + push r12; push rbp; push rbx; mov",
         "f3 0f 1e fa 41 54 55 53 0100100. 89 11......",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): endbr64 + mov [rsp+#],rbx; mov [rsp+#],rbp",
         "f3 0f 1e fa 48 89 5c 24 11...000 48 89 6c 24 11...000",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): endbr64 + mov [rsp+#],rbx; mov [rsp+#],r12",
         "f3 0f 1e fa 48 89 5c 24 11...000 4c 89 64 24 111..000",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): endbr64 + mov [rsp+#],rbp; mov [rsp+#],r12",
         "f3 0f 1e fa 48 89 6c 24 11...000 4c 89 64 24 111..000",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): endbr64 + frame (5589e5)", "f3 0f 1e fa 55 89 e5", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): endbr64 + push r14; push r13", "f3 0f 1e fa 41 56 41 55", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature("x86-64 (gcc): endbr64 + push r13; push r12", "f3 0f 1e fa 41 55 41 54", 64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): endbr64 + push r12..; mov; push rbp",
         "f3 0f 1e fa 41 010101.. 0100100. 89 11...... 55",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     _signature(
         "x86-64 (gcc): endbr64 + push r12..; push r12..; mov",
         "f3 0f 1e fa 41 010101.. 41 010101.. 0100100. 89 11......",
         64,
-        compiler="gcc",
+        compiler="gcc", pre=_PRE_X86_64GCC_G1, pair=(40, 24),
     ),
     # x86-64gcc_patterns.xml standalone group 2 (after="defined"; the
     # push-pair family additionally requires validcode="5").
@@ -1122,35 +1208,35 @@ _SIGNATURES = (
         "55 8b ec",
         16,
         arch="x86",
-        after="function",
+        pre=_PRE_X86_16, pair=(32, 24),
     ),
     _signature(
         "x86-16: push bp; mov bp,sp (89 e5)",
         "55 89 e5",
         16,
         arch="x86",
-        after="function",
+        pre=_PRE_X86_16, pair=(32, 24),
     ),
     _signature(
         "x86-16: enter imm,0",
         "c8 000....0 00 00",
         16,
         arch="x86",
-        after="function",
+        pre=_PRE_X86_16, pair=(32, 24),
     ),
     _signature(
         "x86-16: mov ax,ds; nop; inc bp",
         "8c d8 90 45",
         16,
         arch="x86",
-        after="function",
+        pre=_PRE_X86_16, pair=(32, 24),
     ),
     _signature(
         "x86-16: mov ax,ss; push bp",
         "8c d0 55",
         16,
         arch="x86",
-        after="function",
+        pre=_PRE_X86_16, pair=(32, 24),
     ),
 )
 
@@ -2369,42 +2455,65 @@ def find_function_start_candidates(
                     continue
                 if not _signature_is_instruction_aligned(address, signature, instructions):
                     continue
-                if signature.after in {"defined", "data", "ptr", "function"}:
+                if signature.pair_total_bits:
+                    # Pareja transcrita (PatternPairSet): el pre DEBE coincidir
+                    # byte a byte justo antes del post (la lista pre_patterns ya
+                    # viene filtrada por el totalbits del grupo).  Sin bypass de
+                    # comienzo de sección: el patrón concatena pre+post y sin
+                    # pre no hay match.  Sabor "function" (possiblefuncstart
+                    # after="function" del grupo "Loosened"): además una función
+                    # debe terminar justo encima (getFunctionAbove =
+                    # getFunctionContaining(addr-1)) sin que el candidato
+                    # pertenezca a esa función; en RAW el listing está vacío en
+                    # el momento del patrón (verificado en el diferencial), así
+                    # que esa gate nunca pasa.
+                    if not signature.pre_matches(section.data, offset):
+                        continue
+                    if signature.pair_flavor == "function":
+                        if raw_image:
+                            continue
+                        above = next(
+                            (
+                                (body_start, body_end)
+                                for body_start, body_end in body_ranges
+                                if body_start <= start - 1 <= body_end
+                            ),
+                            None,
+                        )
+                        if above is None or above[0] <= start <= above[1]:
+                            continue
+                    if signature.after in {"defined", "data", "ptr"}:
+                        # after del ACTION del post (x86win G4:
+                        # possiblefuncstart after="defined"): checkAfterName
+                        # sobre el listing, con el bypass de comienzo de bloque.
+                        if start != section.start:
+                            if signature.after == "data":
+                                if raw_image:
+                                    continue
+                                if not data_index.contains(start - 1):
+                                    continue
+                            elif signature.after == "ptr":
+                                if raw_image:
+                                    continue
+                                if start not in pointer_targets:
+                                    continue
+                                if start in flow_targets or start in read_targets:
+                                    continue
+                            else:  # "defined"
+                                if raw_image:
+                                    continue
+                                if (
+                                    previous_by_end.get(start) is None
+                                    and not data_index.contains(start - 1)
+                                ):
+                                    continue
+                elif signature.after in {"defined", "data", "ptr", "function"}:
                     # Ghidra FunctionStartAnalyzer.checkAfterName: el
                     # candidato debe seguir a algo definido.  "defined" es una
                     # instrucción o dato definido; "data" solo dato definido;
                     # "ptr" es pureDataReferencesOnly (puntero de datos sin
                     # refs de flujo/lectura).
-                    if signature.pair_total_bits:
-                        # Pareja transcrita (PatternPairSet): el pre DEBE
-                        # coincidir byte a byte justo antes del post (la lista
-                        # pre_patterns ya viene filtrada por el totalbits del
-                        # grupo).  Sin bypass de comienzo de sección: el
-                        # patrón concatena pre+post y sin pre no hay match.
-                        # Sabor "start" (funcstart/possiblefuncstart plano):
-                        # solo el pre.  Sabor "function" (possiblefuncstart
-                        # after="function" del grupo "Loosened"): además una
-                        # función debe terminar justo encima (getFunctionAbove
-                        # = getFunctionContaining(addr-1)) sin que el candidato
-                        # pertenezca a esa función; en RAW el listing está
-                        # vacío en el momento del patrón (verificado en el
-                        # diferencial), así que esa gate nunca pasa.
-                        if not signature.pre_matches(section.data, offset):
-                            continue
-                        if signature.pair_flavor == "function":
-                            if raw_image:
-                                continue
-                            above = next(
-                                (
-                                    (body_start, body_end)
-                                    for body_start, body_end in body_ranges
-                                    if body_start <= start - 1 <= body_end
-                                ),
-                                None,
-                            )
-                            if above is None or above[0] <= start <= above[1]:
-                                continue
-                    elif start != section.start:
+                    if start != section.start:
                         if signature.after == "data":
                             if raw_image:
                                 continue

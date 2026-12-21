@@ -513,21 +513,30 @@ class MiniGhidraTests(unittest.TestCase):
             any(item.address == 0x5003 for item in analyzer.function_start_candidates)
         )
 
-    def test_ghidra_x86_32_stack_allocation_pattern_requires_boundary(self) -> None:
+    def test_ghidra_x86_32_stack_allocation_pair_needs_pre(self) -> None:
+        # Verificado con Ghidra 12.2: el post ``83 ec 0.....00`` del par G1 de
+        # x86win (32/16) solo arma el par con pre de bits fijos suficientes.
+        # ``c3`` (8 bits) + post (19 bits) = 27 < 32 → NO marca (era la gate
+        # "requires_boundary" antigua); ``cc cc`` (16 bits) sí marca.  Sin pre
+        # no marca.  El par es de scope windows (raw x86 → windows).
         base = 0x3500
         positive_path = self.root / "stack-boundary.bin"
-        positive_path.write_bytes(bytes.fromhex("c3 83 ec 10 83 c0 01 c3"))
+        positive_path.write_bytes(bytes.fromhex("c3 cc cc 83 ec 10 83 c0 01 c3"))
         positive_image = BinaryImage.load(positive_path, raw_arch="x86", base=base)
-        # La firma "stack allocation after boundary" es gcc-scoped.
-        positive = Analyzer(positive_image, compiler_hint="gcc")
+        positive = Analyzer(positive_image)
 
-        self.assertIn(base + 1, positive.functions)
-        self.assertIn("stack allocation", positive.functions[base + 1].source)
+        self.assertIn(base + 3, positive.functions)
+        self.assertIn("stack allocation", positive.functions[base + 3].source)
+
+        weak_path = self.root / "stack-weak-pre.bin"
+        weak_path.write_bytes(bytes.fromhex("c3 83 ec 10 83 c0 01 c3"))
+        weak = Analyzer(BinaryImage.load(weak_path, raw_arch="x86", base=base))
+        self.assertNotIn(base + 1, weak.functions)
 
         negative_path = self.root / "stack-no-boundary.bin"
         negative_path.write_bytes(bytes.fromhex("89 c0 83 ec 10 83 c0 01 c3"))
         negative_image = BinaryImage.load(negative_path, raw_arch="x86", base=base)
-        negative = Analyzer(negative_image, compiler_hint="gcc")
+        negative = Analyzer(negative_image)
 
         self.assertNotIn(base + 2, negative.functions)
 
