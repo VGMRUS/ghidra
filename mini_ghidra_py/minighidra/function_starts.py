@@ -63,6 +63,10 @@ class X86StartSignature:
     noreturn: bool = False
     compiler: Optional[str] = None
     section_pattern: Optional[str] = None
+    # Ghidra pattern-pair prepatterns (``PatternPairSet``): uno de estos
+    # patrones de bytes debe coincidir inmediatamente ANTES del inicio de la
+    # firma (concatenación pre+post, marca al inicio del post).
+    pre_patterns: tuple[tuple[bytes, bytes], ...] = ()
 
     def matches(self, data: bytes, offset: int) -> bool:
         if offset < 0 or offset + len(self.pattern) > len(data):
@@ -71,6 +75,18 @@ class X86StartSignature:
             (data[offset + index] & mask) == (expected & mask)
             for index, (expected, mask) in enumerate(zip(self.pattern, self.mask))
         )
+
+    def pre_matches(self, data: bytes, offset: int) -> bool:
+        for pattern, mask in self.pre_patterns:
+            start = offset - len(pattern)
+            if start < 0:
+                continue
+            if all(
+                (data[start + index] & bit_mask) == (expected & bit_mask)
+                for index, (expected, bit_mask) in enumerate(zip(pattern, mask))
+            ):
+                return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -123,6 +139,57 @@ def _parse_byte_token(token: str) -> tuple[int, int]:
     return value, mask
 
 
+# Prepatterns de los patternpairs de ARM_LE_patterns.xml / AARCH64_LE_patterns.xml
+# (grupos "16 bit Thumb", "32 bit ARM" y AARCH64).  Ghidra concatena pre+post:
+# el post (prólogo) solo cuenta si uno de estos contextos termina justo antes.
+_PRE_THUMB = (
+    ".......0 bd",  # pop {...,pc}
+    ".......0 bd 00 00",  # pop; filler
+    ".......0 bd 00 bf",  # pop; nop
+    ".......0 bd c0 46",  # pop; filler
+    "ff ff",  # filler
+    "c0 46",  # filler
+    "70 47",  # bx lr
+    "70 47 00 00",
+    "70 47 c0 46",
+    "70 47 00 bf",
+    "000..... b0 ....0000 bd",  # add sp; pop
+    "00 bf",  # nop
+    "af f3 00 80",  # nop.w
+    "bd e8 ........ 1000....",  # pop.w {rlist, pc}
+    "46 f7",  # mov pc,lr
+    "5d f8 0....... fb",  # ldr.w pc,[sp],#..
+    "5d f8 04 fb",  # pop.w pc
+    "bd e8 ........ 100.....",  # pop.w {rlist, pc...}
+)
+_PRE_ARM32 = (
+    "1. ff 2f e1",  # bx r?
+    "1e ff 2f e1 00 00 00 00",  # bx lr; filler
+    "1e ff 2f e1 00 00 a0 e1",  # bx lr; mov r0,r0
+    ".. .. .. ea",  # b xxx
+    ".. 10.0.... 10.11101 e8",  # ldmia sp!,{pc,...}
+    ".. 10.0.... 10.11101 e8 00 00 00 00",
+    ".. 10.0.... 10.11101 e8 00 00 a0 e1",
+    "08 f0 9d e4",  # ldr pc,[sp],#8
+    "0e f0 a0 e1",  # mov pc,lr
+    "00 f0 20 e3 00 00 a0 e1",  # nop; mov r0,r0
+    "00 00 a0 e1",  # mov r0,r0 (filler)
+)
+_PRE_A64 = (
+    "c0 03 5f d6",  # ret
+    "c0 03 5f d6 1f 20 03 d5",  # ret; nop
+    "c0 03 5f d6 1f 20 03 d5 1f 20 03 d5",  # ret; nop; nop
+    "ff 0f 5f d6",  # retab
+    "........ ........ ........ 000101..",  # b <xxx>
+    "20 00 20 d4",  # brk #1
+)
+_PRE_BY_NAME_PREFIX = (
+    ("thumb (tras fn)", _PRE_THUMB),
+    ("arm (tras fn)", _PRE_ARM32),
+    ("aarch64 (tras fn)", _PRE_A64),
+)
+
+
 def _signature(
     name: str,
     byte_spec: str,
@@ -143,6 +210,7 @@ def _signature(
     noreturn: bool = False,
     compiler: Optional[str] = None,
     section_pattern: Optional[str] = None,
+    pre: Optional[Iterable[str]] = None,
 ) -> X86StartSignature:
     values = []
     masks = []
@@ -152,6 +220,22 @@ def _signature(
         masks.append(mask)
     if not values:
         raise ValueError("La firma no puede estar vacía.")
+    if pre is None:
+        pre = ()
+        for prefix, pre_table in _PRE_BY_NAME_PREFIX:
+            if name.startswith(prefix):
+                pre = pre_table
+                break
+    pre_patterns = tuple(
+        (bytes(parsed_values), bytes(parsed_masks))
+        for parsed_values, parsed_masks in (
+            (
+                [_parse_byte_token(token)[0] for token in pre_item.split()],
+                [_parse_byte_token(token)[1] for token in pre_item.split()],
+            )
+            for pre_item in pre
+        )
+    )
     return X86StartSignature(
         name=name,
         pattern=bytes(values),
@@ -172,6 +256,7 @@ def _signature(
         noreturn=noreturn,
         compiler=compiler,
         section_pattern=section_pattern,
+        pre_patterns=pre_patterns,
     )
 
 
@@ -181,11 +266,14 @@ def _signature(
 # are intentionally not claimed to be ported.
 _SIGNATURES = (
     # 32-bit GCC/MSVC frame and stack-allocation prologues.
+    # ``55 89 e5`` aparece en x86win_patterns.xml Y x86gcc_patterns.xml:
+    # Ghidra lo aplica con cualquier compiler → sin scope.
     _signature("x86: push ebp; mov ebp, esp", "55 89 e5", 32,
-        compiler="gcc",
     ),
+    # ``55 8b ec`` vive en x86win_patterns.xml (y el twin delphi tiene firma
+    # propia): scope windows.
     _signature("x86: push ebp; mov ebp, esp (alternate encoding)", "55 8b ec", 32,
-        compiler="gcc",
+        compiler="windows",
     ),
     _signature("x86: frame + small stack allocation", "55 89 e5 83 ec ??", 32,
         compiler="gcc",
@@ -2128,27 +2216,34 @@ def find_function_start_candidates(
                             if start in flow_targets or start in read_targets:
                                 continue
                         elif signature.after == "function":
-                            # Pattern-pair prepatterns allow up to two
-                            # filler/nop halfwords between the function-end
-                            # form and the candidate ("bxlr, nop", ...).
-                            previous = previous_by_end.get(start)
-                            hops = 0
-                            while (
-                                previous is not None
-                                and hops < 2
-                                and _is_nop_or_filler(previous)
-                            ):
-                                previous = previous_by_end.get(previous.address)
-                                hops += 1
-                            if previous is None or not (
-                                previous.is_return
-                                or previous.is_trap
-                                or (
-                                    previous.is_jump
-                                    and not previous.is_conditional_jump
-                                )
-                            ):
-                                continue
+                            # Los prepatterns reales de Ghidra (PatternPairSet)
+                            # son contextos de bytes que deben terminar justo
+                            # antes del candidato (pre+post concatenados).  Si
+                            # la firma los trae transcritos, esa coincidencia
+                            # basta: incluye fillers como el `mov r0,r0` ARM,
+                            # que NO es fin de función pero sí pre válido.
+                            if not signature.pre_matches(section.data, offset):
+                                # Aproximación legacy (pares x86 sin transcribir):
+                                # forma de fin de función + hasta dos rellenos
+                                # entre el fin y el candidato ("bxlr, nop", ...).
+                                previous = previous_by_end.get(start)
+                                hops = 0
+                                while (
+                                    previous is not None
+                                    and hops < 2
+                                    and _is_nop_or_filler(previous)
+                                ):
+                                    previous = previous_by_end.get(previous.address)
+                                    hops += 1
+                                if previous is None or not (
+                                    previous.is_return
+                                    or previous.is_trap
+                                    or (
+                                        previous.is_jump
+                                        and not previous.is_conditional_jump
+                                    )
+                                ):
+                                    continue
                         else:  # "defined"
                             if (
                                 previous_by_end.get(start) is None

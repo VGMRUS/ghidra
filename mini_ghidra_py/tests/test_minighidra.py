@@ -501,7 +501,10 @@ class MiniGhidraTests(unittest.TestCase):
         path = self.root / "patterns64.bin"
         path.write_bytes(bytes.fromhex("c3 90 90 55 48 89 e5 b8 01 00 00 00 5d c3"))
         image = BinaryImage.load(path, raw_arch="x86_64", base=0x5000)
-        analyzer = Analyzer(image)
+        # `55 48 89 e5` solo vive en x86-64gcc_patterns.xml: con el raw
+        # default ("windows") Ghidra NO lo aplicaría — el test ejercita el
+        # patrón en su scope correcto.
+        analyzer = Analyzer(image, compiler_hint="gcc")
 
         function = analyzer.functions[0x5003]
         self.assertTrue(function.source.startswith("Ghidra pattern:"))
@@ -515,7 +518,8 @@ class MiniGhidraTests(unittest.TestCase):
         positive_path = self.root / "stack-boundary.bin"
         positive_path.write_bytes(bytes.fromhex("c3 83 ec 10 83 c0 01 c3"))
         positive_image = BinaryImage.load(positive_path, raw_arch="x86", base=base)
-        positive = Analyzer(positive_image)
+        # La firma "stack allocation after boundary" es gcc-scoped.
+        positive = Analyzer(positive_image, compiler_hint="gcc")
 
         self.assertIn(base + 1, positive.functions)
         self.assertIn("stack allocation", positive.functions[base + 1].source)
@@ -523,9 +527,30 @@ class MiniGhidraTests(unittest.TestCase):
         negative_path = self.root / "stack-no-boundary.bin"
         negative_path.write_bytes(bytes.fromhex("89 c0 83 ec 10 83 c0 01 c3"))
         negative_image = BinaryImage.load(negative_path, raw_arch="x86", base=base)
-        negative = Analyzer(negative_image)
+        negative = Analyzer(negative_image, compiler_hint="gcc")
 
         self.assertNotIn(base + 2, negative.functions)
+
+    def test_differential_x86_64_raw_is_windows_scope(self) -> None:
+        # Fixture exacto del diferencial vs Ghidra 12.2 ("x86-64 push
+        # r13/r12"): el push r13/r12/rbx solo vive en x86-64gcc_patterns.xml.
+        # Un raw import usa el cspec por defecto "windows" (verificado en el
+        # log de Ghidra: "Using Language/Compiler: x86:LE:64:default:windows")
+        # y NO debe marcar nada — igual que Ghidra.  Con hint "gcc" sí.
+        path = self.root / "scope64.bin"
+        path.write_bytes(
+            bytes.fromhex("c3 90 41 55 41 54 53 48 83 ec 20 c3") + bytes.fromhex("90") * 12
+        )
+        image = BinaryImage.load(path, raw_arch="x86_64", base=0x1000)
+        analyzer = Analyzer(image)
+        self.assertEqual(
+            [item.address for item in analyzer.function_start_candidates], []
+        )
+        gcc_analyzer = Analyzer(image, compiler_hint="gcc")
+        self.assertEqual(
+            [item.address for item in gcc_analyzer.function_start_candidates],
+            [0x1002, 0x1007],
+        )
 
     def test_ghidra_x86_32_pattern_recovers_unreferenced_function(self) -> None:
         path = self.root / "patterns32.bin"

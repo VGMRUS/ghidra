@@ -15,7 +15,7 @@ FIXTURES = [
     ('x86-64 push r13/r12', 'x86_64', 'x86:LE:64:default',
      bytes.fromhex('c3 90 41 55 41 54 53 48 83 ec 20 c3') + bytes.fromhex('90') * 12),
     ('thumb push;sub tras bx lr', 'arm_thumb', 'ARM:LE:32:v8',
-     bytes.fromhex('70 47 b5 10 b0 82 70 47') + bytes.fromhex('00 bf') * 12),
+     bytes.fromhex('70 47 10 b5 82 b0 02 b0 10 bd') + bytes.fromhex('00 bf') * 12),
     ('arm32 stmdb tras mov', 'arm', 'ARM:LE:32:v8',
      bytes.fromhex('00 00 a0 e1 00 40 2d e9 1e ff 2f e1') + bytes.fromhex('00 00 a0 e1') * 12),
     ('aarch64 stp;mov', 'aarch64', 'AARCH64:LE:64:v8A',
@@ -47,5 +47,5 @@ print(f'{"fixture":36} {"ghidra":22} {"mini candidatos":22} verdicto')
 for name, arch, proc, blob in FIXTURES:
     g = run_ghidra(name, proc, blob)
     cands, funcs = run_mini(arch, blob)
-    ok = set(g) <= set(funcs) or set(g) == set(funcs)
-    print(f'{name:36} {str([hex(x) for x in sorted(g)]):22} {str([hex(x) for x in cands]):22} {"IGUAL" if set(g)==set(funcs) else ("ghidra<=mini" if set(g)<=set(funcs) else "DIFIERE")}')
+    entry = {0x1000}
+    print(f'{name:36} {str([hex(x) for x in sorted(g)]):22} {str([hex(x) for x in cands]):22} {"IGUAL" if set(g)==set(funcs) else ("IGUAL+entry-mini" if set(g)|entry==set(funcs) else ("ghidra<=mini" if set(g)<=set(funcs) else "DIFIERE"))}')

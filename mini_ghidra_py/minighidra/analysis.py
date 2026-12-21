@@ -45,6 +45,9 @@ from .noreturn import NoReturnCatalog
 from .ssa import SSAFunction, SSAHeritage
 from .typesys import TypeDatabase, TypeKind
 
+# Centinela: ``compiler_hint`` sin valor ⇒ detección automática.
+_COMPILER_HINT_UNSET: object = object()
+
 _SCALAR_SENTINELS = frozenset(
     {
         0xFFFF,
@@ -90,7 +93,9 @@ class Analyzer:
         *,
         noreturn_evidence_threshold: int = 3,
         analysis_ranges: Iterable[tuple[int, int]] | None = None,
+        compiler_hint: str | None | object = _COMPILER_HINT_UNSET,
     ) -> None:
+        self._compiler_hint = compiler_hint
         if (
             not isinstance(noreturn_evidence_threshold, int)
             or isinstance(noreturn_evidence_threshold, bool)
@@ -1048,10 +1053,15 @@ class Analyzer:
         """Best-effort compiler scope for the pattern-constraints filter.
 
         Ghidra's ``patternconstraints.xml`` scopes pattern files per
-        compiler id (msvc/gcc/delphi).  Only strong import/symbol hints
-        restrict the signature set; an inconclusive image keeps every
-        pattern eligible.
+        compiler id (msvc/gcc/delphi).  Strong import/symbol hints select
+        the scope; failing that the program's default compiler spec applies
+        (raw x86 → "windows", PE → "windows", ELF → "gcc"), exactly like a
+        real Ghidra import — an inconclusive image does NOT keep every
+        pattern eligible.  An explicit ``compiler_hint`` overrides all of
+        this (used by tests and callers that know the toolchain).
         """
+        if self._compiler_hint is not _COMPILER_HINT_UNSET:
+            return self._compiler_hint
         names = []
         for symbol in (*self.image.symbols, *self.image.exports, *self.image.imports):
             names.append(symbol.name.lower())
@@ -1089,6 +1099,22 @@ class Analyzer:
                 or "_seh_" in name
             ):
                 return "windows"
+        # Sin pistas de símbolos, Ghidra no se queda sin scope: el programa
+        # siempre tiene un compiler spec.  Un raw import de x86 usa el cspec
+        # por defecto del lenguaje, "windows" (verificado en el diferencial:
+        # "Using Language/Compiler: x86:LE:64:default:windows"), de modo que
+        # los patrones de x86gcc_patterns.xml NO se aplican.  PE hereda
+        # "windows"; ELF usa "gcc" (cspec por defecto del loader ELF).
+        # ARM/AARCH64 no tienen scope por compiler (patternconstraints.xml
+        # selecciona el archivo solo por lenguaje) y devuelven None.
+        image_format = getattr(self.image, "format", "") or ""
+        if image_format == "PE":
+            return "windows"
+        if image_format == "ELF":
+            return "gcc"
+        architecture = getattr(self.image, "architecture", "") or ""
+        if architecture.startswith("x86"):
+            return "default" if "16" in architecture else "windows"
         return None
 
     def _discover_pattern_function_starts(self) -> None:
@@ -1110,11 +1136,24 @@ class Analyzer:
             ),
             compiler_hint=self._detect_compiler_hint(),
         )
-        owned_instructions = {
-            instruction.address
-            for function in self.functions.values()
-            for instruction in function.instructions
-        }
+        raw_image = str(getattr(self.image, "format", "") or "").upper() == "RAW"
+        owned_instructions = (
+            # Ghidra aplica los patrones sobre un listing VACÍO en raw (sin
+            # entry que desensamblar): ningún flujo reclama el código y el
+            # candidato crea la función aunque caiga dentro del flujo de la
+            # entrada (verificado: el diferencial a64 marca 0x1004 dentro del
+            # flujo del nop de entrada).  En formatos reales el listing ya
+            # está desensamblado y el cuerpo existente sí bloquea, como en
+            # Ghidra (``func != null`` → nada que hacer).
+            set()
+            if raw_image
+            else {
+                instruction.address
+                for entry, function in self.functions.items()
+                if self.function_seeds.get(entry, ("", ""))[1] != "fallback"
+                for instruction in function.instructions
+            }
+        )
         added = False
         for candidate in candidates:
             if candidate.address in owned_instructions:
@@ -1131,7 +1170,7 @@ class Analyzer:
             if candidate.noreturn:
                 self.no_return_addresses.add(candidate.address)
                 self.no_return_matches.setdefault(candidate.address, name)
-            elif name:
+            elif name and getattr(self, "noreturn_catalog", None) is not None:
                 match = self.noreturn_catalog.match(name)
                 if match is not None:
                     self.no_return_addresses.add(candidate.address)

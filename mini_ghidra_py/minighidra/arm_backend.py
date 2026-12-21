@@ -126,6 +126,11 @@ def initialize_arm_analyzer(analyzer, noreturn_evidence_threshold: int = 3) -> N
     _discover_pointer_function_starts(analyzer)
     _discover_arm_exidx_functions(analyzer)
     _recover_functions(analyzer)
+    # FunctionStartPatterns de Ghidra: la tabla completa portada también se
+    # aplica en ARM/AArch64 (ARM_BE/LE_patterns.xml, AARCH64_LE_patterns.xml).
+    # Sin esta llamada los prólogos stmdb/stp que Ghidra marca no aparecían
+    # (verificado con el diferencial Ghidra 12.2: arm32 stmdb y a64 stp;mov).
+    analyzer._discover_pattern_function_starts()
     analyzer.resynced_flow_boundaries = 0
     analyzer.noreturn_catalog = None
     analyzer._catalog_noreturns = set()

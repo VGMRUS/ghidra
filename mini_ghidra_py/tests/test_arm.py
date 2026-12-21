@@ -3534,13 +3534,48 @@ class ArmSupportTests(unittest.TestCase):
 
         # Detection: strong symbol names select the scope (Ghidra ids).
         analyzer = self.analyze(bytes.fromhex("90") * 16, "x86")
-        self.assertIsNone(analyzer._detect_compiler_hint())
+        # Raw x86 sin pistas = el cspec por defecto del lenguaje, "windows"
+        # (verificado: "Using Language/Compiler: x86:LE:64:default:windows").
+        self.assertEqual(analyzer._detect_compiler_hint(), "windows")
         analyzer._name_by_address[0x1000] = "__gxx_personality_v0"
         self.assertEqual(analyzer._detect_compiler_hint(), "gcc")
         analyzer._name_by_address[0x1000] = "__security_cookie"
         self.assertEqual(analyzer._detect_compiler_hint(), "windows")
         analyzer._name_by_address[0x1000] = "System::InitUnits"
         self.assertEqual(analyzer._detect_compiler_hint(), "borlanddelphi")
+
+    def test_differential_arm32_stmdb_tras_mov_filler(self) -> None:
+        # Fixture exacto del diferencial vs Ghidra 12.2 ("arm32 stmdb tras
+        # mov"): el filler `mov r0,r0` (0x0000a0e1) es un prepattern de
+        # ARM_LE_patterns.xml y el stmdb sp!,{lr} marca inicio de función.
+        # Ghidra: FUNC 0x1004.  Antes de la corrección mini no marcaba nada.
+        code = (
+            bytes.fromhex("00 00 a0 e1 00 40 2d e9 1e ff 2f e1")
+            + bytes.fromhex("00 00 a0 e1") * 12
+        )
+        analyzer = self.analyze(code, "arm")
+        self.assertIn(0x1004, analyzer.functions)
+        self.assertTrue(
+            any(item.address == 0x1004 for item in analyzer.function_start_candidates)
+        )
+
+    def test_differential_aarch64_stp_mov_solid(self) -> None:
+        # Fixture exacto del diferencial vs Ghidra 12.2 ("aarch64 stp;mov"):
+        # patrón sólido `stp x29,x30,[sp,#-0x10]!; mov x29,sp` sin gates.
+        # Ghidra: FUNC 0x1000 (nop de entrada, flujo varado) y 0x1004 (el
+        # patrón).  El seed de entrada de mini cubre 0x1000 y el patrón debe
+        # reclamar 0x1004 aunque caiga dentro de ese flujo (en raw los
+        # patrones actúan como sobre un listing vacío).
+        code = (
+            bytes.fromhex("1f 20 03 d5 fd 7b bf a9 fd 03 00 91 c0 03 5f d6")
+            + bytes.fromhex("1f 20 03 d5") * 8
+        )
+        analyzer = self.analyze(code, "aarch64")
+        self.assertIn(0x1004, analyzer.functions)
+        self.assertTrue(
+            any(item.address == 0x1004 for item in analyzer.function_start_candidates)
+        )
+        self.assertIn(0x1000, analyzer.functions)
 
     def test_plt_section_scope(self) -> None:
         from types import SimpleNamespace
@@ -4042,11 +4077,17 @@ class ArmSupportTests(unittest.TestCase):
         )
         self.assertEqual([c.address for c in candidates], [0x1004])
         self.assertIn("tras fn", candidates[0].pattern)
-        # A non-filler instruction in the gap rejects the candidate.
+        # A non-filler instruction in the gap rejects the candidate.  La
+        # comprobación de prepatterns es sobre BYTES (Ghidra busca en memoria,
+        # no en la desensamblación): el gap debe llevar bytes que no sean un
+        # prepattern (`08 46` = mov r0,r1).
+        real_gap_data = bytearray(gap_data)
+        real_gap_data[2:4] = bytes.fromhex("08 46")
+        real_gap_image = build(bytes(real_gap_data), "arm", 32)
         real_gap = Instruction(0x1002, 2, bytes(2), "mov", "r0, r1")
         self.assertEqual(
             find_function_start_candidates(
-                gap_image, thumb_instructions_gap(ret, real_gap)
+                real_gap_image, thumb_instructions_gap(ret, real_gap)
             ),
             [],
         )
