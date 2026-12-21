@@ -238,3 +238,15 @@ Con pre de pareja (`90 90` antes del frame) el par definitivo manda en
 ambos y coinciden ([0x1007]).  El matiz solo aparece en raw con
 `possiblefuncstart` aislado; en formatos reales (desensamplado completo
 en ambos lados) convergen.
+
+Diagnóstico detallado de los ELF (base normalizada 0x100000):
+
+- `solo-ghidra` = 5-6 funciones del bloque **EXTERNAL** de Ghidra
+  (0x302000+... = thunks de símbolos undefined de la dynsym:
+  `__cxa_finalize`, `_ITM_*`...).  Artefacto del loader, no código real:
+  mini no debe crearlas.
+- `solo-mini` = 1 por archivo (inicio de `.plt`, 0x5c0/0x656): mini lo
+  siembra como call-target/patrón y Ghidra no crea función ahí.
+- PE WallaceSrc.exe: 120/121 común; la única perdida es la función FID
+  (ver arriba); las 29 extra de mini nacen de seeds "scalar"/"data
+  pointer" (punteros crudos a .text) que Ghidra no promueve a funciones.
