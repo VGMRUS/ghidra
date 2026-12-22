@@ -131,10 +131,13 @@ class TestOrderBlocks(unittest.TestCase):
 
 class TestMarkUnstructured(unittest.TestCase):
     def test_goto_marks_target_leaf(self) -> None:
+        # gotoPrints (block.cc:2943) necesita padre: sin padre no se imprime
+        # el goto y el destino no se marca (semántica de Ghidra).
         target = _basic(2)
         goto = BlockGoto(target=target)
         graph = BlockGraph()
         graph.blocks = [goto]
+        goto.parent = graph
         graph.mark_unstructured()
         self.assertTrue(target.is_unstructured_target())
 
@@ -144,8 +147,39 @@ class TestMarkUnstructured(unittest.TestCase):
         goto.gototype = F_BREAK_GOTO
         graph = BlockGraph()
         graph.blocks = [goto]
+        goto.parent = graph
         graph.mark_unstructured()
         self.assertFalse(target.is_unstructured_target())
+
+
+class TestNextFlowAfter(unittest.TestCase):
+    def test_goto_prints_suppressed_on_fallthrough(self) -> None:
+        # gotoPrints (block.cc:2943): el destino es lo que sigue en flujo.
+        target = _basic(2)
+        goto = BlockGoto(target=target)
+        graph = BlockGraph()
+        graph.blocks = [goto, target]
+        goto.parent = graph
+        target.parent = graph
+        self.assertFalse(goto.goto_prints())
+
+    def test_goto_prints_when_target_is_not_next(self) -> None:
+        target = _basic(2)
+        goto = BlockGoto(target=target)
+        other = _basic(3)
+        graph = BlockGraph()
+        graph.blocks = [goto, other, target]
+        goto.parent = graph
+        self.assertTrue(goto.goto_prints())
+
+    def test_container_next_flow_is_next_sibling_leaf(self) -> None:
+        first = _basic(1)
+        second = _basic(2)
+        graph = BlockGraph()
+        graph.blocks = [first, second]
+        first.parent = graph
+        second.parent = graph
+        self.assertIs(graph.next_flow_after(first), second)
 
 
 if __name__ == "__main__":

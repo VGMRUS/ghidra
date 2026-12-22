@@ -6442,10 +6442,13 @@ class SemanticDecompiler:
                 res = []
                 for child in b.blocks:
                     res.extend(render_block(child))
-                target = getattr(b, "gototarget", None)
-                line = goto_statement(b, target)
-                if line:
-                    res.append(line)
+                # emitBlockGoto (printc.cc:2909): no se imprime el goto si es
+                # el siguiente bloque que se emitirá (gotoPrints).
+                if b.goto_prints():
+                    target = getattr(b, "gototarget", None)
+                    line = goto_statement(b, target)
+                    if line:
+                        res.append(line)
                 return res
             elif isinstance(b, BlockIfGoto):
                 # Debe comprobarse antes que BlockIf (BlockIfGoto lo hereda).

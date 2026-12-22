@@ -472,6 +472,10 @@ class FlowBlock:
         """``FlowBlock::lastOp`` (block.hh:248): base sin operación."""
         return None
 
+    def next_flow_after(self, bl: "FlowBlock") -> Optional["FlowBlock"]:
+        """``FlowBlock::nextFlowAfter``: base — no se sabe qué sigue."""
+        return None
+
     def is_complex(self) -> bool:
         """``FlowBlock::isComplex``: ¿demasiado complejo para ser condición?"""
         return True
@@ -832,6 +836,19 @@ class _BlockContainer(FlowBlock):
             ind = curexit if nxt is None else nxt.get_index()
             curbl.scope_break(ind, curloopexit)
 
+    def next_flow_after(self, bl: FlowBlock) -> Optional[FlowBlock]:
+        """``BlockGraph::nextFlowAfter`` (block.cc:1349): el hermano
+        siguiente; sin hermanos, se continúa por el padre."""
+        for i, cur in enumerate(self.blocks):
+            if cur is bl:
+                if i + 1 < len(self.blocks):
+                    nxt = self.blocks[i + 1]
+                    return nxt.get_front_leaf() if nxt is not None else None
+                break
+        if self.parent is None:
+            return None
+        return self.parent.next_flow_after(self)
+
     def add_block(self, bl: FlowBlock) -> None:
         """``BlockGraph::addBlock``."""
         minimum = bl.index
@@ -946,6 +963,10 @@ class BlockCondition(_BlockContainer):
             self.blocks[0].scope_break(-1, curloopexit)
             self.blocks[1].scope_break(-1, curloopexit)
 
+    def next_flow_after(self, bl: FlowBlock) -> Optional[FlowBlock]:
+        """``BlockCondition::nextFlowAfter`` (block.cc:3115): no se sabe."""
+        return None
+
     def negate_condition(self, toporbottom: bool = True) -> bool:
         if not toporbottom:
             return False
@@ -994,6 +1015,14 @@ class BlockIf(_BlockContainer):
             self.blocks[0].scope_break(-1, curloopexit)
         if len(self.blocks) > 1:
             self.blocks[1].scope_break(curexit, curloopexit)
+
+    def next_flow_after(self, bl: FlowBlock) -> Optional[FlowBlock]:
+        """``BlockIf::nextFlowAfter`` (block.cc:3143)."""
+        if self.blocks and self.blocks[0] is bl:
+            return None  # No se sabe dónde sigue la condición
+        if self.parent is None:
+            return None
+        return self.parent.next_flow_after(self)
 
 
 class BlockIfElse(BlockIf):
@@ -1141,6 +1170,15 @@ class BlockWhileDo(_BlockContainer):
         if len(self.blocks) > 1:
             self.blocks[1].scope_break(self.blocks[0].get_index(), curexit)
 
+    def next_flow_after(self, bl: FlowBlock) -> Optional[FlowBlock]:
+        """``BlockWhileDo::nextFlowAfter`` (block.cc:3461): tras el cuerpo
+        vuelve a ejecutarse la condición."""
+        if self.blocks and self.blocks[0] is bl:
+            return None
+        if not self.blocks:
+            return None
+        return self.blocks[0].get_front_leaf()
+
     def mark_label_bump_up(self, bump: bool) -> None:
         if bump:
             self._set_flag(F_LABEL_BUMPUP)
@@ -1172,6 +1210,10 @@ class BlockDoWhile(_BlockContainer):
         if self.blocks:
             self.blocks[0].scope_break(-1, curexit)
 
+    def next_flow_after(self, bl: FlowBlock) -> Optional[FlowBlock]:
+        """``BlockDoWhile::nextFlowAfter`` (block.cc:3571): no se sabe."""
+        return None
+
 
 class BlockInfLoop(_BlockContainer):
     """Bucle sin salida (``BlockInfLoop``)."""
@@ -1190,6 +1232,13 @@ class BlockInfLoop(_BlockContainer):
         sí mismo (continuar el bucle)."""
         if self.blocks:
             self.blocks[0].scope_break(self.blocks[0].get_index(), curexit)
+
+    def next_flow_after(self, bl: FlowBlock) -> Optional[FlowBlock]:
+        """``BlockInfLoop::nextFlowAfter`` (block.cc:3599): se vuelve al
+        principio del bucle."""
+        if not self.blocks:
+            return None
+        return self.blocks[0].get_front_leaf()
 
 
 class BlockSwitch(_BlockContainer):
@@ -1256,6 +1305,21 @@ class BlockSwitch(_BlockContainer):
             else:
                 case.scope_break(curexit, curexit)
 
+    def next_flow_after(self, bl: FlowBlock) -> Optional[FlowBlock]:
+        """``BlockSwitch::nextFlowAfter`` (block.cc:3762): los casos se
+        emiten en orden de fallthru; el flujo del caso es el siguiente."""
+        if not self.blocks or self.blocks[0] is bl:
+            return None
+        for i, case in enumerate(self.blocks[1:]):
+            if case is bl:
+                if i + 2 < len(self.blocks):
+                    nxt = self.blocks[i + 2]
+                    return nxt.get_front_leaf() if nxt is not None else None
+                break
+        if self.parent is None:
+            return None
+        return self.parent.next_flow_after(self)
+
 
 class BlockGoto(_BlockContainer):
     """Bloque terminado en goto (``BlockGoto``)."""
@@ -1272,7 +1336,24 @@ class BlockGoto(_BlockContainer):
         return self.gototype
 
     def goto_prints(self) -> bool:
-        return True
+        """``BlockGoto::gotoPrints`` (block.cc:2943): no se imprime goto si el
+        destino es lo que ejecuta el contenedor después de este bloque."""
+        if self.parent is None:
+            return False
+        nextbl = self.parent.next_flow_after(self)
+        gotobl = (
+            self.gototarget.get_front_leaf()
+            if self.gototarget is not None
+            else None
+        )
+        return gotobl != nextbl
+
+    def next_flow_after(self, bl: FlowBlock) -> Optional[FlowBlock]:
+        """``BlockGoto::nextFlowAfter`` (block.cc:2961): el flujo sigue al
+        destino del goto."""
+        if self.gototarget is None:
+            return None
+        return self.gototarget.get_front_leaf()
 
     def scope_break(self, curexit: int, curloopexit: int) -> None:
         """``BlockGoto::scopeBreak`` (block.cc:2928): un goto al final del
@@ -1323,6 +1404,10 @@ class BlockMultiGoto(BlockGoto):
         """``BlockMultiGoto::scopeBreak`` (block.cc:2980): sin salida fija."""
         if self.blocks:
             self.blocks[0].scope_break(-1, curloopexit)
+
+    def next_flow_after(self, bl: FlowBlock) -> Optional[FlowBlock]:
+        """``BlockMultiGoto::nextFlowAfter`` (block.cc:2993): no se sabe."""
+        return None
 
     def add_edge(self, bl: FlowBlock) -> None:
         """``BlockMultiGoto::addEdge``: registra un destino no estructurado."""
