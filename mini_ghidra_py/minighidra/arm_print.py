@@ -638,8 +638,25 @@ class ArmArtifactsBuilder:
         offsets.sort()
         if offsets != list(range(offsets[0], offsets[0] + len(offsets))):
             return None
-        span = getattr(self.renderer, "byte_register", {}).get(offsets[0])
-        if span is None or span[1] != len(offsets):
+        renderer = self.renderer
+        span = getattr(renderer, "byte_register", {}).get(offsets[0])
+        if span is None:
+            return None
+        for off in offsets:
+            other = getattr(renderer, "byte_register", {}).get(off)
+            if other is None or other[0] != span[0]:
+                return None
+        run_bits = 8 * len(offsets)
+        reg_span = getattr(renderer, "registers", {}).get(span[0])
+        if reg_span is not None:
+            span_start = reg_span.offset
+            span_bits = reg_span.size * 8
+            name = names.pop()
+            if offsets[0] == span_start and run_bits >= span_bits:
+                return _Expr("var", name, (), span_bits)
+            base = _Expr("var", name, (), span_bits)
+            return _extract(base, (offsets[0] - span_start) * 8, run_bits)
+        if span[1] != len(offsets):
             return None
         return _Expr("var", names.pop(), (), self.ssa.value(ids[0]).size_bits * len(ids))
 
