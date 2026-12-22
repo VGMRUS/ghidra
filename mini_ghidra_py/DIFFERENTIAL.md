@@ -580,6 +580,14 @@ líneas (de 260) emparejadas con el C de Ghidra. Detalle completo en
   los kinds. Los front-ends aún no emiten `ptradd` (falta tipado de punteros =
   backlog ParamActive/prototipos completos); el motor ya imprime la forma de
   Ghidra en cuanto lleguen.
+- **`op_ptrsub` con tabla de miembros** (printc.cc:948): campos de struct
+  resueltos imprimen `p->f` (valor) / `&p->f` (dirección — el `&` vive dentro
+  del PTRSUB con el value flag apagado, como en Ghidra), `[0]` añadido para
+  campos array (`p->arr[0]`), formas `( )[0]`/`*( )[0]` para PTRSUB sobre tipos
+  array, y `base + off` donde no hay campo (el C++ lanza `LowlevelError`).
+  `check_array_deref` acepta `ptrsub` solo cuando el campo resuelve (la
+  garantía de tipos de Ghidra es explícita en el modelo plano): una carga
+  sobre un puntero escalar conserva `*(T *)(p + 8)`.
 - **`goto unknown_label` en 0x8f2f0 (0x8f298) — raíz real de la clase de
   defecto de 0x581a0**: las instrucciones `tbz`/`tbnz`/`cbz`/`cbnz` de AArch64
   llevan los operandos `(reg, bit/rango, target)` — el builder de instrucciones
@@ -593,6 +601,8 @@ líneas (de 260) emparejadas con el C de Ghidra. Detalle completo en
   aristas de los dos `tbz` del do-while.
 - **Corrección de la sesión 20c**: la \"anomalía\" p-code 0x58210 fue un error
   propio de conversión hex (360992 = 0x58220 ✓ correcto siempre).
-- Verificación: suite **618+294 OK** (nuevo test
-  `test_aarch64_tbz_and_cbz_targets_skip_bit_and_register_immediates`);
+- Verificación: suite **620+294 OK** (tests
+  `test_aarch64_tbz_and_cbz_targets_skip_bit_and_register_immediates`,
+  `test_ptradd_addresses_use_array_notation`, `test_ptrsub_offsets_fall_back_to_plus`,
+  `test_ptrsub_renders_struct_members`, `test_ptrsub_array_fields_append_subscript_zero`);
   0x581a0 147 líneas 0 unknown; barrido 60 fns ARM 0 errores.

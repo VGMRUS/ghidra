@@ -1525,17 +1525,54 @@ class PrintC(PrintLanguage):
         self.push_node(mask_node, node, self.mods)
         self.push_node(shifted, node, self.mods)
 
+    @staticmethod
+    def _is_value_flexible(node: Any) -> bool:
+        """Ghidra's ``isValueFlexible``: the base expression is itself a
+        PTRSUB/PTRADD (through a COPY in the C++ model; the AST folds copies),
+        so the dereference can be absorbed into it."""
+        return getattr(node, "kind", None) in {"ptradd", "ptrsub"}
+
+    @staticmethod
+    def _ptrsub_field(node: Any) -> Any:
+        """Resolve the struct field a PTRSUB node selects, or None.
+
+        Mirrors the ``findTruncation`` lookup of Ghidra's ``opPtrsub``: the
+        offset is a byte offset into the structure the base points at.
+        """
+        if getattr(node, "kind", None) != "ptrsub" or len(node.args) < 2:
+            return None
+        base, offset_node = node.args[0], node.args[1]
+        offset = int(getattr(offset_node, "int_value", 0) or 0)
+        base_ct = getattr(base, "ctype", None)
+        if base_ct is None:
+            return None
+        target = (
+            base_ct.pointer_to
+            if base_ct.metatype == METATYPE_PTR
+            else base_ct
+        )
+        if target is None or target.metatype not in (
+            METATYPE_STRUCT,
+            METATYPE_UNION,
+        ):
+            return None
+        return _find_field(target, offset)
+
     def check_array_deref(self, node: Any) -> bool:
         """True when a load/store address is written by PTRSUB/PTRADD.
 
         Ghidra's ``PrintC::checkArrayDeref`` accepts both opcodes and requires
         the address varnode to be implied and written; the AST already
-        collapses the address to its defining expression.  PTRSUB is left out
-        until ``op_ptrsub`` gains the member table of Ghidra's ``opPtrsub``
-        (it needs recovered struct types): the C++ printer renders members or
-        throws for scalar pointers, and neither maps to array notation.
+        collapses the address to its defining expression.  Ghidra's type
+        engine guarantees PTRSUB only forms onto struct/array/spacebase
+        pointers, where ``opPtrsub`` prints a *value* (member or subscript).
+        The flat model has no such invariant, so a PTRSUB whose field does not
+        resolve keeps the dereference form instead.
         """
-        return getattr(node, "kind", None) == "ptradd"
+        kind = getattr(node, "kind", None)
+        if kind == "ptradd":
+            return True
+        return kind == "ptrsub" and self._ptrsub_field(node) is not None
 
     def op_ptradd(self, node: PrintExpr, op: Any) -> None:
         """CPUI_PTRADD: ``base[index]`` under load/store value mode.
@@ -1557,12 +1594,80 @@ class PrintC(PrintLanguage):
         self.push_node(node.args[0], node, cleared)
 
     def op_ptrsub(self, node: PrintExpr, op: Any) -> None:
-        """CPUI_PTRSUB: byte offset into a pointed-to structure.
+        """CPUI_PTRSUB: struct member access (Ghidra ``PrintC::opPtrsub``).
 
-        Member syntax needs recovered struct types (Ghidra's ``opPtrsub``);
-        without them the offset prints as ``base + off`` through the ordinary
-        plus token, which is what the C++ printer emits for untyped access.
+        The table mirrors the C++ printer: ``&( ).name`` / ``&( )->name`` for
+        addresses, ``( ).name`` / ``( )->name`` for values, ``[0]`` appended
+        for array fields, and ``base + off`` where no field resolves (the C++
+        implementation throws ``LowlevelError`` for unstructured pointers).
         """
+        base = node.args[0] if node.args else None
+        offset_node = node.args[1] if len(node.args) > 1 else None
+        in1const = int(getattr(offset_node, "int_value", 0) or 0)
+        valueon = bool(
+            self.mods & (Modifier.print_load_value | Modifier.print_store_value)
+        )
+        flex = self._is_value_flexible(base)
+        m = self.mods & ~(
+            Modifier.print_load_value | Modifier.print_store_value
+        )
+        field = self._ptrsub_field(node)
+        if field is not None:
+            fieldtype = field.ctype
+            arrayvalue = False
+            # The '&' is dropped if the output type is an array.
+            if fieldtype is not None and fieldtype.metatype == METATYPE_ARRAY:
+                arrayvalue = valueon
+                valueon = True
+            if not valueon:
+                self.push_op(PrintC.addressof, node)
+            elif arrayvalue:
+                self.push_op(PrintC.subscript, node)
+            member = PrintC.object_member if flex else PrintC.pointer_member
+            self.push_op(member, node)
+            if flex:
+                self.push_node(base, node, m | Modifier.print_load_value)
+            else:
+                self.push_node(base, node, m)
+            self.push_atom(
+                Atom(
+                    field.name,
+                    TagType.fieldtoken,
+                    SyntaxHighlight.no_color,
+                    op=op,
+                    datatype=field.ctype,
+                    offset=field.offset,
+                )
+            )
+            if arrayvalue:
+                self.push_integer(0, 4, False, TagType.syntax, None, None, 0)
+            return
+        base_ct = getattr(base, "ctype", None)
+        target = (
+            base_ct.pointer_to
+            if base_ct is not None and base_ct.metatype == METATYPE_PTR
+            else base_ct
+        )
+        if target is not None and target.metatype == METATYPE_ARRAY and in1const == 0:
+            # Ghidra treats PTRSUB(*,0) as switching to a pointer to the
+            # array element type (the ``( )[0]`` / ``*( )[0]`` forms).
+            if not valueon:
+                if flex:
+                    self.push_node(base, node, m | Modifier.print_load_value)
+                else:
+                    self.push_op(PrintC.dereference, node)
+                    self.push_node(base, node, m)
+            else:
+                self.push_op(PrintC.subscript, node)
+                if flex:
+                    self.push_node(base, node, m | Modifier.print_load_value)
+                else:
+                    self.push_op(PrintC.dereference, node)
+                    self.push_node(base, node, m)
+                self.push_integer(0, 4, False, TagType.syntax, None, None, 0)
+            return
+        # Unstructured pointer: the C++ printer throws LowlevelError; the flat
+        # model keeps the arithmetic form.
         self.op_binary_token(PrintC.binary_plus, node, op)
 
     def op_load(self, node: PrintExpr, op: Any) -> None:

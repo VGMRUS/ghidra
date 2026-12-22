@@ -30,11 +30,16 @@ from minighidra.printc import (
     _split_phi_inputs,
 )
 from minighidra.printdoc import (
+    METATYPE_ARRAY,
+    METATYPE_PTR,
+    METATYPE_STRUCT,
     ExpressionConverter,
     PrintExpr,
+    PrintField,
     PrintOp,
     PrintStatement,
     PrintSymbol,
+    PrintType,
     SymbolTable,
 )
 from minighidra.printlanguage import Modifier, OpTokenType, TagType
@@ -391,6 +396,60 @@ class ExpressionPrintingTests(unittest.TestCase):
             ctype=self.printer.resolver.integer(32, False),
         )
         self.assertEqual(self._print(load), "*(uint32_t *)(p + 8);")
+
+    def _struct_ptr_var(self, name: str, field, struct_size: int) -> PrintExpr:
+        struct = PrintType(
+            ctype=None,
+            name="S",
+            metatype=METATYPE_STRUCT,
+            size=struct_size,
+            fields=(field,),
+        )
+        ptr = PrintType(
+            ctype=None, name="S *", metatype=METATYPE_PTR, size=8, pointer_to=struct
+        )
+        symbol = self.symbols.anonymous(name, 64)
+        return PrintExpr(kind="var", symbol=symbol, ctype=ptr, name=name, bits=64)
+
+    def test_ptrsub_renders_struct_members(self) -> None:
+        # Ghidra PrintC::opPtrsub member table: a resolved field prints as
+        # p->f for a value and &p->f for an address (the '&' lives inside the
+        # PTRSUB itself when the value flag is off).
+        int32 = self.printer.resolver.integer(32, False)
+        base = self._struct_ptr_var("p", PrintField("f", int32, 4, 4, 1), 8)
+        address = PrintExpr(
+            kind="ptrsub", args=(base, _const(self.printer, 4, 32)), bits=64
+        )
+        load = PrintExpr(
+            kind="load",
+            args=(address,),
+            bits=32,
+            ctype=self.printer.resolver.integer(32, False),
+        )
+        self.assertEqual(self._print(load), "p->f;")
+        self.assertEqual(self._print(address), "&p->f;")
+
+    def test_ptrsub_array_fields_append_subscript_zero(self) -> None:
+        int32 = self.printer.resolver.integer(32, False)
+        array = PrintType(
+            ctype=None,
+            name="int [2]",
+            metatype=METATYPE_ARRAY,
+            size=8,
+            base=int32,
+            count=2,
+        )
+        base = self._struct_ptr_var("p", PrintField("arr", array, 0, 8, 1), 8)
+        address = PrintExpr(
+            kind="ptrsub", args=(base, _const(self.printer, 0, 32)), bits=64
+        )
+        load = PrintExpr(
+            kind="load",
+            args=(address,),
+            bits=32,
+            ctype=self.printer.resolver.integer(32, False),
+        )
+        self.assertEqual(self._print(load), "p->arr[0];")
 
     def test_address_of_and_select(self) -> None:
         local = _var(self.symbols, "local_10", 64)
