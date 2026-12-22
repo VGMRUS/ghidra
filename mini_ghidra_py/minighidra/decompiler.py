@@ -6157,6 +6157,37 @@ class SemanticDecompiler:
         safe = _c_identifier(location)
         return f"phi_{safe}_loc_{block_start:X}"
 
+    def _install_switch_defaults(self, graph: Any) -> None:
+        """``Funcdata::installSwitchDefaults`` (funcdata_block.cc:706).
+
+        Por cada tabla de saltos, la arista ``default`` del bloque que
+        contiene el ``BRANCHIND`` es la que la tabla referencia más veces
+        (``JumpTable::switchOver``, jumptable.cc:2572: máximo estricto con al
+        menos dos entradas). Se marca sobre el grafo copiado, justo antes del
+        colapso, para que ``ruleBlockSwitch``/``checkSwitchSkips`` y la
+        impresión de casos vean el caso por omisión como en Ghidra.
+        """
+        from .block import switch_default_position
+
+        by_source: dict[int, list[int]] = {}
+        for table in getattr(self.analyzer, "address_tables", ()):
+            for src in table.jump_sources:
+                by_source.setdefault(src, []).extend(table.targets)
+        if not by_source:
+            return
+        for raw, fb in zip(self._blocks, graph.blocks):
+            instructions = getattr(raw, "instructions", None)
+            last = instructions[-1] if instructions else None
+            if last is None:
+                continue
+            targets = by_source.get(last.address)
+            if not targets:
+                continue
+            edge_targets = [getattr(out, "start_addr", None) for out in fb.out_edges]
+            pos = switch_default_position(targets, edge_targets)
+            if pos != -1:
+                fb.set_default_switch(pos)
+
     def _structure_control_flow(self, body: list[str]) -> list[str]:
         from .block import (
             BlockGraph,
@@ -6206,6 +6237,7 @@ class SemanticDecompiler:
         graph = BlockGraph()
         try:
             graph.build_copy(self._blocks)
+            self._install_switch_defaults(graph)
             collapse = CollapseStructure(graph)
             collapse.collapse_all()
         except (StructureError, RecursionError):
@@ -6489,11 +6521,19 @@ class SemanticDecompiler:
                 res = []
                 head = render_block(b.cases[0]) if b.cases else []
                 res.extend(head[:1] if head else ["switch (?) {"])
-                for case in b.cases[1:]:
-                    addr = front_addr(case)
-                    res.append(
-                        f"case {addr:#x}:" if addr is not None else "default:"
+                for index, case in enumerate(b.cases[1:]):
+                    # addCase (block.cc:3638): el caso cuya arista tiene la
+                    # bandera ``f_defaultswitch_edge`` se imprime como
+                    # ``default:`` (installSwitchDefaults).
+                    is_default = (
+                        index < len(getattr(b, "case_isdefault", ()))
+                        and b.case_isdefault[index]
                     )
+                    addr = front_addr(case)
+                    if is_default or addr is None:
+                        res.append("default:")
+                    else:
+                        res.append(f"case {addr:#x}:")
                     body = render_block(case)
                     res.extend(indent(body))
                     if not body or not body[-1].strip().startswith("goto "):

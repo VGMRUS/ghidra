@@ -81,6 +81,33 @@ DECISION_MASK = F_IRREDUCIBLE | F_BACK_EDGE | F_GOTO_EDGE
 GOTO_MASK = F_IRREDUCIBLE | F_GOTO_EDGE
 
 
+def switch_default_position(
+    table_targets: Sequence[int], edge_targets: Sequence[int]
+) -> int:
+    """``JumpTable::switchOver`` (jumptable.cc:2572): la arista *default* de un
+    switch es la que la tabla de saltos referencia más veces (los huecos sin
+    caso suelen repetir la dirección del caso por omisión). Se exige máximo
+    estricto con al menos dos referencias: si todos los destinos de la tabla
+    son únicos no hay caso default y se devuelve ``-1``."""
+    pos_of: dict[int, int] = {}
+    for i, addr in enumerate(edge_targets):
+        if addr not in pos_of:
+            pos_of[addr] = i
+    counts: dict[int, int] = {}
+    for target in table_targets:
+        pos = pos_of.get(target)
+        if pos is not None:
+            counts[pos] = counts.get(pos, 0) + 1
+    default_block = -1
+    maxcount = 1
+    for pos in sorted(counts):
+        count = counts[pos]
+        if count > maxcount:
+            maxcount = count
+            default_block = pos
+    return default_block
+
+
 class StructureError(RuntimeError):
     """La estructuración no pudo completarse (``LowlevelError`` de Ghidra)."""
 
@@ -1040,6 +1067,13 @@ class BlockSwitch(_BlockContainer):
     ) -> None:
         super().__init__("switch")
         self.has_exit = has_exit
+        # Metadatos por caso (block.cc:3618 BlockSwitch::addCase), alineados
+        # con ``cases[1:]``: arista de salida del switch, si es la arista
+        # ``default`` (bandera de installSwitchDefaults) y si el caso sale
+        # del switch (``sizeOut() == 1``).
+        self.case_outindex: list[int] = []
+        self.case_isdefault: list[bool] = []
+        self.case_isexit: list[bool] = []
         if cases:
             self.blocks = list(cases)
 
@@ -1628,13 +1662,39 @@ class BlockGraph(_BlockContainer):
         return ret
 
     def new_block_switch(self, cs: list[FlowBlock], has_exit: bool) -> BlockSwitch:
-        """``BlockGraph::newBlockSwitch`` (sin ``grabCaseBasic``: no hay JumpTable)."""
+        """``BlockGraph::newBlockSwitch`` + ``BlockSwitch::addCase``
+        (block.cc:3618): cada caso lleva su ``isdefault`` (bandera
+        ``f_defaultswitch_edge`` de la arista, puesta por
+        ``installSwitchDefaults``) y su ``isexit`` (``bl->sizeOut() == 1``)."""
         ret = BlockSwitch(has_exit=has_exit)
+        # addCase/grabCaseBasic (block.cc:1921): la metadata de los casos se
+        # calcula ANTES de identifyInternal, que mueve al contenedor las
+        # aristas exteriores de los casos (``isexit`` = ``sizeOut() == 1``).
+        switchbl = cs[0]
+        case_meta: list[tuple[int, bool, bool]] = []
+        for case in cs[1:]:
+            outindex = switchbl.get_out_index(case)
+            if outindex == -1:
+                # El caso puede estar envuelto: buscar por la hoja.
+                for i in range(switchbl.size_out()):
+                    if switchbl.get_out(i).get_front_leaf() is case.get_front_leaf():
+                        outindex = i
+                        break
+            case_meta.append(
+                (
+                    outindex,
+                    outindex != -1 and switchbl.is_default_branch(outindex),
+                    case.size_out() == 1,
+                )
+            )
         self.identify_internal(ret, cs)
         self.add_block(ret)
         if has_exit:
             ret.force_output_num(1)
         ret._clear_flag(F_SWITCH_OUT)
+        ret.case_outindex = [m[0] for m in case_meta]
+        ret.case_isdefault = [m[1] for m in case_meta]
+        ret.case_isexit = [m[2] for m in case_meta]
         return ret
 
     # -- copia del grafo (block.cc:1943-1971) ------------------------------
