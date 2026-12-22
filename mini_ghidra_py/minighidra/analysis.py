@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from bisect import bisect_right
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -47,6 +48,10 @@ from .typesys import TypeDatabase, TypeKind
 
 # Centinela: ``compiler_hint`` sin valor ⇒ detección automática.
 _COMPILER_HINT_UNSET: object = object()
+# Comparte las tuplas de grupos entre millones de instrucciones con la misma
+# combinación ("call", "jump"…) — cada tupla nueva gastaba ~100 bytes.
+_INTERNED_GROUPS: dict[tuple[str, ...], tuple[str, ...]] = {}
+_DECODE_CHUNK = 64 * 1024
 
 # ---- Port fiel de PeLoader.CompilerOpinion (Ghidra 12.2) ----------------
 # Constantes literales del loader PE de Ghidra: stub DOS, strings de error y
@@ -422,15 +427,29 @@ class Analyzer:
     def _disassemble_sections(self) -> None:
         for section in self.image.executable_sections:
             try:
-                decoded = self._md.disasm(section.data, section.start)
-                for raw_instruction in decoded:
-                    # Capstone's skip-data pseudo-instructions have id == 0.
-                    if not raw_instruction.id:
-                        continue
-                    instruction = self._make_instruction(raw_instruction)
-                    if instruction.address not in self.instructions:
-                        self.instructions[instruction.address] = instruction
-                        self._record_instruction_xrefs(instruction)
+                # capstone-python materializa todas las CsInsn de una llamada a
+                # disasm(); por secciones grandes el proceso moría OOM.  Por
+                # trozos alineados a instrucciones la memoria queda plana.
+                data = section.data
+                pos = 0
+                total = len(data)
+                while pos < total:
+                    piece = data[pos : pos + _DECODE_CHUNK]
+                    chunk_start = section.start + pos
+                    last_end = pos
+                    for raw_instruction in self._md.disasm(piece, chunk_start):
+                        last_end = (
+                            pos + (raw_instruction.address - chunk_start)
+                            + raw_instruction.size
+                        )
+                        # Capstone's skip-data pseudo-instructions have id == 0.
+                        if not raw_instruction.id:
+                            continue
+                        instruction = self._make_instruction(raw_instruction)
+                        if instruction.address not in self.instructions:
+                            self.instructions[instruction.address] = instruction
+                            self._record_instruction_xrefs(instruction)
+                    pos = last_end if last_end > pos else pos + _DECODE_CHUNK
             except Exception as exc:
                 raise RuntimeError(
                     f"Error desensamblando la sección {section.name} en {section.start:#x}: {exc}"
@@ -486,9 +505,11 @@ class Analyzer:
             address=int(raw_instruction.address),
             size=int(raw_instruction.size),
             raw=bytes(raw_instruction.bytes),
-            mnemonic=str(raw_instruction.mnemonic),
-            op_str=str(raw_instruction.op_str),
-            groups=tuple(groups),
+            mnemonic=sys.intern(str(raw_instruction.mnemonic)),
+            op_str=sys.intern(str(raw_instruction.op_str)),
+            groups=_INTERNED_GROUPS.setdefault(
+                tuple(groups), tuple(groups)
+            ),
             branch_target=branch_target,
             memory_references=tuple(memory_references),
             indexed_memory_references=tuple(indexed_memory_references),

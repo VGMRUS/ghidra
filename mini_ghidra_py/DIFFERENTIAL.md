@@ -250,3 +250,89 @@ Diagnóstico detallado de los ELF (base normalizada 0x100000):
 - PE WallaceSrc.exe: 120/121 común; la única perdida es la función FID
   (ver arriba); las 29 extra de mini nacen de seeds "scalar"/"data
   pointer" (punteros crudos a .text) que Ghidra no promueve a funciones.
+
+## GXSCC.exe (PE32 x86 MSVC, 1,7 MB, usuario) — 2026-12-22
+
+Ghidra 12.2 headless (auto-análisis completo) = **1730 FUNC**; mini = 2083;
+**comunes 1727 (99,8%)**.  Mecanismos portados en esta sesión:
+
+### `SharedReturnAnalysisCmd` ("Shared Return Calls", opciones por defecto)
+
+Un `jmp` incondicional que **cruza el inicio de otra función** es un
+tail-call compartido: su destino se promueve a función y las referencias de
+salto a funciones existentes se convierten en CALL-RETURN (flow override en
+Ghidra).  Reglas exactas (ver `SharedReturnAnalysisCmd.java`):
+
+1. Sólo saltos incondicionales (Allow Conditional Jumps = OFF).
+2. Si el destino ya tiene alguna referencia **condicional**, se salta.
+3. Salto hacia delante (src < T): T debe ser >= el primer inicio de función
+   estrictamente mayor que src ("Assume Contiguous Functions Only").
+   Salto hacia atrás (src > T): T debe ser < el último inicio anterior a src.
+4. `checkIfCouldHaveFallThruTo(T)`: no crear si la instrucción en T no
+   existe, si algo **cae por flujo** en T, o si la instrucción en T es un
+   terminal aislado (jmp/ret solos).
+5. Iterar hasta punto fijo (cadenas de funclets: 0x41a01f→0x41a108→…).
+
+Evidencia: los 17 huecos de la primera comparación eran todos destinos de
+`jmp short` con `flowOverride=CALL_RETURN` en Ghidra; en todos los casos
+intermedios había un stub `mov eax,imm32; ret` cruzado por el salto.
+
+### `CompilerOpinion` (PeLoader.java:878-1117)
+
+Clasificación PE → scope de patrones portada 1:1 (magic DOS, e_lfanew
+0x78/0x80/0x100/0x200/DanS, CLI, stub asm16 + error strings, secciones,
+magias Go).  El sniffing de nombres de símbolos (inventado) NO existe en
+Ghidra y fue eliminado; el hint solo viene del header PE.
+
+### Semillas que NO crean funciones en Ghidra (verificado en GXSCC)
+
+| Fuente | En Ghidra | Veredicto |
+|---|---|---|
+| `scalar` (imm en código que apunta a .text) | 3/271 | NO crear función; solo xrefs |
+| `pointer table` (entradas de vtables) | 1/265 | NO crear función; solo flujo computado |
+| `data pointer` suelto (mapas MFC con huecos) | 236/682 | SÍ crear |
+| `data pointer` dentro de corrida de vtable | ~0 | NO crear |
+| `call target` | 1128/1181 | SÍ crear (con error residual ~53) |
+
+### Residuo conocido (post-sesión)
+
+- 3 funciones de Ghidra que mini no crea (vtable entry aislado `0x41d28f`,
+  dos `push offset` a `0x42070e`/`0x42a510`): creación de funciones desde
+  materialización de direcciones, sin mecanismo claro aún.
+- 356 de más en mini (182 data-pointer, 97 after-return, 53 call-target,
+  15 shared-return, 8 patrones, 1 thunk).
+
+## ICM.bin (ELF32 ARM, Free Pascal, 15,3 MB, usuario) — 2026-12-22
+
+Ghidra 12.2 headless (`ARM:LE:32:v8:default`) = **24.401 FUNC**; mini =
+25.751; comunes 23.191.  Sin el bloque EXTERNAL de Ghidra (985 thunks a
+imports undefined de la dynsym en 0x1146000-0x1146f68: `gtk_*`, `gdk_*`…,
+artefacto del loader como en los ELF de 2026-12-21 — mini **no** debe
+crearlos):
+
+- Funciones reales de Ghidra: 23.416; mini cubre 23.191 = **99,04%**.
+- Residuo real: 225 perdidas (cúmulo en 0x39490-0x39540 paso 0x10 y
+  dispersas — candidatas a región Thumb con otro criterio de prólogo) y
+  2.560 de más en mini (misma taxonomía que GXSCC: data-pointer,
+  after-return, call-target…).
+
+### Infraestructura: capstone-python NO es perezoso
+
+`Cs.disasm()` materializa todas las CsInsn de la llamada: un .text de 10,6 MB
+mataba el proceso por OOM antes de 50K instrucciones (¡aun sin conservar los
+objetos!).  Verificado con un harness puro: `disasm_lite` y `disasm` **por
+trozos de 64KB alineados a fronteras de instrucción** mantienen la memoria
+plana (2.663.252 instrucciones en ambas variantes, RSS constante).  Los
+barridos de `analysis.py` (`_disassemble_sections`) y `arm_backend.py`
+(`_decode_range`) trocean igual.  Otras optimizaciones aplicadas:
+
+- `model.py`: dataclasses congelados con `slots=True` (los cachés de
+  `__post_init__` declarados como campos `init=False, compare=False`);
+  `cli.py` pasa de `obj.__dict__` a `dataclasses.asdict`.
+- `mnemonic`/`op_str` internados y tuplas de grupos compartidas por caché
+  (millones de instrucciones repiten combinación).
+- Resultado: ICM cabe en 1.974 MB pico de RSS, 547 s de análisis.
+
+Ghidra headless en esta máquina (4 GB RAM) necesita `-Xmx2600M` en
+`support/launch.properties` para ICM: con el heap por defecto muere
+`java.lang.OutOfMemoryError` a mitad del auto-análisis.

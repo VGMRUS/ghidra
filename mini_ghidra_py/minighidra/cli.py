@@ -866,8 +866,8 @@ class Console:
                 }
                 for section in self.image.sections
             ],
-            "symbols": [symbol.__dict__ for symbol in self.image.symbols],
-            "imports": [symbol.__dict__ for symbol in self.image.imports],
+            "symbols": [asdict(symbol) for symbol in self.image.symbols],
+            "imports": [asdict(symbol) for symbol in self.image.imports],
             "plt_stubs": {
                 f"0x{address:x}": name for address, name in self.image.plt_stubs.items()
             },
@@ -886,10 +886,10 @@ class Console:
                 for table in self.analyzer.address_tables
             ],
             "no_return_imports": [
-                {**symbol.__dict__, "matched_rule": matched_name}
+                {**asdict(symbol), "matched_rule": matched_name}
                 for symbol, matched_name in self.analyzer.no_return_imports
             ],
-            "exports": [symbol.__dict__ for symbol in self.image.exports],
+            "exports": [asdict(symbol) for symbol in self.image.exports],
             "functions": functions,
             "function_start_candidates": [
                 {
@@ -911,8 +911,8 @@ class Console:
                 )
             ],
             "pe_tls_callbacks": list(getattr(self.image, "pe_tls_callbacks", ())),
-            "strings": [entry.__dict__ for entry in self.analyzer.strings],
-            "xrefs": [xref.__dict__ for xref in self.analyzer.xrefs],
+            "strings": [asdict(entry) for entry in self.analyzer.strings],
+            "xrefs": [asdict(xref) for xref in self.analyzer.xrefs],
             "annotations": {
                 "labels": {
                     f"0x{address:x}": name

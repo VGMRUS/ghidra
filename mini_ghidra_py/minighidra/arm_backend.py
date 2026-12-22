@@ -9,6 +9,7 @@ ported as well.
 from __future__ import annotations
 
 import re
+import sys
 from collections import defaultdict, deque
 from dataclasses import replace
 
@@ -1303,15 +1304,43 @@ def _decode_range(
         else analyzer._md_arm
     )
     try:
-        for raw in md.disasm(data, address):
-            if not raw.id:
-                continue
-            instruction = _make_instruction(analyzer, raw, thumb)
-            if instruction.address not in analyzer.instructions:
-                analyzer.instructions[instruction.address] = instruction
-                _record_xrefs(analyzer, instruction)
+        # capstone-python materializa TODAS las CsInsn de una llamada a
+        # disasm() (no es perezoso): con un .text de 10 MB el proceso moría
+        # OOM antes de 50K instrucciones.  Decodificar por trozos alineados a
+        # fronteras de instrucción mantiene la memoria plana (verificado con
+        # ICM.bin: 2.66M instrucciones, RSS constante).
+        pos = 0
+        total = len(data)
+        while pos < total:
+            piece = data[pos : pos + _DECODE_CHUNK]
+            chunk_start = address + pos
+            last_end = pos
+            for raw in md.disasm(piece, chunk_start):
+                last_end = pos + (raw.address - chunk_start) + raw.size
+                if not raw.id:
+                    continue
+                instruction = _make_instruction(analyzer, raw, thumb)
+                if instruction.address not in analyzer.instructions:
+                    analyzer.instructions[instruction.address] = instruction
+                    _record_xrefs(analyzer, instruction)
+            pos = last_end if last_end > pos else pos + _DECODE_CHUNK
     except Exception as exc:
         raise RuntimeError(f"Error desensamblando ARM en {address:#x}: {exc}") from exc
+
+
+def _interned_groups(groups: list[str]) -> tuple[str, ...]:
+    """Comparte las tuplas de grupos: hay millones de instrucciones con la
+    misma combinación y cada tupla nueva gastaba ~100 bytes."""
+    key = tuple(groups)
+    cached = _GROUPS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    _GROUPS_CACHE[key] = key
+    return key
+
+
+_GROUPS_CACHE: dict[tuple[str, ...], tuple[str, ...]] = {}
+_DECODE_CHUNK = 64 * 1024
 
 
 def _make_instruction(analyzer, raw, thumb: bool) -> Instruction:
@@ -1396,9 +1425,9 @@ def _make_instruction(analyzer, raw, thumb: bool) -> Instruction:
         address=raw.address,
         size=raw.size,
         raw=bytes(raw.bytes),
-        mnemonic=raw.mnemonic,
-        op_str=raw.op_str,
-        groups=tuple(groups),
+        mnemonic=sys.intern(raw.mnemonic),
+        op_str=sys.intern(raw.op_str),
+        groups=_interned_groups(groups),
         branch_target=target,
         thumb=thumb,
         memory_references=tuple(dict.fromkeys(memory_refs)),

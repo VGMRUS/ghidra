@@ -8,7 +8,7 @@ from typing import Optional
 from .typesys import CType, StorageLocation
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Section:
     name: str
     start: int
@@ -18,11 +18,13 @@ class Section:
     executable: bool = False
     readable: bool = True
     writable: bool = False
+    _end: int = field(init=False, default=0, compare=False, repr=False)
+    _data_end: int = field(init=False, default=0, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         # Los extremos se consultan millones de veces (section_at/contains):
         # se calculan una sola vez.  El dataclass es congelado, así que se
-        # escribe por la vía baja; no son campos y no afectan a eq/hash.
+        # escribe por la vía baja; no afectan a eq/hash (compare=False).
         data_length = len(self.data)
         object.__setattr__(
             self, "_end", self.start + max(self.virtual_size, data_length)
@@ -44,7 +46,7 @@ class Section:
         return self.start <= address < end
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Symbol:
     name: str
     address: int
@@ -54,7 +56,7 @@ class Symbol:
     library: Optional[str] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StringEntry:
     address: int
     text: str
@@ -62,7 +64,7 @@ class StringEntry:
     section: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AddressTable:
     """A conservatively recognized run of absolute code pointers."""
 
@@ -107,7 +109,7 @@ _UNCONDITIONAL_JUMPS = frozenset(
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Instruction:
     address: int
     size: int
@@ -121,6 +123,15 @@ class Instruction:
     scalar_references: tuple[int, ...] = ()
     computed_targets: tuple[int, ...] = ()
     thumb: bool = False
+    _next_address: int = field(init=False, default=0, compare=False, repr=False)
+    _mnemonic: str = field(init=False, default="", compare=False, repr=False)
+    _is_call: bool = field(init=False, default=False, compare=False, repr=False)
+    _is_jump: bool = field(init=False, default=False, compare=False, repr=False)
+    _is_return: bool = field(init=False, default=False, compare=False, repr=False)
+    _is_trap: bool = field(init=False, default=False, compare=False, repr=False)
+    _is_conditional_jump: bool = field(
+        init=False, default=False, compare=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         # Clasificación calculada una vez: el mnemónico normalizado y las
@@ -165,14 +176,14 @@ class Instruction:
         return self._is_conditional_jump
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Xref:
     source: int
     target: int
     kind: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BasicBlock:
     start: int
     instructions: tuple[Instruction, ...]
@@ -185,7 +196,7 @@ class BasicBlock:
         return self.instructions[-1].next_address
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PEUnwindOperation:
     opcode: int
     name: str
@@ -195,7 +206,7 @@ class PEUnwindOperation:
     register: Optional[str] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ARMLandingPad:
     """Exception descriptor of an ``.ARM.extab`` entry (EHT16/EHT32 record).
 
@@ -215,7 +226,7 @@ class ARMLandingPad:
     typeinfo_addresses: tuple[Optional[int], ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ARMUnwindInfo:
     """Decoded ARM EHABI unwind data for a function (``.ARM.exidx``)."""
 
@@ -227,7 +238,7 @@ class ARMUnwindInfo:
     landing_pads: tuple[ARMLandingPad, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PEUnwindInfo:
     unwind_rva: int
     version: int
@@ -242,7 +253,7 @@ class PEUnwindInfo:
     handler_rva: Optional[int] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PEArmUnwindInfo:
     """Decoded ARMNT ``.xdata`` record (PE ARM32).
 
@@ -266,7 +277,7 @@ class PEArmUnwindInfo:
     handler_rva: Optional[int] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PEArm64UnwindInfo:
     """Decoded ARM64 ``.xdata`` record (PE ARM64).
 
@@ -291,7 +302,7 @@ class PEArm64UnwindInfo:
     handler_rva: Optional[int] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MachOUnwindEntry:
     """Decoded Mach-O compact-unwind entry (``__TEXT,__unwind_info``).
 
@@ -313,7 +324,7 @@ class MachOUnwindEntry:
     lsda_address: Optional[int] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FunctionParameter:
     """A formal parameter, optionally annotated as an inferred candidate.
 
@@ -331,7 +342,7 @@ class FunctionParameter:
     evidence: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FunctionSignature:
     """Resolved prototype or unlocked candidate.
 
