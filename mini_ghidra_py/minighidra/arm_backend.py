@@ -70,6 +70,7 @@ def initialize_arm_analyzer(analyzer, noreturn_evidence_threshold: int = 3) -> N
     analyzer.xrefs_by_target = defaultdict(list)
     analyzer.xrefs_by_source = defaultdict(list)
     analyzer.function_seeds = {}
+    analyzer._placeholder_fixed = set()
     analyzer.functions = {}
     analyzer.function_start_candidates = []
     analyzer.macho_function_start_candidates = []

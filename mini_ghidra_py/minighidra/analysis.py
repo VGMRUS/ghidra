@@ -343,6 +343,7 @@ class Analyzer:
         self.xrefs_by_target: dict[int, list[Xref]] = defaultdict(list)
         self.xrefs_by_source: dict[int, list[Xref]] = defaultdict(list)
         self.function_seeds: dict[int, tuple[str, str]] = {}
+        self._placeholder_fixed: set[int] = set()
         self.functions: dict[int, Function] = {}
         self.function_start_candidates: list[FunctionStartCandidate] = []
         self.macho_function_start_candidates: list[int] = []
@@ -381,20 +382,21 @@ class Analyzer:
             self._recover_functions()
         if self._promote_data_pointer_targets():
             self._recover_functions()
+        # Subroutine References (FunctionAnalyzer, CODE_ANALYSIS.before()) +
+        # Shared Return Calls iterados hasta punto fijo: en Ghidra la creación
+        # de funciones por calls es TEMPRANA y la evidencia noreturn la ve.
+        self._promote_by_flow_fixpoint()
         self._infer_no_return_functions()
         # Las llamadas no retornantes cierran el cuerpo en el sitio de llamada;
         # lo que viene detrás puede ser la entrada real de una función que nadie
         # más nombra (bloque de `throw` de VC6 colocado antes del prólogo).
         if self._promote_noreturn_fallthroughs():
             self._recover_functions()
-        # Shared Return Calls (SharedReturnAnalysisCmd de Ghidra con las
-        # opciones por defecto: "Assume Contiguous Functions Only" activo,
-        # "Allow Conditional Jumps" inactivo).  Un salto incondicional que
-        # cruza el inicio de otra función es un tail-call: su destino se
-        # promueve a función.  Iterativo: cada función nueva puede destapar
-        # más tail-calls (cadenas de funclets de MSVC).
-        while self._promote_shared_return_targets():
-            self._recover_functions()
+        # Subroutine References (FunctionAnalyzer de Ghidra) + Shared Return
+        # Calls (SharedReturnAnalysisCmd, opciones por defecto) iterados hasta
+        # punto fijo: cada función nueva trae instrucciones cuyos calls y
+        # tail-jumps siembran más funciones (cadenas de funclets MSVC).
+        self._promote_by_flow_fixpoint()
         self._infer_stack_purge_sizes()
         self.instruction_addresses = sorted(self.instructions)
 
@@ -646,25 +648,12 @@ class Analyzer:
             name = self._name_by_address.get(address, f"tls_callback_{index}")
             self._add_seed(address, name, "PE TLS callback")
 
-        # Direct calls are a relatively reliable source of additional function
-        # boundaries. Data references into executable ranges are weaker clues,
-        # so they are kept only when the target is an instruction boundary.
-        for instruction in self.instructions.values():
-            target = instruction.branch_target
-            if instruction.is_call and target is not None:
-                # Ghidra's FunctionAnalyzer ignores call-next PC thunks: they
-                # capture the return address rather than call a new function.
-                if target == instruction.next_address:
-                    continue
-                self._add_seed(
-                    target, self._name_by_address.get(target, ""), "call target"
-                )
-        for instruction in self.instructions.values():
-            for target in instruction.memory_references:
-                if target in self.instructions:
-                    self._add_seed(
-                        target, self._name_by_address.get(target, ""), "code reference"
-                    )
+        # Los destinos de call NO se siembran aquí: el port de FunctionAnalyzer
+        # ("Subroutine References") lo hace por cuerpos de función en
+        # `_promote_subroutine_references`, como el análisis incremental de
+        # Ghidra.  Tampoco se siembran los destinos de punteros en código:
+        # OperandReferenceAnalyzer.createFunctions está comentado en Ghidra
+        # ("don't ever create functions from pointed to code").
 
         if not self.function_seeds and self.instructions:
             self._add_seed(min(self.instructions), "entry", "fallback")
@@ -874,13 +863,12 @@ class Analyzer:
             if not instruction.is_jump:
                 continue
             # Un ``jmp`` incondicional cuyo destino empieza tras un ``ret`` es un
-            # salto de cola a otra función. Un salto **condicional** sólo se
-            # acepta con dos condiciones extra (si no, la regla parte bucles: en
-            # GXSCC.exe pasaba de 46 a 454 semillas y creaba 77 funciones que
-            # empiezan por ``call``, un prólogo imposible): que el destino no
-            # pertenezca ya a una función y que su primera instrucción sea un
-            # prólogo plausible.
-            exigente = instruction.is_conditional_jump
+            # salto de cola a otra función.  Los saltos **condicionales** NO
+            # crean función: en GXSCC medían 0 aciertos / 256 falsos (y los
+            # falsos partían los cuerpos, ocultando calls al cierre de
+            # Subroutine References); los incondicionales, 44/5.
+            if not instruction.is_jump or instruction.is_conditional_jump:
+                continue
             target = instruction.branch_target
             if (
                 target is None
@@ -897,12 +885,6 @@ class Analyzer:
             # tomarlo partiría bucles irreducibles y cuerpos con ``goto``.
             if not (previous.is_return or previous.is_trap):
                 continue
-            if exigente:
-                first = self.instructions.get(target)
-                if first is None or first.mnemonic in {"call", "ret", "jmp", "retn"}:
-                    continue
-                if target in owned:
-                    continue
             self._add_seed(
                 target,
                 self._name_by_address.get(target, ""),
@@ -1599,6 +1581,113 @@ class Analyzer:
                     )
                     added += 1
         return added
+
+    def _promote_by_flow_fixpoint(self) -> None:
+        """Fija el punto de FunctionAnalyzer + SharedReturnAnalysisCmd."""
+        while True:
+            progressed = False
+            if self._promote_subroutine_references():
+                progressed = True
+            if self._promote_shared_return_targets():
+                progressed = True
+            if not progressed:
+                break
+            self._recover_functions()
+
+    def _promote_subroutine_references(self) -> int:
+        """Port de FunctionAnalyzer ("Subroutine References", Ghidra).
+
+        Ghidra crea funciones en los destinos de las referencias *call* de
+        cada instrucción de flujo call disensamblada.  Aquí el universo
+        equivalente al conjunto de instrucciones nuevas de Ghidra son los
+        cuerpos de las funciones ya recuperadas, y se itera hasta punto fijo
+        (cada función nueva trae instrucciones nuevas cuyos calls siembran
+        más funciones).  Guardas fieles al Java:
+
+        - sólo flujo *call* (los ``jmp`` no crean funciones aquí);
+        - se ignoran los call al siguiente PC (``fallthroughCall``);
+        - los destinos que ya son entrada de función no se recrean, salvo las
+          funciones placeholder de una sola instrucción no terminal.
+        """
+        if not self.functions:
+            return 0
+        added = 0
+        body_addresses: set[int] = set()
+        for function in self.functions.values():
+            for instruction in function.instructions:
+                body_addresses.add(instruction.address)
+        for function in list(self.functions.values()):
+            for instruction in function.instructions:
+                if not instruction.is_call:
+                    continue
+                if instruction.branch_target is not None:
+                    targets = (instruction.branch_target,)
+                else:
+                    targets = instruction.computed_targets
+                for target in targets:
+                    if target == instruction.next_address:
+                        continue
+                    if target not in self.instructions:
+                        continue
+                    if target in self.function_seeds:
+                        if (
+                            not self._is_placeholder_function(target)
+                            or target in self._placeholder_fixed
+                        ):
+                            continue
+                        self._placeholder_fixed.add(target)
+                    self._add_seed(
+                        target, self._name_by_address.get(target, ""), "call target"
+                    )
+                    added += 1
+        # Universo ampliado: en Ghidra, FunctionAnalyzer corre sobre TODAS las
+        # instrucciones disensambladas, no solo las de funciones.  El
+        # desensamblado de Ghidra alcanza regiones (prólogos posibles,
+        # funclets) que aquí solo cubre el barrido lineal y que quedan fuera
+        # de los cuerpos.  Para esos calls huérfanos se aplica la misma regla.
+        for instruction in self.instructions.values():
+            if instruction.address in body_addresses or not instruction.is_call:
+                continue
+            if instruction.branch_target is not None:
+                targets = (instruction.branch_target,)
+            else:
+                targets = instruction.computed_targets
+            for target in targets:
+                if target == instruction.next_address:
+                    continue
+                if target not in self.instructions:
+                    continue
+                if target in self.function_seeds:
+                    if (
+                        not self._is_placeholder_function(target)
+                        or target in self._placeholder_fixed
+                    ):
+                        continue
+                    self._placeholder_fixed.add(target)
+                self._add_seed(
+                    target, self._name_by_address.get(target, ""), "call target"
+                )
+                added += 1
+        return added
+
+    def _is_placeholder_function(self, address: int) -> bool:
+        """True para las funciones placeholder de una sola dirección.
+
+        Réplica de ``isPlaceHolderFunctionThatShouldBeFixed``: el cuerpo ocupa
+        una única dirección (una instrucción de 1 byte) que no es terminal —
+        placeholder candidata a ser recreada por un call posterior.
+        """
+        function = self.functions.get(address)
+        if function is None or len(function.instructions) != 1:
+            return False
+        instruction = function.instructions[0]
+        if instruction.size > 1:
+            return False
+        return not (
+            instruction.is_return
+            or instruction.is_trap
+            or (instruction.is_jump and not instruction.is_conditional_jump)
+        )
 
     def _promote_noreturn_fallthroughs(self) -> int:
         """Siembra función en el fall-through de una llamada no retornante.

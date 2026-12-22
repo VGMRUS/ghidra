@@ -336,3 +336,45 @@ barridos de `analysis.py` (`_disassemble_sections`) y `arm_backend.py`
 Ghidra headless en esta máquina (4 GB RAM) necesita `-Xmx2600M` en
 `support/launch.properties` para ICM: con el heap por defecto muere
 `java.lang.OutOfMemoryError` a mitad del auto-análisis.
+
+## Sesión 2 (2026-12-22, tarde): port de `FunctionAnalyzer` y reglas con evidencia
+
+### El mecanismo real de "funciones en destinos de call": `FunctionAnalyzer`
+
+`ghidra/app/plugin/core/function/FunctionAnalyzer.java` ("Subroutine
+References", prioridad `CODE_ANALYSIS.before()`), NO
+`PossibleDelayedFunctionCreator` (ese solo crea funciones en matches
+`possiblefuncstart`, saltando direcciones con referencias condicionales o ya
+contenidas en una función — bookmark "Overlap").  Semántica portada 1:1 a
+`_promote_subroutine_references()`:
+
+1. Por cada instrucción de flujo *call* (los `jmp` no cuentan), crea función
+   en los destinos de sus referencias *call*.
+2. Ignora los call al siguiente PC (`fallthroughCall`).
+3. No recrea funciones existentes salvo placeholders (cuerpo de 1 dirección
+   con instrucción no terminal).
+4. Corre sobre las instrucciones disensambladas; aquí el universo son los
+   cuerpos de función **más** los calls de código huérfano (regiones que el
+   barrido lineal desensambla y que en Ghidra entran por el desensamblado
+   diferido de prólogos posibles).  Iterado hasta punto fijo junto con
+   SharedReturnAnalysisCmd (`_promote_by_flow_fixpoint`), corriendo además
+   ANTES del análisis noreturn (en Ghidra su prioridad es temprana y la
+   evidencia noreturn lo ve).
+
+### `_promote_boundary_jump_targets` (after-return): los condicionales no valen
+
+Medido sobre GXSCC (regla completa vs solo incondicionales): los saltos
+**condicionales** a tras-ret daban **0 aciertos / 256 falsos** (además
+fragmentaban cuerpos y ocultaban calls); los **incondicionales**, **44/5**.
+La rama condicional quedó eliminada.  Ojo: los falsos de after-return
+también servían de ancla accidental para cubrir código huérfano — el cierre
+de FunctionAnalyzer ahora lo cubre de forma explícita.
+
+### Resultado GXSCC tras la sesión
+
+ghidra=1730 mini=2004 **comunes=1727 (99,83%)** solo-ghidra=3 (los mismos
+tres de siempre: vtable-entry aislado `0x41d28f`, dos `push offset`)
+solo-mini=277 (203 data-pointer, 47 call-target, 11 patrones, 9
+after-return, 6 shared-return, 1 noreturn-fallthrough).  Los extras de
+before (356) bajan a 277; los call-target de más son calls en bytes muertos
+del barrido lineal que Ghidra nunca desensambla.
