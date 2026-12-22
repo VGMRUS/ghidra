@@ -372,12 +372,13 @@ de FunctionAnalyzer ahora lo cubre de forma explícita.
 
 ### Resultado GXSCC tras la sesión
 
-ghidra=1730 mini=2004 **comunes=1727 (99,83%)** solo-ghidra=3 (los mismos
-tres de siempre: vtable-entry aislado `0x41d28f`, dos `push offset`)
-solo-mini=277 (203 data-pointer, 47 call-target, 11 patrones, 9
-after-return, 6 shared-return, 1 noreturn-fallthrough).  Los extras de
-before (356) bajan a 277; los call-target de más son calls en bytes muertos
-del barrido lineal que Ghidra nunca desensambla.
+ghidra=1730 mini=1912 **comunes=1725 (99,71%)** solo-ghidra=5
+(`0x41d28f`, `0x42070e`, `0x42a510` — los tres misteriosos de siempre —
+más `0x42b960` y `0x43f7a7`, los dos aciertos de corrida de punteros que
+la nueva puerta excluye) solo-mini=187 (~115 data-pointer, 47 call-target,
+resto patrones/after-return/shared-return).  De 356 extras iniciales a 187;
+los call-target de más son calls en bytes muertos del barrido lineal que
+Ghidra nunca desensambla.
 
 ### ICM (ARM) tras portar el cierre a arm_backend
 
