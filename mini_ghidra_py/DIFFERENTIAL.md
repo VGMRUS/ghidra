@@ -602,9 +602,23 @@ Ghidra para `cmp`+`b.hi` es literalmente el de mini
 (`BOOL_AND[(s)lessequal, notequal] => (s)less`; ruleaction.cc:2302-2308;
 port rule.py:2358). Bug de fidelidad corregido en el port:
 `RuleLessNotEqual.get_op_list` registraba `INT_AND` pero Ghidra usa
-`CPUI_BOOL_AND`. Pendiente: ejecutar esta cadena sobre las condiciones del
-SSA de arm_print (adaptador ssa→PcodeLikeGraph o pase de colapso en el
-expr de condición).
+`CPUI_BOOL_AND`.
+
+**Cadena APLICADA en arm_print** (`ArmArtifactsBuilder._collapse_bool`,
+enganchado en `_cbranch_condition`): pase bottom-up sobre el árbol de
+condición del CBRANCH que compone las cuatro reglas exactas —
+`(a - b) ==/!= 0 → a ==/!= b` (RuleSub2Add+RuleEqual2Zero),
+`!(cmp) → cmp volteado` con swap de operandos para `<`/`<=`
+(RuleBoolNegate), `BOOL_AND[(s)lessequal, notequal] → (s)less`
+(RuleLessNotEqual) — con emparejamiento de operandos por valor para
+constantes (los árboles tipados materializan `97` en 8 y 32 bits) e
+igualdad estructural para expresiones, y viendo a través de los wrappers
+`zext`/`trunc` de booleanos de 1 bit. Verificado en 0x920a4: la condición
+de `b.hi` pasa de la expansión de flags en bruto
+(`0x61 <= x && x - 0x61 != 0`) a la comparación única
+`if ((uint32_t)0x61 < (uint32_t)(param_2 + 2))` (el `param_1 + 2U < 0x62`
+de Ghidra con la rama conmutada). Suite 620+294 OK; invariantes
+0x581a0=147/0 y 0x8f298=138/0; barrido 60 funciones 0 errores.
 
 ## Sesión 21 — PTRADD del motor + fix de targets `tbz`/`cbz` (2026-12-22)
 

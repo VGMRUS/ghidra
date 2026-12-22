@@ -881,14 +881,137 @@ class ArmArtifactsBuilder:
         name = self.analyzer.name_at(target)
         return _c_identifier(name) if name else f"loc_{target:X}"
 
+    # Ghidra's RuleBoolNegate flip table (ruleaction.cc): negating a
+    # comparison flips it.  ``flip`` marks the forms that also swap their
+    # operands (`!(A < B) => B >= A`).
+    _BOOLNEGATE_FLIP = {
+        "eq": ("ne", False),
+        "ne": ("eq", False),
+        "ult": ("ule", True),
+        "ule": ("ult", True),
+        "slt": ("sle", True),
+        "sle": ("slt", True),
+    }
+
+    def _collapse_bool(self, expr: _Expr) -> _Expr:
+        """Ghidra's comparison rule chain on a boolean condition tree.
+
+        Composition of the exact rules ported in :mod:`minighidra.rule`:
+        ``RuleSub2Add`` + ``RuleEqual2Zero`` (``A + -B == 0 => A == B``,
+        ruleaction.cc:3998 + ``equal2zero``), ``RuleBoolNegate``
+        (``!(A < B) => A >= B``), and ``RuleLessNotEqual``
+        (``BOOL_AND[(s)lessequal, notequal] => (s)less``,
+        ruleaction.cc:2302).  Applied bottom-up on the CBRANCH condition
+        tree, which only contains single-use compares (the condensation at
+        :meth:`_collect_condensed_conditions` guarantees it), matching the
+        all-uses precondition of the SSA rules.
+        """
+        args = tuple(self._collapse_bool(arg) for arg in (expr.args or ()))
+        node = expr
+        if args != (expr.args or ()):
+            node = _Expr(expr.kind, expr.value, args, expr.bits)
+
+        def op_is(candidate: _Expr, name: str) -> bool:
+            return candidate.kind == "op" and candidate.value == name
+
+        def make_op(name: str, in_args, bits) -> _Expr:
+            return _Expr("op", name, tuple(in_args), bits)
+
+        def bool_inner(inner: _Expr) -> _Expr:
+            # Boolean values reach the tree as zext/trunc-wrapped 1-bit
+            # compares; peel the wrappers for pattern matching.
+            while inner.kind in ("zext", "trunc", "sext") and len(inner.args) == 1:
+                inner = inner.args[0]
+            return inner
+
+        def same_operand(x: _Expr, y: _Expr) -> bool:
+            # Ghidra compares varnodes; our typed trees widen/narrow consts
+            # per operand slot, so constants match by value and compound
+            # expressions match structurally.
+            x, y = bool_inner(x), bool_inner(y)
+            if op_is(x, "const") or x.kind == "const":
+                if y.kind == "const":
+                    return int(x.value or 0) == int(y.value or 0)
+                return False
+            if x.kind != y.kind or x.value != y.value or x.bits != y.bits:
+                return False
+            xa, ya = x.args or (), y.args or ()
+            return len(xa) == len(ya) and all(
+                same_operand(a, b) for a, b in zip(xa, ya)
+            )
+
+        # RuleSub2Add + RuleEqual2Zero: (a - b) ==/!= 0 -> a ==/!= b.
+        if (op_is(node, "eq") or op_is(node, "ne")) and len(args) == 2:
+            for idx, other in ((0, 1), (1, 0)):
+                zero = args[other]
+                if zero.kind != "const" or int(zero.value or 0) != 0:
+                    continue
+                inner = bool_inner(args[idx])
+                if op_is(inner, "sub") and len(inner.args) == 2:
+                    left, right = inner.args
+                    return make_op(node.value, (left, right), node.bits)
+                if op_is(inner, "add") and len(inner.args) == 2:
+                    left, right = inner.args
+                    if op_is(right, "neg") and right.args:
+                        return make_op(
+                            node.value, (left, right.args[0]), node.bits
+                        )
+                    if op_is(left, "neg") and left.args:
+                        return make_op(
+                            node.value, (right, left.args[0]), node.bits
+                        )
+        # RuleBoolNegate: !(cmp) -> flipped cmp (operand swap when needed).
+        if op_is(node, "boolnot") and len(args) == 1:
+            inner = bool_inner(args[0])
+            flip = None
+            if inner.kind == "op":
+                flip = self._BOOLNEGATE_FLIP.get(inner.value)
+            if flip is not None and len(inner.args) == 2:
+                flipped, swap = flip
+                in0, in1 = inner.args
+                if swap:
+                    in0, in1 = in1, in0
+                return make_op(flipped, (in0, in1), inner.bits)
+        # RuleLessNotEqual: (s)lessequal AND notequal -> (s)less.
+        if op_is(node, "land") and len(args) == 2:
+            left = bool_inner(args[0])
+            right = bool_inner(args[1])
+            for less_op, less_node, noteq_node in (
+                ("ule", left, right),
+                ("ule", right, left),
+                ("sle", left, right),
+                ("sle", right, left),
+            ):
+                if not op_is(less_node, less_op) or not op_is(noteq_node, "ne"):
+                    continue
+                if len(less_node.args) != 2 or len(noteq_node.args) != 2:
+                    continue
+                a, b = less_node.args
+                c, d = noteq_node.args
+                if same_operand(a, c) and same_operand(b, d):
+                    return make_op(
+                        "ult" if less_op == "ule" else "slt",
+                        (a, b),
+                        node.bits,
+                    )
+                if same_operand(a, d) and same_operand(b, c):
+                    return make_op(
+                        "ult" if less_op == "ule" else "slt",
+                        (a, b),
+                        node.bits,
+                    )
+        return node
+
     def _cbranch_condition(self, operation) -> _Expr:
         condensed = self._condition_by_cbranch.get(
             (operation.block_id, operation.sequence)
         )
         if condensed is not None:
             defining = self._defs[condensed]
-            return self._operation_expr(defining, defining.inputs[0].size_bits or 1)
-        return self._operand_expr(operation.inputs[1], 1)
+            return self._collapse_bool(
+                self._operation_expr(defining, defining.inputs[0].size_bits or 1)
+            )
+        return self._collapse_bool(self._operand_expr(operation.inputs[1], 1))
 
     def _block_terminator(
         self,
