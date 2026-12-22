@@ -1478,9 +1478,9 @@ aarch64_be, x86, x86_64} ("thumb" no es valor válido del CLI aunque
 
 - ARM: LE (28 bloques) + BE (26) + switch (8) portados según tablas;
   A64: LE (9) + win (2) portados.
-- x86: todos los XML de patterns portados (win/win64/gcc/delphi/prepatterns);
-  UNICO sin portar: `x86-16_default_patterns.xml` (x86-16: el cargador no
-  soporta 16 bits — raw_archs son x86/x86_64/arm*/aarch64*).
+- x86: todos los XML de patterns portados (win/win64/gcc/delphi/prepatterns),
+  incluido `x86-16_default_patterns.xml` desde la sesión 8 (con soporte de
+  cargador CS_MODE_16 y --raw-arch x86_16).
 - Sin cubrir por diseño (documentado arriba): scope de compilador
   (`patternconstraints.xml`), scope de sección (".plt"), noreturn,
   validcode=20/8/7/5 tails, pairs BE strong, `codeboundary after=ptr`.
