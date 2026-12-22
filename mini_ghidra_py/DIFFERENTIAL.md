@@ -532,3 +532,36 @@ y afines ya no duplican temporales `pcode_load` (3 funciones GXSCC). Fixes:
 en STORE ARM, `extract` sin plegar en `_folded_pieces`. 0x8f298: 136
 líneas (de 260) emparejadas con el C de Ghidra. Detalle completo en
 `PORTING_NOTES.md` (capítulo «Segunda pasada PrintC»). Suite: 615 tests.
+
+## Sesión 20c — ramas internas de instrucción (ccmp/csel) + cache de SSA (2026-12-22)
+
+- **`goto unknown_label` en 0x581a0 (0→2 casos, luego 0)**: los `csel`/`csinc`/`ccmp` de
+  AArch64 bajan a diamantes p-code *intra-instrucción*: `CBRANCH` con destino
+  `const` (índice de op, p.ej. `const 2`) o a la dirección de la siguiente
+  instrucción (el skip-compare del `ccmp`, p.ej. `CBRANCH ram:0x58208` en
+  0x58204). El selector de terminadores del grupo los tomaba por ramas de
+  máquina y emitía `goto` al target interno (que no es inicio de bloque →
+  `emit_label_for_address(None)` → `unknown_label`). Corrección (Ghidra modela
+  el csel como select en el phi de unión): `_is_internal_branch` (destino
+  `constant`) + regla de salida de grupo `start < target < group_end` (un
+  bloque CFG no contiene targets de rama estrictamente internos) + elegir el
+  ÚLTIMO bloque cuya rama sale del grupo. Los CBRANCH internos se purgan
+  (dropped) y no condensan: el phi de unión del diamante ya acarrea el select
+  (`v26 = phi(v250, zext(load) >> 1)`).
+- **Condiciones booleanas (`v327 = x == 0; v332 = !v327;`)**: la condensación
+  aceptaba solo defs `_BINARY_OPS`; se generaliza a `_CONDENSABLE_OPS`
+  (`_IMPLIED_DEF_OPS ∪ _BINARY_OPS ∪ _UNARY_OPS`, con INT_2COMP añadido a
+  `_PURE_OPS`): `if (!v327) goto …` como Ghidra.
+- **`SSAFunction.value_by_id` cacheado** (`_values_by_id`, object.__setattr__
+  en dataclass frozen+slots): el dictcomp se reconstruía en cada `value()`
+  (89.767 llamadas → 76 s solo de mapas). 0x576b4: **63.8 s → 2.5 s**; barrido
+  60 fns ~900 s → **55 s**. Sin cambio semántico.
+- Verificación: suite 615+294 OK; 0x581a0 147 líneas con 0 `unknown_label`/`loc_0`,
+  `if (v17) goto code_r0x00058220;` (b.eq real, target real = 0x58220 según bytes
+  `c0 00 00 54`, imm19=6); 60 fns ARM 0 errores.
+- Abierto: la presentación `phi(A,B)` como select es la convención actual (el
+  diamante csel se funde en el phi de unión); pendiente forma `?:` cuando pida
+  mayor fidelidad. Ojo: se observó 1 caso aislado donde el p-code crudo del
+  `b.eq` mostró target 0x58210 (el del `b` de 0x5825c) en una ejecución
+  anterior; no reproducible (traducción directa y trazada dan 0x58220 siempre)
+  — si reaparece, revisar `_promote_arm_tail_branch_targets` (arm_backend.py:126).

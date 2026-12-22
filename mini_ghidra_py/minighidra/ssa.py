@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from .model import BasicBlock, Function, Instruction
 from .sleigh import SleighInstruction, SleighPcodeOp, SleighVarnode
@@ -196,6 +196,9 @@ class SSAFunction:
     valid: bool = True
     complete: bool = True
     return_sites: tuple[SSAReturnSite, ...] = ()
+    _values_by_id: dict[int, SSAValue] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def phi_count(self) -> int:
@@ -211,7 +214,13 @@ class SSAFunction:
 
     @property
     def value_by_id(self) -> dict[int, SSAValue]:
-        return {value.identifier: value for value in self.values}
+        # Hot lookup path (expression building); cache the id map instead of
+        # rebuilding the dict comprehension on every `value()` call.
+        cached = self._values_by_id
+        if cached is None:
+            cached = {value.identifier: value for value in self.values}
+            object.__setattr__(self, "_values_by_id", cached)
+        return cached
 
     @property
     def phi_by_block(self) -> dict[int, tuple[SSAPhi, ...]]:

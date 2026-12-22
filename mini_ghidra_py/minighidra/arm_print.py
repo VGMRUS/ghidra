@@ -126,6 +126,7 @@ _PURE_OPS = {
     "INT_SEXT",
     "INT_NEGATE",
     "INT_NOT",
+    "INT_2COMP",
     "BOOL_AND",
     "BOOL_OR",
     "BOOL_XOR",
@@ -140,6 +141,11 @@ _PURE_OPS = {
 # expression stays small (Ghidra's ActionMarkImplied inflates temporaries
 # into their readers).  LOAD is special-cased; calls/stores never propagate.
 _IMPLIED_DEF_OPS = _PURE_OPS - {"MULTIEQUAL"}
+
+# Expression ops printable inline as a branch condition (Ghidra's
+# branch-condition merge generalises from compares to boolean expressions:
+# `if (!(x == 0))`, `if (x & 1)`, ...).
+_CONDENSABLE_OPS = _IMPLIED_DEF_OPS | set(_BINARY_OPS) | set(_UNARY_OPS)
 
 # Cap on the expanded node count of one implied expression (the flat model
 # mirrors Ghidra's expression trees; unbounded DAG expansion must not feed
@@ -215,6 +221,12 @@ class ArmArtifactsBuilder:
                 self._uses.setdefault(value_id, []).append(phi)
         self._dropped_statements: set[int] = set()
         self._condensed_chain: set[int] = set()
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if self._is_internal_branch(operation):
+                    # Intra-instruction op-flow (csel diamonds): not printed
+                    # as branches; the SSA phi at the join carries the select.
+                    self._dropped_statements.add(operation.index)
         self._collect_condensed_conditions()
         self._collect_dead_code()
         self._return_uses: dict[int, int] = {}
@@ -241,7 +253,11 @@ class ArmArtifactsBuilder:
         self._condition_by_cbranch: dict[tuple[int, int], int] = {}
         for block in self.ssa.blocks:
             for operation in block.operations:
-                if operation.opcode != "CBRANCH" or len(operation.inputs) < 2:
+                if (
+                    operation.opcode != "CBRANCH"
+                    or self._is_internal_branch(operation)
+                    or len(operation.inputs) < 2
+                ):
                     continue
                 cond_ids = operation.inputs[1].values
                 if len(cond_ids) != 1:
@@ -264,7 +280,7 @@ class ArmArtifactsBuilder:
                         continue
                     break
                 defining = chain[-1] if chain else None
-                if defining is None or defining.opcode not in _BINARY_OPS:
+                if defining is None or defining.opcode not in _CONDENSABLE_OPS:
                     continue
                 self._condition_by_cbranch[
                     (operation.block_id, operation.sequence)
@@ -828,6 +844,20 @@ class ArmArtifactsBuilder:
 
     # -- terminators -----------------------------------------------------
 
+    @staticmethod
+    def _is_internal_branch(operation) -> bool:
+        """True for p-code op-flow branches inside one instruction.
+
+        SLEIGH lowers ``csel``/``csinc``/``cset`` with a ``CBRANCH`` whose
+        target is the *op index* to jump to within the same instruction
+        (operand ``kind == "constant"``), not a ``ram`` address.  The SSA
+        builder resolves these into a proper diamond; they are never
+        machine-level terminators.
+        """
+        if operation.opcode not in {"CBRANCH", "BRANCH"}:
+            return False
+        return not operation.inputs or operation.inputs[0].kind == "constant"
+
     def _branch_label(self, target: int, block_starts: set[int]) -> str:
         if target in block_starts:
             return f"loc_{target:X}"
@@ -854,16 +884,31 @@ class ArmArtifactsBuilder:
             return
         start = ssa_blocks[0].machine_block_start
         internal = {item.identifier for item in ssa_blocks}
+        span_by_start = {block.start: block.end for block in self.function.blocks}
+        group_end = span_by_start.get(start)
+
+        def exits_group(target: int) -> bool:
+            # A CFG basic block contains no branch targets strictly inside
+            # itself, so a CBRANCH landing in (start, group_end) is
+            # intra-instruction p-code flow (the `ccmp` skip-compare) and
+            # cannot terminate the machine block.
+            return group_end is None or not (start < target < group_end)
+
         chosen = None
         for ssa_block in ssa_blocks:
             operations = ssa_block.operations
             if not operations:
                 continue
             last = operations[-1]
-            if last.opcode in {"RETURN", "CBRANCH", "BRANCHIND"}:
+            if last.opcode in {"RETURN", "BRANCHIND"}:
                 chosen = ssa_block
-                break
-            if last.opcode == "BRANCH" and last.inputs:
+                continue
+            if last.opcode == "CBRANCH" and not self._is_internal_branch(last):
+                target = int(last.inputs[0].address or 0)
+                if exits_group(target):
+                    chosen = ssa_block
+                continue
+            if last.opcode == "BRANCH" and last.inputs and not self._is_internal_branch(last):
                 target = int(last.inputs[0].address or 0)
                 external = [
                     self.ssa.block_by_id[item].machine_block_start
@@ -875,7 +920,6 @@ class ArmArtifactsBuilder:
                 ):
                     if target != next_start and target != start:
                         chosen = ssa_block
-                        break
         if chosen is None:
             chosen = ssa_blocks[-1]
 
@@ -902,6 +946,10 @@ class ArmArtifactsBuilder:
             return
         last = operations[-1]
         opcode = last.opcode
+        if self._is_internal_branch(last):
+            # Intra-instruction flow lands inside the same machine block;
+            # treat the group as linear and let the fallthrough tail speak.
+            opcode = None
         if opcode == "RETURN":
             # The `return ...;` line is a statement (rendered with the ops);
             # the terminator record only marks the block end, like the x86
