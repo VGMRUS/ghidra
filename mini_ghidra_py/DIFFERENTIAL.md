@@ -566,6 +566,31 @@ líneas (de 260) emparejadas con el C de Ghidra. Detalle completo en
   target correcto del `b.eq` según bytes y p-code). El p-code de pypcode y el
   decodificador capstone coinciden.
 
+### Sesión 21 (continuación): runs de registro sub-span + hallazgo `b.hi`
+
+Comparando 0x94e48 de `dump3.txt` (`param_1 + 2U < 0x62`) contra mini se halló
+que el operando de `add w8, w0, #2` llegaba como `concat` de cuatro hojas
+`var param_2 bits=8`: el run de bytes de `w1` (4 bytes) fallaba el chequeo de
+span completo de `_folded_pieces` (el alias más ancho `x1` tiene span de 8) y
+caía al fallback shift-or — y como `name_of` da el nombre del parámetro para
+cada byte, cada hoja se llamaba `param_2`
+(`param_2 << 24 | param_2 << 16 | ...`). `_folded_pieces` ahora admite runs
+contiguos dentro de un span: run desde el byte bajo → la var en el ancho del
+run (`param_2` de 32 bits para `w1`), run intermedio → `_extract` sobre la var
+del span; full-span igual que antes. Verificado en 0x920a4 (thunk fusionado):
+`param_2 + 2` directo; suite 620+294 OK; invariantes 0x581a0=147/0 y
+0x8f298=138/0 intactos.
+
+**Hallazgo nuevo (backlog arm_print)**: la condensación de `b.hi` imprime la
+expansión de flags en bruto — `BOOL_AND(INT_LESSEQUAL(0x61, x),
+BOOL_NEGATE(INT_EQUAL(INT_SUB(x, 0x61), 0)))` → `(uint32_t)0x61 <= x &&
+x - 0x61 != 0` en vez de `x < 0x62`. La cadena de reglas de Ghidra está
+identificada: normalizar `boolnegate(eq(a,b)) → INT_NOTEQUAL(a,b)` y
+`eq(sub(a,b), 0) → eq(a,b)` y luego `RuleLessNotEqual`
+(`[(s)lessequal AND notequal] → (s)less`, ruleaction.cc:2308) + reglas
+`Less2Zero`/`LessOne`. `RuleLessNotEqual` ya está portada en rule.py:2358;
+falta aplicar la cadena en la ruta de condiciones de arm_print.
+
 ## Sesión 21 — PTRADD del motor + fix de targets `tbz`/`cbz` (2026-12-22)
 
 - **Array-deref del motor (`param_1[1]`-style)**: port de `PrintC::opLoad`/`opStore`
