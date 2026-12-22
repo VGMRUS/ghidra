@@ -6216,5 +6216,37 @@ class CbranchConditionCollapseTests(unittest.TestCase):
         self.assertEqual(folded.args[1], self.b)
 
 
+class RuleLessNotEqualPoolTests(unittest.TestCase):
+    """RuleLessNotEqual must fire on BOOL_AND (Ghidra's CPUI_BOOL_AND
+    opcode list); the port used to register INT_AND and could never see a
+    real boolean conjunction."""
+
+    def test_bool_and_of_lessequal_and_notequal_becomes_less(self):
+        from minighidra.paramid import PcodeLikeGraph, PcodeOp, PcodeVarnode
+        from minighidra.rule import ActionPool, RuleLessNotEqual
+
+        data = PcodeLikeGraph()
+        data.nodes = [
+            PcodeVarnode(0, "x", 32, "register"),
+            PcodeVarnode(1, "y", 32, "register"),
+            PcodeVarnode(2, "le", 1, "unique"),
+            PcodeVarnode(3, "ne", 1, "unique"),
+            PcodeVarnode(4, "and", 1, "unique"),
+        ]
+        data.ops = [
+            PcodeOp("INT_LESSEQUAL", (0, 1), output=2, address=0x1000),
+            PcodeOp("INT_NOTEQUAL", (1, 0), output=3, address=0x1004),
+            PcodeOp("BOOL_AND", (2, 3), output=4, address=0x1008),
+        ]
+        data._definitions = {2: 0, 3: 1, 4: 2}
+        pool = ActionPool("analysis", "test")
+        pool.add_rule(RuleLessNotEqual("analysis"))
+        self.assertIn("BOOL_AND", pool.rules_by_op)
+        pool.apply(data)
+        result = data.get_def(4)
+        self.assertEqual(result.opcode, "INT_LESS")
+        self.assertEqual(result.inputs, (0, 1))
+
+
 if __name__ == "__main__":
     unittest.main()
