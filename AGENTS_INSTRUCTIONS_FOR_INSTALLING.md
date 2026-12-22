@@ -391,11 +391,9 @@ diferencial:
   `BinaryImage.load()` (lief) en mini.  Ghidra reubica ET_DYN en 0x100000
   (delta fijo); PE: 120/121 funciones en común.  Ver
   `mini_ghidra_py/DIFFERENTIAL.md`.
-- **`PossibleDelayedFunctionCreator`** (FunctionStartAnalyzer.added()):
-  es un callback que se dispara al AÑADIR una función: crea funciones en
-  los targets de sus referencias NO condicionales (skips: refs
-  condicionales, ya existentes).  En raw (BinaryLoader) NO se crea ninguna
-  función por referencias (probado: `call->c3` y `jcc->c3` dan `[]`).
-  Mini siembra call-targets globalmente — aproximación documentada; el
-  modelo fiel (cierre transitivo por función añadida) queda como siguiente
-  paso.
+- **Mecanismo real de funciones en destinos de call**: `FunctionAnalyzer`
+  ("Subroutine References", `ghidra/app/plugin/core/function/
+  FunctionAnalyzer.java`), portado a `_promote_subroutine_references` +
+  `_promote_by_flow_fixpoint`.  `PossibleDelayedFunctionCreator` es OTRA
+  cosa: crea funciones en matches `possiblefuncstart`, saltando direcciones
+  con referencias condicionales o ya contenidas en una función.
