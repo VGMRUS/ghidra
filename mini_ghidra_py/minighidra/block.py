@@ -583,6 +583,9 @@ class FlowBlock:
     def mark_unstructured(self) -> None:
         """``FlowBlock::markUnstructured`` (sólo las estructuras lo reimplementan)."""
 
+    def finalize_printing(self) -> None:
+        """``FlowBlock::finalizePrinting``: base no-op."""
+
     def scope_break(self, curexit: int, curloopexit: int) -> None:
         """``FlowBlock::scopeBreak`` (block.hh:210): base no-op."""
 
@@ -947,6 +950,11 @@ class _BlockContainer(FlowBlock):
         """``BlockGraph::markUnstructured`` (block.cc:1263): recursivo."""
         for bl in self.blocks:
             bl.mark_unstructured()
+
+    def finalize_printing(self) -> None:
+        """``BlockGraph::finalizePrinting`` (block.cc:3680): recursivo."""
+        for bl in self.blocks:
+            bl.finalize_printing()
 
     def scope_break(self, curexit: int, curloopexit: int) -> None:
         """``BlockGraph::scopeBreak`` (block.cc:1284): cada hijo recibe como
@@ -1372,11 +1380,13 @@ class BlockSwitch(_BlockContainer):
         # Metadatos por caso (block.cc:3618 BlockSwitch::addCase), alineados
         # con ``cases[1:]``: arista de salida del switch, tipo de goto (0 si
         # el caso está estructurado), si es la arista ``default`` (bandera de
-        # installSwitchDefaults) y si el caso sale del switch (``sizeOut()==1``).
+        # installSwitchDefaults), si el caso sale del switch (``sizeOut()==1``)
+        # y sus etiquetas (valores del switch, block.hh:811 CaseOrder.label).
         self.case_outindex: list[int] = []
         self.case_gototype: list[int] = []
         self.case_isdefault: list[bool] = []
         self.case_isexit: list[bool] = []
+        self.case_labels: list[tuple[int, ...]] = []
         if cases:
             self.blocks = list(cases)
 
@@ -1439,6 +1449,30 @@ class BlockSwitch(_BlockContainer):
         if self.parent is None:
             return None
         return self.parent.next_flow_after(self)
+
+    def finalize_printing(self) -> None:
+        """``BlockSwitch::finalizePrinting`` (block.cc:3680): ordena los
+        casos por (``label``, ``depth``) con ``CaseOrder::compare``
+        (block.hh:973).  Sin cadenas de fallthru el ``depth`` es 0; las
+        etiquetas vienen de ``addCase`` (valores del switch)."""
+        super().finalize_printing()  # recursivo (BlockGraph)
+        if len(self.blocks) <= 2:
+            return
+        first_labels = [
+            (self.case_labels[i][0] if i < len(self.case_labels) and self.case_labels[i] else 0)
+            for i in range(len(self.blocks) - 1)
+        ]
+        order = sorted(
+            range(len(self.blocks) - 1),
+            key=lambda i: (first_labels[i], 0),
+        )
+        cases = [self.blocks[1 + i] for i in order]
+        self.blocks = [self.blocks[0]] + cases
+        self.case_outindex = [self.case_outindex[i] for i in order]
+        self.case_gototype = [self.case_gototype[i] for i in order]
+        self.case_isdefault = [self.case_isdefault[i] for i in order]
+        self.case_isexit = [self.case_isexit[i] for i in order]
+        self.case_labels = [self.case_labels[i] for i in order]
 
 
 class BlockGoto(_BlockContainer):
@@ -1512,6 +1546,9 @@ class BlockMultiGoto(BlockGoto):
         # bloque envuelto llega por identifyInternal, el ctor lo ignora.
         self.gotoedges: list[FlowBlock] = []
         self.defaultswitch = False
+        # Campo de BlockGoto (la jerarquía lo usa en markUnstructured);
+        # ``gototarget`` es una property en esta clase.
+        self.gototype = F_GOTO_GOTO
         _BlockContainer.__init__(self, "multigoto")
 
     def set_default_goto(self) -> None:
@@ -2070,7 +2107,19 @@ class BlockGraph(_BlockContainer):
         # calcula ANTES de identifyInternal, que mueve al contenedor las
         # aristas exteriores de los casos (``isexit`` = ``sizeOut() == 1``).
         switchbl = cs[0]
-        case_meta: list[tuple[int, int, bool, bool]] = []
+        # La tabla de saltos se asocia al bloque que contiene el BRANCHIND;
+        # tras colapsos parciales ese bloque puede quedar envuelto, así que se
+        # busca en el subárbol (Ghidra usa ``getExitLeaf()->subBlock(0)``).
+        label_by_target: dict[Any, tuple[int, ...]] = {}
+        stack = [switchbl]
+        while stack:
+            node = stack.pop()
+            found = getattr(node, "switch_label_by_target", None)
+            if found:
+                label_by_target = found
+                break
+            stack.extend(getattr(node, "blocks", ()))
+        case_meta: list[tuple[int, int, bool, bool, tuple[int, ...]]] = []
         for case in cs[1:]:
             outindex = switchbl.get_out_index(case)
             if outindex == -1:
@@ -2079,12 +2128,18 @@ class BlockGraph(_BlockContainer):
                     if switchbl.get_out(i).get_front_leaf() is case.get_front_leaf():
                         outindex = i
                         break
+            labels: tuple[int, ...] = ()
+            if outindex != -1:
+                front = case.get_front_leaf()
+                target_addr = getattr(front, "start_addr", None)
+                labels = tuple(label_by_target.get(target_addr, ()))
             case_meta.append(
                 (
                     outindex,
                     0,  # addCase gt=0 para los casos estructurados
                     outindex != -1 and switchbl.is_default_branch(outindex),
                     case.size_out() == 1,
+                    labels,
                 )
             )
         self.identify_internal(ret, cs)
@@ -2096,6 +2151,7 @@ class BlockGraph(_BlockContainer):
         ret.case_gototype = [m[1] for m in case_meta]
         ret.case_isdefault = [m[2] for m in case_meta]
         ret.case_isexit = [m[3] for m in case_meta]
+        ret.case_labels = [m[4] for m in case_meta]
         return ret
 
     # -- copia del grafo (block.cc:1943-1971) ------------------------------

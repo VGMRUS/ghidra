@@ -165,3 +165,161 @@ class JumpBasic:
             
         return env.get(self.indop.inputs[0])
 
+
+# ---------------------------------------------------------------------------
+# Inversión de la normalización del switch (opbehavior.cc:152-488)
+# ---------------------------------------------------------------------------
+
+
+class EvaluationError(RuntimeError):
+    """``EvaluationError`` de Ghidra: la salida no está en el rango de la
+    operación inversa."""
+
+
+def _calc_mask(size_bytes: int) -> int:
+    """``calc_mask(size)``: máscara de ``size`` bytes."""
+    return (1 << (size_bytes * 8)) - 1
+
+
+def _uintb_negate(value: int, size_bytes: int) -> int:
+    """``uintb_negate``: negación bit a bit truncada a ``size`` bytes."""
+    return (~value) & _calc_mask(size_bytes)
+
+
+def recover_input_unary(opcode: str, sizeout: int, out: int, sizein: int) -> int:
+    """``OpBehavior::recoverInputUnary`` (opbehavior.cc): dados el tamaño de
+    salida, el valor de salida y el tamaño de entrada, recupera el valor de
+    entrada de una operación unaria.  Sólo ``COPY``/``INT_ZEXT``/``INT_SEXT``/
+    ``INT_2COMP``/``INT_NEGATE`` son reversibles (opbehavior.cc:178/258/274/
+    370/384); el resto lanza ``EvaluationError`` como la base de Ghidra."""
+    if opcode == "COPY":
+        return out & _calc_mask(sizeout)
+    if opcode == "INT_ZEXT":
+        mask = _calc_mask(sizein)
+        if (mask & out) != out:
+            raise EvaluationError("Output is not in range of zext operation")
+        return out
+    if opcode == "INT_SEXT":
+        masklong = _calc_mask(sizeout)
+        maskshort = _calc_mask(sizein)
+        if (out & (maskshort ^ (maskshort >> 1))) == 0:  # entrada positiva
+            if (out & maskshort) != out:
+                raise EvaluationError("Output is not in range of sext operation")
+        else:  # entrada negativa
+            if (out & (masklong ^ maskshort)) != (masklong ^ maskshort):
+                raise EvaluationError("Output is not in range of sext operation")
+        return out & maskshort
+    if opcode == "INT_2COMP":
+        return _uintb_negate((out - 1) & _calc_mask(sizeout), sizein)
+    if opcode == "INT_NEGATE":
+        return _uintb_negate(out, sizein)
+    raise EvaluationError(
+        "Cannot recover input parameter without loss of information"
+    )
+
+
+def recover_input_binary(
+    opcode: str, slot: int, sizeout: int, out: int, sizein: int, other: int
+) -> int:
+    """``OpBehavior::recoverInputBinary`` (opbehavior.cc): recupera el valor
+    de la entrada ``slot`` conociendo la salida y la otra entrada.  Sólo
+    ``INT_ADD``/``INT_SUB``/``INT_LEFT``/``INT_RIGHT``/``INT_SRIGHT`` son
+    reversibles (opbehavior.cc:298/312/422/443/475)."""
+    if opcode == "INT_ADD":
+        return (out - other) & _calc_mask(sizeout)
+    if opcode == "INT_SUB":
+        if slot == 0:
+            res = other + out
+        else:
+            res = other - out
+        return res & _calc_mask(sizeout)
+    if opcode == "INT_LEFT":
+        if slot != 0 or other >= sizeout * 8:
+            raise EvaluationError(
+                "Cannot recover input parameter without loss of information"
+            )
+        sa = other
+        if ((out << (8 * sizeout - sa)) & _calc_mask(sizeout)) != 0:
+            raise EvaluationError("Output is not in range of left shift operation")
+        return out >> sa
+    if opcode == "INT_RIGHT":
+        if slot != 0 or other >= sizeout * 8:
+            raise EvaluationError(
+                "Cannot recover input parameter without loss of information"
+            )
+        sa = other
+        if (out >> (8 * sizein - sa)) != 0:
+            raise EvaluationError("Output is not in range of right shift operation")
+        return out << sa
+    if opcode == "INT_SRIGHT":
+        if slot != 0 or other >= sizeout * 8:
+            raise EvaluationError(
+                "Cannot recover input parameter without loss of information"
+            )
+        sa = other
+        testval = out >> (sizein * 8 - sa - 1)
+        count = 0
+        for _ in range(sa + 1):
+            if (testval & 1) != 0:
+                count += 1
+            testval >>= 1
+        if count != sa + 1:
+            raise EvaluationError("Output is not in range of right shift operation")
+        return (out << sa) & _calc_mask(sizeout)
+    raise EvaluationError(
+        "Cannot recover input parameter without loss of information"
+    )
+
+
+class NormInput:
+    """Entrada de un op de normalización: valor conocido (constante o
+    memoria resuelta) o incógnita (``value is None``)."""
+
+    __slots__ = ("value", "size")
+
+    def __init__(self, value: int | None, size: int) -> None:
+        self.value = value
+        self.size = size
+
+    @property
+    def is_constant(self) -> bool:
+        return self.value is not None
+
+
+class NormStep:
+    """Operación de normalización del switch (un paso de la cadena
+    ``switchvn -> normalvn``) con sus tamaños en bytes."""
+
+    __slots__ = ("opcode", "inputs", "out_size")
+
+    def __init__(self, opcode: str, inputs: tuple[NormInput, ...], out_size: int) -> None:
+        self.opcode = opcode
+        self.inputs = inputs
+        self.out_size = out_size
+
+
+def backup2_switch(steps: Sequence[NormStep], output: int) -> int:
+    """``JumpBasic::backup2Switch`` (jumptable.cc:472): emulación inversa a
+    lo largo de la cadena de normalización, ``switchvn -> normalvn`` en
+    ``steps``, invirtiendo cada op con ``recover_input_unary``/
+    ``recover_input_binary``.  Devuelve el valor original de la variable del
+    switch."""
+    for step in reversed(steps):
+        slot = 0
+        while slot < len(step.inputs) and step.inputs[slot].is_constant:
+            slot += 1
+        if slot >= len(step.inputs):
+            raise EvaluationError("Bad switch normalization op")
+        in_size = step.inputs[slot].size
+        if len(step.inputs) == 2:
+            other = step.inputs[1 - slot]
+            if other.value is None:
+                raise EvaluationError("Bad switch normalization op")
+            output = recover_input_binary(
+                step.opcode, slot, step.out_size, output, in_size, other.value
+            )
+        elif len(step.inputs) == 1:
+            output = recover_input_unary(step.opcode, step.out_size, output, in_size)
+        else:
+            raise EvaluationError("Bad switch normalization op")
+    return output

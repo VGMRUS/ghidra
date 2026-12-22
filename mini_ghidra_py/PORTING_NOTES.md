@@ -1517,3 +1517,44 @@ aarch64_be, x86, x86_64} ("thumb" no es valor válido del CLI aunque
   fuera del alcance — el cargador solo admite x86/ARM/AARCH64.
 
 Ver tambien: DIFFERENTIAL.md (primera pasada vs Ghidra Java 12.2, 2026-12-20).
+
+### Etiquetas numéricas de switch (`case N:`) + maquinaria de recuperación — DONE (sesión 16, `case_labels`+`recover_input_*`)
+
+**Decisión de alcance**: las etiquetas de caso son las POSICIONES en la
+tabla de saltos — la normalización de mini (JumpBasic) es identidad (el
+traceo del slice sigue sólo el cálculo de dirección), que es el caso que
+Ghidra resuelve con `backup2Switch` sobre un camino trivial. El wiring
+completo de `backup2Switch` para normalización NO identidad queda pendiente
+documentado; su maquinaria (`recover_input_unary/binary` +
+`backup2_switch`) está portada y testeada como gancho (opbehavior.cc:152-
+488 + jumptable.cc:472).
+
+Componentes (block.cc:3680, block.hh:973, printc.cc:3281):
+
+- `BlockSwitch.case_labels` (metadato `CaseOrder.label` por caso, tuplas
+  multi-etiqueta) rellenado por `new_block_switch` desde el mapa
+  `switch_label_by_target` que `_install_switch_defaults` adjunta
+  (posición en la tabla → bloque CONTIENDE del destino, como
+  `flow.target()->getParent()` de JumpTable::switchOver); el mapa se busca
+  en el subárbol del bloque de switch (puede quedar envuelto en el colapso).
+- `finalize_printing` (FlowBlock no-op, recursivo en contenedores;
+  BlockSwitch ordena casos estable por (primera etiqueta, depth=0) = la
+  mitad `CaseOrder::compare` de block.hh:973 — `depth` es 0 sin cadenas de
+  fallthru; el sort se llama en ActionFinalStructure después de
+  `order_blocks`).
+- Printer: una línea `case N:` por etiqueta + `default:` para el caso
+  default (emitSwitchCase, printc.cc:3281); sin etiquetas → fallback
+  `case 0xADDR:` (grafo manual sin tabla).
+- Maquinaria jumptable.py: `EvaluationError`, `calc_mask`, `uintb_negate`,
+  `recover_input_unary` (COPY/INT_ZEXT/INT_SEXT/INT_2COMP/INT_NEGATE),
+  `recover_input_binary` (INT_ADD/INT_SUB/INT_LEFT/INT_RIGHT/INT_SRIGHT con
+  la validación de bits de IntSright `count==sa+1`), `NormInput`/`NormStep`
+  y `backup2_switch` (camina la cadena al revés invirtiendo cada op).
+
+Tests: `TestRecoverMachinery` (3: inversiones unarias/binarias + errores,
+backup2_switch) y `TestFinalizePrintingSort` (orden por etiqueta) en
+test_install_switch_defaults.py (14 en el fichero). 588 OK.
+
+Notas: el flag de default (`is_default_branch` → `default:`) es de la
+versión previa (installSwitchDefaults, `04d642f1`). `BlockMultiGoto` ahora
+inicializa `gototype` (marcado de gotos lo requería).

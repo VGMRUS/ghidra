@@ -6157,6 +6157,19 @@ class SemanticDecompiler:
         safe = _c_identifier(location)
         return f"phi_{safe}_loc_{block_start:X}"
 
+    def _block_start_for(self, address: int) -> int | None:
+        """Bloque plano que contiene ``address`` (``flow.target`` →
+        ``getParent`` de Ghidra)."""
+        for raw in self._blocks:
+            instructions = getattr(raw, "instructions", None)
+            if not instructions:
+                continue
+            lo = instructions[0].address
+            hi = instructions[-1].next_address
+            if lo <= address < hi:
+                return raw.start
+        return None
+
     def _install_switch_defaults(self, graph: Any) -> None:
         """``Funcdata::installSwitchDefaults`` (funcdata_block.cc:706).
 
@@ -6187,6 +6200,16 @@ class SemanticDecompiler:
             pos = switch_default_position(targets, edge_targets)
             if pos != -1:
                 fb.set_default_switch(pos)
+            # Etiquetas de caso (JumpBasic::buildLabels con normalización
+            # identidad): el valor del switch es la posición en la tabla.
+            # Se asocian al bloque que CONTIENE el destino (Ghidra mapea por
+            # ``flow.target(addr)->getParent()`` en JumpTable::switchOver).
+            label_by_target: dict[Any, list[int]] = {}
+            for index, target in enumerate(targets):
+                block_start = self._block_start_for(target)
+                key = target if block_start is None else block_start
+                label_by_target.setdefault(key, []).append(index)
+            fb.switch_label_by_target = label_by_target
 
     def _attach_complexity(self, graph: Any) -> None:
         """``BlockBasic::isComplex`` (block.cc:2417) sobre la capa SSA.
@@ -6283,6 +6306,7 @@ class SemanticDecompiler:
             # ActionFinalStructure::apply (blockaction.cc:2195): orden
             # final, marcas de break y gotos.
             graph.order_blocks()
+            graph.finalize_printing()
             graph.scope_break(-1, -1)
             graph.mark_unstructured()
             graph.mark_label_bump_up(False)
@@ -6611,7 +6635,18 @@ class SemanticDecompiler:
                     if is_default or addr is None:
                         res.append("default:")
                     else:
-                        res.append(f"case {addr:#x}:")
+                        # emitSwitchCase (printc.cc:3281): una línea por
+                        # etiqueta del caso (valores del switch).
+                        labels = (
+                            getattr(b, "case_labels", ())[index]
+                            if index < len(getattr(b, "case_labels", ()))
+                            else ()
+                        )
+                        if labels:
+                            for label in labels:
+                                res.append(f"case {label}:")
+                        else:
+                            res.append(f"case {addr:#x}:")
                     body = render_block(case)
                     res.extend(indent(body))
                     if not body or not body[-1].strip().startswith("goto "):
