@@ -386,3 +386,14 @@ mini=25.759 vs Ghidra real=23.416 (sin EXTERNAL): comunes 23.183 =
 (225→233 huecos): el scan global de ARM ya cubría los calls; el residuo
 sigue concentrado en el clúster Thumb `0x39490-0x39540` (interworking
 ARM↔Thumb con otro criterio de prólogo — pendiente).
+
+### Caracterización del clúster Thumb aparente de ICM (0x39490-0x39540)
+
+No es Thumb: son stubs ARM32 idénticos `mov r0, #0; bx lr` cada 0x10 bytes
+(con relleno de ceros).  Se referencian solo desde una tabla de punteros en
+`.data` en `0xb55b40-0xb55b68` (llamadas de código vía `bl` PC-relativo, sin
+palabras absolutas).  Ghidra crea función en todas las entradas; mini solo
+en algunas (intercaladas: hay `0x394a0`/`0x394b0`/`0x394f0`, faltan
+`0x39490`/`0x394e0`/`0x39500`+).  Pendiente: decidir si el mecanismo es la
+tabla de `.data` (aquí las entradas SÍ son funciones, a diferencia de las
+vtables de GXSCC) o llamadas `bl` desde regiones que el cierre no cubre.
