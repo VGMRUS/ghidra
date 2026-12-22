@@ -35,6 +35,13 @@ from minighidra.arm_backend import (
     _recover_switch8_callfixups,
 )
 from minighidra.ssa import _register_family
+from minighidra.decompiler import (
+    _binary,
+    _const,
+    _unary,
+    _var,
+    _zero_extend,
+)
 
 
 class ArmSupportTests(unittest.TestCase):
@@ -6137,6 +6144,67 @@ def _minimal_elf(
     content[names_offset : names_offset + len(shstrtab)] = shstrtab
     content[shoff : shoff + len(sections)] = sections
     return bytes(content)
+
+
+class CbranchConditionCollapseTests(unittest.TestCase):
+    """ArmArtifactsBuilder._collapse_bool: Ghidra's comparison rule chain.
+
+    ``RuleSub2Add`` + ``RuleEqual2Zero`` (``(a - b) ==/!= 0 => a ==/!= b``),
+    ``RuleBoolNegate`` (``!(A < B) => B >= A``) and ``RuleLessNotEqual``
+    (``BOOL_AND[(s)lessequal, notequal] => (s)less``) composed bottom-up on
+    the CBRANCH condition tree.
+    """
+
+    def setUp(self):
+        from minighidra.arm_print import ArmArtifactsBuilder
+
+        self.art = object.__new__(ArmArtifactsBuilder)
+        self.a = _var("a", 32)
+        self.b = _var("b", 32)
+
+    def test_rule_equal2zero_folds_sub_compare_zero(self):
+        sub = _binary("sub", self.a, self.b, 32)
+        node = _binary("ne", sub, _const(0, 8), 1)
+        folded = self.art._collapse_bool(node)
+        self.assertEqual(folded.kind, "op")
+        self.assertEqual(folded.value, "ne")
+        self.assertEqual(folded.args[0], self.a)
+        self.assertEqual(folded.args[1], self.b)
+
+    def test_rule_boolnegate_flips_ordered_comparison(self):
+        less = _binary("ult", self.a, self.b, 1)
+        node = _unary("boolnot", less, 1)
+        folded = self.art._collapse_bool(node)
+        self.assertEqual(folded.value, "ule")
+        self.assertEqual(folded.args[0], self.b)
+        self.assertEqual(folded.args[1], self.a)
+
+    def test_rule_lessnotequal_sees_through_boolean_wrappers(self):
+        le = _binary("ule", _const(97, 8), self.a, 1)
+        ne = _binary("ne", self.a, _const(97, 32), 1)
+        node = _binary(
+            "land", _zero_extend(le, 8), _zero_extend(ne, 8), 1
+        )
+        folded = self.art._collapse_bool(node)
+        self.assertEqual(folded.value, "ult")
+        self.assertEqual(folded.args[0], _const(97, 8))
+        self.assertEqual(folded.args[1], self.a)
+
+    def test_full_bhi_flag_expansion_collapses_to_one_compare(self):
+        # cmp w8, #0x61; b.hi ->  BOOL_AND(LE(0x61, x),
+        #     BOOL_NEGATE(EQ(SUB(x, 0x61), 0)))  =>  0x61 < x
+        inner = _binary("add", _var("param_2", 32), _const(2, 32), 32)
+        le = _binary("ule", _const(97, 8), inner, 1)
+        sub = _binary("sub", inner, _const(97, 32), 32)
+        eq = _binary("eq", sub, _const(0, 8), 1)
+        ne = _unary("boolnot", eq, 1)
+        node = _binary(
+            "land", _zero_extend(le, 8), _zero_extend(ne, 8), 1
+        )
+        folded = self.art._collapse_bool(node)
+        self.assertEqual(folded.value, "ult")
+        self.assertEqual(folded.args[0], _const(97, 8))
+        self.assertEqual(folded.args[1], inner)
 
 
 if __name__ == "__main__":

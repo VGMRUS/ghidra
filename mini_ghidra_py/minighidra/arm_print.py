@@ -912,7 +912,8 @@ class ArmArtifactsBuilder:
             node = _Expr(expr.kind, expr.value, args, expr.bits)
 
         def op_is(candidate: _Expr, name: str) -> bool:
-            return candidate.kind == "op" and candidate.value == name
+            # Binary operators are kind "op"; unary ones kind "unary".
+            return candidate.kind in ("op", "unary") and candidate.value == name
 
         def make_op(name: str, in_args, bits) -> _Expr:
             return _Expr("op", name, tuple(in_args), bits)
@@ -964,7 +965,7 @@ class ArmArtifactsBuilder:
         if op_is(node, "boolnot") and len(args) == 1:
             inner = bool_inner(args[0])
             flip = None
-            if inner.kind == "op":
+            if inner.kind in ("op", "unary"):
                 flip = self._BOOLNEGATE_FLIP.get(inner.value)
             if flip is not None and len(inner.args) == 2:
                 flipped, swap = flip
