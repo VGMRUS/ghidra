@@ -8034,6 +8034,15 @@ class SemanticDecompiler:
                 operator = self._BINARY_OPERATORS.get(operation)
             if operator is None:
                 return None
+            if kind == "op" and operation in {"eq", "ne"}:
+                # TypeOpEqual/NotEqual::getInputCast (typeop.cc:944/1008):
+                # castStandard(...,false,false) — mismo tamaño int↔uint sin
+                # cast; el cast aparece sólo con el cambio de tamaño.
+                width = max(left.bits, right.bits)
+                if left.bits != width:
+                    left_ast = CCast(_unsigned_type(width), left_ast)
+                if right.bits != width:
+                    right_ast = CCast(_unsigned_type(width), right_ast)
             if kind == "op" and operation in {"ult", "ule", "ugt", "uge"}:
                 width = max(left.bits, right.bits)
                 type_name = _unsigned_type(width)

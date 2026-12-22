@@ -65,6 +65,20 @@ class CastStandardTests(unittest.TestCase):
         node = self._ast(compare)
         self.assertIsInstance(node.right, CCast)
 
+    def test_eq_same_width_needs_no_casts(self) -> None:
+        # TypeOpEqual (false,false): int↔uint del mismo tamaño sin cast.
+        compare = _Expr("op", "eq", (_ld(), _cst(0)), bits=1)
+        node = self._ast(compare)
+        self.assertNotIsInstance(node.left, CCast)
+        self.assertNotIsInstance(node.right, CCast)
+
+    def test_eq_casts_only_the_narrow_operand(self) -> None:
+        compare = _Expr("op", "eq", (_ld(8), _ld(32)), bits=1)
+        node = self._ast(compare)
+        self.assertIsInstance(node.left, CCast)
+        self.assertEqual(node.left.type_name, "uint32_t")
+        self.assertNotIsInstance(node.right, CCast)
+
     def test_zext_of_load_prints_a_single_outer_cast(self) -> None:
         zext = _Expr("zext", args=(_ld(8),), bits=32)
         node = self._ast(zext)

@@ -1644,3 +1644,11 @@ de normalización esté disponible para la fuente de salto (el gancho
 
 Tests: test_jumptable_model.py 8 (2 de wiring: alineación dirección↔etiqueta
 y consumidor con etiquetas del modelo). 607 OK.
+
+### eq/ne: cast por cambio de tamaño — DONE
+
+`TypeOpEqual/NotEqual::getInputCast` (typeop.cc:944/1008,
+`castStandard(...,false,false)`): en la ruta C AST, eq/ne ahora castea el
+operando más estrecho cuando los anchos difieren (mismo tamaño int↔uint
+sigue sin cast — `care_uint_int=false`). Tests: 2 en test_expression_casts
+(13 en el fichero). 609 OK.
