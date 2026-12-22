@@ -404,3 +404,15 @@ vtables de GXSCC) o llamadas `bl` desde regiones que el cierre no cubre.
   `.ARM.exidx`) y las relocs (el PLT de GTK, ajeno).  Ghidra crea exactamente
   7 de los 12 stubs de la tabla; el criterio que los distingue de los otros
   5 queda abierto.
+
+### Pistas para los 135 extras de data-pointer (próxima sesión)
+
+Leído `OperandReferenceAnalyzer`/`DataOperandReferenceAnalyzer` a fondo:
+la opción "Subroutine References" (`subroutinesEnabled`) va **activada por
+defecto**, pero `createFunctions` está comentado/vacío en la clase base Y
+anulado ("don't ever create a function from a data pointer") en la de datos;
+`disTargets` se acumula sin consumirse.  Es decir: Ghidra NO crea funciones
+desde punteros con estos analizadores — el mecanismo real de las 234
+funciones "SOLO data pointer" de GXSCC sigue siendo otro (candidatos:
+tipado de punteros-a-función vía ConstantPropagationContextEvaluator, o
+patrones que mini no cubre).  Investigación abierta.
