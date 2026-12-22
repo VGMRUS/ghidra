@@ -6206,6 +6206,15 @@ class CbranchConditionCollapseTests(unittest.TestCase):
         self.assertEqual(folded.args[0], _const(97, 8))
         self.assertEqual(folded.args[1], inner)
 
+    def test_rule_lessnotequal_signed_variant(self):
+        le = _binary("sle", self.a, self.b, 1)
+        ne = _binary("ne", self.b, self.a, 1)
+        node = _binary("land", le, ne, 1)
+        folded = self.art._collapse_bool(node)
+        self.assertEqual(folded.value, "slt")
+        self.assertEqual(folded.args[0], self.a)
+        self.assertEqual(folded.args[1], self.b)
+
 
 if __name__ == "__main__":
     unittest.main()
