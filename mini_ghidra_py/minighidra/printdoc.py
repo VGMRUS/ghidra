@@ -1660,7 +1660,7 @@ class DocumentBuilder:
                 expression=self._expr_from_text(assignment.group("rhs"), op),
             )
 
-        return PrintStatement(kind="raw", op=op, text=text)
+        return PrintStatement(kind="raw", op=op, text=text.rstrip().removesuffix(";"))
 
     def _match_call(self, text: str, address: Optional[int]) -> Optional[PrintStatement]:
         if address is None:

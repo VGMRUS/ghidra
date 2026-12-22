@@ -4751,8 +4751,12 @@ class ArmSupportTests(unittest.TestCase):
     def test_arm_semantic_decompiler_boundaries_are_explicit(self) -> None:
         analyzer = self.analyze(bytes.fromhex("200080d2c0035fd6"), "aarch64")
         function = analyzer.functions[0x1000]
-        with self.assertRaises(NotImplementedError):
-            analyzer.print_function(function)
+        # print_function ya está portado para ARM (arm_print.ArmArtifactsBuilder
+        # produce los mismos artifacts que consume PrintC).
+        printed = analyzer.print_function(function)
+        self.assertIn("uint64_t", printed)
+        self.assertIn("v0 = 1;", printed)
+        self.assertIn("return v0;", printed)
         self.assertIn("uint64_t", analyzer.pseudocode(function))
         self.assertTrue(analyzer.infer_prototype(function).locked is False)
 

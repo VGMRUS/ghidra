@@ -2517,9 +2517,18 @@ class Analyzer:
         ``PackedEncode`` (Ghidra's binary marshaling format) instead of XML and
         returns ``bytes``; it requires ``markup=True``.
         """
-        if self.image.architecture not in {"x86", "x86_64"}:
+        if self.image.architecture not in {
+            "x86",
+            "x86_64",
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }:
             raise NotImplementedError(
-                "La impresión de pseudocódigo ARM todavía no está portada."
+                f"La impresión de {self.image.architecture} todavía no está portada."
             )
         import io
 
@@ -2536,7 +2545,19 @@ class Analyzer:
                 "La salida empaquetada (PackedEncode) necesita markup=True"
             )
 
-        artifacts = SemanticDecompiler(self).decompile_artifacts(target)
+        if self.image.architecture in {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }:
+            from .arm_print import ArmArtifactsBuilder
+
+            artifacts = ArmArtifactsBuilder(self, target).build()
+        else:
+            artifacts = SemanticDecompiler(self).decompile_artifacts(target)
         printable = build_printable_function(artifacts)
 
         printer = PrintC(self)

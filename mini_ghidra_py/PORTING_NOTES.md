@@ -1667,3 +1667,108 @@ cálculo de dirección desde ahí. No inventar heurísticas.
 
 Regresión verificada tras los cambios de jumptable/blockaction:
 GXSCC 1912 funciones, ICM 25,759 (557.4s) — recuentos exactos.
+
+# Puerto de PrintC a ARM32/AArch64 (sesión 19, 2026-12-22)
+
+`minighidra/arm_print.py` + `analysis.py::print_function` (session 19).
+Ghidra's printing engine (`printdoc.py` / `printc.py`, ported earlier in this
+series) is architecture-neutral: it consumes `DecompileArtifacts` — statement
+lines with `/* 0xADDR */` prefixes, terminator records, call records and an
+`_Expr`/render-catalog bridge.  The x86 front-end produced those artifacts
+inside `decompiler.py::_render`.  This port adds the ARM32/AArch64 front-end
+(`ArmArtifactsBuilder`) that builds the same artifacts from the SLEIGH p-code
+SSA (`arm_decompiler._ArmRenderer` naming, `arm_infer` AAPCS prototypes), so
+`Analyzer.print_function` now dispatches:
+
+- `arm`, `arm_be`, `arm_thumb`, `arm_thumb_be`, `aarch64`, `aarch64_be` →
+  `ArmArtifactsBuilder` → PrintC.
+- other arches → original `_render` pipeline.
+- no SSA (unsupported decode) → `NotImplementedError` (unchanged).
+
+## Design decisions (all Ghidra-faithful)
+
+1. **Flat one-deep expression model.**  The heritage is byte-granular, so
+   recursive expression trees blow up exponentially in the RPN emitter.
+   Statements are one p-code op each; operands are `var` references
+   (`_value_ref`), with `extract`/`concat` only for slice/piece operands.
+   Ghidra's `-no-decompile` printer (`PrintC::push`) has the same flat shape.
+
+2. **`COPY` aliasing.**  A `COPY` whose source is a plain variable is not
+   printed; its output name resolves to the source (`_alias`).  Multi-byte
+   copies whose byte run folds to a single var (register moves, `mov x1, x0`)
+   alias the same way — the statements disappear entirely.
+
+3. **Byte-run folding (`_folded_pieces`).**  The heritage splits register and
+   memory values into byte values.  When the pieces of a `PIECE`/composite
+   are:
+   - slices of one source covering its full width → the source var;
+   - a contiguous low-byte run of one source → `extract(source, 0, n*8)`
+     (prints as a narrowing cast, `(uint32_t)v234`);
+   - the input bytes of one register (`x29_in` runs, `param_1` runs) → the
+     register/parameter var;
+   the reassembly is algebraically the identity and folds away.
+
+4. **Branch-condition condensation.**  A boolean value defined by a compare
+   (`INT_EQUAL` …), possibly through a single-use `COPY` chain (the `cmp`
+   flag lowering inserts `COPY NZCV`), consumed only by one `CBRANCH`, is
+   merged into the branch condition (`if (v27 == 0) goto …`) exactly like
+   Ghidra's `merge.CompareIntoBranch`; the defining statements are dropped.
+
+5. **Dead-code elimination.**  Pure ops (`COPY`/`INT_*`/`SUBPIECE`/`PIECE`/
+   `MULTIEQUAL`/…) whose outputs no surviving statement, phi, terminator or
+   condensed condition needs are dropped — the `cmp` fan-out (carry, borrow,
+   sign flags) disappears from the print like Ghidra's dead-code pass.
+
+6. **Machine-block grouping.**  The p-code CFG splits machine blocks at
+   internal ops (`ret` = `COPY`+`RETURN`; `b.eq` = `CBRANCH`+`BRANCH`
+   siblings).  Blocks are grouped by `machine_block_start`; the terminator is
+   the first real terminator in the group; fallthrough walks internal
+   siblings; a branch to its own group start prints as fallthrough (no
+   self-goto).  Labels stay `loc_<HEX>` inside the function, `code_<fmt>` for
+   external/fixed addresses — the canonical PrintC naming (`code_r0x00401000`
+   is asserted by the x86 tests; it is not a defect).
+
+7. **Returns.**  `RETURN` prints `return <val>;` from the first return-site
+   register value (or bare `return;`), plus a terminator record with empty
+   text so the structurer follows the x86 `_RETURN_RE` convention.
+
+## Verified against the AArch64 APK corpus
+
+`libappmodules.so` 0x8f298 (`_ZdlPv` dtor loop): 260 lines; the body maps
+1:1 onto Ghidra's C (frame spills of `x29_in`…`x19_in`, `param_1[1]` byte
+load condensed into `if ((uint32_t)v234 == 0)`, `*param_1` / `**param_1`
+loads, the tail `return;`).  0x581a0 (tagged-pointer loops): 383 lines with
+the same correspondence.  From the first unfiltered attempt (1390 lines of
+concat towers) to the current print the reduction is ~4–5x, and the surviving
+statements track Ghidra's C statement-for-statement in the linear regions.
+
+## Known gaps (documented, not invented away)
+
+1. **Whole-register phi grouping.**  The heritage merges register writes at
+   byte granularity, so a join of `x0` prints as an 8-entry byte-phi run
+   (`v26 = phi(v251,v289); …`) and the return reassembles the phi bytes as a
+   concat tower.  Semantically correct; Ghidra's full-varnode heritage prints
+   one `x0 = phi(a, b)`.  Fix = whole-register phi reconstruction in the
+   artifacts front-end (group aligned byte-phi runs by `SSALocation` span,
+   fold incoming runs).  Tests pin the current behavior explicitly.
+
+2. **Load+extend merging.**  `ldrb` + `zext` prints two statements
+   (`v233 = *(uint8_t *)v224; v234 = (uint64_t)(uint8_t)v233;`) where Ghidra
+   folds the cast into the load (`(char)param_1[1]`).
+
+3. **Constant propagation of `- 0` frame/compare chains** (`v8 = 0;
+   v27 = param_1 - v8;` instead of `param_1`) — engine-level rule, applies
+   to x86 too.
+
+4. **Store texts** fall to the DocumentBuilder raw kind; the raw path strips
+   the trailing `;` before PrintC appends its own (fixed here as a shared
+   cosmetic fix in `printdoc.py::_statement`).
+
+## Tests
+
+`tests/test_arm_print.py` (5 fixtures: mov/ret prototype + no self-goto,
+condensed compare branch + flag DCE + byte-phi gap pinned, stack store of
+`param_1`, ARM32 through the same engine, multi-byte copy aliasing).
+`tests/test_arm.py::test_arm_semantic_decompiler_boundaries_are_explicit`
+re-fixtured from the old `NotImplementedError` gate to the ported behavior.
+Full suite: 614 tests green.

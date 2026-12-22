@@ -498,3 +498,22 @@ más el decompile; Ghidra headless ~11 min (análisis+lista, sin decompile).
   binarios nativos `os/linux_x86_64/{decompile,sleigh}` con `+x` (la extracción
   7z los deja sin bit de ejecución — síntoma: `openProgram: False` y error
   vacío en `decompileFunction`).
+
+## Sesión 19 — impresión PrintC portada a ARM32/AArch64 (2026-12-22)
+
+`Analyzer.print_function` ya imprime con el motor PrintC para los seis
+sub-arquitecturas ARM/AArch64: `minighidra/arm_print.py`
+(`ArmArtifactsBuilder`) construye los `DecompileArtifacts` desde la SSA
+SLEIGH con el mismo contrato que el front-end x86 (statements planos con
+direcciones, `COPY` aliasing, plegado de tiradas de bytes de registro,
+condensación de comparaciones en el `CBRANCH`, DCE de los flags del `cmp`,
+agrupación de bloques máquina sobre la CFG p-code, terminadores y
+`return`). En `libappmodules.so` el cuerpo de 0x8f298 (`_ZdlPv`) mapea
+declaración por declaración al C de Ghidra (260 líneas; 1390 en la primera
+versión sin plegar). 0x581a0: 383 líneas con la misma correspondencia.
+Suite 614 tests verdes (`tests/test_arm_print.py` añade 5 fixtures; el gate
+antiguo `NotImplementedError` de `test_arm.py` queda re-fixturado al nuevo
+comportamiento). Huecos conocidos y contratos verificados del puerto:
+`PORTING_NOTES.md` (phis de registro a nivel de bytes, merge load+extend,
+propagación de constantes en cadenas `- 0`, texto de stores en la ruta raw
+con `;` saneado en `printdoc.py`).
