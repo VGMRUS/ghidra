@@ -1422,6 +1422,30 @@ class MiniGhidraTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Arquitectura no válida"):
             BinaryImage.load(path, raw_arch="mips")
 
+    def test_bts_memory_form_reuses_one_load_temporary(self) -> None:
+        # `bts r/m32, imm8` p-code reads the containing word twice (bit test
+        # plus writeback).  The collect path materializes one temporary per
+        # distinct (address, size) read inside the instruction — with no
+        # intervening store both LOAD ops read the same memory value.
+        path = self.root / "bts-double-load.bin"
+        path.write_bytes(bytes.fromhex("0fba2800 c3"))
+        analyzer = Analyzer(BinaryImage.load(path, raw_arch="x86", base=0x1000))
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        declarations = [
+            line.strip()
+            for line in printed.splitlines()
+            if line.strip().startswith("uint") and "pcode_load_" in line
+        ]
+        self.assertEqual(len(declarations), 1, printed)
+        temporary = declarations[0].split()[1].rstrip(";")
+        assignments = [
+            line
+            for line in printed.splitlines()
+            if line.strip().startswith(f"{temporary} =")
+        ]
+        self.assertEqual(len(assignments), 1, printed)
+        self.assertIn(f"= {temporary} | 1;", printed)
+
 
 class FlowResyncAndBoundaryTests(unittest.TestCase):
     """Desensamblado con resincronización por flujo y fronteras de función.

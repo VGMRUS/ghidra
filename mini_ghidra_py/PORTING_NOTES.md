@@ -1772,3 +1772,67 @@ condensed compare branch + flag DCE + byte-phi gap pinned, stack store of
 `tests/test_arm.py::test_arm_semantic_decompiler_boundaries_are_explicit`
 re-fixtured from the old `NotImplementedError` gate to the ported behavior.
 Full suite: 614 tests green.
+
+## Segunda pasada PrintC: ActionMarkImplied + phi de registro completo (sesión 20, 2026-12-22)
+
+Continuación del puerto de impresión C para ARM y x86. Cuatro piezas, todas
+trasladadas del source de Ghidra (sin heurísticas nuevas):
+
+1. **`ActionMarkImplied` (coreaction.cc:3544) para el modelo plano ARM.**
+   Los temporales cuya expresión definitoria puede propagarse a todos sus
+   puntos de lectura se imprimen inline (como `PrintLanguage::recurse` hace
+   con los varnodes `isImplied()`); el resto queda como local con nombre.
+   Calibrado contra la verdad de Ghidra del APK: los puros multi-uso SÍ se
+   propagan (`param_1 + 2U` aparece dos veces en el dump), los LOAD
+   multi-uso o que cruzan calls/stores se quedan como locales (`plVar2`,
+   `lVar3`), y los LOAD de un solo uso sin call/store intermedio se
+   inlinean. En SSA la prueba `inflateTest` es trivial (valores
+   inmutables); los LOAD replican `checkImpliedCover`. El recuento de usos
+   se normaliza a la raíz de cada valor (la heritage parte todo en bytes:
+   los usos llegan como slices). Tope de 16 nodos por expresión expandida
+   (punto fijo decreciente) para no alimentar árboles monstruo al emisor
+   RPN.
+
+2. **Phi de registro completo (`_collect_phi_groups`).** La heritage une
+   `x0` por bytes (ocho `MULTIEQUAL`); un run completo de phis de bytes que
+   cubre un registro se imprime como UN `name = phi(...);` y la
+   reensambladura de sus bytes pliega a esa variable (los bytes sueltos
+   renderizan como `extract` del grupo). Los runs entrantes se pliegan con
+   las mismas reglas (slices de una fuente / bytes de entrada / grupos).
+
+3. **Constructores plegadores compartidos.** `_operation_expr` usa ahora
+   `_binary`/`_unary`/`_extract`/`_concat`/`_zero_extend`/`_sign_extend` de
+   `decompiler.py` (las mismas reglas de plegado del ejecutor x86):
+   `x - 0` → `x`, `trunc(zext(x))` → resize, constantes plegadas. Y
+   `RulePropagateCopy` generalizado: cualquier definición cuyo resultado
+   renderice como var simple se convierte en alias (sin statement).
+
+4. **x86: temporales `pcode_load` duplicados.** El ejecutor recto
+   materializaba un temporal por cada op LOAD en modo collect; `bts`
+   (test + writeback) y afines cargan la misma dirección dos veces y
+   imprimían dos temporales idénticos. Clave de memo `(dirección, tamaño)`
+   por instrucción con invalidación en STORE — el mismo patrón de
+   `snapshot_key` que el ejecutor por caminos ya usaba (3 funciones de
+   GXSCC: `pcode_load_8_*_4`/`_7` colapsan en uno).
+
+Correcciones de fidelidad encontradas por el camino: `_UNARY_OPS` invertía
+`INT_NEGATE` (bitnot) con `INT_2COMP` (neg); el STORE ARM imprimía
+`*(T *)addr = v` sin paréntesis (precedencia rota con `addr - 8`; x86 usa
+`*(T *)(addr)`); la ruta truncante de `_folded_pieces` construía `extract`
+crudas sin plegar.
+
+Resultados: fixtures `mov x0,#1; ret` → `return 1;`; el condicional →
+`if (param_1 == 0) goto …; v0 = phi(param_1,1); return v0;` (sin torre de
+concat, sin filas de phi por byte); `libappmodules.so` 0x8f298 baja de 260
+a 136 líneas emparejando declaración por declaración con el C de Ghidra
+(spills inline, `v253 = *(uint64_t *)param_1; v280 = *(uint64_t *)v253;`
+como los `plVar2`/`lVar3` del dump). GXSCC x86 (1912 funciones) escaneado
+completo: sin `flag_of`, sin `pcode_builtin`, sin `;;`; único patrón
+degradado los `pcode_load` duplicados (ya corregido). Suite: 615 tests.
+
+Huecos restantes (para la siguiente pasada): indexado de símbolo parcial
+(Ghidra imprime `param_1[1]` donde nosotros `*(uint8_t *)(param_1 + 8)` =
+`pushPartialSymbol`), cast firmado de comparación de byte (`(char)… == '\0'`
+vía `getInputCast`), phi de registro en bucles con runs entrantes mixtos
+(solo se agrupan runs completos), y fusionar el cast del LOAD+extend en uno
+solo.

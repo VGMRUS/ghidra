@@ -3610,6 +3610,7 @@ class SemanticDecompiler:
 
         scratch: dict[tuple[str, int, int], _Expr] = {}
         flag_updates: dict[str, _Expr] = {}
+        load_temps: dict[tuple[_Expr, int], _Expr] = {}
         previous_flags = state.flags
         for operation in operations:
             opcode = operation.opcode
@@ -3633,6 +3634,7 @@ class SemanticDecompiler:
                 if value is None:
                     return False
             elif opcode == "STORE":
+                load_temps.clear()
                 address = self._read_sleigh_varnode(
                     state, operation.inputs[1], scratch, instruction
                 )
@@ -3663,13 +3665,21 @@ class SemanticDecompiler:
                 stack_offset = self._sleigh_stack_offset(address)
                 if collect and stack_offset is None:
                     size_bits = operation.output.size_bits
-                    source = self._render(value)
-                    name = (
-                        f"pcode_load_{size_bits}_{instruction.address:X}_"
-                        f"{operation.sequence}"
-                    )
-                    emitted.append(f"{name} = {source};")
-                    value = _var(name, size_bits)
+                    cached = load_temps.get((address, size_bits))
+                    if cached is not None:
+                        # Same address and size already materialized in this
+                        # instruction with no intervening store: the p-code
+                        # reads the same memory value.
+                        value = cached
+                    else:
+                        source = self._render(value)
+                        name = (
+                            f"pcode_load_{size_bits}_{instruction.address:X}_"
+                            f"{operation.sequence}"
+                        )
+                        emitted.append(f"{name} = {source};")
+                        value = _var(name, size_bits)
+                        load_temps[(address, size_bits)] = value
             else:
                 values = tuple(
                     self._read_sleigh_varnode(state, varnode, scratch, instruction)

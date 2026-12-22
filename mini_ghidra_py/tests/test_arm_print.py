@@ -31,9 +31,10 @@ class ArmPrintC(unittest.TestCase):
     def test_mov_return_prints_prototype_and_return(self) -> None:
         analyzer = self.analyze(bytes.fromhex("200080d2c0035fd6"), "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
-        self.assertIn("uint64_t", printed)
-        self.assertIn("v0 = 1;", printed)
-        self.assertIn("return v0;", printed)
+        # ActionMarkImplied + copy propagation: the const reaches the return
+        # site directly, exactly like Ghidra's `return 1;`.
+        self.assertIn("uint64_t entry(void)", printed)
+        self.assertIn("return 1;", printed)
         # The p-code CFG splits `ret` into its own SSA block: the grouping
         # must not leak a self-goto into the output.
         self.assertNotIn("goto code_r0x00001000", printed)
@@ -50,17 +51,21 @@ class ArmPrintC(unittest.TestCase):
         self.assertNotIn("<= param_1", printed)
         self.assertIn("param_1", printed)
         self.assertIn("return", printed)
-        # The heritage merges x0 at byte granularity: the join is a byte-run
-        # of phis today (whole-register phi grouping is a documented gap).
-        self.assertIn("phi(", printed)
+        # Whole-register phi grouping: the byte-run of x0 merges prints as
+        # one phi statement, and the reassembly folds to its variable
+        # (no concat towers).
+        self.assertIn("phi(param_1,1)", printed)
+        self.assertIn("return v0;", printed)
+        self.assertNotIn("<< 0x38", printed)
 
     def test_stack_frame_stores_reference_parameters(self) -> None:
         # sub sp, sp, #16; str x0, [sp]; ldr x1, [sp]; add sp, sp, #16; ret
         code = bytes.fromhex("ff4300d1e00300f9e10340f9ff430091c0035fd6")
         analyzer = self.analyze(code, "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
-        self.assertIn("*(uint64_t *)", printed)
-        self.assertIn("= param_1;", printed)
+        # Copy propagation inlines the frame address at each read site and
+        # the store keeps the x86-quoted pointer form `*(T *)(addr)`.
+        self.assertIn("*(uint64_t *)(entry_sp - 0x10) = param_1;", printed)
         self.assertIn("return", printed)
 
     def test_arm32_prints_through_same_engine(self) -> None:
@@ -68,7 +73,7 @@ class ArmPrintC(unittest.TestCase):
         analyzer = self.analyze(bytes.fromhex("0100a0e31eff2fe1"), "arm")
         printed = analyzer.print_function(analyzer.functions[0x1000])
         self.assertIn("uint32_t", printed)
-        self.assertIn("= 1;", printed)
+        self.assertIn("return 1;", printed)
 
     def test_copy_aliases_do_not_print_temporaries(self) -> None:
         # mov x1, x0; mov x0, x1; ret — register-to-register copies alias away

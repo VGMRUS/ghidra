@@ -28,14 +28,24 @@ and the ``printdoc``/``PrintC`` emission engine.
 
 from __future__ import annotations
 
+import bisect
+
 from .arm_decompiler import _ArmRenderer
 from .decompiler import (
     CallRecord,
     DecompileArtifacts,
     SemanticDecompiler,
     StatementRecord,
+    _binary,
     _c_identifier,
+    _concat,
+    _const,
+    _extract,
     _parameter_declaration,
+    _sign_extend,
+    _unary,
+    _var,
+    _zero_extend,
     _Expr,
 )
 from .model import Function, FunctionSignature
@@ -67,8 +77,9 @@ _BINARY_OPS = {
 }
 
 _UNARY_OPS = {
-    "INT_NEGATE": "neg",
+    "INT_NEGATE": "bitnot",
     "INT_NOT": "bitnot",
+    "INT_2COMP": "neg",
     "BOOL_NEGATE": "boolnot",
 }
 
@@ -83,6 +94,57 @@ _COMPARE_OPS = {
     "BOOL_OR",
     "BOOL_XOR",
 }
+
+# Pure p-code opcodes: no side effects, so their outputs can die with their
+# last use (Ghidra's dead-code elimination) or be propagated into expression
+# trees (Ghidra's ActionMarkImplied).  ``LOAD`` joins for the DCE pass only.
+_PURE_OPS = {
+    "COPY",
+    "SUBPIECE",
+    "PIECE",
+    "MULTIEQUAL",
+    "INT_ADD",
+    "INT_SUB",
+    "INT_MULT",
+    "INT_DIV",
+    "INT_SDIV",
+    "INT_REM",
+    "INT_SREM",
+    "INT_AND",
+    "INT_OR",
+    "INT_XOR",
+    "INT_LEFT",
+    "INT_RIGHT",
+    "INT_SRIGHT",
+    "INT_EQUAL",
+    "INT_NOTEQUAL",
+    "INT_LESS",
+    "INT_LESSEQUAL",
+    "INT_SLESS",
+    "INT_SLESSEQUAL",
+    "INT_ZEXT",
+    "INT_SEXT",
+    "INT_NEGATE",
+    "INT_NOT",
+    "BOOL_AND",
+    "BOOL_OR",
+    "BOOL_XOR",
+    "BOOL_NEGATE",
+    "INT_CARRY",
+    "INT_SCARRY",
+    "INT_SBORROW",
+    "LOAD",
+}
+
+# Defining opcodes whose expressions propagate into use sites when the
+# expression stays small (Ghidra's ActionMarkImplied inflates temporaries
+# into their readers).  LOAD is special-cased; calls/stores never propagate.
+_IMPLIED_DEF_OPS = _PURE_OPS - {"MULTIEQUAL"}
+
+# Cap on the expanded node count of one implied expression (the flat model
+# mirrors Ghidra's expression trees; unbounded DAG expansion must not feed
+# the RPN emitter a monstrous tree).
+_IMPLIED_MAX_NODES = 16
 
 
 def _unsigned_type(width: int) -> str:
@@ -155,6 +217,16 @@ class ArmArtifactsBuilder:
         self._condensed_chain: set[int] = set()
         self._collect_condensed_conditions()
         self._collect_dead_code()
+        self._return_uses: dict[int, int] = {}
+        for site in self.ssa.return_sites:
+            for _name, operand in site.register_values:
+                for value_id in operand.values:
+                    self._return_uses[value_id] = self._return_uses.get(value_id, 0) + 1
+        self._phi_groups: list[dict] = []
+        self._phi_group_of_byte: dict[int, dict] = {}
+        self._implied: set[int] = set()
+        self._collect_implied_values()
+        self._collect_phi_groups()
 
     # -- branch-condition condensation -----------------------------------
 
@@ -207,43 +279,6 @@ class ArmArtifactsBuilder:
         sign, ...) that only the branch condition consumes; Ghidra's
         dead-code elimination keeps them out of the printed statements.
         """
-        pure = {
-            "COPY",
-            "SUBPIECE",
-            "PIECE",
-            "MULTIEQUAL",
-            "INT_ADD",
-            "INT_SUB",
-            "INT_MULT",
-            "INT_DIV",
-            "INT_SDIV",
-            "INT_REM",
-            "INT_SREM",
-            "INT_AND",
-            "INT_OR",
-            "INT_XOR",
-            "INT_LEFT",
-            "INT_RIGHT",
-            "INT_SRIGHT",
-            "INT_EQUAL",
-            "INT_NOTEQUAL",
-            "INT_LESS",
-            "INT_LESSEQUAL",
-            "INT_SLESS",
-            "INT_SLESSEQUAL",
-            "INT_ZEXT",
-            "INT_SEXT",
-            "INT_NEGATE",
-            "INT_NOT",
-            "BOOL_AND",
-            "BOOL_OR",
-            "BOOL_XOR",
-            "BOOL_NEGATE",
-            "INT_CARRY",
-            "INT_SCARRY",
-            "INT_SBORROW",
-            "LOAD",
-        }
         used: set[int] = set()
         for site in self.ssa.return_sites:
             for _name, operand in site.register_values:
@@ -272,7 +307,7 @@ class ArmArtifactsBuilder:
                 for operation in block.operations:
                     if operation.index in self._dropped_statements:
                         continue
-                    if operation.opcode not in pure:
+                    if operation.opcode not in _PURE_OPS:
                         continue
                     outputs = set(operation.output_parts)
                     if operation.output_value is not None:
@@ -281,6 +316,192 @@ class ArmArtifactsBuilder:
                         continue
                     self._dropped_statements.add(operation.index)
                     changed = True
+
+    def _collect_implied_values(self) -> None:
+        """Port of Ghidra's ``ActionMarkImplied`` for the flat SSA model.
+
+        ``PrintLanguage::recurse`` inlines the defining expression of every
+        ``isImplied()`` varnode at its read sites and leaves named locals for
+        the rest.  Which varnodes get implied is decided by
+        ``ActionMarkImplied``: propagate the expression when the covers of its
+        inputs survive the inflation (trivially true for SSA value ids), and
+        keep loads/calls explicit when they cross calls or stores
+        (``checkImpliedCover``).  Multi-use pure temporaries DO propagate in
+        Ghidra (``param_1 + 2U`` prints twice in the APK truth dumps); loads
+        and call results stay named locals.
+        """
+        use_count: dict[int, int] = {}
+        single_user: dict[int, object] = {}
+
+        def root(value_id: int) -> int:
+            # Byte-granular heritage: uses of a whole value arrive as uses of
+            # its slice values; liveness/propagation is per whole value.
+            value = self.ssa.value(value_id)
+            seen: set[int] = set()
+            while (
+                value.kind == "slice"
+                and value.source is not None
+                and value_id not in seen
+            ):
+                seen.add(value_id)
+                value_id = value.source
+                value = self.ssa.value(value_id)
+            return value_id
+
+        def note(value_id: int, user) -> None:
+            value_id = root(value_id)
+            use_count[value_id] = use_count.get(value_id, 0) + 1
+            if user is not None:
+                previous = single_user.get(value_id)
+                single_user[value_id] = (
+                    user if previous is None and use_count[value_id] == 1 else False
+                )
+
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if (
+                    operation.index in self._dropped_statements
+                    and operation.index not in self._condensed_chain
+                ):
+                    continue
+                for operand in operation.inputs:
+                    for value_id in operand.values:
+                        note(value_id, operation)
+        for phi in self._phis:
+            for _block_id, value_id in phi.incoming:
+                note(value_id, None)
+        for value_id, count in self._return_uses.items():
+            use_count[root(value_id)] = use_count.get(root(value_id), 0) + count
+
+        clobbers = sorted(
+            operation.instruction_address
+            for block in self.ssa.blocks
+            for operation in block.operations
+            if operation.opcode in {"STORE", "CALL", "CALLIND"}
+        )
+
+        def crosses_clobber(def_op, use_address: int) -> bool:
+            low, high = sorted((def_op.instruction_address, use_address))
+            index = bisect.bisect_right(clobbers, low)
+            return index < len(clobbers) and clobbers[index] < high
+
+        candidates: list[tuple[int, object]] = []
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                out = operation.output_value
+                if out is None or operation.index in self._dropped_statements:
+                    continue
+                if operation.opcode not in _IMPLIED_DEF_OPS:
+                    continue
+                if use_count.get(out, 0) == 0:
+                    continue
+                if operation.opcode == "LOAD":
+                    # Loads inline like Ghidra's single-use expressions only
+                    # when no call or store can clobber memory between the
+                    # load and its unique read site.
+                    user = single_user.get(out)
+                    if (
+                        user is None
+                        or user is False
+                        or user is operation
+                        or crosses_clobber(operation, user.instruction_address)
+                    ):
+                        continue
+                    self._implied.add(out)
+                    continue
+                candidates.append((out, operation))
+
+        self._implied.update(out for out, _operation in candidates)
+
+        # Size-capped propagation for pure expressions: a candidate is
+        # implied only while its expanded tree stays small.  The fixed point
+        # shrinks monotonically (dropping a candidate only shrinks trees).
+        def node_count(expression: _Expr) -> int:
+            total = 1
+            for argument in getattr(expression, "args", ()) or ():
+                if isinstance(argument, _Expr):
+                    total += node_count(argument)
+            return total
+
+        for _pass in range(32):
+            oversized: list[int] = []
+            for out, operation in candidates:
+                if out not in self._implied:
+                    continue
+                defining = self._defs[out]
+                expression = self._operation_expr(
+                    defining, self.ssa.value(out).size_bits or self.bits
+                )
+                if node_count(expression) > _IMPLIED_MAX_NODES:
+                    oversized.append(out)
+            if not oversized:
+                break
+            self._implied.difference_update(oversized)
+
+    # -- whole-register phi groups ----------------------------------------
+
+    def _collect_phi_groups(self) -> None:
+        """Group the heritage's byte-granular register phis into whole phis.
+
+        The heritage merges ``x0`` at byte granularity (eight ``MULTIEQUAL``
+        byte values), while Ghidra's varnode heritage prints one whole
+        register merge.  A complete run of byte phis covering one register
+        span is printed as a single ``name = phi(...);`` statement and the
+        reassembly of its bytes folds to that name.
+        """
+        self._phi_groups: list[dict] = []
+        self._phi_group_of_byte: dict[int, dict] = {}
+        registers = getattr(self.renderer, "registers", {})
+        by_block: dict[int, list] = {}
+        for phi in self._phis:
+            by_block.setdefault(phi.block_id, []).append(phi)
+        for block_id, phis in by_block.items():
+            by_register: dict[str, list] = {}
+            for phi in phis:
+                location = phi.location
+                if location is None or location.space != "register":
+                    continue
+                span = getattr(self.renderer, "byte_register", {}).get(location.offset)
+                if span is None:
+                    continue
+                by_register.setdefault(span[0], []).append(phi)
+            for register_name, members in by_register.items():
+                span = registers.get(register_name)
+                if span is None:
+                    continue
+                start = span.offset
+                members.sort(key=lambda phi: phi.location.offset)
+                offsets = [phi.location.offset for phi in members]
+                if offsets != list(range(start, start + span.size)):
+                    continue
+                name = self._resolve_alias(
+                    self.renderer.name_of(members[0].output_value)
+                )
+                incoming: dict[int, list] = {}
+                for phi in members:
+                    for block, value_id in phi.incoming:
+                        incoming.setdefault(block, []).append(value_id)
+                runs = tuple(tuple(incoming[block]) for block in sorted(incoming))
+                group = {
+                    "name": name,
+                    "block_id": block_id,
+                    "bytes": tuple(phi.output_value for phi in members),
+                    "offset": start,
+                    "size_bits": span.size * 8,
+                    "incoming": runs,
+                }
+                self._phi_groups.append(group)
+                for value_id in group["bytes"]:
+                    self._phi_group_of_byte[value_id] = group
+
+    def _phi_run_expr(self, ids) -> _Expr | None:
+        """Reassembly of one whole phi-group's bytes is the group variable."""
+        if not ids:
+            return None
+        group = self._phi_group_of_byte.get(ids[0])
+        if group is None or tuple(ids) != group["bytes"]:
+            return None
+        return _var(group["name"], group["size_bits"])
 
     # -- value -> _Expr ---------------------------------------------------
 
@@ -292,11 +513,14 @@ class ArmArtifactsBuilder:
         return name
 
     def _value_ref(self, value_id: int) -> _Expr:
-        """Reference an SSA value the way Ghidra references a varnode: by name.
+        """Reference an SSA value the way Ghidra references a varnode.
 
         Statement expressions stay one p-code op deep (operands are varnode
-        references, constants or address nodes); only byte slices add an
-        ``extract`` wrapper around their source reference.
+        references, constants or address nodes); byte slices add an
+        ``extract`` wrapper around their source reference.  Values marked
+        implied (``ActionMarkImplied``) inline their defining expression at
+        the read site exactly like ``PrintLanguage::recurse`` does for
+        ``isImplied()`` varnodes.
         """
         value = self.ssa.value(value_id)
         bits = value.size_bits or self.bits
@@ -304,12 +528,17 @@ class ArmArtifactsBuilder:
             source = self._value_ref(value.source)
             if value.offset_bits == 0 and (source.bits or bits) == bits:
                 return source
-            return _Expr(
-                "extract",
-                None,
-                (source, _Expr("const", value.offset_bits, (), 32)),
-                bits,
-            )
+            return _extract(source, value.offset_bits, bits)
+        if value_id in self._phi_group_of_byte:
+            group = self._phi_group_of_byte[value_id]
+            offset = 0
+            if value.storage is not None:
+                offset = value.storage.offset - group["offset"]
+            return _extract(_var(group["name"], group["size_bits"]), offset, bits)
+        if value_id in self._implied:
+            defining = self._defs.get(value_id)
+            if defining is not None:
+                return self._operation_expr(defining, bits)
         return _Expr(
             "var", self._resolve_alias(self.renderer.name_of(value_id)), (), bits
         )
@@ -349,9 +578,12 @@ class ArmArtifactsBuilder:
         The heritage models register/memory writes at byte granularity, so a
         move of ``x29`` arrives as the eight byte values of ``x29``; the C
         print of the reassembling ``PIECE`` chain is algebraically just
-        ``x29``.  Applies to full coverage only (all slices of one source, or
-        a full-span run of one register's input bytes).
+        ``x29``.  Applies to full coverage only (all slices of one source, a
+        full-span run of one register's input bytes, or one whole phi group).
         """
+        run = self._phi_run_expr(ids)
+        if run is not None:
+            return run
         first = self.ssa.value(ids[0])
         if first.kind == "slice":
             source = self.ssa.value(first.source)
@@ -369,13 +601,9 @@ class ArmArtifactsBuilder:
                 if collected >= (source.size_bits or 0):
                     return self._value_ref(first.source)
                 # Contiguous low-byte run of one source: truncation, which the
-                # typed C AST prints as a narrowing cast.
-                return _Expr(
-                    "extract",
-                    None,
-                    (self._value_ref(first.source), _Expr("const", 0, (), 32)),
-                    collected,
-                )
+                # typed C AST prints as a narrowing cast.  The smart
+                # constructor folds `trunc(zext(x))` chains away.
+                return _extract(self._value_ref(first.source), 0, collected)
             return None
         names = {self._resolve_alias(self.renderer.name_of(item)) for item in ids}
         if len(names) != 1:
@@ -400,7 +628,12 @@ class ArmArtifactsBuilder:
         return _Expr("var", names.pop(), (), self.ssa.value(ids[0]).size_bits * len(ids))
 
     def _operation_expr(self, operation, bits: int) -> _Expr:
-        """One-deep ``_Expr`` for the operation's right-hand side."""
+        """Expression tree for the operation's right-hand side.
+
+        Built with the decompiler's smart constructors so constant folding
+        and identity elimination (``x - 0``, ``extract(x, 0, full)``...) match
+        the x86 execution engine's rules.
+        """
         opcode = operation.opcode
         inputs = operation.inputs
         if opcode == "COPY" and inputs:
@@ -408,35 +641,29 @@ class ArmArtifactsBuilder:
         if opcode in _BINARY_OPS and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
-            return _Expr("op", _BINARY_OPS[opcode], (left, right), bits)
+            return _binary(_BINARY_OPS[opcode], left, right, bits)
         if opcode in _UNARY_OPS and inputs:
-            return _Expr(
-                "unary",
-                _UNARY_OPS[opcode],
-                (self._operand_expr(inputs[0], bits),),
-                bits,
-            )
+            return _unary(_UNARY_OPS[opcode], self._operand_expr(inputs[0], bits), bits)
         if opcode == "INT_ZEXT" and inputs:
-            source = self._operand_expr(inputs[0], 0)
-            return _Expr("zext", None, (source,), bits)
+            return _zero_extend(self._operand_expr(inputs[0], 0), bits)
         if opcode == "INT_SEXT" and inputs:
-            source = self._operand_expr(inputs[0], 0)
-            return _Expr("sext", None, (source,), bits)
+            return _sign_extend(self._operand_expr(inputs[0], 0), bits)
         if opcode == "SUBPIECE" and len(inputs) >= 2:
             source = self._operand_expr(inputs[0], 0)
             offset = self._operand_expr(inputs[1], 32)
-            return _Expr("extract", None, (source, offset), bits)
+            offset_bits = int(offset.value) if offset.kind == "const" else 0
+            return _extract(source, offset_bits, bits)
         if opcode == "PIECE" and len(inputs) >= 2:
             high = self._operand_expr(inputs[0], 0)
             low = self._operand_expr(inputs[1], 0)
-            return _Expr("concat", low.bits or 0, (high, low), bits)
+            return _concat(high, low, low.bits or 0)
         if opcode == "LOAD" and inputs:
             address = self._operand_expr(inputs[-1], self.bits)
             return _Expr("load", None, (address,), bits)
         if opcode in {"INT_CARRY", "INT_SCARRY", "INT_SBORROW"} and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
-            return _Expr("op", "add", (left, right), bits)
+            return _binary("add", left, right, bits)
         name = self.renderer.name_of(operation.output_value)
         return _Expr("var", self._resolve_alias(name), (), bits)
 
@@ -518,6 +745,13 @@ class ArmArtifactsBuilder:
             return
         if operation.index in self._dropped_statements:
             return
+        if (
+            operation.output_value is not None
+            and operation.output_value in self._implied
+        ):
+            # ActionMarkImplied propagation: the definition is printed at
+            # each read site instead of as its own statement.
+            return
         address = operation.instruction_address
         if opcode == "RETURN":
             self._append_statement(
@@ -557,18 +791,24 @@ class ArmArtifactsBuilder:
                 value = self._operand_expr(inputs[2], 0)
                 text = (
                     f"*({_unsigned_type(value.bits or 8)} *)"
-                    f"{self._render_expr(pointer)} = {self._render_expr(value)};"
+                    f"({self._render_expr(pointer)}) = {self._render_expr(value)};"
                 )
             else:
                 text = "/* store */;"
             self._append_statement(block_lines, address, text)
             return
         if operation.output_value is not None:
-            output = self._resolve_alias(self.renderer.name_of(operation.output_value))
+            raw_name = self.renderer.name_of(operation.output_value)
+            output = self._resolve_alias(raw_name)
             expression = self._operation_expr(
                 operation,
                 self.ssa.value(operation.output_value).size_bits or self.bits,
             )
+            if expression.kind == "var" and str(expression.value) != output:
+                # RulePropagateCopy on the rendered result: e.g. `x - 0`
+                # folded to a plain reference; alias instead of a statement.
+                self._alias[raw_name] = self._resolve_alias(str(expression.value))
+                return
             self._append_statement(
                 block_lines,
                 address,
@@ -835,13 +1075,29 @@ class ArmArtifactsBuilder:
             block_lines: list[str] = []
             call_records: list[CallRecord] = []
             for ssa_block in ssa_blocks:
+                grouped_bytes = {
+                    byte
+                    for group in self._phi_groups
+                    if group["block_id"] == ssa_block.identifier
+                    for byte in group["bytes"]
+                }
                 for phi in self.ssa.phi_by_block.get(ssa_block.identifier, ()):
+                    if phi.output_value in grouped_bytes:
+                        continue
                     name = self._resolve_alias(self.renderer.name_of(phi.output_value))
                     rendered = ", ".join(
-                        self._resolve_alias(self.renderer.name_of(value))
+                        self._render_expr(self._value_ref(value))
                         for _source, value in phi.incoming
                     )
                     block_lines.append(f"{name} = phi({rendered});")
+                for group in self._phi_groups:
+                    if group["block_id"] != ssa_block.identifier:
+                        continue
+                    rendered = ", ".join(
+                        self._render_expr(self._pieces_expr(run, group["size_bits"]))
+                        for run in group["incoming"]
+                    )
+                    block_lines.append(f"{group['name']} = phi({rendered});")
                 for operation in ssa_block.operations:
                     self._operation_lines(operation, block_lines, call_records)
             if call_records:
@@ -913,6 +1169,11 @@ class ArmArtifactsBuilder:
         for text in texts:
             used.update(token.findall(text))
         widths: dict[str, int] = {}
+        for group in self._phi_groups:
+            if group["name"] in used and group["name"] not in declared:
+                widths[group["name"]] = max(
+                    widths.get(group["name"], 0), group["size_bits"]
+                )
         for value in self.ssa.values:
             name = self._resolve_alias(self.renderer.name_of(value.identifier))
             if name in declared or name not in used:

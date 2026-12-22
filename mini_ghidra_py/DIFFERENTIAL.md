@@ -517,3 +517,18 @@ comportamiento). Huecos conocidos y contratos verificados del puerto:
 `PORTING_NOTES.md` (phis de registro a nivel de bytes, merge load+extend,
 propagación de constantes en cadenas `- 0`, texto de stores en la ruta raw
 con `;` saneado en `printdoc.py`).
+
+## Sesión 20 — segunda pasada PrintC (2026-12-22)
+
+`ActionMarkImplied` portado al modelo plano ARM (inlining de temporales en
+sus puntos de lectura, LOAD con chequeo de cruce call/store como
+`checkImpliedCover`, tope de nodos), phis de registro completo (el run de
+bytes de `x0` imprime como un `phi` y la reensambladura pliega a su
+variable), constructores plegadores compartidos con el ejecutor x86
+(`x - 0`, `trunc(zext())`, constantes) y `RulePropagateCopy` generalizado.
+x86: memo de LOADs por `(dirección, tamaño)` en el executor recto — `bts`
+y afines ya no duplican temporales `pcode_load` (3 funciones GXSCC). Fixes:
+`INT_NEGATE`/`INT_2COMP` invertidos en `_UNARY_OPS`, paréntesis del puntero
+en STORE ARM, `extract` sin plegar en `_folded_pieces`. 0x8f298: 136
+líneas (de 260) emparejadas con el C de Ghidra. Detalle completo en
+`PORTING_NOTES.md` (capítulo «Segunda pasada PrintC»). Suite: 615 tests.
