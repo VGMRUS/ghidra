@@ -41,9 +41,15 @@ class ActionFinalStructure(Action):
         super().__init__(group, "finalstructure")
 
     def apply(self, data: PcodeLikeGraph) -> int:
-        # Garantiza que data.structure exista; order_blocks()/scope_break()/
-        # mark_unstructured() siguen sin portar (ver PORTING_NOTES.md).
-        _get_block_graph(data)
+        # ``ActionFinalStructure::apply`` (blockaction.cc:2195): orden
+        # final, breaks y gotos.  ``finalizePrinting`` (block.cc:3680)
+        # requiere un JumpTable por caso (etiquetas numéricas) y sigue
+        # pendiente: los casos conservan su orden de aristas.
+        graph = _get_block_graph(data)
+        graph.order_blocks()
+        graph.scope_break(-1, -1)  # Poner los break
+        graph.mark_unstructured()  # Poner los goto
+        graph.mark_label_bump_up(False)
         self.count = 0
         return 0
 

@@ -34,6 +34,7 @@ Desviaciones documentadas (ver ``PORTING_NOTES.md``)
 
 from __future__ import annotations
 
+from functools import cmp_to_key
 from typing import Any, Optional, Sequence
 
 # ---------------------------------------------------------------------------
@@ -79,6 +80,42 @@ LOOP_DAG_MASK = F_IRREDUCIBLE | F_BACK_EDGE | F_LOOP_EXIT_EDGE | F_GOTO_EDGE
 DECISION_MASK = F_IRREDUCIBLE | F_BACK_EDGE | F_GOTO_EDGE
 # Máscara de ``isGotoIn/Out`` (block.hh).
 GOTO_MASK = F_IRREDUCIBLE | F_GOTO_EDGE
+
+
+def mark_copy_block(bl: Optional[FlowBlock], fl: int) -> None:
+    """``BlockGraph::markCopyBlock`` (block.cc:1246): marca la primera hoja."""
+    if bl is not None:
+        leaf = bl.get_front_leaf()
+        if leaf is not None:
+            leaf._set_flag(fl)
+
+
+def compare_final_order(bl1: FlowBlock, bl2: FlowBlock) -> int:
+    """``FlowBlock::compareFinalOrder`` (block.cc:718) como comparador de
+    orden: el bloque de entrada primero, los ``return`` al final, el resto
+    por índice."""
+    if bl1.get_index() == bl2.get_index():
+        return 0
+    if bl1.get_index() == 0:
+        return -1
+    if bl2.get_index() == 0:
+        return 1
+    op1 = bl1.last_op()
+    op2 = bl2.last_op()
+    ret1 = op1 is not None and getattr(op1, "is_return", False)
+    ret2 = op2 is not None and getattr(op2, "is_return", False)
+    if op1 is not None:
+        if op2 is not None:
+            if ret1 and not ret2:
+                return 1
+            if not ret1 and ret2:
+                return -1
+        if ret1:
+            return 1
+    elif op2 is not None:
+        if ret2:
+            return -1
+    return -1 if bl1.get_index() < bl2.get_index() else 1
 
 
 def switch_default_position(
@@ -428,6 +465,13 @@ class FlowBlock:
     def mark_unstructured(self) -> None:
         """``FlowBlock::markUnstructured`` (sólo las estructuras lo reimplementan)."""
 
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``FlowBlock::scopeBreak`` (block.hh:210): base no-op."""
+
+    def last_op(self) -> Optional[Any]:
+        """``FlowBlock::lastOp`` (block.hh:248): base sin operación."""
+        return None
+
     def is_complex(self) -> bool:
         """``FlowBlock::isComplex``: ¿demasiado complejo para ser condición?"""
         return True
@@ -731,6 +775,12 @@ class BlockBasic(FlowBlock):
         # Número de sentencias del bloque; sin p-code no se puede calcular como
         # hace BlockBasic::isComplex, se usa sólo como documentación del límite.
         self.statement_count = 1
+        # Última instrucción del bloque (para ``lastOp``/compareFinalOrder).
+        self.last_instruction: Optional[Any] = None
+
+    def last_op(self) -> Optional[Any]:
+        """``BlockBasic::lastOp`` (block.hh:508): la última instrucción."""
+        return self.last_instruction
 
     def get_start(self) -> Any:
         return self.start_addr
@@ -768,6 +818,19 @@ class _BlockContainer(FlowBlock):
         if 0 <= i < len(self.blocks):
             return self.blocks[i]
         return None
+
+    def mark_unstructured(self) -> None:
+        """``BlockGraph::markUnstructured`` (block.cc:1263): recursivo."""
+        for bl in self.blocks:
+            bl.mark_unstructured()
+
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockGraph::scopeBreak`` (block.cc:1284): cada hijo recibe como
+        ``curexit`` el índice del siguiente hermano (el último, el que entra)."""
+        for i, curbl in enumerate(self.blocks):
+            nxt = self.blocks[i + 1] if i + 1 < len(self.blocks) else None
+            ind = curexit if nxt is None else nxt.get_index()
+            curbl.scope_break(ind, curloopexit)
 
     def add_block(self, bl: FlowBlock) -> None:
         """``BlockGraph::addBlock``."""
@@ -877,6 +940,12 @@ class BlockCondition(_BlockContainer):
     def get_opcode(self) -> str:
         return self.op
 
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockCondition::scopeBreak`` (block.cc:3096): sin salida fija."""
+        if len(self.blocks) >= 2:
+            self.blocks[0].scope_break(-1, curloopexit)
+            self.blocks[1].scope_break(-1, curloopexit)
+
     def negate_condition(self, toporbottom: bool = True) -> bool:
         if not toporbottom:
             return False
@@ -919,6 +988,13 @@ class BlockIf(_BlockContainer):
     def get_exit_leaf(self) -> Optional[FlowBlock]:
         return self.blocks[0].get_exit_leaf() if self.blocks else None
 
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockIf::scopeBreak`` (block.cc:3129)."""
+        if self.blocks:
+            self.blocks[0].scope_break(-1, curloopexit)
+        if len(self.blocks) > 1:
+            self.blocks[1].scope_break(curexit, curloopexit)
+
 
 class BlockIfElse(BlockIf):
     """``if/else`` (``BlockIfElse``): componentes ``[cond, true, false]``."""
@@ -937,6 +1013,15 @@ class BlockIfElse(BlockIf):
     @property
     def false_block(self) -> Optional[FlowBlock]:  # type: ignore[override]
         return self.blocks[2] if len(self.blocks) > 2 else None
+
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockIfElse::scopeBreak`` (block.cc:3153)."""
+        if self.blocks:
+            self.blocks[0].scope_break(-1, curloopexit)
+        if len(self.blocks) > 1:
+            self.blocks[1].scope_break(curexit, curloopexit)
+        if len(self.blocks) > 2:
+            self.blocks[2].scope_break(curexit, curloopexit)
 
 
 class BlockIfNoExit(_BlockContainer):
@@ -968,6 +1053,18 @@ class BlockIfNoExit(_BlockContainer):
     def false_block(self) -> Optional[FlowBlock]:
         return self.blocks[2] if len(self.blocks) > 2 else None
 
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockIfNoExit::scopeBreak`` (block.cc:3184): la segunda rama es
+        la que sigue a la primera como ``exit`` implícito."""
+        if self.blocks:
+            self.blocks[0].scope_break(-1, curloopexit)
+        follow = self.blocks[2] if len(self.blocks) > 2 else None
+        follow_index = follow.get_index() if follow is not None else curexit
+        if len(self.blocks) > 1:
+            self.blocks[1].scope_break(follow_index, curloopexit)
+        if follow is not None:
+            follow.scope_break(curexit, curloopexit)
+
 
 class BlockIfGoto(BlockIf):
     """``if`` cuya rama verdadera es un goto (``BlockIfGoto``)."""
@@ -988,9 +1085,25 @@ class BlockIfGoto(BlockIf):
     def get_goto_type(self) -> int:
         return self.gototype
 
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockIfGoto::scopeBreak`` (block.cc:3236): un if-goto al final
+        del bucle actual es un ``break``."""
+        if self.blocks:
+            self.blocks[0].scope_break(-1, curloopexit)
+        if (
+            self.gototarget is not None
+            and self.gototarget.get_index() == curloopexit
+        ):
+            self.gototype = F_BREAK_GOTO
+
     def mark_unstructured(self) -> None:
-        if self.gototarget is not None:
-            self.gototarget._set_flag(F_UNSTRUCTURED_TARG)
+        """``BlockIfGoto::markUnstructured`` (block.cc:3251)."""
+        super().mark_unstructured()  # recursivo (BlockGraph)
+        if (
+            self.gototarget is not None
+            and self.gototype == F_GOTO_GOTO
+        ):
+            mark_copy_block(self.gototarget, F_UNSTRUCTURED_TARG)
 
 
 class BlockWhileDo(_BlockContainer):
@@ -1020,6 +1133,14 @@ class BlockWhileDo(_BlockContainer):
     def set_overflow_syntax(self) -> None:
         self._set_flag(F_WHILEDO_OVERFLOW)
 
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockWhileDo::scopeBreak`` (block.cc:3444): nuevo ámbito de
+        bucle — el exit del bucle actual pasa a ser ``curexit``."""
+        if self.blocks:
+            self.blocks[0].scope_break(-1, curexit)
+        if len(self.blocks) > 1:
+            self.blocks[1].scope_break(self.blocks[0].get_index(), curexit)
+
     def mark_label_bump_up(self, bump: bool) -> None:
         if bump:
             self._set_flag(F_LABEL_BUMPUP)
@@ -1045,6 +1166,12 @@ class BlockDoWhile(_BlockContainer):
         elif self.blocks:
             self.blocks[0].mark_label_bump_up(False)
 
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockDoWhile::scopeBreak`` (block.cc:3557): nuevo ámbito de
+        bucle — el exit del bucle actual pasa a ser ``curexit``."""
+        if self.blocks:
+            self.blocks[0].scope_break(-1, curexit)
+
 
 class BlockInfLoop(_BlockContainer):
     """Bucle sin salida (``BlockInfLoop``)."""
@@ -1058,6 +1185,12 @@ class BlockInfLoop(_BlockContainer):
     def body_block(self) -> FlowBlock:
         return self.blocks[0]
 
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockInfLoop::scopeBreak`` (block.cc:3585): el cuerpo sale hacia
+        sí mismo (continuar el bucle)."""
+        if self.blocks:
+            self.blocks[0].scope_break(self.blocks[0].get_index(), curexit)
+
 
 class BlockSwitch(_BlockContainer):
     """``switch`` (``BlockSwitch``): ``cases[0]`` es el bloque raíz."""
@@ -1068,10 +1201,11 @@ class BlockSwitch(_BlockContainer):
         super().__init__("switch")
         self.has_exit = has_exit
         # Metadatos por caso (block.cc:3618 BlockSwitch::addCase), alineados
-        # con ``cases[1:]``: arista de salida del switch, si es la arista
-        # ``default`` (bandera de installSwitchDefaults) y si el caso sale
-        # del switch (``sizeOut() == 1``).
+        # con ``cases[1:]``: arista de salida del switch, tipo de goto (0 si
+        # el caso está estructurado), si es la arista ``default`` (bandera de
+        # installSwitchDefaults) y si el caso sale del switch (``sizeOut()==1``).
         self.case_outindex: list[int] = []
+        self.case_gototype: list[int] = []
         self.case_isdefault: list[bool] = []
         self.case_isexit: list[bool] = []
         if cases:
@@ -1091,8 +1225,36 @@ class BlockSwitch(_BlockContainer):
         return self.blocks[i]
 
     def mark_unstructured(self) -> None:
-        for case in self.blocks[1:]:
-            case._set_flag(F_UNSTRUCTURED_TARG)
+        """``BlockSwitch::markUnstructured`` (block.cc:3726): sólo los casos
+        con goto no estructurado marcan su destino."""
+        super().mark_unstructured()  # recursivo (BlockGraph)
+        for index, case in enumerate(self.blocks[1:]):
+            gototype = (
+                self.case_gototype[index]
+                if index < len(self.case_gototype)
+                else F_GOTO_GOTO
+            )
+            if gototype == F_GOTO_GOTO:
+                mark_copy_block(case, F_UNSTRUCTURED_TARG)
+
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockSwitch::scopeBreak`` (block.cc:3736): nuevo ámbito; un goto
+        de caso que va al exit del switch es un ``break``."""
+        if self.blocks:
+            self.blocks[0].scope_break(-1, curexit)
+        for index, case in enumerate(self.blocks[1:]):
+            gototype = (
+                self.case_gototype[index]
+                if index < len(self.case_gototype)
+                else 0
+            )
+            if gototype != 0:
+                if case.get_index() == curexit:
+                    self.case_gototype[index] = F_BREAK_GOTO
+                    if isinstance(case, (BlockGoto, BlockIfGoto)):
+                        case.gototype = F_BREAK_GOTO
+            else:
+                case.scope_break(curexit, curexit)
 
 
 class BlockGoto(_BlockContainer):
@@ -1112,12 +1274,33 @@ class BlockGoto(_BlockContainer):
     def goto_prints(self) -> bool:
         return True
 
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockGoto::scopeBreak`` (block.cc:2928): un goto al final del
+        bucle actual es un ``break``."""
+        if self.blocks and self.gototarget is not None:
+            self.blocks[0].scope_break(self.gototarget.get_index(), curloopexit)
+        if (
+            self.gototarget is not None
+            and curloopexit == self.gototarget.get_index()
+        ):
+            self.gototype = F_BREAK_GOTO
+
     def mark_unstructured(self) -> None:
-        if self.gototarget is not None:
-            self.gototarget._set_flag(F_UNSTRUCTURED_TARG)
+        """``BlockGoto::markUnstructured`` (block.cc:2918)."""
+        super().mark_unstructured()  # recursivo (BlockGraph)
+        if (
+            self.gototype == F_GOTO_GOTO
+            and self.gototarget is not None
+            and self.goto_prints()
+        ):
+            mark_copy_block(self.gototarget, F_UNSTRUCTURED_TARG)
 
     def get_exit_leaf(self) -> Optional[FlowBlock]:
         return self.blocks[0].get_exit_leaf() if self.blocks else None
+
+    def last_op(self) -> Optional[Any]:
+        """``BlockGoto::lastOp`` (block.hh:586): delega al primer hijo."""
+        return self.blocks[0].last_op() if self.blocks else None
 
 
 class BlockMultiGoto(BlockGoto):
@@ -1135,6 +1318,11 @@ class BlockMultiGoto(BlockGoto):
 
     def has_default_goto(self) -> bool:
         return self.defaultswitch
+
+    def scope_break(self, curexit: int, curloopexit: int) -> None:
+        """``BlockMultiGoto::scopeBreak`` (block.cc:2980): sin salida fija."""
+        if self.blocks:
+            self.blocks[0].scope_break(-1, curloopexit)
 
     def add_edge(self, bl: FlowBlock) -> None:
         """``BlockMultiGoto::addEdge``: registra un destino no estructurado."""
@@ -1409,6 +1597,12 @@ class BlockGraph(_BlockContainer):
         if leaf is not None:
             leaf._set_flag(fl)
 
+    def order_blocks(self) -> None:
+        """``BlockGraph::orderBlocks`` (block.hh:447): orden final — el
+        bloque de entrada primero, los ``return`` al final."""
+        if len(self.blocks) != 1:
+            self.blocks.sort(key=cmp_to_key(compare_final_order))
+
     def clear_visit_count(self) -> None:
         for bl in self.blocks:
             bl.visit_count = 0
@@ -1671,7 +1865,7 @@ class BlockGraph(_BlockContainer):
         # calcula ANTES de identifyInternal, que mueve al contenedor las
         # aristas exteriores de los casos (``isexit`` = ``sizeOut() == 1``).
         switchbl = cs[0]
-        case_meta: list[tuple[int, bool, bool]] = []
+        case_meta: list[tuple[int, int, bool, bool]] = []
         for case in cs[1:]:
             outindex = switchbl.get_out_index(case)
             if outindex == -1:
@@ -1683,6 +1877,7 @@ class BlockGraph(_BlockContainer):
             case_meta.append(
                 (
                     outindex,
+                    0,  # addCase gt=0 para los casos estructurados
                     outindex != -1 and switchbl.is_default_branch(outindex),
                     case.size_out() == 1,
                 )
@@ -1693,8 +1888,9 @@ class BlockGraph(_BlockContainer):
             ret.force_output_num(1)
         ret._clear_flag(F_SWITCH_OUT)
         ret.case_outindex = [m[0] for m in case_meta]
-        ret.case_isdefault = [m[1] for m in case_meta]
-        ret.case_isexit = [m[2] for m in case_meta]
+        ret.case_gototype = [m[1] for m in case_meta]
+        ret.case_isdefault = [m[2] for m in case_meta]
+        ret.case_isexit = [m[3] for m in case_meta]
         return ret
 
     # -- copia del grafo (block.cc:1943-1971) ------------------------------
@@ -1728,6 +1924,8 @@ class BlockGraph(_BlockContainer):
             instructions = getattr(raw, "instructions", None)
             if instructions is not None:
                 bb.statement_count = max(1, len(instructions))
+                if instructions:
+                    bb.last_instruction = instructions[-1]
             bb.leaf_count = 1
             self.blocks.append(bb)
             bb.parent = self

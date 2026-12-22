@@ -6206,6 +6206,8 @@ class SemanticDecompiler:
             BlockIfGoto,
             BlockMultiGoto,
             StructureError,
+            F_BREAK_GOTO,
+            F_CONTINUE_GOTO,
         )
         from .collapse import CollapseStructure
         import re
@@ -6240,6 +6242,12 @@ class SemanticDecompiler:
             self._install_switch_defaults(graph)
             collapse = CollapseStructure(graph)
             collapse.collapse_all()
+            # ActionFinalStructure::apply (blockaction.cc:2195): orden
+            # final, marcas de break y gotos.
+            graph.order_blocks()
+            graph.scope_break(-1, -1)
+            graph.mark_unstructured()
+            graph.mark_label_bump_up(False)
         except (StructureError, RecursionError):
             # Ghidra lanza LowlevelError cuando no puede terminar de colapsar la
             # estructura; aquí se vuelve a la impresion plana con etiquetas/goto
@@ -6293,6 +6301,19 @@ class SemanticDecompiler:
         def front_addr(bl: FlowBlock | None) -> int | None:
             leaves = leaves_of(bl)
             return leaves[0].start_addr if leaves else None
+
+        def goto_statement(block: FlowBlock, target: FlowBlock | None) -> str:
+            """``emitGotoStatement`` (printc.cc:2393): según ``gototype``
+            imprime ``break;``/``continue;``/``goto``."""
+            gototype = getattr(block, "gototype", 0)
+            if gototype == F_BREAK_GOTO:
+                return "break;"
+            if gototype == F_CONTINUE_GOTO:
+                return "continue;"
+            addr = front_addr(target if isinstance(target, FlowBlock) else None)
+            if addr is None:
+                return ""
+            return f"goto {label_for(addr)};"
 
         def deciding_leaf(bl: FlowBlock | None) -> FlowBlock | None:
             """Hoja cuyo salto condicional decide la salida de ``bl``.
@@ -6422,9 +6443,9 @@ class SemanticDecompiler:
                 for child in b.blocks:
                     res.extend(render_block(child))
                 target = getattr(b, "gototarget", None)
-                addr = front_addr(target if isinstance(target, FlowBlock) else None)
-                if addr is not None:
-                    res.append(f"goto {label_for(addr)};")
+                line = goto_statement(b, target)
+                if line:
+                    res.append(line)
                 return res
             elif isinstance(b, BlockIfGoto):
                 # Debe comprobarse antes que BlockIf (BlockIfGoto lo hereda).
@@ -6432,7 +6453,12 @@ class SemanticDecompiler:
                 addr = front_addr(target if isinstance(target, FlowBlock) else None)
                 cond, body_stmts = branch_condition(b.cond_block, addr)
                 res = body_stmts
-                res.append(f"if ({cond}) goto {label_for(addr)};")
+                if getattr(b, "gototype", 0) == F_BREAK_GOTO:
+                    res.append(f"if ({cond}) break;")
+                elif getattr(b, "gototype", 0) == F_CONTINUE_GOTO:
+                    res.append(f"if ({cond}) continue;")
+                else:
+                    res.append(f"if ({cond}) goto {label_for(addr)};")
                 return res
             elif isinstance(b, BlockIfElse):
                 # Debe comprobarse antes que BlockIf (BlockIfElse lo hereda).
