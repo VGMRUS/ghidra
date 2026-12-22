@@ -1,0 +1,1146 @@
+"""Heuristic AAPCS parameter/return candidates from SSA live-in evidence.
+
+This mirrors the *spirit* of Ghidra's ``paramid``/``resolveprototype``
+discovery for the ARM languages, but not its trial machine: parameters are
+positional candidates justified by p-code SSA evidence, not recovered source
+formals.  Evidence sources:
+
+- register ``input`` values (bytes read before written) in AAPCS argument
+  registers become parameter candidates; unread earlier slots are retained as
+  low-confidence positional gaps, like the x86 inference;
+- ``LOAD`` operations whose address provably traces to the entry ``sp`` plus a
+  constant offset become stack-parameter candidates (offsets below the entry
+  stack pointer are locals); stack arguments number after the exhausted
+  register bank, except on softfp where floats stack from the first parameter;
+- p-code ``RETURN`` sites show which ABI return registers the body defines;
+- recovered call sites that write an argument register before the call
+  corroborate (or supply) that slot.
+
+Unread formals can never be ruled out, source types are conservative integer
+widths, and the relative order of the integer and vector banks is not revealed
+by register reads alone (the same limitation as the x86 SysV GP/SSE banks).
+The result is an *unlocked* candidate signature; ``set_prototype`` remains the
+way to lock an authoritative prototype.  Frame-pointer-relative argument
+access, aggregates-by-value, hidden sret detection and variadic promotion are
+out of scope.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+from .abi import calling_convention_for
+from .arm_abi import ArmPrototypeResolver
+from .arm_backend import _register_writes
+from .model import Function, FunctionParameter, FunctionSignature
+from .sleigh import SleighTranslator, SleighVarnode
+from .ssa import SSAFunction, SSAOperand
+
+_MAX_STACK_SPAN = 64
+_MAX_STACK_PARAMS = 8
+_TRACE_DEPTH = 8
+_CALLSITE_WINDOW = 16
+
+
+def _known_arm_helper_signature(
+    bits: int, convention_name: str, name: str
+) -> FunctionSignature | None:
+    """Fixed prototypes for common ARM runtime helpers (MSVC, GCC, EABI).
+
+    Leading underscores in the name are ignored.  The pointer arguments of
+    the ``__aeabi_mem*`` helpers are approximated as unsigned integers of the
+    pointer width; the shape (arity and widths) is what inference needs.
+    """
+    normalized = name.strip().lower().lstrip("_")
+    word = "uint32_t" if bits == 32 else "uint64_t"
+    signed_word = "int32_t" if bits == 32 else "int64_t"
+
+    def signature(
+        return_type: str, *parameters: tuple[str, str]
+    ) -> FunctionSignature:
+        return FunctionSignature(
+            return_type,
+            tuple(FunctionParameter(name, type_name) for name, type_name in parameters),
+            convention_name,
+            source="known-helper",
+            locked=False,
+            inference_confidence=0.9,
+            inference_evidence=("known-runtime-helper",),
+        )
+
+    if normalized.startswith("chkstk") or normalized.startswith("alloca_probe"):
+        # MSVC stack probes: take the allocation size, return it probed.
+        return signature(word, ("size", word))
+    if normalized == "security_check_cookie":
+        # MSVC /GS cookie check (ARM32 and AArch64 Windows).
+        return signature("void", ("cookie", word))
+    if normalized in {"security_push_cookie", "security_pop_cookie"}:
+        # AARCH64_win.cspec callfixups: sp -= 16 / sp += 16, no arguments.
+        return signature("void")
+    if normalized in {
+        "report_gsfailure",
+        "report_rangecheckfailure",
+        "report_securityfailure",
+    }:
+        # MSVC failure reporters do not return.
+        return signature("void")
+    if normalized == "stack_chk_fail":
+        # Stack canary failure handler (Linux/BSD); does not return.
+        return signature("void")
+    # libgcc soft-float primitives (non-EABI spellings, common on Linux
+    # ARM softfp): arithmetic, conversions and comparisons.
+    softfp_binary = {
+        "addsf3": ("float", "float"),
+        "subsf3": ("float", "float"),
+        "mulsf3": ("float", "float"),
+        "divsf3": ("float", "float"),
+        "adddf3": ("double", "double"),
+        "subdf3": ("double", "double"),
+        "muldf3": ("double", "double"),
+        "divdf3": ("double", "double"),
+    }
+    if normalized in softfp_binary:
+        type_name, return_type = softfp_binary[normalized]
+        return signature(return_type, ("a", type_name), ("b", type_name))
+    softfp_convert = {
+        "extendsfdf2": (("f", "float"), "double"),
+        "truncdfsf2": (("d", "double"), "float"),
+        "fixsfsi": (("f", "float"), "int32_t"),
+        "fixdfsi": (("d", "double"), "int32_t"),
+        "fixunssfsi": (("f", "float"), "uint32_t"),
+        "fixunsdfsi": (("d", "double"), "uint32_t"),
+        "floatsisf": (("n", "int32_t"), "float"),
+        "floatsidf": (("n", "int32_t"), "double"),
+        "floatunssisf": (("n", "uint32_t"), "float"),
+        "floatunssidf": (("n", "uint32_t"), "double"),
+    }
+    if normalized in softfp_convert:
+        (argument, type_name), return_type = softfp_convert[normalized]
+        return signature(return_type, (argument, type_name))
+    softfp_compare = {
+        "eqsf2", "ltsf2", "lesf2", "gtsf2", "gesf2", "nesf2", "unordsf2",
+        "eqdf2", "ltdf2", "ledf2", "gtdf2", "gedf2", "nedf2", "unorddf2",
+    }
+    if normalized in softfp_compare:
+        type_name = "float" if normalized.endswith("sf2") else "double"
+        return signature("int32_t", ("a", type_name), ("b", type_name))
+    bit_helpers = {
+        "clzsi2": ("uint32_t", "int32_t"),
+        "ctzsi2": ("uint32_t", "int32_t"),
+        "ffssi2": ("uint32_t", "int32_t"),
+        "paritysi2": ("uint32_t", "int32_t"),
+        "popcountsi2": ("uint32_t", "int32_t"),
+        "clzdi2": ("uint64_t", "int32_t"),
+        "ctzdi2": ("uint64_t", "int32_t"),
+        "ffsdi2": ("uint64_t", "int32_t"),
+        "bswapsi2": ("uint32_t", "uint32_t"),
+        "bswapdi2": ("uint64_t", "uint64_t"),
+        "absvsi2": ("int32_t", "int32_t"),
+        "negvsi2": ("int32_t", "int32_t"),
+    }
+    if normalized in bit_helpers:
+        argument_type, return_type = bit_helpers[normalized]
+        return signature(return_type, ("a", argument_type))
+    if normalized == "assert_fail":
+        # glibc __assert_fail(assertion, file, line, function): no return.
+        return signature(
+            "void",
+            ("assertion", word),
+            ("file", word),
+            ("line", word),
+            ("function", word),
+        )
+    # C++ runtime exception helpers (Itanium __cxa_*), frequent in C++
+    # ARM binaries.  Pointers travel as words.
+    cxa_helpers = {
+        "cxa_throw": (("exception", "typeinfo", "destructor"), "void"),
+        "cxa_rethrow": ((), "void"),
+        "cxa_pure_virtual": ((), "void"),
+        "cxa_begin_catch": (("exception",), word),
+        "cxa_end_catch": ((), "void"),
+        "cxa_allocate_exception": (("size",), word),
+        "cxa_free_exception": (("exception",), "void"),
+        "cxa_increment_exception_refcount": (("exception",), "void"),
+        "cxa_decrement_exception_refcount": (("exception",), "void"),
+        "cxa_begin_cleanup": (("ucbp",), "int32_t"),
+        "cxa_type_match": (("ucbp", "typeinfo", "is_reference", "matched"), "int32_t"),
+        "cxa_call_unexpected": (("exception",), "void"),
+        "cxa_deleted_virtual": ((), "void"),
+        "cxa_get_globals": ((), word),
+        "cxa_get_globals_fast": ((), word),
+    }
+    if normalized in cxa_helpers:
+        names, return_type = cxa_helpers[normalized]
+        return signature(
+            return_type, *((name, word) for name in names)
+        )
+    if normalized == "cxa_atexit":
+        return signature(
+            "int32_t",
+            ("function", word),
+            ("argument", word),
+            ("dso", word),
+        )
+    if normalized == "cxa_finalize":
+        return signature("void", ("dso", word))
+    if normalized in ("gxx_personality_v0", "gcc_personality_v0"):
+        # Itanium personality routine (LSB §6.2): the exception_class word
+        # arrives as one 64-bit argument pair on 32-bit targets.
+        return signature(
+            "int32_t",
+            ("version", "int32_t"),
+            ("actions", "int32_t"),
+            ("exception_class", "uint64_t"),
+            ("exception", word),
+            ("context", word),
+        )
+    if normalized in {"unwind_resume", "unwind_resume_or_rethrow"}:
+        return signature("void", ("exception", word))
+    # GCC unwinder API (_Unwind_* in libgcc): word-sized context accessors.
+    unwind_helpers = {
+        "unwind_getip": (("context",), word),
+        "unwind_getcfa": (("context",), word),
+        "unwind_getlanguagespecificdata": (("context",), word),
+        "unwind_getregionstart": (("context",), word),
+        "unwind_getipinfo": (("context", "ip_before"), "int32_t"),
+        "unwind_setip": (("context", "value"), "void"),
+        "unwind_getgr": (("context", "index"), word),
+        "unwind_setgr": (("context", "index", "value"), "void"),
+    }
+    if normalized in unwind_helpers:
+        names, return_type = unwind_helpers[normalized]
+        return signature(return_type, *((name, word) for name in names))
+    if normalized == "emutls_get_address":
+        return signature("void *", ("control", "void *"))
+    if normalized in ("emutls_register_common", "emutls_register"):
+        return signature(
+            "void",
+            ("object", "void *"),
+            ("size", word),
+            ("align", word),
+            ("init", "void *"),
+        )
+    if normalized in ("register_frame_info", "deregister_frame_info"):
+        return signature(
+            "void *", ("begin", "void *"), ("object", "void *")
+        )
+    if normalized in (
+        "register_frame_info_bases",
+        "deregister_frame_info_bases",
+    ):
+        return signature(
+            "void *",
+            ("begin", "void *"),
+            ("tbase", "void *"),
+            ("dbase", "void *"),
+            ("object", "void *"),
+        )
+    if normalized == "sync_synchronize":
+        return signature("void")
+    # GCC/Clang __atomic_* (libatomic ABI): sized operations with the
+    # uniform pointer-based shape for load/store/exchange.
+    atomic_sizes = {
+        "1": "uint8_t",
+        "2": "uint16_t",
+        "4": "uint32_t",
+        "8": "uint64_t",
+        "16": "__int128",
+    }
+    for size, type_name in atomic_sizes.items():
+        if normalized == f"atomic_load_{size}":
+            return signature(
+                "void",
+                ("ptr", "void *"),
+                ("ret", "void *"),
+                ("memorder", "int32_t"),
+            )
+        if normalized == f"atomic_store_{size}":
+            return signature(
+                "void",
+                ("ptr", "void *"),
+                ("val", "void *"),
+                ("memorder", "int32_t"),
+            )
+        if normalized == f"atomic_exchange_{size}":
+            return signature(
+                "void",
+                ("ptr", "void *"),
+                ("val", "void *"),
+                ("ret", "void *"),
+                ("memorder", "int32_t"),
+            )
+        if normalized == f"atomic_compare_exchange_{size}":
+            return signature(
+                "uint8_t",
+                ("ptr", "void *"),
+                ("expected", "void *"),
+                ("desired", "void *"),
+                ("weak", "int32_t"),
+                ("success_memorder", "int32_t"),
+                ("failure_memorder", "int32_t"),
+            )
+        for operation in ("add", "sub", "and", "or", "xor"):
+            if normalized == f"atomic_fetch_{operation}_{size}":
+                return signature(
+                    type_name,
+                    ("ptr", "void *"),
+                    ("val", type_name),
+                    ("memorder", "int32_t"),
+                )
+    # GCC __sync_* atomic builtins (ARM cores without LDXR/STXR); the
+    # _4/_8 suffix is the operand size.
+    sync_bases = {
+        "sync_fetch_and_add": ("ptr", "value"),
+        "sync_fetch_and_sub": ("ptr", "value"),
+        "sync_fetch_and_or": ("ptr", "value"),
+        "sync_fetch_and_and": ("ptr", "value"),
+        "sync_fetch_and_xor": ("ptr", "value"),
+        "sync_lock_test_and_set": ("ptr", "value"),
+        "sync_val_compare_and_swap": ("ptr", "expected", "desired"),
+        "sync_bool_compare_and_swap": ("ptr", "expected", "desired"),
+    }
+    for base, argument_names in sync_bases.items():
+        if not normalized.startswith(base):
+            continue
+        suffix = normalized[len(base) :]
+        if suffix not in {"_4", "_8"}:
+            break
+        slot = word if suffix == "_8" else "uint32_t"
+        return_type = (
+            "uint32_t"
+            if base == "sync_bool_compare_and_swap"
+            else slot
+        )
+        return signature(
+            return_type, *((name, slot) for name in argument_names)
+        )
+    if normalized.startswith("aeabi_memclr"):
+        return signature("void", ("dst", word), ("size", word))
+    if normalized.startswith("aeabi_memset"):
+        # RTABI (IHI0043): __aeabi_memset(dest, n, c) — n before c, the
+        # opposite of the ISO memset(dest, c, n) order.
+        return signature(
+            "void", ("dst", word), ("size", word), ("value", word)
+        )
+    if normalized.startswith("aeabi_mem"):
+        return signature(
+            "void", ("dst", word), ("src", word), ("size", word)
+        )
+    if normalized == "aeabi_uidiv":
+        return signature(word, ("a", word), ("b", word))
+    if normalized == "aeabi_idiv":
+        return signature(signed_word, ("a", signed_word), ("b", signed_word))
+    if normalized == "aeabi_uidivmod":
+        # RTABI: resultado {quotient, remainder} — struct de dos words
+        # devuelta en el par r0:r1; modelado con el entero ABI-equivalente.
+        return signature("uint64_t", ("a", word), ("b", word))
+    if normalized == "aeabi_idivmod":
+        return signature("uint64_t", ("a", signed_word), ("b", signed_word))
+    if normalized in {"aeabi_ldivmod", "aeabi_uldivmod"}:
+        # RTABI 64-bit: {quotient, remainder} de dos long long devuelto
+        # en r0-r3; modelado con el entero ABI-equivalente de 128 bits.
+        signed = normalized == "aeabi_ldivmod"
+        wide = "int64_t" if signed else "uint64_t"
+        return signature(
+            "__int128" if signed else "unsigned __int128",
+            ("a", wide),
+            ("b", wide),
+        )
+    if normalized == "aeabi_lcmp":
+        return signature(
+            "int32_t", ("a", "int64_t"), ("b", "int64_t")
+        )
+    if normalized == "aeabi_ulcmp":
+        return signature(
+            "int32_t", ("a", "uint64_t"), ("b", "uint64_t")
+        )
+    if normalized == "aeabi_lmul":
+        # RTABI 64-bit multiply: par r0:r1 en ambos operandos y resultado.
+        return signature("int64_t", ("a", "int64_t"), ("b", "int64_t"))
+    if normalized == "aeabi_llsl":
+        return signature(
+            "uint64_t", ("value", "uint64_t"), ("shift", "uint32_t")
+        )
+    if normalized == "aeabi_llsr":
+        return signature(
+            "uint64_t", ("value", "uint64_t"), ("shift", "uint32_t")
+        )
+    if normalized == "aeabi_lasr":
+        return signature(
+            "int64_t", ("value", "int64_t"), ("shift", "uint32_t")
+        )
+    # RTABI thread-safe unaligned access helpers (ARMv4/v5 targets).
+    uread_helpers = {
+        "aeabi_uread8": "uint8_t",
+        "aeabi_uread16": "uint16_t",
+        "aeabi_uread32": "uint32_t",
+    }
+    if normalized in uread_helpers:
+        return signature(uread_helpers[normalized], ("ptr", "void *"))
+    uwrite_helpers = {
+        "aeabi_uwrite8": "uint8_t",
+        "aeabi_uwrite16": "uint16_t",
+        "aeabi_uwrite32": "uint32_t",
+    }
+    if normalized in uwrite_helpers:
+        return signature(
+            "void", ("value", uwrite_helpers[normalized]), ("ptr", "void *")
+        )
+    # libgcc/compiler-rt arithmetic helpers (frequent on Thumb-1 targets
+    # without hardware divide/multiply).
+    arithmetic_helpers = {
+        "divsi3": ("int32_t", "int32_t"),
+        "modsi3": ("int32_t", "int32_t"),
+        "udivsi3": ("uint32_t", "uint32_t"),
+        "umodsi3": ("uint32_t", "uint32_t"),
+        "mulsi3": ("int32_t", "int32_t"),
+        "ashlsi3": ("int32_t", "int32_t"),
+        "ashrsi3": ("int32_t", "int32_t"),
+        "lshrsi3": ("uint32_t", "uint32_t"),
+    }
+    if normalized in arithmetic_helpers:
+        type_name, return_type = arithmetic_helpers[normalized]
+        return signature(return_type, ("a", type_name), ("b", type_name))
+    if normalized == "negsi2":
+        return signature("int32_t", ("a", "int32_t"))
+    double_helpers = {
+        "divdi3": ("int64_t", "int64_t"),
+        "moddi3": ("int64_t", "int64_t"),
+        "udivdi3": ("uint64_t", "uint64_t"),
+        "umoddi3": ("uint64_t", "uint64_t"),
+        "muldi3": ("int64_t", "int64_t"),
+    }
+    if normalized in double_helpers:
+        type_name, return_type = double_helpers[normalized]
+        return signature(return_type, ("a", type_name), ("b", type_name))
+    # 64-bit shift/compare helpers (one shift count or pair operand).
+    shift64_helpers = {
+        "ashldi3": ("int64_t", "int64_t"),
+        "ashrdi3": ("int64_t", "int64_t"),
+        "lshrdi3": ("uint64_t", "uint64_t"),
+    }
+    if normalized in shift64_helpers:
+        type_name, return_type = shift64_helpers[normalized]
+        return signature(return_type, ("value", type_name), ("count", "int32_t"))
+    if normalized == "negdi2":
+        return signature("int64_t", ("a", "int64_t"))
+    if normalized == "cmpdi2":
+        return signature("int32_t", ("a", "int64_t"), ("b", "int64_t"))
+    if normalized == "ucmpdi2":
+        return signature("int32_t", ("a", "uint64_t"), ("b", "uint64_t"))
+    # Soft-float helper families (ARM EABI): conversions and floating-point
+    # arithmetic/comparisons with fixed shapes.
+    conversions = {
+        "aeabi_f2d": (("f", "float"), "double"),
+        "aeabi_d2f": (("d", "double"), "float"),
+        "aeabi_f2iz": (("f", "float"), "int32_t"),
+        "aeabi_f2uiz": (("f", "float"), "uint32_t"),
+        "aeabi_d2iz": (("d", "double"), "int32_t"),
+        "aeabi_d2uiz": (("d", "double"), "uint32_t"),
+        "aeabi_i2f": (("n", "int32_t"), "float"),
+        "aeabi_ui2f": (("n", "uint32_t"), "float"),
+        "aeabi_i2d": (("n", "int32_t"), "double"),
+        "aeabi_ui2d": (("n", "uint32_t"), "double"),
+        "aeabi_f2lz": (("f", "float"), "int64_t"),
+        "aeabi_f2ulz": (("f", "float"), "uint64_t"),
+        "aeabi_d2lz": (("d", "double"), "int64_t"),
+        "aeabi_d2ulz": (("d", "double"), "uint64_t"),
+        "aeabi_l2f": (("n", "int64_t"), "float"),
+        "aeabi_ul2f": (("n", "uint64_t"), "float"),
+        "aeabi_l2d": (("n", "int64_t"), "double"),
+        "aeabi_ul2d": (("n", "uint64_t"), "double"),
+        "aeabi_fneg": (("f", "float"), "float"),
+        "aeabi_fabs": (("f", "float"), "float"),
+        "aeabi_dneg": (("d", "double"), "double"),
+        "aeabi_dabs": (("d", "double"), "double"),
+    }
+    if normalized in conversions:
+        (argument, type_name), return_type = conversions[normalized]
+        return signature(return_type, (argument, type_name))
+    binary_helpers = {
+        "aeabi_fadd": ("float", "float"),
+        "aeabi_fsub": ("float", "float"),
+        "aeabi_frsub": ("float", "float"),
+        "aeabi_fmul": ("float", "float"),
+        "aeabi_fdiv": ("float", "float"),
+        "aeabi_dadd": ("double", "double"),
+        "aeabi_dsub": ("double", "double"),
+        "aeabi_drsub": ("double", "double"),
+        "aeabi_dmul": ("double", "double"),
+        "aeabi_ddiv": ("double", "double"),
+        "aeabi_fcmpeq": ("float", "int32_t"),
+        "aeabi_fcmplt": ("float", "int32_t"),
+        "aeabi_fcmpge": ("float", "int32_t"),
+        "aeabi_fcmpgt": ("float", "int32_t"),
+        "aeabi_fcmple": ("float", "int32_t"),
+        "aeabi_dcmpeq": ("double", "int32_t"),
+        "aeabi_dcmplt": ("double", "int32_t"),
+        "aeabi_dcmpge": ("double", "int32_t"),
+        "aeabi_dcmpgt": ("double", "int32_t"),
+        "aeabi_dcmple": ("double", "int32_t"),
+        "aeabi_fcmpun": ("float", "int32_t"),
+        "aeabi_dcmpun": ("double", "int32_t"),
+        "aeabi_lcmp": ("int64_t", "int32_t"),
+        "aeabi_ulcmp": ("uint64_t", "int32_t"),
+    }
+    if normalized in binary_helpers:
+        type_name, return_type = binary_helpers[normalized]
+        return signature(
+            return_type, ("a", type_name), ("b", type_name)
+        )
+    return None
+
+
+def infer_arm_signature(
+    analyzer, function: Function, *, ssa: SSAFunction | None = None
+) -> FunctionSignature:
+    """Return an unlocked AAPCS candidate signature for one function."""
+    convention = calling_convention_for(analyzer, function)
+    big_endian = analyzer.image.architecture.endswith("_be")
+    known = _known_arm_helper_signature(
+        analyzer.image.bits, convention.name, function.name
+    )
+    if known is not None:
+        return ArmPrototypeResolver(
+            analyzer.type_database,
+            analyzer.image.bits,
+            analyzer.image.architecture,
+            big_endian=big_endian,
+        ).resolve(known, convention).signature
+    registers = _translator_registers(analyzer, big_endian)
+    if ssa is None:
+        try:
+            ssa = analyzer.ssa(function)
+        except Exception as exc:  # pragma: no cover - defensive translation errors
+            raise RuntimeError(
+                f"No se pudo construir la SSA para inferir el prototipo: {exc}"
+            ) from exc
+
+    global_evidence = {
+        "parameters-from-ssa-live-in-evidence",
+        f"ssa-operations:{len(ssa.operations)}",
+    }
+    if not ssa.valid:
+        global_evidence.add("ssa-invalid")
+    if not ssa.complete:
+        global_evidence.add("ssa-incomplete-cfg")
+
+    # Register inputs created only by the ABI return-register snapshots do not
+    # prove a source read: count just values that flow into real operations or
+    # call-argument snapshots.
+    read_ids: set[int] = set()
+    for operation in ssa.operations:
+        for operand in operation.inputs:
+            read_ids.update(operand.values)
+        for _name, values in operation.call_argument_values:
+            read_ids.update(values)
+    input_bytes = {
+        value.storage.offset
+        for value in ssa.values
+        if value.kind == "input"
+        and value.identifier in read_ids
+        and value.storage is not None
+        and value.storage.space == "register"
+    }
+
+    is_aarch64 = analyzer.image.bits == 64
+    stack_specs = _stack_parameters(ssa, registers, input_bytes)
+    parameter_specs: list[dict] = _integer_register_parameters(
+        registers,
+        input_bytes,
+        convention,
+        extend_full_bank=bool(stack_specs) and convention.name != "aapcs_softfp",
+    )
+    parameter_specs.extend(
+        _vector_register_parameters(registers, input_bytes, convention, is_aarch64)
+    )
+    parameter_specs.extend(stack_specs)
+
+    parameters, global_evidence = _build_parameters(
+        analyzer, function, convention, parameter_specs, global_evidence
+    )
+    return_type, return_confidence, return_evidence = _infer_return_type(
+        ssa, convention
+    )
+    confidences = [parameter.confidence or 0.0 for parameter in parameters]
+    confidences.append(return_confidence)
+    global_evidence.update(return_evidence)
+
+    signature = FunctionSignature(
+        return_type,
+        tuple(parameters),
+        convention.name,
+        source="inferred",
+        locked=False,
+        inference_confidence=round(min(confidences) if confidences else 0.35, 2),
+        inference_evidence=tuple(sorted(global_evidence)),
+    )
+    layout = ArmPrototypeResolver(
+        analyzer.type_database,
+        analyzer.image.bits,
+        analyzer.image.architecture,
+        big_endian=big_endian,
+    ).resolve(signature, convention)
+    return layout.signature
+
+
+def _translator_registers(analyzer, big_endian: bool) -> dict[str, SleighVarnode]:
+    architecture = analyzer.image.architecture.removesuffix("_be")
+    return SleighTranslator(
+        analyzer.image.bits,
+        "x86" if architecture == "x86_64" else architecture,
+        big_endian=big_endian,
+    ).registers
+
+
+def _span_read(span: SleighVarnode | None, input_bytes: set[int]) -> int:
+    """How many entry-live bytes overlap one register span."""
+    if span is None:
+        return 0
+    return sum(
+        1
+        for offset in range(span.offset, span.offset + span.size)
+        if offset in input_bytes
+    )
+
+
+def _integer_register_parameters(
+    registers: dict[str, SleighVarnode],
+    input_bytes: set[int],
+    convention,
+    *,
+    extend_full_bank: bool,
+) -> list[dict]:
+    specs: list[dict] = []
+    slots = convention.argument_registers
+    observed = [
+        _span_read(registers.get(register), input_bytes) > 0 for register in slots
+    ]
+    highest = max((index for index, seen in enumerate(observed) if seen), default=-1)
+    if extend_full_bank and highest >= 0:
+        # Stack arguments only exist after the register bank is exhausted:
+        # unread register slots before them are existing positional gaps.
+        highest = len(slots) - 1
+    word = "uint64_t" if any(name.startswith("x") for name in slots) else "uint32_t"
+    for index, register in enumerate(slots):
+        if index > highest:
+            break
+        specs.append(
+            {
+                "name": f"param_{index + 1}",
+                "type_name": word,
+                "register": register,
+                "read": observed[index],
+                "evidence": (
+                    (f"ssa-live-in-read:{register}",) if observed[index] else ()
+                ),
+            }
+        )
+    return specs
+
+
+def _vector_register_parameters(
+    registers: dict[str, SleighVarnode],
+    input_bytes: set[int],
+    convention,
+    is_aarch64: bool,
+) -> list[dict]:
+    if not convention.vector_argument_registers:
+        return []
+    specs: list[dict] = []
+    if is_aarch64:
+        coverages = [
+            _span_read(registers.get(f"q{index}"), input_bytes) for index in range(8)
+        ]
+        highest = max(
+            (index for index, coverage in enumerate(coverages) if coverage), default=-1
+        )
+        for index in range(highest + 1):
+            coverage = coverages[index]
+            if not coverage:
+                specs.append(
+                    {
+                        "name": f"float_param_{index + 1}",
+                        "type_name": "double",
+                        "register": f"v{index}",
+                        "read": False,
+                        "evidence": (),
+                    }
+                )
+                continue
+            if coverage <= 4:
+                type_name, confidence = "float", 0.65
+            elif coverage <= 8:
+                type_name, confidence = "double", 0.65
+            else:
+                type_name, confidence = "double", 0.5
+            evidence = [f"ssa-live-in-read:q{index}"]
+            if coverage > 8:
+                evidence.append("wide-vector-read-approximated")
+            specs.append(
+                {
+                    "name": f"float_param_{index + 1}",
+                    "type_name": type_name,
+                    "register": f"v{index}",
+                    "read": True,
+                    "confidence": confidence,
+                    "evidence": tuple(evidence),
+                }
+            )
+        return specs
+
+    # AAPCS32: dN spans s2N/s2N+1; prefer a double when both halves are used.
+    starts: dict[int, tuple[str, str]] = {}
+    consumed: set[int] = set()
+    highest = -1
+    for index in range(8):
+        coverage = _span_read(registers.get(f"d{index}"), input_bytes)
+        if coverage >= 5:
+            starts[2 * index] = ("double", f"d{index}")
+            consumed.add(2 * index + 1)
+            highest = max(highest, 2 * index + 1)
+            continue
+        if coverage == 0:
+            continue
+        for half in (0, 1):
+            s_index = 2 * index + half
+            if _span_read(registers.get(f"s{s_index}"), input_bytes):
+                starts[s_index] = ("float", f"s{s_index}")
+                highest = max(highest, s_index)
+    for slot in range(highest + 1):
+        if slot in consumed:
+            continue
+        found = starts.get(slot)
+        if found is None:
+            specs.append(
+                {
+                    "name": f"float_param_{slot + 1}",
+                    "type_name": "float",
+                    "register": f"s{slot}",
+                    "read": False,
+                    "evidence": (),
+                }
+            )
+            continue
+        type_name, register = found
+        specs.append(
+            {
+                "name": f"float_param_{slot + 1}",
+                "type_name": type_name,
+                "register": register,
+                "read": True,
+                "evidence": (f"ssa-live-in-read:{register}",),
+            }
+        )
+    return specs
+
+
+class _StackTracer:
+    """Trace address operands back to ``entry_sp + constant``."""
+
+    def __init__(self, ssa: SSAFunction, sp_offsets: set[int]) -> None:
+        self.ssa = ssa
+        self.sp_offsets = sp_offsets
+        self.sp_base = min(sp_offsets) if sp_offsets else None
+        self.op_by_output: dict[int, object] = {}
+        for operation in ssa.operations:
+            if operation.output_value is not None:
+                self.op_by_output.setdefault(operation.output_value, operation)
+        self.cache: dict[tuple[int, ...], int | None] = {}
+
+    def offset_of(self, operand: SSAOperand) -> int | None:
+        key = tuple(operand.values)
+        if not key or key in self.cache:
+            return self.cache.get(key)
+        self.cache[key] = None
+        result = self._offset_of(operand)
+        self.cache[key] = result
+        return result
+
+    def _offset_of(self, operand: SSAOperand) -> int | None:
+        direct = self._direct_inputs(operand.values)
+        if direct is not None:
+            return direct
+        whole = self._whole_value(operand.values)
+        if whole is None:
+            return None
+        return self._walk(whole, 0)
+
+    def _direct_inputs(self, ids: tuple[int, ...]) -> int | None:
+        values = [self.ssa.value(value_id) for value_id in ids]
+        if any(value.kind != "input" or value.storage is None for value in values):
+            return None
+        offsets = [value.storage.offset for value in values]
+        if self.sp_base is None or offsets[0] != self.sp_base:
+            return None
+        if offsets != list(range(offsets[0], offsets[0] + len(offsets))):
+            return None
+        if not set(offsets) <= self.sp_offsets:
+            return None
+        return 0
+
+    def _whole_value(self, ids: tuple[int, ...]) -> int | None:
+        sources: set[int] = set()
+        for value_id in ids:
+            value = self.ssa.value(value_id)
+            if value.kind == "slice":
+                sources.add(value.source)
+            elif value.kind == "operation" and value.size_bits == 8:
+                sources.add(value_id)
+            else:
+                return None
+        return sources.pop() if len(sources) == 1 else None
+
+    def _walk(self, whole: int, depth: int) -> int | None:
+        if depth > _TRACE_DEPTH:
+            return None
+        value = self.ssa.value(whole)
+        if value.kind == "slice":
+            return self._walk(value.source, depth + 1)
+        if value.kind != "operation":
+            return None
+        operation = self.op_by_output.get(whole)
+        if operation is None:
+            return None
+        if operation.opcode == "COPY" and operation.inputs:
+            return self.offset_of(operation.inputs[0])
+        if operation.opcode in {"INT_ADD", "INT_SUB"} and len(operation.inputs) >= 2:
+            left, right = operation.inputs[0], operation.inputs[1]
+            if right.kind == "constant" and right.constant is not None:
+                base = self.offset_of(left)
+                if base is None:
+                    return None
+                delta = right.constant
+                if right.size_bits and delta >= 1 << (right.size_bits - 1):
+                    delta -= 1 << right.size_bits
+                return base + delta if operation.opcode == "INT_ADD" else base - delta
+            if (
+                operation.opcode == "INT_ADD"
+                and left.kind == "constant"
+                and left.constant is not None
+            ):
+                base = self.offset_of(right)
+                return None if base is None else base + left.constant
+        return None
+
+
+def _stack_parameters(
+    ssa: SSAFunction,
+    registers: dict[str, SleighVarnode],
+    input_bytes: set[int],
+) -> list[dict]:
+    sp_span = registers.get("sp")
+    if sp_span is None:
+        return []
+    sp_offsets = {
+        offset
+        for offset in range(sp_span.offset, sp_span.offset + sp_span.size)
+        if offset in input_bytes
+    }
+    if len(sp_offsets) != sp_span.size:
+        # The entry stack pointer is rewritten before any read: stack-argument
+        # coordinates are not recoverable from this SSA.
+        return []
+    tracer = _StackTracer(ssa, sp_offsets)
+    loads: list[tuple[int, int]] = []
+    for operation in ssa.operations:
+        if operation.opcode != "LOAD" or len(operation.inputs) < 2:
+            continue
+        address = (
+            operation.inputs[1]
+            if operation.inputs[0].kind == "constant"
+            else operation.inputs[0]
+        )
+        offset = tracer.offset_of(address)
+        if offset is None or not 0 <= offset < _MAX_STACK_SPAN:
+            continue
+        width = 8
+        if operation.output_value is not None:
+            width = max(1, (ssa.value(operation.output_value).size_bits or 8) // 8)
+        loads.append((offset, width))
+
+    merged: list[list[int]] = []
+    for offset, width in sorted(loads):
+        if merged and offset < merged[-1][0] + merged[-1][1]:
+            previous = merged[-1]
+            previous[1] = max(previous[1], offset + width - previous[0])
+        else:
+            merged.append([offset, width])
+    specs: list[dict] = []
+    for offset, width in merged[:_MAX_STACK_PARAMS]:
+        type_name = {1: "uint8_t", 2: "uint16_t", 4: "uint32_t"}.get(
+            width, "uint64_t"
+        )
+        specs.append(
+            {
+                "name": f"stack@{offset}",
+                "type_name": type_name,
+                "register": None,
+                "read": True,
+                "evidence": (
+                    f"ssa-stack-load:sp+{offset:#x}",
+                    f"stack-slot-width:{width}",
+                ),
+            }
+        )
+    return specs
+
+
+def _build_parameters(
+    analyzer,
+    function: Function,
+    convention,
+    specs: list[dict],
+    global_evidence: set[str],
+) -> tuple[list[FunctionParameter], set[str]]:
+    call_sites = [
+        xref for xref in analyzer.xrefs_to(function.address) if xref.kind == "call"
+    ]
+    registers = {
+        spec["register"]: spec["name"]
+        for spec in specs
+        if spec.get("register") and spec.get("read")
+    }
+    writes_by_register = (
+        _callsite_register_supplies(analyzer, call_sites, registers)
+        if call_sites and registers
+        else {}
+    )
+    if call_sites:
+        global_evidence.add(f"callsite-registers-checked:{len(call_sites)}")
+    else:
+        global_evidence.add("no-resolved-callsite-corroboration")
+    if any(spec["name"].startswith("stack@") for spec in specs):
+        if convention.name == "aapcs_softfp":
+            global_evidence.add("softfp-stack-slot-order-approximated")
+
+    integer_index = sum(1 for spec in specs if spec["name"].startswith("param_"))
+    parameters: list[FunctionParameter] = []
+    for spec in specs:
+        evidence = set(spec.get("evidence", ()))
+        confidence = spec.get("confidence")
+        name = spec["name"]
+        if name.startswith("stack@"):
+            name = f"param_{integer_index + 1}"
+            integer_index += 1
+            confidence = 0.6 if confidence is None else confidence
+        elif not spec.get("read"):
+            confidence = 0.2 if confidence is None else confidence
+            evidence.add("positional-gap-retained-for-ABI-order")
+        else:
+            confidence = 0.65 if confidence is None else confidence
+
+        register = spec.get("register")
+        supplied = writes_by_register.get(register, set()) if register else set()
+        if call_sites and supplied:
+            ratio = len(supplied) / len(call_sites)
+            evidence.add(f"callsite-register-write:{len(supplied)}/{len(call_sites)}")
+            if spec.get("read"):
+                confidence = min(0.97, confidence + (0.15 if ratio >= 0.5 else 0.04))
+            else:
+                evidence.add("callsite-supplies-unread-positional-slot")
+                confidence = max(confidence, 0.45 if ratio >= 0.5 else 0.3)
+        elif spec.get("read") and call_sites and register:
+            evidence.add("callsite-register-write-not-observed")
+            confidence = max(0.55, confidence - 0.11)
+        elif spec.get("read") and not call_sites and register:
+            evidence.add("no-callsite-corroboration")
+        parameters.append(
+            FunctionParameter(
+                name,
+                spec["type_name"],
+                implicit=False,
+                fixed=False,
+                confidence=round(confidence, 2),
+                evidence=tuple(sorted(evidence)),
+            )
+        )
+
+    has_integer = any(
+        parameter.name.startswith("param_")
+        and "positional-gap-retained-for-ABI-order" not in parameter.evidence
+        for parameter in parameters
+    )
+    has_vector = any(
+        parameter.name.startswith("float_param_") for parameter in parameters
+    )
+    has_stack = any(
+        "ssa-stack-load" in evidence for evidence in (parameter.evidence for parameter in parameters)
+    )
+    if (has_integer or has_stack) and has_vector:
+        global_evidence.add("aapcs-bank-order-ambiguous")
+        parameters = [
+            replace(
+                parameter,
+                confidence=min(parameter.confidence or 0.0, 0.55),
+                evidence=tuple(
+                    sorted(set(parameter.evidence) | {"aapcs-bank-order-ambiguous"})
+                ),
+            )
+            for parameter in parameters
+        ]
+    return parameters, global_evidence
+
+
+def _callsite_register_supplies(
+    analyzer, call_sites, registers: dict[str, str]
+) -> dict[str, set[int]]:
+    """Map candidate register -> call-site addresses that write it first."""
+    translator = _translator_registers(
+        analyzer, analyzer.image.architecture.endswith("_be")
+    )
+    spans = {
+        name: (
+            (translator[lowered].offset, translator[lowered].size)
+            if (lowered := name.lower()) in translator
+            else None
+        )
+        for name in registers
+    }
+    result: dict[str, set[int]] = {name: set() for name in registers}
+    for xref in call_sites:
+        try:
+            caller = analyzer.function_at(xref.source)
+        except ValueError:
+            continue
+        if caller is None:
+            continue
+        index = next(
+            (
+                position
+                for position, instruction in enumerate(caller.instructions)
+                if instruction.address == xref.source
+            ),
+            None,
+        )
+        if index is None:
+            continue
+        found: set[str] = set()
+        for instruction in reversed(
+            caller.instructions[max(0, index - _CALLSITE_WINDOW) : index]
+        ):
+            writes = _register_writes(analyzer, instruction)
+            for name, span in spans.items():
+                if name in found or span is None:
+                    continue
+                if any(
+                    _ranges_overlap(span, _write_span(translator, written))
+                    for written in writes
+                ):
+                    found.add(name)
+                    result[name].add(xref.source)
+            if len(found) == len(registers):
+                break
+            if instruction.is_call or instruction.is_return:
+                break
+    return result
+
+
+def _write_span(
+    translator: dict[str, SleighVarnode], name: str
+) -> tuple[int, int] | None:
+    span = translator.get(name)
+    return (span.offset, span.size) if span is not None else None
+
+
+def _ranges_overlap(left: tuple[int, int], right: tuple[int, int] | None) -> bool:
+    if right is None:
+        return False
+    return left[0] < right[0] + right[1] and right[0] < left[0] + left[1]
+
+
+def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[str]]:
+    evidence: set[str] = set()
+    family_defined: dict[str, list[bool]] = {}
+    family_widths: dict[str, int] = {}
+    constant_fillers = {
+        part
+        for operation in ssa.operations
+        if operation.opcode == "COPY"
+        and operation.inputs
+        and operation.inputs[0].kind == "constant"
+        for part in (operation.output_parts or (operation.output_value,))
+        if part is not None
+    }
+    for site in ssa.return_sites:
+        for family, operand in site.register_values:
+            defined = [
+                value_id
+                for value_id in operand.values
+                if ssa.value(value_id).kind != "input"
+            ]
+            family_defined.setdefault(family, []).append(bool(defined))
+            # AArch64 scalar SIMD ops zero-extend the untouched lanes with
+            # constant COPYs; the semantic width is the non-filler part.
+            informative = [
+                value_id
+                for value_id in defined
+                if value_id not in constant_fillers
+            ]
+            family_widths[family] = max(
+                family_widths.get(family, 0),
+                len(informative) if informative else len(defined),
+            )
+
+    def state_of(family: str) -> str:
+        states = family_defined.get(family, [])
+        if not states or not any(states):
+            return "none"
+        if all(states):
+            return "all"
+        return "some"
+
+    if not ssa.return_sites:
+        evidence.add("no-return-site-observed")
+        return "void", 0.5, evidence
+
+    primary = convention.integer_return_registers[0]
+    integer_state = state_of(_family_of(primary))
+    if integer_state != "none":
+        confidence = 0.7 if integer_state == "all" else 0.55
+        evidence.add(f"return-register-defined:{primary}")
+        if integer_state != "all":
+            evidence.add("return-value-not-defined-at-all-sites")
+        if len(convention.integer_return_registers) > 1:
+            secondary = convention.integer_return_registers[1]
+            if state_of(_family_of(secondary)) != "none":
+                evidence.add(f"second-return-register-defined:{secondary}")
+                if primary.startswith("r"):
+                    # AAPCS32 r0:r1 is the natural 64-bit pair (long long).
+                    return "uint64_t", min(confidence, 0.6), evidence
+                confidence = min(confidence, 0.5)
+                evidence.add("wide-return-approximated")
+        return (
+            "uint64_t" if primary.startswith("x") else "uint32_t",
+            confidence,
+            evidence,
+        )
+
+    if convention.floating_return_registers:
+        primary = convention.floating_return_registers[0]
+        family = _family_of(primary)
+        vector_state = state_of(family)
+        if vector_state != "none":
+            evidence.add(f"return-register-defined:{primary}")
+            if vector_state != "all":
+                evidence.add("return-value-not-defined-at-all-sites")
+            confidence = 0.6 if vector_state == "all" else 0.5
+            if family_widths.get(family, 0) <= 4:
+                return "float", confidence, evidence
+            return "double", confidence, evidence
+
+    evidence.add("no-return-register-write-observed")
+    return "void", 0.55, evidence
+
+
+def _family_of(register: str) -> str:
+    """Approximate the SSA register-family label for an ABI return register."""
+    name = register.lower()
+    if name.startswith(("s", "d", "q", "v")) and name[1:].isdigit():
+        index = int(name[1:])
+        if name.startswith("s"):
+            index //= 4
+        elif name.startswith("d"):
+            index //= 2
+        return f"arm_vec{index}"
+    return name

@@ -140,6 +140,54 @@ class MiniGhidraTests(unittest.TestCase):
 
         self.assertIsNone(analyzer.functions[base].stack_purge_size)
 
+    def test_pe_coff_symbols_are_read_from_the_coff_table(self) -> None:
+        # lief 1.0 no expone la tabla COFF de PE: el lector propio debe
+        # encontrar las entradas IMAGE_SYMBOL de tipo función (Type=0x20).
+        import struct
+
+        from minighidra.image import _pe_coff_symbols
+
+        pe_off = 0x80
+        coff = pe_off + 4
+        sym_ptr = 0x120
+        blob = bytearray(0x200)
+        blob[0:2] = b"MZ"
+        struct.pack_into("<I", blob, 0x3C, pe_off)
+        blob[pe_off : pe_off + 4] = b"PE\0\0"
+        struct.pack_into(
+            "<HHIII", blob, coff, 0x14C, 1, 0, sym_ptr, 2
+        )  # machine, secciones, ts, symptr, nsyms
+        # entrada 0: nombre corto "myFunc", Value=0x10, sección 1, función
+        blob[sym_ptr : sym_ptr + 8] = b"myFunc\0\0"
+        struct.pack_into("<I", blob, sym_ptr + 8, 0x10)
+        struct.pack_into("<h", blob, sym_ptr + 12, 1)
+        struct.pack_into("<H", blob, sym_ptr + 14, 0x20)
+        blob[sym_ptr + 16] = 2
+        blob[sym_ptr + 17] = 0
+        # entrada 1: nombre largo en la string table, función
+        str_off = sym_ptr + 2 * 18
+        struct.pack_into("<I", blob, str_off, 16)  # tamaño total (incluye este u32)
+        blob[str_off + 4 : str_off + 4 + 12] = b"long_name_x\0"
+        entry2 = sym_ptr + 18
+        struct.pack_into("<I", blob, entry2 + 0, 0)  # primeros 4 bytes cero
+        struct.pack_into("<I", blob, entry2 + 4, 4)  # offset en string table
+        struct.pack_into("<I", blob, entry2 + 8, 0x20)
+        struct.pack_into("<h", blob, entry2 + 12, 1)
+        struct.pack_into("<H", blob, entry2 + 14, 0x20)
+        blob[entry2 + 16] = 3
+        blob[entry2 + 17] = 0
+
+        path = Path(self.temporary_directory.name) / "coff-symbols.bin"
+        path.write_bytes(bytes(blob))
+        fake_binary = SimpleNamespace(
+            sections=[SimpleNamespace(virtual_address=0x1000)]
+        )
+        symbols = _pe_coff_symbols(path, fake_binary, image_base=0x400000)
+        self.assertEqual(
+            [(s.name, hex(s.address), s.kind) for s in symbols],
+            [("myFunc", "0x401010", "function"), ("long_name_x", "0x401020", "function")],
+        )
+
     def test_macho_function_start_offsets_are_based_at_text_segment(self) -> None:
         binary = SimpleNamespace(
             segments=[
@@ -501,7 +549,10 @@ class MiniGhidraTests(unittest.TestCase):
         path = self.root / "patterns64.bin"
         path.write_bytes(bytes.fromhex("c3 90 90 55 48 89 e5 b8 01 00 00 00 5d c3"))
         image = BinaryImage.load(path, raw_arch="x86_64", base=0x5000)
-        analyzer = Analyzer(image)
+        # `55 48 89 e5` solo vive en x86-64gcc_patterns.xml: con el raw
+        # default ("windows") Ghidra NO lo aplicaría — el test ejercita el
+        # patrón en su scope correcto.
+        analyzer = Analyzer(image, compiler_hint="gcc")
 
         function = analyzer.functions[0x5003]
         self.assertTrue(function.source.startswith("Ghidra pattern:"))
@@ -510,15 +561,25 @@ class MiniGhidraTests(unittest.TestCase):
             any(item.address == 0x5003 for item in analyzer.function_start_candidates)
         )
 
-    def test_ghidra_x86_32_stack_allocation_pattern_requires_boundary(self) -> None:
+    def test_ghidra_x86_32_stack_allocation_pair_needs_pre(self) -> None:
+        # Verificado con Ghidra 12.2: el post ``83 ec 0.....00`` del par G1 de
+        # x86win (32/16) solo arma el par con pre de bits fijos suficientes.
+        # ``c3`` (8 bits) + post (19 bits) = 27 < 32 → NO marca (era la gate
+        # "requires_boundary" antigua); ``cc cc`` (16 bits) sí marca.  Sin pre
+        # no marca.  El par es de scope windows (raw x86 → windows).
         base = 0x3500
         positive_path = self.root / "stack-boundary.bin"
-        positive_path.write_bytes(bytes.fromhex("c3 83 ec 10 83 c0 01 c3"))
+        positive_path.write_bytes(bytes.fromhex("c3 cc cc 83 ec 10 83 c0 01 c3"))
         positive_image = BinaryImage.load(positive_path, raw_arch="x86", base=base)
         positive = Analyzer(positive_image)
 
-        self.assertIn(base + 1, positive.functions)
-        self.assertIn("stack allocation", positive.functions[base + 1].source)
+        self.assertIn(base + 3, positive.functions)
+        self.assertIn("stack allocation", positive.functions[base + 3].source)
+
+        weak_path = self.root / "stack-weak-pre.bin"
+        weak_path.write_bytes(bytes.fromhex("c3 83 ec 10 83 c0 01 c3"))
+        weak = Analyzer(BinaryImage.load(weak_path, raw_arch="x86", base=base))
+        self.assertNotIn(base + 1, weak.functions)
 
         negative_path = self.root / "stack-no-boundary.bin"
         negative_path.write_bytes(bytes.fromhex("89 c0 83 ec 10 83 c0 01 c3"))
@@ -526,6 +587,46 @@ class MiniGhidraTests(unittest.TestCase):
         negative = Analyzer(negative_image)
 
         self.assertNotIn(base + 2, negative.functions)
+
+    def test_differential_x86_64_raw_is_windows_scope(self) -> None:
+        # Fixture exacto del diferencial vs Ghidra 12.2 ("x86-64 push
+        # r13/r12"): el push r13/r12/rbx solo vive en x86-64gcc_patterns.xml.
+        # Un raw import usa el cspec por defecto "windows" (verificado en el
+        # log de Ghidra: "Using Language/Compiler: x86:LE:64:default:windows")
+        # y NO debe marcar nada — igual que Ghidra.  Con hint "gcc" sí.
+        path = self.root / "scope64.bin"
+        path.write_bytes(
+            bytes.fromhex("c3 90 41 55 41 54 53 48 83 ec 20 c3") + bytes.fromhex("90") * 12
+        )
+        image = BinaryImage.load(path, raw_arch="x86_64", base=0x1000)
+        analyzer = Analyzer(image)
+        self.assertEqual(
+            [item.address for item in analyzer.function_start_candidates], []
+        )
+        gcc_analyzer = Analyzer(image, compiler_hint="gcc")
+        # En raw el listing está vacío en el momento del patrón: el standalone
+        # "sub rsp,imm8 (tras definido)" (after="defined") no aplica y solo
+        # queda el inicio del prólogo (0x1002), que es donde Ghidra marca el
+        # par x86-64gcc.  El 0x1007 era la aproximación por listing recuperado.
+        self.assertEqual(
+            [item.address for item in gcc_analyzer.function_start_candidates],
+            [0x1002],
+        )
+
+    def test_differential_x86_64_endbr64_windows_scope(self) -> None:
+        # Segundo lote ("x86-64 endbr64+frame tras ret;nop"): las secuencias
+        # endbr64 de x86-64gcc_patterns.xml no aplican en scope "windows"
+        # (raw x86-64).  Ghidra y mini: sin candidatos.
+        path = self.root / "endbr64.bin"
+        path.write_bytes(
+            bytes.fromhex("c3 90 f3 0f 1e fa 55 48 89 e5 5d c3")
+            + bytes.fromhex("90") * 12
+        )
+        image = BinaryImage.load(path, raw_arch="x86_64", base=0x1000)
+        analyzer = Analyzer(image)
+        self.assertEqual(
+            [item.address for item in analyzer.function_start_candidates], []
+        )
 
     def test_ghidra_x86_32_pattern_recovers_unreferenced_function(self) -> None:
         path = self.root / "patterns32.bin"

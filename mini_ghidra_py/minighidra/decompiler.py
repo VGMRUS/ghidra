@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
 try:
-    from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs, CsError
+    from capstone import CS_ARCH_X86, CS_MODE_16, CS_MODE_32, CS_MODE_64, Cs, CsError
     from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 except ImportError as exc:  # pragma: no cover - declared package dependency
     raise RuntimeError(
@@ -548,7 +548,13 @@ class SemanticDecompiler:
         self._sleigh_instructions: tuple[SleighInstruction, ...] = ()
         self._sleigh_instruction_by_address: dict[int, SleighInstruction] = {}
         self._ssa_function: SSAFunction | None = None
-        mode = CS_MODE_32 if self.bits == 32 else CS_MODE_64
+        mode = (
+            CS_MODE_16
+            if self.bits == 16
+            else CS_MODE_32
+            if self.bits == 32
+            else CS_MODE_64
+        )
         self._md = Cs(CS_ARCH_X86, mode)
         self._md.detail = True
         self._decoded_cache: dict[int, _Decoded] = {}

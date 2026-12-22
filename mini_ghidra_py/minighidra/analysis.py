@@ -14,6 +14,7 @@ try:
         CS_GRP_CALL,
         CS_GRP_JUMP,
         CS_GRP_RET,
+        CS_MODE_16,
         CS_MODE_32,
         CS_MODE_64,
         Cs,
@@ -43,6 +44,166 @@ from .model import (
 from .noreturn import NoReturnCatalog
 from .ssa import SSAFunction, SSAHeritage
 from .typesys import TypeDatabase, TypeKind
+
+# Centinela: ``compiler_hint`` sin valor ⇒ detección automática.
+_COMPILER_HINT_UNSET: object = object()
+
+# ---- Port fiel de PeLoader.CompilerOpinion (Ghidra 12.2) ----------------
+# Constantes literales del loader PE de Ghidra: stub DOS, strings de error y
+# magia Go.  La selección de scope es por CABECERA/SECCIONES, nunca por
+# nombres de imports (al contrario que la heurística anterior, verificada
+# incorrecta con GXSCC: un PE windows clasificado como borlanddelphi).
+_ERR_STRING_BORLAND = b"This program must be run under Win32\r\n$"
+_ERR_STRING_GCC_VS = b"This program cannot be run in DOS mode.\r\r\n$"
+_ERR_STRING_CLANG = b"This program cannot be run in DOS mode.$"
+_ASM16_BORLAND = bytes.fromhex(
+    "ba 10 00 0e 1f b4 09 cd 21 b8 01 4c cd 21 90 90"
+)
+_ASM16_GCC_VS_CLANG = bytes.fromhex("0e 1f ba 0e 00 b4 09 cd 21 b8 01 4c cd 21")
+_GO_BUILDID_MAGIC = b"\xff Go build ID: \""
+_GO_BUILDINF_MAGIC = b"\xff Go buildinf:"
+
+# Familia (``CompilerEnum.family``) → scope de patternconstraints.xml.
+# borlandcpp carga x86win_patterns.xml; clangwindows/golang no cargan
+# ningún archivo de patrones (ningún sig coincide con ese scope).
+_PE_FAMILY_TO_PATTERN_SCOPE = {
+    "visualstudio": "windows",
+    "unknown": "windows",
+    "cli": "windows",
+    "gcc": "gcc",
+    "borlanddelphi": "borlanddelphi",
+    "borlandcpp": "windows",
+    "clang": "clangwindows",
+    "golang": "golang",
+}
+
+
+def _pe_compiler_family(path: str, section_names: Iterable[str] = ()) -> str:
+    """Replica ``PeLoader.CompilerOpinion.getOpinion`` y devuelve la familia.
+
+    Reglas exactas del loader PE de Ghidra 12.2 (en orden): CLI (.NET);
+    posición de e_lfanew (0x80 gcc|vs, 0x78 clang, 0x100 borland pascal,
+    0x200 borland cpp, >0x300 desconocido); Rich header "DanS" →
+    VisualStudio; stub DOS en 0x40 (asm16 y string de error); tabla de
+    símbolos COFF para desambiguar gcc; y por último los nombres de
+    sección ("CODE" → Delphi, ".bss" → gcc, sin ".idata" → VS, ".tls" →
+    Borland C++).
+    """
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return "unknown"
+
+    def u32(offset: int) -> int:
+        if offset + 4 > len(data):
+            return 0
+        return int.from_bytes(data[offset : offset + 4], "little")
+
+    # Check for managed code (.NET): data directory 14 (COM descriptor).
+    e_lfanew = u32(0x3C)
+    if e_lfanew + 24 <= len(data) and data[e_lfanew : e_lfanew + 4] == b"PE\0\0":
+        optional_magic = int.from_bytes(
+            data[e_lfanew + 24 : e_lfanew + 26], "little"
+        )
+        dir_start = e_lfanew + 24 + (96 if optional_magic == 0x10B else 112)
+        if u32(dir_start + 14 * 8) != 0:
+            return "cli"
+
+    offset_choice = "unknown"
+    if e_lfanew == 0x80:
+        offset_choice = "gcc_vs"
+    elif e_lfanew == 0x78:
+        offset_choice = "clang"
+    elif e_lfanew >= 0x80:
+        val1 = u32(0x80)
+        val2 = u32(0x84)
+        if val1 != 0 and val2 != 0 and (val1 ^ val2) == 0x536E6144:
+            # Rich Image Header ("DanS") → siempre VisualStudio.
+            return "visualstudio"
+        if e_lfanew == 0x100:
+            offset_choice = "borlanddelphi"
+        elif e_lfanew == 0x200:
+            offset_choice = "borlandcpp"
+        elif e_lfanew > 0x300:
+            return "unknown"
+
+    if 0x40 + 256 > len(data):
+        return "unknown"
+    stub = data[0x40 : 0x40 + 256]
+    asm_choice = "unknown"
+    if stub[: len(_ASM16_BORLAND)] == _ASM16_BORLAND:
+        asm_choice = "borlandunk"
+    elif stub[: len(_ASM16_GCC_VS_CLANG)] == _ASM16_GCC_VS_CLANG:
+        asm_choice = "gcc_vs_clang"
+
+    def stub_string_matches(at: int, want: bytes) -> bool:
+        # compareBytesToChars: match completo y estrictamente dentro del stub.
+        return at + len(want) < len(stub) and stub[at : at + len(want)] == want
+
+    err_choice = "unknown"
+    this_at = stub.find(b"This")
+    if this_at == -1:
+        asm_choice = "unknown"
+    elif stub_string_matches(this_at, _ERR_STRING_BORLAND):
+        if offset_choice in ("borlandcpp", "borlanddelphi"):
+            return offset_choice
+        err_choice = "borlandunk"
+    elif stub_string_matches(this_at, _ERR_STRING_GCC_VS):
+        err_choice = "gcc_vs"
+    elif stub_string_matches(this_at, _ERR_STRING_CLANG):
+        err_choice = "clang"
+
+    if err_choice == "gcc_vs" and asm_choice == "gcc_vs_clang" and e_lfanew == 0x80:
+        # gcc antiguo vs VS: primero Go, luego PointerToSymbolTable != 0.
+        names = list(section_names)
+        text = _pe_section_bytes(data, e_lfanew, ".text")
+        if text is not None and text.startswith(_GO_BUILDID_MAGIC):
+            return "golang"
+        data_sec = _pe_section_bytes(data, e_lfanew, ".data")
+        if data_sec is not None and _GO_BUILDINF_MAGIC in data_sec[:512]:
+            return "golang"
+        if u32(e_lfanew + 12) != 0:
+            return "gcc"
+    elif (offset_choice == "clang" or err_choice == "clang") and (
+        asm_choice == "gcc_vs_clang"
+    ):
+        return "clang"
+    elif err_choice == "unknown" or asm_choice == "unknown":
+        return "unknown"
+
+    if err_choice == "borlandunk" or asm_choice == "borlandunk":
+        return "borlandcpp"
+
+    names = set(section_names)
+    if "CODE" in names:
+        return "borlanddelphi"
+    if ".bss" in names:
+        return "gcc"
+    if ".idata" not in names:
+        return "visualstudio"
+    if ".tls" in names:
+        return "borlandcpp"
+    return "unknown"
+
+
+def _pe_section_bytes(data: bytes, e_lfanew: int, name: str) -> bytes | None:
+    """Devuelve los bytes crudos de una sección PE (para las magias Go)."""
+    if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\0\0":
+        return None
+    num_sections = int.from_bytes(data[e_lfanew + 6 : e_lfanew + 8], "little")
+    size_optional = int.from_bytes(data[e_lfanew + 20 : e_lfanew + 22], "little")
+    table = e_lfanew + 24 + size_optional
+    for index in range(num_sections):
+        entry = table + index * 40
+        if entry + 40 > len(data):
+            return None
+        raw_name = data[entry : entry + 8].split(b"\0", 1)[0].decode("latin-1")
+        if raw_name == name:
+            raw_size = int.from_bytes(data[entry + 16 : entry + 20], "little")
+            raw_ptr = int.from_bytes(data[entry + 20 : entry + 24], "little")
+            return data[raw_ptr : raw_ptr + raw_size]
+    return None
 
 _SCALAR_SENTINELS = frozenset(
     {
@@ -89,7 +250,9 @@ class Analyzer:
         *,
         noreturn_evidence_threshold: int = 3,
         analysis_ranges: Iterable[tuple[int, int]] | None = None,
+        compiler_hint: str | None | object = _COMPILER_HINT_UNSET,
     ) -> None:
+        self._compiler_hint = compiler_hint
         if (
             not isinstance(noreturn_evidence_threshold, int)
             or isinstance(noreturn_evidence_threshold, bool)
@@ -157,7 +320,14 @@ class Analyzer:
         self._scalar_reference_analysis_enabled = (
             image.format != "ELF" and minimum_address != 0
         )
-        self._md = Cs(CS_ARCH_X86, CS_MODE_32 if image.bits == 32 else CS_MODE_64)
+        self._md = Cs(
+            CS_ARCH_X86,
+            CS_MODE_16
+            if image.bits == 16
+            else CS_MODE_32
+            if image.bits == 32
+            else CS_MODE_64,
+        )
         self._md.detail = True
         self._md.skipdata = True
 
@@ -211,6 +381,14 @@ class Analyzer:
         # lo que viene detrás puede ser la entrada real de una función que nadie
         # más nombra (bloque de `throw` de VC6 colocado antes del prólogo).
         if self._promote_noreturn_fallthroughs():
+            self._recover_functions()
+        # Shared Return Calls (SharedReturnAnalysisCmd de Ghidra con las
+        # opciones por defecto: "Assume Contiguous Functions Only" activo,
+        # "Allow Conditional Jumps" inactivo).  Un salto incondicional que
+        # cruza el inicio de otra función es un tail-call: su destino se
+        # promueve a función.  Iterativo: cada función nueva puede destapar
+        # más tail-calls (cadenas de funclets de MSVC).
+        while self._promote_shared_return_targets():
             self._recover_functions()
         self._infer_stack_purge_sizes()
         self.instruction_addresses = sorted(self.instructions)
@@ -471,21 +649,24 @@ class Analyzer:
             self._add_seed(min(self.instructions), "entry", "fallback")
 
     def _record_scalar_reference_xrefs(self) -> None:
-        """Record valid scalar address operands without treating data as code."""
+        """Record valid scalar address operands without treating data as code.
+
+        Ghidra NO crea funciones a partir de escalares sueltos en código
+        (verificado con GXSCC: 3/271 semillas escalares existían como
+        funciones en Ghidra); solo se registran los xrefs.
+        """
         for instruction in self.instructions.values():
             for target in instruction.scalar_references:
                 section = self.image.section_at(target)
                 if section is None:
                     continue
                 if section.executable:
-                    if (
-                        target not in self.function_seeds
-                        and target not in self._name_by_address
-                    ):
-                        # If it points to an instruction we disassembled (or can), it might be a function pointer
-                        if target in self.instructions or target > instruction.address:
-                            self._add_seed(target, "", "scalar")
-                        else:
+                    if target not in self._name_by_address:
+                        # If it points to an instruction we disassembled (or can),
+                        # keep the xref; stale backward scalars are dropped.
+                        if not (
+                            target in self.instructions or target > instruction.address
+                        ):
                             continue
                 self._record_xref(instruction.address, target, "scalar")
 
@@ -760,29 +941,13 @@ class Analyzer:
         Sólo se promueven destinos que son inicio de instrucción, viven en una
         sección ejecutable y **no** pertenecen ya al cuerpo de otra función, para
         no fragmentar funciones bien recuperadas.
+
+        NOTA (GXSCC 2026-12-22): la promoción a FUNCIÓN está desactivada —
+        de 265 destinos de tablas de punteros, solo 1 existía como función en
+        Ghidra.  Las tablas siguen enlazándose para el flujo computado
+        (``_resolve_computed_jumps``); aquí no se siembra nada.
         """
-        owned: set[int] = set()
-        for function in self.functions.values():
-            for instruction in function.instructions:
-                owned.add(instruction.address)
-        added = False
-        for table in self.address_tables:
-            if table.jump_sources:
-                # Las tablas de salto ya las enlaza `_resolve_computed_jumps`.
-                continue
-            for target in table.targets:
-                if target in self.function_seeds or target in owned:
-                    continue
-                if target not in self.instructions:
-                    continue
-                section = self.image.section_at(target)
-                if section is None or not section.executable:
-                    continue
-                self._add_seed(
-                    target, self._name_by_address.get(target, ""), "pointer table"
-                )
-                added = True
-        return added
+        return False
 
     def _promote_data_pointer_targets(self) -> bool:
         """Crea función donde un puntero de datos apunta a código.
@@ -797,16 +962,28 @@ class Analyzer:
         Mismo criterio conservador que las tablas de punteros: el destino debe
         ser inicio de instrucción, vivir en una sección ejecutable y no
         pertenecer ya al cuerpo de otra función.
+
+        NOTA (GXSCC 2026-12-22): los destinos que pertenecen a una corrida de
+        punteros consecutivos (vtable reconocida por
+        ``_discover_address_tables``) NO se promueven: Ghidra no crea esas
+        funciones (las entradas de vtable acaban dentro de otras funciones o
+        sin crear).  Solo los punteros sueltos (mapas de mensajes MFC con
+        huecos) son entradas de función en Ghidra.
         """
         owned: set[int] = set()
         for function in self.functions.values():
             for instruction in function.instructions:
                 owned.add(instruction.address)
+        table_targets: set[int] = set()
+        for table in self.address_tables:
+            table_targets.update(table.targets)
         added = False
         for xref in self.xrefs:
             if xref.kind != "data":
                 continue
             target = xref.target
+            if target in table_targets:
+                continue
             if target in self.function_seeds or target in owned:
                 continue
             if target not in self.instructions:
@@ -1036,6 +1213,37 @@ class Analyzer:
         if added:
             self._recover_functions()
 
+    def _detect_compiler_hint(self) -> str | None:
+        """Compiler scope for the pattern-constraints filter.
+
+        Port fiel de la selección de compiler spec de los loaders de Ghidra
+        12.2: PE → ``PeLoader.CompilerOpinion`` (cabecera/stub/secciones,
+        NUNCA nombres de imports) → ``x86.opinion`` → scope de
+        ``patternconstraints.xml``; ELF → "gcc"; raw x86 → "windows" (cspec
+        por defecto del lenguaje, verificado: "Using Language/Compiler:
+        x86:LE:64:default:windows"); raw x86-16 → "default".  Un PE de clang
+        o golang devuelve "clangwindows"/"golang": cspecs sin archivos de
+        patrones, así que ningún signature coincide.  Un ``compiler_hint``
+        explícito anula todo (tests y llamadas que conocen el toolchain).
+        """
+        if self._compiler_hint is not _COMPILER_HINT_UNSET:
+            return self._compiler_hint
+        image_format = getattr(self.image, "format", "") or ""
+        if image_format == "PE":
+            family = _pe_compiler_family(
+                str(getattr(self.image, "path", "") or ""),
+                (section.name for section in self.image.sections),
+            )
+            return _PE_FAMILY_TO_PATTERN_SCOPE.get(family, "windows")
+        if image_format == "ELF":
+            return "gcc"
+        architecture = getattr(self.image, "architecture", "") or ""
+        if architecture.startswith("x86"):
+            return "default" if "16" in architecture else "windows"
+        # ARM/AARCH64 no tienen scope por compiler (patternconstraints.xml
+        # selecciona el archivo solo por lenguaje).
+        return None
+
     def _discover_pattern_function_starts(self) -> None:
         """Apply the conservative x86 signature subset after flow recovery.
 
@@ -1047,12 +1255,43 @@ class Analyzer:
             self.image,
             self.instructions,
             known_starts=self.function_seeds,
+            pointer_targets=(
+                target
+                for table in self.address_tables
+                if not table.jump_sources
+                for target in table.targets
+            ),
+            compiler_hint=self._detect_compiler_hint(),
+            function_bodies=(
+                (
+                    min(item.address for item in function.instructions),
+                    max(
+                        item.address + item.size - 1
+                        for item in function.instructions
+                    ),
+                )
+                for function in self.functions.values()
+                if function.instructions
+            ),
         )
-        owned_instructions = {
-            instruction.address
-            for function in self.functions.values()
-            for instruction in function.instructions
-        }
+        raw_image = str(getattr(self.image, "format", "") or "").upper() == "RAW"
+        owned_instructions = (
+            # Ghidra aplica los patrones sobre un listing VACÍO en raw (sin
+            # entry que desensamblar): ningún flujo reclama el código y el
+            # candidato crea la función aunque caiga dentro del flujo de la
+            # entrada (verificado: el diferencial a64 marca 0x1004 dentro del
+            # flujo del nop de entrada).  En formatos reales el listing ya
+            # está desensamblado y el cuerpo existente sí bloquea, como en
+            # Ghidra (``func != null`` → nada que hacer).
+            set()
+            if raw_image
+            else {
+                instruction.address
+                for entry, function in self.functions.items()
+                if self.function_seeds.get(entry, ("", ""))[1] != "fallback"
+                for instruction in function.instructions
+            }
+        )
         added = False
         for candidate in candidates:
             if candidate.address in owned_instructions:
@@ -1062,6 +1301,18 @@ class Analyzer:
             self._add_seed(
                 candidate.address, name, f"Ghidra pattern: {candidate.pattern}"
             )
+            # Pattern-declared noreturn (``noreturn="true"`` in the XML) and
+            # catalog matches for pattern labels seeded after the initial
+            # ``_mark_known_noreturns`` pass (Ghidra's FunctionStartAnalyzer
+            # feeds the same no-return bookkeeping).
+            if candidate.noreturn:
+                self.no_return_addresses.add(candidate.address)
+                self.no_return_matches.setdefault(candidate.address, name)
+            elif name and getattr(self, "noreturn_catalog", None) is not None:
+                match = self.noreturn_catalog.match(name)
+                if match is not None:
+                    self.no_return_addresses.add(candidate.address)
+                    self.no_return_matches.setdefault(candidate.address, name)
             added = True
         if added:
             self._recover_functions()
@@ -1245,6 +1496,88 @@ class Analyzer:
         if function is None or not function.instructions:
             return False
         return any(instruction.is_return for instruction in function.instructions)
+
+    def _could_have_fallthru_to(self, target: int) -> bool:
+        """Puerta ``checkIfCouldHaveFallThruTo`` de SharedReturnAnalysisCmd.
+
+        No crear función si el código alcanzable cae por flujo dentro de
+        ``target`` (el listing de Ghidra solo desensambla código alcanzable,
+        así que miramos las instrucciones de los cuerpos ya recuperados) o si
+        la instrucción en ``target`` es un terminal aislado.
+        """
+        instruction = self.instructions.get(target)
+        if instruction is None:
+            return True
+        if instruction.is_return or instruction.is_trap:
+            return True
+        if instruction.is_jump and not instruction.is_conditional_jump:
+            return True
+        for function in self.functions.values():
+            for other in function.instructions:
+                if other.next_address != target:
+                    continue
+                if other.is_return or other.is_trap:
+                    continue
+                if other.is_jump and not other.is_conditional_jump:
+                    continue
+                if self._call_is_noreturn(other):
+                    continue
+                return True
+        return False
+
+    def _promote_shared_return_targets(self) -> int:
+        """Port de SharedReturnAnalysisCmd (opciones por defecto de Ghidra).
+
+        Con "Assume Contiguous Functions Only", un salto incondicional cuyo
+        destino queda en o más allá del inicio de la siguiente función
+        (salto hacia delante) o antes del inicio de la función anterior
+        (salto hacia atrás) se trata como tail-call compartido: el destino se
+        promueve a función, salvo que tenga referencias condicionales
+        ("Allow Conditional Jumps" está inactivo), flujo por caída hacia él,
+        o sea un terminal aislado.
+        """
+        if not self.functions:
+            return 0
+        conditional_targets: set[int] = set()
+        for instruction in self.instructions.values():
+            if instruction.is_conditional_jump:
+                if instruction.branch_target is not None:
+                    conditional_targets.add(instruction.branch_target)
+                conditional_targets.update(instruction.computed_targets)
+        added = 0
+        for function in list(self.functions.values()):
+            for instruction in function.instructions:
+                if not instruction.is_jump or instruction.is_conditional_jump:
+                    continue
+                if instruction.branch_target is not None:
+                    targets = (instruction.branch_target,)
+                else:
+                    targets = instruction.computed_targets
+                for target in targets:
+                    if target in self.function_seeds:
+                        continue
+                    if target not in self.instructions:
+                        continue
+                    if target in conditional_targets:
+                        continue
+                    entries = sorted(self.functions)
+                    if instruction.address < target:
+                        after = [entry for entry in entries if entry > instruction.address]
+                        if not after or target < after[0]:
+                            continue
+                    else:
+                        before = [entry for entry in entries if entry < instruction.address]
+                        if not before or target >= before[-1]:
+                            continue
+                    if self._could_have_fallthru_to(target):
+                        continue
+                    self._add_seed(
+                        target,
+                        self._name_by_address.get(target, ""),
+                        "shared return jump",
+                    )
+                    added += 1
+        return added
 
     def _promote_noreturn_fallthroughs(self) -> int:
         """Siembra función en el fall-through de una llamada no retornante.
@@ -1825,6 +2158,13 @@ class Analyzer:
             markers.append(
                 f"UNWIND_STACK={allocation}" if allocation is not None else "UNWIND"
             )
+        if function.arm_unwind_info is not None:
+            unwind = function.arm_unwind_info
+            markers.append(f"EHABI_STACK={unwind.stack_allocation_bytes}")
+            if unwind.saved_registers:
+                markers.append("EHABI_SAVES=" + ",".join(unwind.saved_registers))
+            if unwind.landing_pads:
+                markers.append(f"EHABI_LP={len(unwind.landing_pads)}")
         marker_text = f" [{' | '.join(markers)}]" if markers else ""
         lines = [
             f"{function.name} @ {function.address:#x}{marker_text}  "
@@ -1975,6 +2315,18 @@ class Analyzer:
             raise KeyError(f"No existe función en {function:#x}")
         if target.signature is not None and target.signature.locked:
             return target.signature
+        if self.image.architecture in {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }:
+            from .arm_infer import infer_arm_signature
+
+            target.signature = infer_arm_signature(self, target)
+            return target.signature
         self.pseudocode(target)
         if target.signature is None:
             raise RuntimeError("No se pudo generar un candidato de prototipo")
@@ -1982,9 +2334,20 @@ class Analyzer:
 
     def pseudocode(self, function: Function) -> str:
         """Return experimental semantic pseudocode for a recovered function."""
+        if self.image.architecture in {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }:
+            from .arm_decompiler import decompile_arm
+
+            return decompile_arm(self, function)
         if self.image.architecture not in {"x86", "x86_64"}:
             raise NotImplementedError(
-                "El pseudocódigo ARM todavía no está portado; usa disasm/function para inspeccionar el flujo."
+                f"El pseudocódigo de {self.image.architecture} todavía no está portado."
             )
         from .decompiler import SemanticDecompiler
 
@@ -2171,6 +2534,7 @@ class Analyzer:
             ),
             registers=translator.registers,
             implicit_return_uses=architecture in {"arm", "arm_thumb", "aarch64"},
+            nop_userops=translator.nop_userops,
         ).build()
 
     def cfg_dot(self, function: Function) -> str:

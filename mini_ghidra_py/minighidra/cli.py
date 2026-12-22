@@ -21,13 +21,13 @@ HELP_TEXT = """Comandos disponibles:
   patterns [filtro]                 inicios recuperados por firmas/prologos
   thunks                            saltos simples a funciones/imports
   tables [filtro]                   tablas de punteros a instrucciones
-  unwind <funcion>                  metadata UNWIND_INFO de PE x64
+  unwind <funcion>                  metadata de unwind (PE x64 o EHABI ARM)
   noreturn                          funciones/imports no-return detectados
   function <direccion|nombre>       desensamblar una función
   disasm [direccion] [cantidad]     desensamblar desde una dirección
   pcode <direccion> [cantidad]      traducir instrucciones con SLEIGH/p-code
   ssa <direccion|nombre>            construir SSA/heritage desde p-code (incluye ARM)
-  pseudo <direccion|nombre>         pseudocódigo semántico x86/x64 (experimental)
+  pseudo <direccion|nombre>         pseudocódigo semántico x86/x64/ARM/AArch64 (experimental)
   emit <direccion|nombre> [opciones]  emisión completa con el motor Emit/PrintC de Ghidra
                                     --markup (XML <clang_document>), --packed (PackedEncode),
                                     --flat, --width N, --indent N, --no-casts,
@@ -363,7 +363,41 @@ class Console:
         function = self.analyzer.function_at(args[0])
         info = function.pe_unwind_info
         if info is None:
-            print(f"{function.name} no tiene UNWIND_INFO PE x64 recuperada.")
+            arm_info = function.arm_unwind_info
+            if arm_info is None:
+                print(
+                    f"{function.name} no tiene metadata de unwind "
+                    "(PE x64 ni .ARM.exidx) recuperada."
+                )
+                return
+            saves = (
+                ", ".join(arm_info.saved_registers) or "ninguno"
+            )
+            estado = "" if arm_info.complete else " (decodificación parcial)"
+            print(
+                f"{function.name} @ {function.address:#x}: EHABI "
+                f".ARM.exidx@{arm_info.index_address:#x}{estado}"
+            )
+            print(
+                f"  Asignación de pila: {arm_info.stack_allocation_bytes} bytes; "
+                f"registros salvados: {saves}"
+            )
+            print(f"  Opcodes compactos: {arm_info.compact_opcodes.hex()}")
+            if arm_info.landing_pads:
+                print(f"  Landing pads ({len(arm_info.landing_pads)}):")
+                for pad in arm_info.landing_pads:
+                    target = (
+                        f" -> {pad.landing_pad:#x}" if pad.landing_pad else ""
+                    )
+                    extra = ""
+                    if pad.is_reference:
+                        extra += " ref"
+                    if pad.typeinfo:
+                        extra += f" rtti={len(pad.typeinfo)}"
+                    print(
+                        f"    {pad.kind}: [{pad.start:#x}, {pad.end:#x})"
+                        f"{target}{extra}"
+                    )
             return
 
         flag_names = [
@@ -955,12 +989,9 @@ class Console:
                 )
             functions = [function]
 
-        from .decompiler import SemanticDecompiler
-
         for function in functions:
-            decompiler = SemanticDecompiler(self.analyzer)
             try:
-                code = decompiler.decompile(function)
+                code = self.analyzer.pseudocode(function)
             except Exception as e:
                 code = f"/* Error al decompilar {function.name}: {e} */"
             lines.append(code)
@@ -1029,6 +1060,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--raw-arch",
         choices=(
             "x86",
+            "x86_16",
             "x86_64",
             "arm",
             "arm_be",

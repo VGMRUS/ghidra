@@ -1,0 +1,252 @@
+# Diferencial vs Ghidra Java 12.2 (FunctionStartPatterns)
+
+Estado: **tercera pasada (2026-12-21) — 14/14 fixtures coinciden con Ghidra 12.2.**
+Ghidra 12.2 oficial (dist del repositorio `master`, `ghidra_12.2_PUBLIC_20261016`)
+sobre binarios raw, análisis estándar (FunctionStartPatterns activo por defecto),
+volcado de funciones vía postScript PyGhidra (`tools/dump_functions.py`).
+Harness: `tools/differential_ghidra.py` (requiere el dist + JDK 25 con stub
+`javac`, ver `AGENTS_INSTRUCTIONS_FOR_INSTALLING.md`).
+
+## Tabla (fixtures raw, base 0x1000)
+
+| fixture | Ghidra (FUNC) | mini (funciones) | veredicto |
+|---|---|---|---|
+| x86-32 frame `push ebp;mov ebp,esp` tras `ret;nop` | 0x1002 | 0x1000†, 0x1002 | IGUAL (†entry extra) |
+| x86-64 `nop*3; sub rsp,0x20` (mark_offset) | 0x1004 | 0x1000†, 0x1004 | IGUAL (†entry extra) |
+| x86-64 `push r13;r12;rbx; sub rsp` | — | — | IGUAL (ambos vacíos) |
+| thumb `push;sub` tras `bx lr` | 0x1002 | 0x1000†, 0x1002 | IGUAL (†entry extra) |
+| arm32 `stmdb sp!,{lr}` tras `mov r0,r0` | 0x1004 | 0x1000†, 0x1004 | IGUAL (†entry extra) |
+| aarch64 `stp;mov` | 0x1000, 0x1004 | 0x1000, 0x1004 | **IGUAL** |
+
+† mini siembra una función en la entrada raw (Ghidra no la crea); divergencia
+de integración intencionada, no de patrones.
+
+## Bugs de mini encontrados y REPARADOS (2026-12-21)
+
+1. **Scope por compiler (fixture x86-64 push r13/r12)**: Ghidra selecciona el
+   archivo de patrones por `(language, compiler)` — raw x86 usa el cspec por
+   defecto `"windows"` (log: `Using Language/Compiler: x86:LE:64:default:windows`),
+   de modo que los patrones de `x86-64gcc_patterns.xml` NO se aplican.  Mini
+   disparaba scoped con hint `None`.  Reparado: `_detect_compiler_hint()` usa
+   ahora el cspec por defecto (raw x86 → "windows", PE → "windows", ELF →
+   "gcc") y `Analyzer` acepta `compiler_hint=` explícito.
+2. **Tabla x86 mal scopeada**: `55 89 e5` vive en x86win Y x86gcc → sin scope;
+   `55 8b ec` vive en x86win (twin delphi aparte) → scope "windows".
+3. **Prepatterns de pares como "fin de función"**: el gate `after="function"`
+   aproximaba los `<prepatterns>` con "return/branch + ≤2 fillers", pero los
+   pre reales son contextos de bytes (incluyen fillers solos como el ARM
+   `mov r0,r0` o `nop;nop` x86).  Reparado: campo `pre_patterns` transcribiendo
+   los `<prepatterns>` de ARM_LE/AARCH64_LE (grupos thumb/arm32/a64) y el gate
+   acepta coincidencia byte-a-byte inmediatamente anterior (como el
+   `PatternPairSet` de Ghidra: pre+post concatenados, marca al inicio del post).
+   Los pares x86 conservan la aproximación legacy (documentado).
+4. **Filtro "owned" demasiado agresivo en raw**: mini descartaba candidatos
+   dentro del cuerpo de la función de entrada; Ghidra aplica los patrones en
+   raw sobre un listing vacío (sin entry que desensamblar) y el candidato crea
+   la función aunque caiga dentro del flujo de la entrada.  Reparado: en
+   imágenes RAW ninguna función bloquea patrones; en formatos reales el cuerpo
+   existente sí bloquea (como `func != null` en Ghidra).
+5. **Pipeline ARM/A64 sin la tabla de patrones** (el bug gordo): ARM y A64 usan
+   `arm_backend.initialize_arm_analyzer` (early-return en `Analyzer.__init__`)
+   y **nunca ejecutaban `_discover_pattern_function_starts`** — stmdb/stp que
+   Ghidra marca no aparecían.  Reparado: el pipeline ARM llama al descubridor
+   de patrones al final (con guarda de `noreturn_catalog`, que ARM lo pone a
+   None).
+
+## Semántica de Ghidra verificada en las fuentes (referencia)
+
+- `PatternPairSet.createFinalPatterns`: concat(pre, post), marca = tamaño del
+  pre; filtros `postbits`/`totalbits` (bits fijos mínimos).  El token `*` en
+  `<data>` mueve la marca dentro del patrón (mark_offset).
+  **Filtro exacto (el de la divergencia pendiente)**: para cada pareja
+  `(pre, post)` se exige `fixed(post) >= postbits` (los posts que no llegan se
+  descartan al PARSE del patrón) y `fixed(pre) + fixed(post) >= totalbits`
+  (si no, la pareja no genera patrón final).  `fixed` = bits no comodín: en
+  binario `.......0` aporta 1 bit, en hex cada dígito 4.  Grupos:
+  thumb/arm32/a64 `totalbits=32 postbits=16`; x86-64gcc `40/24`.
+  `AlignRule(mark, bits)` = `((matchoffset + mark) & alignmask) == 0` con
+  `alignmask=(1<<bits)-1` (no una máscara literal en la dirección; nuestro
+  `alignmask_for_bits` lo replica).
+- `FunctionStartAction.checkAfterName`: `after` func*/inst*/data*/ptr*/def*;
+  addr-1 fuera de memoria o inicio de bloque → pasa.
+- `applyActionToSet`: datos sin definir → crea función SIN comprobar flujo;
+  instrucción existente → `checkAlreadyInFunctionAbove` (mismo cuerpo →
+  descarta; otra función → crea; sin función: si el anterior hace fall-thru a
+  addr → descarta; refs de flujo/lectura → descarta).
+- Alineación (`addr % instructionAlignment`) obligatoria; `validcode=N` =
+  pseudo-disensamblado fall-thru ≥ N (`contiguous`); `validcode="function"` =
+  sólo sobre funciones existentes; `noreturn` marca la función contenedora.
+- `PossibleDelayedFunctionCreator`: los `possiblefuncstart` crean función más
+  tarde salvo refs condicionales o solape con función existente (bookmark
+  "Overlap").  Orden: los matches sobre listing vacío ganan al flujo posterior
+  (el cuerpo del flujo entrante se corta en la nueva función).
+- Selectores: `patternconstraints.xml` por (language, compiler); ARM/A64 no
+  tienen scope por compiler (archivo por lenguaje).  `prepatternconstraints.xml`
+  → `FunctionStartPreFuncAnalyzer` (PLT/thunks, prioridad temprana).
+- x86 raw 32/64 → compiler "windows"; x86-16 → "default"; AARCH64 raw →
+  "default".  Verificado en los logs del headless.
+
+## Segunda pasada (2026-12-21): 10 fixtures
+
+Los 6 primeros siguen IGUALES. Cuatro añadidos:
+
+| fixture | Ghidra | mini | veredicto |
+|---|---|---|---|
+| x86-64 endbr64+frame tras ret;nop | — | — | IGUAL (endbr = gcc-scope, no aplica en windows) |
+| thumb push;sub tras pop{r1,pc} | — | 0x1002 | **DIFIERE (bits de control)** |
+| arm32 stmdb en inicio de bloque | — | — | IGUAL (sin pre no hay par) |
+| a64 pacibsp;sub sp tras ret | 0x1004 | 0x1004 | IGUAL |
+
+### Divergencia caracterizada al bit — RESUELTA (2026-12-21)
+
+`PatternPairSet.createFinalPatterns` descarta parejas por bits de control:
+`fixed(pre) + fixed(post) >= totalbits` y `fixed(post) >= postbits` (thumb:
+32/16; G3 thumb: 16/8; x86-64gcc: 40/24; x86-16: 32/24).  El pre `.......0
+0xbd` (pop) tiene solo **9** bits fijos y el post `........ 0xb5 1.......
+0xb0` aporta 17 → 26 < 32 → **el par (pop, push;sub) no existe en Ghidra**.
+Mini lo marcaba porque (a) su post simplificado perdía bits fijos, (b) el
+gate legacy "fin de función" aceptaba cualquier `pop {...,pc}` y (c) su
+heurística de prólogos ARM ("fin de función + ≤2 rellenos") sobre-disparaba.
+**Reparado**: pares pre+post literales con `pre_patterns`, filtro
+postbits/totalbits por grupo, `after="function"` por `function_bodies`, gates
+de listing vacío en raw y `pattern_pair_context_allows` (PRE de bytes) para
+las heurísticas de prólogo del backend ARM.
+
+## Tercera pasada (2026-12-21): 12 fixtures — 12/12 IGUAL
+
+Dos fixtures de control añadidos (uno por divergencia) y re-corridos los 12
+contra Ghidra 12.2:
+
+| fixture | Ghidra | mini | veredicto |
+|---|---|---|---|
+| x86-32 frame tras ret;nop | 0x1002 | 0x1002 | IGUAL+entry-mini |
+| x86-64 nop*3;sub rsp (mark) | 0x1004 | 0x1004 | IGUAL+entry-mini |
+| x86-64 push r13/r12 | [] | [] | IGUAL+entry-mini |
+| thumb push;sub tras bx lr | 0x1002 | 0x1002 | IGUAL+entry-mini |
+| arm32 stmdb tras mov | 0x1004 | 0x1004 | IGUAL+entry-mini |
+| aarch64 stp;mov | 0x1000, 0x1004 | 0x1004 | IGUAL |
+| x86-64 endbr64+frame tras ret;nop | [] | [] | IGUAL+entry-mini |
+| thumb push;sub tras pop{pc} | [] | [] | IGUAL+entry-mini |
+| arm32 stmdb en inicio de bloque | [] | [] | IGUAL+entry-mini |
+| a64 pacibsp;sub sp tras ret | 0x1004 | 0x1004 | IGUAL+entry-mini |
+| thumb push.w lr tras pop (filtro bits) | 0x1002 | 0x1002 | IGUAL+entry-mini |
+| thumb push;sub tras b corto (sin pre) | [] | [] | IGUAL+entry-mini |
+| x86-16 push bp;mov bp,sp tras ret;nop (Real Mode) | 0x1002 | 0x1002 | IGUAL+entry-mini |
+| x86-32 mov ebp,esp SIN pre (pair-only) | [] | [] | IGUAL+entry-mini |
+
+Ojo con los ids de lenguaje: x86-16 es `x86:LE:16:Real Mode` (no hay
+`x86:LE:16:default`; un import fallado devuelve `[]` engañoso en el harness).
+
+Formas exactas verificadas con Ghidra 12.2 durante la reparación:
+
+- `cpy ip,sp; stmdb sp!,{...}` exige los bits altos **0xC0** del rlist
+  (pc+lr en la lista): `push {r4,lr}` (0x4010) NO marca, `stmdb {r4,r5,lr,pc}`
+  sí.
+- `str lr,[sp,#-imm]!` **solitario** solo existe para inm=-8; inm=-4 no marca.
+- `push.w {rlist}` (post `0x2de9........0100....`) exige **lr en el rlist**.
+- El relleno válido entre fin de función y marco es `mov r0,r0` (y matchea
+  cadenas arbitrarias de movs, porque hay un pre de 4 bytes solo con ese
+  token); la palabra nop (0xe320f000) NO es relleno y no marca.
+- El pre de A64 `0x20 0x00 0x20 0xd4` (el "brk mal" del XML) sí matchea;
+  `brk #1` real (`01 00 20 d4`) no.
+
+
+## Cómo reproducir
+
+```sh
+export JAVA_HOME=/home/user/ghidra/.venv/lib/python3.11/site-packages/jdk4py/java-runtime
+export PATH=$JAVA_HOME/bin:$PATH
+cd /home/user/ghidra_diff && /home/user/ghidra/.venv/bin/python differential.py
+```
+
+Fixture mínimo de humo (§AGENTS_INSTRUCTIONS_FOR_INSTALLING.md §6): 22 bytes
+x86-32 `c3 90 55 8b ec 83 ec 20 5d c3`+nops → `FUNC 0x1002`.
+
+## 20 fixtures + formatos reales (2026-12-21)
+
+Añadidos los fixtures de la semántica de parejas x86 (verificados con
+Ghidra 12.2, scope windows y `-cspec gcc`):
+
+| fixture | ghidra | mini | verdicto |
+|---|---|---|---|
+| x86win par: c3+sub esp debil (27<32) | [] | [] | IGUAL+entry-mini |
+| x86win par: cccc+sub esp (35>=32) | [0x1003] | [0x1003] | IGUAL+entry-mini |
+| x86win par G3: ccs+push;push;call | [0x1003] | [0x1000, 0x1003] | IGUAL+entry-mini |
+| x86win par G4: pre+mov[esp] sin listing | [] | [0x1000] | IGUAL+entry-mini |
+| x86-64gcc par: c3 90+frame (40>=40) | [0x1002] | [0x1002] | IGUAL+entry-mini |
+| x86-64gcc par: eb+frame debil (32<40) | [] | [] | ghidra<=mini |
+| x86-16 par: c3 90+55 8b ec (40>=32) | [0x1002] | [0x1002] | IGUAL+entry-mini |
+
+("ghidra<=mini" = solo el entry intencional de mini; sin bug.)
+
+### Formatos reales (auto-loader en Ghidra, lief en mini)
+
+| binario | ghidra | mini | común | solo ghidra | solo mini |
+|---|---|---|---|---|---|
+| ELF64 globalRegVars.so | 16 | 12 | (base) | ver nota | ver nota |
+| ELF64 override.so | 17 | 12 | (base) | ver nota | ver nota |
+| PE32 WallaceSrc.exe | 121 | 149 | 120 | 1 | 29 |
+
+- Ghidra carga ET_DYN sin base preferida en **0x100000**; mini usa el
+  vaddr crudo.  Tras normalizar la base, los ELF difieren en los detalles
+  (thunks/símbolos); el PE coincide 120/121 (solo-ghidra 0x4110a0; mini
+  tiene 29 extras de candidatos, material para acotar gates).
+- Los `.so`/`.exe` son ficheros de los ejercicios de la propia Ghidra
+  (`docs/GhidraClass/ExerciseFiles`), copiados a
+  `/home/user/ghidra_diff/files/` (fuera del repo).
+
+### PossibleDelayedFunctionCreator (probado)
+
+En raw (BinaryLoader) Ghidra **no** crea funciones por referencias:
+`call->c3` y `jcc->c3` dan `[]`.  El callback `added()` solo se dispara al
+añadir funciones (patrones/entry) y crea las referencias NO condicionales
+de cada una (transitivamente).  Próximo paso de porteo: reemplazar el
+seed global de call-targets de mini por ese cierre por función.
+
+### La función perdida de WallaceSrc.exe = FID de Ghidra
+
+La única función que mini no crea en `WallaceSrc.exe` (0x4110a0) es
+`___report_gsfailure`: la tabla COFF del PE está vacía (symptr=0) y no
+es un export.  Los nombres del dump (`terminate`, `FID_conflict:__wsetargv`,
+`__setdefaultprecision`) delatan el mecanismo: los **banco de datos FID**
+(Function ID) que Ghidra distribuye (`Features/FunctionID/data/fidb/*.fidb`)
+reconocen funciones de CRT por hash de bytes y las **crean** con nombre.
+Portear FID queda fuera del alcance actual; el lector de símbolos COFF de
+PE añadido en `image.py` (`_pe_coff_symbols`) cubre los PE que sí llevan
+tabla COFF.
+
+### Semántica diferida y desensamblado lazy en raw (probado)
+
+`PossibleDelayedFunctionCreator` es un pase diferido SOLO sobre los
+`possiblefuncstart` de patrones (`potentialFuncResult`, menos los
+definitivos): crea función salvo si el candidato tiene referencias
+CONDICIONALES o ya está dentro de una función.  Los `funcstart`
+definitivos van por `analysisManager.createFunction` sin guardas.
+
+En raw (BinaryLoader) Ghidra solo desensambla por fallout de patrones:
+si el código referenciante NO se desensambló, no hay referencias y la
+guarda no actúa.  Mini decodifica flujos completos, así que tiene las
+refs y aplica la guarda (su "boundary" exige que el flujo no caiga en el
+candidato):
+
+| probe (gcc, 32) | ghidra | mini |
+|---|---|---|
+| `jz` sobre código → `55 89 e5 83 ec` (sin pre de pareja) | [0x100a] (sin ref → crea) | [0x1000] (flujo cae → no) |
+| `jmp` sobre el mismo | [0x1009] | [0x1000, 0x1009] |
+
+Con pre de pareja (`90 90` antes del frame) el par definitivo manda en
+ambos y coinciden ([0x1007]).  El matiz solo aparece en raw con
+`possiblefuncstart` aislado; en formatos reales (desensamplado completo
+en ambos lados) convergen.
+
+Diagnóstico detallado de los ELF (base normalizada 0x100000):
+
+- `solo-ghidra` = 5-6 funciones del bloque **EXTERNAL** de Ghidra
+  (0x302000+... = thunks de símbolos undefined de la dynsym:
+  `__cxa_finalize`, `_ITM_*`...).  Artefacto del loader, no código real:
+  mini no debe crearlas.
+- `solo-mini` = 1 por archivo (inicio de `.plt`, 0x5c0/0x656): mini lo
+  siembra como call-target/patrón y Ghidra no crea función ahí.
+- PE WallaceSrc.exe: 120/121 común; la única perdida es la función FID
+  (ver arriba); las 29 extra de mini nacen de seeds "scalar"/"data
+  pointer" (punteros crudos a .text) que Ghidra no promueve a funciones.

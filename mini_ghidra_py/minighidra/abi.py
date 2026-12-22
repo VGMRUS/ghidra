@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 try:
-    from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs, CsError
+    from capstone import CS_ARCH_X86, CS_MODE_16, CS_MODE_32, CS_MODE_64, Cs, CsError
     from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 except ImportError as exc:  # pragma: no cover - dependency declared by package
     raise RuntimeError(
@@ -255,9 +255,20 @@ def default_calling_convention(analyzer: Any) -> CallingConvention:
     }:
         from .arm_abi import arm_calling_convention
 
+        # PE/ARMNT images follow ARM_win.cspec; ELF follows AAPCS with the
+        # float ABI the loader selected.
+        windows = str(getattr(analyzer.image, "format", "")) == "PE"
+        windows_name = (
+            "arm64_win"
+            if windows and analyzer.image.bits == 64
+            else "arm_win32"
+            if windows
+            else None
+        )
         return arm_calling_convention(
             analyzer.image.bits,
             architecture,
+            windows_name,
             floating_abi=getattr(analyzer.image, "arm_float_abi", None),
         )
     if architecture not in {"x86", "x86_64"}:
@@ -407,7 +418,14 @@ def _infer_x86_convention(
 
 
 def _capstone(analyzer: Any) -> Cs:
-    md = Cs(CS_ARCH_X86, CS_MODE_32 if analyzer.image.bits == 32 else CS_MODE_64)
+    md = Cs(
+        CS_ARCH_X86,
+        CS_MODE_16
+        if analyzer.image.bits == 16
+        else CS_MODE_32
+        if analyzer.image.bits == 32
+        else CS_MODE_64,
+    )
     md.detail = True
     return md
 

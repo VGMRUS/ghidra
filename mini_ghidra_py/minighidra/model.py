@@ -196,6 +196,38 @@ class PEUnwindOperation:
 
 
 @dataclass(frozen=True)
+class ARMLandingPad:
+    """Exception descriptor of an ``.ARM.extab`` entry (EHT16/EHT32 record).
+
+    ``kind`` is ``"cleanup"``, ``"catch"``, ``"spec"`` or ``"invalid"``;
+    ``start``/``end`` are absolute (function start + the raw offset/length
+    fields with the flag bits cleared); ``landing_pad`` is the decoded
+    PREL31 target when the record carries one; ``typeinfo`` keeps the raw
+    words of the catch/specification RTTI list.
+    """
+
+    kind: str
+    start: int
+    end: int
+    landing_pad: Optional[int] = None
+    is_reference: bool = False
+    typeinfo: tuple[int, ...] = ()
+    typeinfo_addresses: tuple[Optional[int], ...] = ()
+
+
+@dataclass(frozen=True)
+class ARMUnwindInfo:
+    """Decoded ARM EHABI unwind data for a function (``.ARM.exidx``)."""
+
+    index_address: int
+    compact_opcodes: bytes
+    stack_allocation_bytes: int
+    saved_registers: tuple[str, ...]
+    complete: bool
+    landing_pads: tuple[ARMLandingPad, ...] = ()
+
+
+@dataclass(frozen=True)
 class PEUnwindInfo:
     unwind_rva: int
     version: int
@@ -208,6 +240,77 @@ class PEUnwindInfo:
     stack_allocation_bytes: Optional[int] = None
     saved_registers: tuple[str, ...] = ()
     handler_rva: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class PEArmUnwindInfo:
+    """Decoded ARMNT ``.xdata`` record (PE ARM32).
+
+    Mirrors libunwind ``UNWIND_INFO_ARM`` and Wine ``ntdll`` ARM support:
+    an 18-bit function length in halfword units, version/flags, epilog
+    scopes, code words and the shared ARMNT unwind-code byte stream.
+    """
+
+    unwind_rva: int
+    version: int
+    exception_data_present: bool
+    epilog_in_header: bool
+    function_fragment: bool
+    function_length: int  # bytes
+    epilog_count: int
+    code_words: int
+    epilogs: tuple[tuple[int, int, int], ...] = ()  # (halfword offset, condition, code index)
+    operations: tuple[PEUnwindOperation, ...] = ()
+    stack_allocation_bytes: Optional[int] = None
+    saved_registers: tuple[str, ...] = ()
+    handler_rva: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class PEArm64UnwindInfo:
+    """Decoded ARM64 ``.xdata`` record (PE ARM64).
+
+    Same header layout as the ARMNT record (18-bit length in 4-byte
+    units), but the epilog descriptors have a 10-bit code index and no
+    condition, and the code stream is the ARM64 opcode set (Wine
+    ``ntdll`` ARM64 support).
+    """
+
+    unwind_rva: int
+    version: int
+    exception_data_present: bool
+    epilog_in_header: bool
+    function_fragment: bool
+    function_length: int  # bytes
+    epilog_count: int
+    code_words: int
+    epilogs: tuple[tuple[int, int], ...] = ()  # (byte offset, code index)
+    operations: tuple[PEUnwindOperation, ...] = ()
+    stack_allocation_bytes: Optional[int] = None
+    saved_registers: tuple[str, ...] = ()
+    handler_rva: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class MachOUnwindEntry:
+    """Decoded Mach-O compact-unwind entry (``__TEXT,__unwind_info``).
+
+    One record per function range: the raw encoding plus its decoded
+    ARM64 fields (frame/frameless/dwarf/pauth modes per Apple's
+    ``compact_unwind_encoding.h``).
+    """
+
+    address: int
+    end_address: Optional[int] = None
+    encoding: int = 0
+    mode: str = "none"
+    stack_size: Optional[int] = None
+    saved_registers: tuple[str, ...] = ()
+    dwarf_offset: Optional[int] = None
+    pauth_lr_offset: Optional[int] = None
+    is_function_start: bool = True
+    has_lsda: bool = False
+    lsda_address: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -263,6 +366,7 @@ class Function:
     thunk_target_name: Optional[str] = None
     stack_purge_size: Optional[int] = None
     pe_unwind_info: Optional[PEUnwindInfo] = None
+    arm_unwind_info: Optional[ARMUnwindInfo] = None
     calling_convention: Optional[str] = None
     signature: Optional[FunctionSignature] = None
 
