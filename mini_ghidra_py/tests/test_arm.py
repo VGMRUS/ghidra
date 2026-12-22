@@ -6247,6 +6247,57 @@ class RuleLessNotEqualPoolTests(unittest.TestCase):
         self.assertEqual(result.opcode, "INT_LESS")
         self.assertEqual(result.inputs, (0, 1))
 
+    def test_rule_lessequal_or_of_less_and_equal_becomes_lessequal(self):
+        from minighidra.paramid import PcodeLikeGraph, PcodeOp, PcodeVarnode
+        from minighidra.rule import ActionPool, RuleLessEqual
+
+        data = PcodeLikeGraph()
+        data.nodes = [
+            PcodeVarnode(0, "x", 32, "register"),
+            PcodeVarnode(1, "y", 32, "register"),
+            PcodeVarnode(2, "lt", 1, "unique"),
+            PcodeVarnode(3, "eq", 1, "unique"),
+            PcodeVarnode(4, "or", 1, "unique"),
+        ]
+        data.ops = [
+            PcodeOp("INT_LESS", (0, 1), output=2, address=0x2000),
+            PcodeOp("INT_EQUAL", (1, 0), output=3, address=0x2004),
+            PcodeOp("BOOL_OR", (2, 3), output=4, address=0x2008),
+        ]
+        data._definitions = {2: 0, 3: 1, 4: 2}
+        pool = ActionPool("analysis", "test")
+        pool.add_rule(RuleLessEqual("analysis"))
+        self.assertIn("BOOL_OR", pool.rules_by_op)
+        pool.apply(data)
+        result = data.get_def(4)
+        self.assertEqual(result.opcode, "INT_LESSEQUAL")
+        self.assertEqual(result.inputs, (0, 1))
+
+    def test_rule_lessequal_or_with_notequal_collapses_to_notequal(self):
+        from minighidra.paramid import PcodeLikeGraph, PcodeOp, PcodeVarnode
+        from minighidra.rule import ActionPool, RuleLessEqual
+
+        data = PcodeLikeGraph()
+        data.nodes = [
+            PcodeVarnode(0, "x", 32, "register"),
+            PcodeVarnode(1, "y", 32, "register"),
+            PcodeVarnode(2, "lt", 1, "unique"),
+            PcodeVarnode(3, "ne", 1, "unique"),
+            PcodeVarnode(4, "or", 1, "unique"),
+        ]
+        data.ops = [
+            PcodeOp("INT_LESS", (0, 1), output=2, address=0x3000),
+            PcodeOp("INT_NOTEQUAL", (0, 1), output=3, address=0x3004),
+            PcodeOp("BOOL_OR", (3, 2), output=4, address=0x3008),
+        ]
+        data._definitions = {2: 0, 3: 1, 4: 2}
+        pool = ActionPool("analysis", "test")
+        pool.add_rule(RuleLessEqual("analysis"))
+        pool.apply(data)
+        result = data.get_def(4)
+        self.assertEqual(result.opcode, "COPY")
+        self.assertEqual(result.inputs, (3,))
+
 
 if __name__ == "__main__":
     unittest.main()
