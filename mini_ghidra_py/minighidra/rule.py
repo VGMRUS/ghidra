@@ -2361,7 +2361,7 @@ class RuleLessNotEqual(Rule):
         super().__init__(group, "lessnotequal")
 
     def get_op_list(self) -> list[str]:
-        return ["INT_AND"]
+        return ["BOOL_AND"]
 
     def apply_op(self, op: PcodeOp, data: PcodeLikeGraph) -> int:
         if len(op.inputs) != 2: return 0

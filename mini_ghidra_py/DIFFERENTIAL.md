@@ -591,6 +591,21 @@ identificada: normalizar `boolnegate(eq(a,b)) → INT_NOTEQUAL(a,b)` y
 `Less2Zero`/`LessOne`. `RuleLessNotEqual` ya está portada en rule.py:2358;
 falta aplicar la cadena en la ruta de condiciones de arm_print.
 
+**Cadena completa identificada (reglas con fuente exacta)**: el p-code de
+Ghidra para `cmp`+`b.hi` es literalmente el de mini
+(`subflags`/`resultflags` de AARCH64instructions.sinc:3814/:3839:
+`tmpCY = op1 >= op2`, `tmpZR = (op1 - op2) == 0`; `b.hi` = `CY && !ZR`
+:2033). La normalización de reglas es: **`RuleSub2Add`** (ruleaction.cc:3998
+`V - W => V + W * -1`; port rule.py:6311) → **`RuleEqual2Zero`**
+(`A + -B == 0 => A == B`; port rule.py:1818) → **`RuleBoolNegate`**
+(`!(A == B) => A != B`; port rule.py:1288) → **`RuleLessNotEqual`**
+(`BOOL_AND[(s)lessequal, notequal] => (s)less`; ruleaction.cc:2302-2308;
+port rule.py:2358). Bug de fidelidad corregido en el port:
+`RuleLessNotEqual.get_op_list` registraba `INT_AND` pero Ghidra usa
+`CPUI_BOOL_AND`. Pendiente: ejecutar esta cadena sobre las condiciones del
+SSA de arm_print (adaptador ssa→PcodeLikeGraph o pase de colapso en el
+expr de condición).
+
 ## Sesión 21 — PTRADD del motor + fix de targets `tbz`/`cbz` (2026-12-22)
 
 - **Array-deref del motor (`param_1[1]`-style)**: port de `PrintC::opLoad`/`opStore`
