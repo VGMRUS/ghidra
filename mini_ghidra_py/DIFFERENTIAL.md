@@ -561,7 +561,38 @@ líneas (de 260) emparejadas con el C de Ghidra. Detalle completo en
   `c0 00 00 54`, imm19=6); 60 fns ARM 0 errores.
 - Abierto: la presentación `phi(A,B)` como select es la convención actual (el
   diamante csel se funde en el phi de unión); pendiente forma `?:` cuando pida
-  mayor fidelidad. Ojo: se observó 1 caso aislado donde el p-code crudo del
-  `b.eq` mostró target 0x58210 (el del `b` de 0x5825c) en una ejecución
-  anterior; no reproducible (traducción directa y trazada dan 0x58220 siempre)
-  — si reaparece, revisar `_promote_arm_tail_branch_targets` (arm_backend.py:126).
+  mayor fidelidad. **Corrección (sesión 21)**: la "anomalía" del target 0x58210
+  no existió — fue un error de conversión hex propia (360992 = 0x58220, el
+  target correcto del `b.eq` según bytes y p-code). El p-code de pypcode y el
+  decodificador capstone coinciden.
+
+## Sesión 21 — PTRADD del motor + fix de targets `tbz`/`cbz` (2026-12-22)
+
+- **Array-deref del motor (`param_1[1]`-style)**: port de `PrintC::opLoad`/`opStore`
+  con `checkArrayDeref` + `opPtradd` (printc.cc:353/:506/:527/:899). Nuevo kind
+  de AST `ptradd` (args=(base, index-en-elementos)) y `ptrsub`; con flag
+  `print_load_value`/`print_store_value` el address imprime `base[index]` sin
+  `*` ni cast (`test_ptradd_addresses_use_array_notation`); sin flag imprime
+  `base + index` (la aritmética C de punteros aplica la escala del tipo);
+  `force_pointer` vuelve a `*(T *)(base + index)`. `check_array_deref` acepta
+  solo `ptradd` hasta que `op_ptrsub` tenga la tabla de miembros de Ghidra
+  (`opPtrsub` lanza para punteros escalares). Puente `printdoc.convert` pasa
+  los kinds. Los front-ends aún no emiten `ptradd` (falta tipado de punteros =
+  backlog ParamActive/prototipos completos); el motor ya imprime la forma de
+  Ghidra en cuanto lleguen.
+- **`goto unknown_label` en 0x8f2f0 (0x8f298) — raíz real de la clase de
+  defecto de 0x581a0**: las instrucciones `tbz`/`tbnz`/`cbz`/`cbnz` de AArch64
+  llevan los operandos `(reg, bit/rango, target)` — el builder de instrucciones
+  (analysis.py `_make_instruction` y arm_backend `_make_instruction`) tomaba el
+  **PRIMER** inmediato como `branch_target` → el número de bit (0) → la CFG no
+  partía ni registraba aristas hacia el destino del salto. Fix fiel: el target
+  de rama es el **ÚLTIMO** inmediato (todas las formas de rama de x86/ARM/AArch64
+  llevan el target al final; `br`/`bx` no tienen inmediato). 0x8f298: 136→138
+  líneas, `if (v372 == 1) goto code_r0x0008f300;` con etiqueta real,
+  **0 `unknown_label`** (antes 1); la CFG parte en 0x8f300/0x8f2f8 con las
+  aristas de los dos `tbz` del do-while.
+- **Corrección de la sesión 20c**: la \"anomalía\" p-code 0x58210 fue un error
+  propio de conversión hex (360992 = 0x58220 ✓ correcto siempre).
+- Verificación: suite **618+294 OK** (nuevo test
+  `test_aarch64_tbz_and_cbz_targets_skip_bit_and_register_immediates`);
+  0x581a0 147 líneas 0 unknown; barrido 60 fns ARM 0 errores.

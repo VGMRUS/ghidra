@@ -476,8 +476,11 @@ class Analyzer:
                 if operand.type == X86_OP_IMM:
                     value = int(operand.imm) & mask
                     if "call" in groups or "jump" in groups:
-                        if branch_target is None:
-                            branch_target = value
+                        # The branch target is the *last* immediate operand.
+                        # AArch64 `tbz`/`tbnz` (bit number first) and `cbz`/
+                        # `cbnz` (register compare) carry earlier immediates
+                        # that are not targets; x86 has a single immediate.
+                        branch_target = value
                     elif self._is_scalar_reference_candidate(value):
                         if value not in scalar_references:
                             scalar_references.append(value)

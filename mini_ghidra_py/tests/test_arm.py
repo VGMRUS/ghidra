@@ -28,6 +28,7 @@ from minighidra.model import Instruction, Section, Symbol
 from minighidra.typesys import TypeDatabase
 from minighidra.image import _collect_pe_exception_function_ranges
 from minighidra.arm_backend import (
+    _build_blocks,
     _discover_aarch64_windows_helpers,
     _recover_functions,
     _recover_thumb_switch_callfixups,
@@ -47,6 +48,30 @@ class ArmSupportTests(unittest.TestCase):
     def analyze(self, code: bytes, architecture: str, base: int = 0x1000) -> Analyzer:
         self.path.write_bytes(code)
         return Analyzer(BinaryImage.load(self.path, raw_arch=architecture, base=base))
+
+    def test_aarch64_tbz_and_cbz_targets_skip_bit_and_register_immediates(self) -> None:
+        # `tbz w8, #0, #+12` (operands: reg, bit, target) and `cbz w1, #+8`
+        # (operands: reg, target): the branch target is the *last* immediate
+        # operand.  Taking the first one yielded the bit number (0) and the
+        # CFG never split at the destination (goto unknown_label artefacts).
+        code = bytes.fromhex(
+            "68000036"  # 0x1000: tbz w8, #0, #0x100c
+            "c0035fd6"  # 0x1004: ret
+            "c0035fd6"  # 0x1008: ret
+            "c0035fd6"  # 0x100c: ret (tbz destination)
+            "41000034"  # 0x1010: cbz w1, #0x1018
+            "c0035fd6"  # 0x1014: ret
+            "c0035fd6"  # 0x1018: ret (cbz destination)
+        )
+        analyzer = self.analyze(code, "aarch64")
+        self.assertEqual(analyzer.instructions[0x1000].branch_target, 0x100C)
+        self.assertEqual(analyzer.instructions[0x1010].branch_target, 0x1018)
+        blocks = _build_blocks(list(analyzer.instructions.values()))
+        by_start = {block.start: block for block in blocks}
+        self.assertIn(0x100C, by_start)
+        self.assertIn(0x100C, by_start[0x1000].successors)
+        self.assertIn(0x1018, by_start)
+        self.assertIn(0x1018, by_start[0x1010].successors)
 
     def test_arm_range_analysis_limits_decoding_and_cli_accepts_multiple_ranges(
         self,

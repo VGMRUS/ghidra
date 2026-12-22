@@ -1525,9 +1525,59 @@ class PrintC(PrintLanguage):
         self.push_node(mask_node, node, self.mods)
         self.push_node(shifted, node, self.mods)
 
+    def check_array_deref(self, node: Any) -> bool:
+        """True when a load/store address is written by PTRSUB/PTRADD.
+
+        Ghidra's ``PrintC::checkArrayDeref`` accepts both opcodes and requires
+        the address varnode to be implied and written; the AST already
+        collapses the address to its defining expression.  PTRSUB is left out
+        until ``op_ptrsub`` gains the member table of Ghidra's ``opPtrsub``
+        (it needs recovered struct types): the C++ printer renders members or
+        throws for scalar pointers, and neither maps to array notation.
+        """
+        return getattr(node, "kind", None) == "ptradd"
+
+    def op_ptradd(self, node: PrintExpr, op: Any) -> None:
+        """CPUI_PTRADD: ``base[index]`` under load/store value mode.
+
+        Mirrors ``PrintC::opPtradd``: the subscript token is used when the
+        value flag is set (the array-deref path of opLoad/opStore) and a plain
+        ``+`` otherwise.  The index operand is in element units; C pointer
+        arithmetic on the base type supplies the scale.
+        """
+        printval = self.mods & (
+            Modifier.print_load_value | Modifier.print_store_value
+        )
+        cleared = self.mods & ~(
+            Modifier.print_load_value | Modifier.print_store_value
+        )
+        self.push_op(PrintC.subscript if printval else PrintC.binary_plus, node)
+        # Inputs queued in reverse order (see PrintLanguage.push_node).
+        self.push_node(node.args[1], node, cleared)
+        self.push_node(node.args[0], node, cleared)
+
+    def op_ptrsub(self, node: PrintExpr, op: Any) -> None:
+        """CPUI_PTRSUB: byte offset into a pointed-to structure.
+
+        Member syntax needs recovered struct types (Ghidra's ``opPtrsub``);
+        without them the offset prints as ``base + off`` through the ordinary
+        plus token, which is what the C++ printer emits for untyped access.
+        """
+        self.op_binary_token(PrintC.binary_plus, node, op)
+
     def op_load(self, node: PrintExpr, op: Any) -> None:
-        """LOAD: ``*(type *)(ptr)`` (Ghidra's dereference plus a typed pointer)."""
+        """LOAD: ``*(type *)(ptr)`` (Ghidra's dereference plus a typed pointer).
+
+        A PTRADD address uses array notation instead: no dereference and no
+        pointer cast (Ghidra's ``opLoad`` with ``checkArrayDeref``).
+        """
         resolver = self.resolver
+        address = node.args[0] if node.args else None
+        if self.check_array_deref(address) and not (
+            self.mods & Modifier.force_pointer
+        ):
+            self.push_node(address, node, self.mods | Modifier.print_load_value)
+            return
         self.push_op(PrintC.dereference, node)
         if resolver is not None and not self.option_nocasts:
             target = node.ctype or resolver.integer(node.bits, False)
@@ -1536,13 +1586,22 @@ class PrintC(PrintLanguage):
         self.push_node(node.args[0], node, self.mods)
 
     def op_store(self, node: PrintExpr, op: Any) -> None:
+        """STORE: ``*(type *)(ptr) = value``; PTRADD addresses use
+        ``base[index] = value`` (Ghidra's ``opStore`` with checkArrayDeref)."""
         self.push_op(PrintC.assignment, node)
+        args = node.args
+        address = args[0] if args else None
+        if self.check_array_deref(address) and not (
+            self.mods & Modifier.force_pointer
+        ):
+            self.push_node(args[1], node, self.mods)
+            self.push_node(args[0], node, self.mods | Modifier.print_store_value)
+            return
         self.push_op(PrintC.dereference, node)
         resolver = self.resolver
         if resolver is not None and not self.option_nocasts:
             self.push_op(PrintC.typecast, node)
             self.push_type(resolver.pointer(node.ctype or resolver.integer(node.bits)))
-        args = node.args
         self.push_node(args[1], node, self.mods)
         self.push_node(args[0], node, self.mods)
 
@@ -2854,6 +2913,8 @@ _AST_DISPATCH = {
     "opaque": PrintC.op_opaque,
     "op": None,  # filled in below (needs the operator name)
     "phi": PrintC.op_multiequal,
+    "ptradd": PrintC.op_ptradd,
+    "ptrsub": PrintC.op_ptrsub,
     "segment": PrintC.op_segment,
     "select": PrintC.op_select,
     "sext": PrintC.op_int_sext,

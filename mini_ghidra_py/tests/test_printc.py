@@ -344,6 +344,54 @@ class ExpressionPrintingTests(unittest.TestCase):
         )
         self.assertEqual(self._print(nested), "*(uint32_t *)(ptr + 8);")
 
+    def test_ptradd_addresses_use_array_notation(self) -> None:
+        # Ghidra PrintC::opLoad/opStore with checkArrayDeref + opPtradd: a
+        # PTRADD address prints as base[index], with no dereference and no
+        # pointer cast.  The index operand is in element units.
+        base = _var(self.symbols, "param_1", 64)
+        index = _const(self.printer, 1, 32)
+        address = PrintExpr(kind="ptradd", args=(base, index), bits=64)
+        load = PrintExpr(
+            kind="load",
+            args=(address,),
+            bits=64,
+            ctype=self.printer.resolver.integer(64, False),
+        )
+        self.assertEqual(self._print(load), "param_1[1];")
+        value = _var(self.symbols, "v", 64)
+        store = PrintExpr(
+            kind="store",
+            args=(address, value),
+            bits=64,
+            ctype=self.printer.resolver.integer(64, False),
+        )
+        self.assertEqual(self._print(store), "param_1[1] = v;")
+        # Without the load/store value flag the PTRADD is plain pointer
+        # arithmetic (PrintC::opPtradd pushes binary_plus).
+        self.assertEqual(self._print(address), "param_1 + 1;")
+        # force_pointer overrides the array notation (opLoad's guard).
+        saved_mods = self.printer.mods
+        self.printer.mods = Modifier.force_pointer
+        try:
+            self.assertEqual(
+                self._print(load), "*(uint64_t *)(param_1 + 1);"
+            )
+        finally:
+            self.printer.mods = saved_mods
+
+    def test_ptrsub_offsets_fall_back_to_plus(self) -> None:
+        base = _var(self.symbols, "p", 64)
+        address = PrintExpr(
+            kind="ptrsub", args=(base, _const(self.printer, 8, 32)), bits=64
+        )
+        load = PrintExpr(
+            kind="load",
+            args=(address,),
+            bits=32,
+            ctype=self.printer.resolver.integer(32, False),
+        )
+        self.assertEqual(self._print(load), "*(uint32_t *)(p + 8);")
+
     def test_address_of_and_select(self) -> None:
         local = _var(self.symbols, "local_10", 64)
         address_of = PrintExpr(

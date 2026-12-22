@@ -1372,8 +1372,11 @@ def _make_instruction(analyzer, raw, thumb: bool) -> Instruction:
         if operand.type == imm_type:
             value = int(operand.imm) & mask
             if "call" in groups or "jump" in groups:
-                if target is None:
-                    target = _normalize_target(analyzer, value)
+                # The branch target is the *last* immediate operand:
+                # AArch64 `tbz`/`tbnz` (bit number first) and `cbz`/`cbnz`
+                # carry earlier immediates that are not targets; x86 and the
+                # plain AArch64/ARM branch forms have a single immediate.
+                target = _normalize_target(analyzer, value)
             elif _is_address(analyzer, value):
                 scalar_refs.append(value)
         elif operand.type == mem_type:

@@ -1012,6 +1012,11 @@ class ExpressionConverter:
                 ctype=self.resolver.integer(bits or self.bits, False),
                 **common,
             )
+        if kind in {"ptradd", "ptrsub"}:
+            # CPUI_PTRADD / CPUI_PTRSUB address expressions; the printer turns
+            # them into ``base[index]`` / ``base + off`` (see PrintC::opPtradd).
+            converted = tuple(self.convert(arg, op) for arg in args)
+            return PrintExpr(kind=kind, args=converted, **common)
         if kind in {"typed_load", "aggregate_load"}:
             pointer = self.convert(args[0], op) if args else None
             ctype = value if isinstance(value, CType) else None
