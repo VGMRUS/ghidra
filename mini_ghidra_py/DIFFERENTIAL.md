@@ -417,3 +417,84 @@ desde punteros con estos analizadores — el mecanismo real de las 234
 funciones "SOLO data pointer" de GXSCC sigue siendo otro (candidatos:
 tipado de punteros-a-función vía ConstantPropagationContextEvaluator, o
 patrones que mini no cubre).  Investigación abierta.
+
+## APK real AArch64 — Engine+Sound+Sim+Drive+Stick 1.2.0 (2026-12-22)
+
+XAPK (APKPure) → `config.arm64_v8a.apk` → 18 `.so` AArch64 (`/tmp/apktest/arm64/lib/arm64-v8a/`).
+Mini: `Analyzer(BinaryImage.load(...))` por lib (auto-arch). Ghidra 12.2: headless
+PyGhidra `tools/dump_functions.py` (marca `EXT` + `IMAGEBASE`), base **0x100000**
+en todas. Comparación (`/tmp/apktest/compare.py`) alineada por nombre de símbolo
+(alias C1/C2: usar nombre→dirección, no dirección→nombre). Bloque EXTERNAL de
+Ghidra = direcciones ≥ fin de la última sección real (imports sintéticos, 8 B de
+separación) — `f.isExternal()` NO los marca en el volcado headless; excluirlos
+por rango.
+
+### Descubrimiento de funciones (18 libs)
+
+| lib | Ghidra (ext+código) | mini | común | %cód | solo-g (FUN↓+thunk) | solo-m |
+|---|---|---|---|---|---|---|
+| androidx.graphics.path | 7+21 | 20 | 18 | 85.71% | 3 (1+2) | 2 |
+| appmodules | 147+1156 | 1231 | 1127 | 97.49% | 29 (20+9) | 104 |
+| c++_shared | 160+2461 | 3063 | 2426 | 98.58% | 35 (26+9) | 637 |
+| datastore_shared_counter | 10+31 | 29 | 29 | 93.55% | 2 (1+1) | 0 |
+| expo-modules-core | 242+3061 | 3476 | 2916 | 95.26% | 145 (3+142) | 560 |
+| expo-updates | 52+158 | 180 | 150 | 94.94% | 8 (6+2) | 30 |
+| fbjni | 80+516 | 541 | 504 | 97.67% | 12 (8+4) | 37 |
+| gifimage | 64+493 | 895 | 471 | 95.54% | 22 (19+3) | 424 |
+| hermestooling | 115+264 | 338 | 241 | 91.29% | 23 (14+9) | 97 |
+| hermesvm | 275+3772 | 4760 | 3688 | 97.77% | 84 (80+4) | 1072 |
+| imagepipeline | 9+23 | 21 | 21 | 91.30% | 2 (1+1) | 0 |
+| jsi | 166+817 | 859 | 804 | 98.41% | 13 (7+6) | 55 |
+| native-filters | 11+32 | 32 | 30 | 93.75% | 2 (1+1) | 2 |
+| native-imagetranscoder | 59+575 | 1029 | 541 | 94.09% | 34 (33+1) | 488 |
+| reactnative | 366+10003 | 11591 | 9319 | 93.16% | 684 (467+217) | 2272 |
+| static-webp | 59+585 | 995 | 553 | 94.53% | 32 (29+3) | 442 |
+| unitycoherencenative | 82+1360 | 1955 | 1310 | 96.32% | 50 (43+7) | 645 |
+| zstd-kmp | 48+909 | 1337 | 875 | 96.26% | 34 (32+2) | 462 |
+| **TOTAL** | **1952+26237** | **32352** | **25023** | **95.37%** | **1214 (791+423)** | **7329** |
+
+Rendimiento: mini ~188 s (18 libs, con nombres) ≈ 36k instrucciones/s de análisis
+más el decompile; Ghidra headless ~11 min (análisis+lista, sin decompile).
+
+### Taxonomía de los 1214 huecos solo-Ghidra y 7329 extras solo-mini
+
+- **423 thunks**: 406 hacia imports (`_ZdlPv`, `__cxa_*`, `memcpy`, `pthread_*`…)
+  + 17 con símbolo real (`YGNodeStyleSetFlex`, `DGifOpenFileHandle`, `_INIT_3`…,
+  `thunk_FUN_*`). Mini no siembra estos stubs de 4–28 B.
+- **791 `FUN_` sin cubrir** (clasificados con rangos reales de mini):
+  - **281 tail**: arrancan EXACTO donde termina la función de mini (mini corta el
+    cuerpo y no siembra el siguiente — candidatos a `f_whiledo_overflow`/tail);
+  - **124 fusión**: caen DENTRO de una función mini (Ghidra parte funciones que
+    mini funde; ej. extremo: `libappmodules` FUN 0x57650 mini mide **252,304 B**
+    frente a ~16 B reales de `_FINI_1` + siguientes);
+  - **199 tiny** ≤32 B independientes (stubs no sembrados);
+  - **187 reales** >32 B (huecos de verdad; ej. `c++_shared` 0xabca0 880 B,
+    `zstd-kmp` 0x79034 5360 B, `appmodules` 0x94e78 144 B).
+- **7329 solo-mini**: 100% caen dentro del rango de funciones de Ghidra =
+  sobre-siembra en mitad de función (misma taxonomía que ICM: 2,576/187).
+
+### Calidad de C en AArch64 (estado)
+
+- Ghidra decompila estos `.so` con C limpio (ej. `FUN_00194e48` = resolutor
+  tabla-driven de nombres de registro con string `"unknown register"`;
+  `FUN_00190448` = stub vacío `void(){return;}` — mini pierde ambos extremos).
+- **`Analyzer.print_function` (PrintC) NO está portado a ARM**:
+  `NotImplementedError: La impresión de pseudocódigo ARM todavía no está portada.`
+- **`SemanticDecompiler` (modo experimental) degrada en AArch64**: la
+  descodificación es AArch64 pero la semántica muestra registros x86
+  (`in_rdi/in_rax/...`), comentarios `unsupported x86 instruction: tst w9, #1`
+  sobre mnemónicos AArch64, `__builtin_trap()` en entradas y tormentas de
+  `pcode_load_*` en bucles de spill (ej. 0x8f298, 0x581a0 de `libappmodules`).
+  El descubrimiento (95%) no se ve afectado; el pseudocódigo AArch64 es el
+  siguiente frente de trabajo (igualar el pipeline PrintC de x86).
+
+### Utilidades nuevas
+
+- `tools/dump_functions.py`: añade `COMPILER`/`IMAGEBASE` y sufijo `EXT`
+  (aunque `isExternal()` no marca el bloque EXTERNAL en headless — clasificar
+  por rango).
+- `tools/dump_decompile.py`: volcado de C de Ghidra para direcciones dadas
+  (env `DUMP_ADDRS=0x100,...`); requiere `JAVA_HOME` en el entorno y los
+  binarios nativos `os/linux_x86_64/{decompile,sleigh}` con `+x` (la extracción
+  7z los deja sin bit de ejecución — síntoma: `openProgram: False` y error
+  vacío en `decompileFunction`).
