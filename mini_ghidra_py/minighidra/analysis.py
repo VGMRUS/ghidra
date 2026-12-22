@@ -972,6 +972,13 @@ class Analyzer:
         funciones (las entradas de vtable acaban dentro de otras funciones o
         sin crear).  Solo los punteros sueltos (mapas de mensajes MFC con
         huecos) son entradas de función en Ghidra.
+
+        NOTA 2 (GXSCC, tarde): el destino NO puede empezar por `jmp`
+        (0 aciertos / 15 fallos — los que empiezan por `call` sí se
+        conservan: 2 reales).  Se probó además filtrar punteros en secciones
+        escribibles (`.data`: 3 aciertos/61 fallos) pero los 3 aciertos son
+        funciones reales (`0x43f7a7`, `0x43055e`…) y los huecos pesan más
+        que los extras: se mantiene el criterio amplio de sección.
         """
         owned: set[int] = set()
         for function in self.functions.values():
@@ -993,6 +1000,9 @@ class Analyzer:
                 continue
             section = self.image.section_at(target)
             if section is None or not section.executable:
+                continue
+            first = self.instructions.get(target)
+            if first is not None and first.mnemonic.startswith("jmp"):
                 continue
             self._add_seed(
                 target, self._name_by_address.get(target, ""), "data pointer"
