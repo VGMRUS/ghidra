@@ -128,10 +128,6 @@ class JumpTableWiringTests(unittest.TestCase):
     def test_labels_stay_aligned_when_emulation_skips_a_case(self) -> None:
         # La emulación falla para el caso 1 (LOAD imposible): las etiquetas
         # deben quedar emparejadas con las direcciones SOBRREVIVIENTES.
-        from types import SimpleNamespace
-
-        from minighidra.jumptable import JumpTable
-
         c5 = 9
         graph = StubGraph([32] * 16, {c5: 5})
         graph.add(StubOp("INT_SUB", (0, c5), 1))
@@ -163,11 +159,6 @@ class JumpTableWiringTests(unittest.TestCase):
         self.assertEqual(table.label, [5, 7])
 
     def test_install_switch_defaults_prefers_model_labels(self) -> None:
-        from types import SimpleNamespace
-
-        from minighidra.block import BlockGraph, switch_default_position
-        from minighidra.decompiler import SemanticDecompiler
-
         raws = [
             SimpleNamespace(
                 start=0x1000,
