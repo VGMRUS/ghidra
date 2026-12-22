@@ -262,12 +262,15 @@ class ExpressionPrintingTests(unittest.TestCase):
     def test_signed_and_unsigned_comparisons_keep_explicit_casts(self) -> None:
         a = _var(self.symbols, "a")
         b = _var(self.symbols, "b")
+        # slt exige operandos firmados: el cast int32 sí se imprime
+        # (castStandard con care_uint_int=true: uint→int cambia signedness).
         self.assertEqual(
             self._print(_op("slt", a, b)), "(int32_t)a < (int32_t)b;"
         )
-        self.assertEqual(
-            self._print(_op("uge", a, b)), "(uint32_t)a >= (uint32_t)b;"
-        )
+        # uge pide operandos uint32 y las variables ya lo son: tipos iguales
+        # → sin cast (castStandard: curtype == reqtype devuelve NULL).
+        self.assertEqual(self._print(_op("uge", a, b)), "a >= b;")
+        # eq no cuida el signedness (TypeOpEqual: (false,false)).
         self.assertEqual(self._print(_op("eq", a, b)), "a == b;")
 
     def test_negate_token_flips_the_operator(self) -> None:

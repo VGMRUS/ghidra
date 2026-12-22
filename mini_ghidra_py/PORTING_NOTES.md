@@ -1558,3 +1558,26 @@ test_install_switch_defaults.py (14 en el fichero). 588 OK.
 Notas: el flag de default (`is_default_branch` → `default:`) es de la
 versión previa (installSwitchDefaults, `04d642f1`). `BlockMultiGoto` ahora
 inicializa `gototype` (marcado de gotos lo requería).
+
+### castStandard: casts redundantes eliminados (tipeado uniforme, parte 1) — DONE
+
+`CastStrategyC::castStandard` (cast.cc:300-388) portado a
+`printc.CastStrategyC.cast_standard` y conectado en `op_type_cast`/
+`push_type_cast` (PrintC::opTypecast): entre enteros del MISMO tamaño,
+int↔uint no lleva cast salvo `care_uint_int`. La bandera por contexto sale
+de `TypeOp*::getInputCast` (typeop.cc:944-1128): Less/Sless family →
+`(true, ...)`, Equal/NotEqual → `(false,false)`, resto → `(false,true)`
+— en mini `_care_uint_int` mira si el padre es una comparación
+(`ult/ule/ugt/uge/slt/sle/sgt/sge`).
+
+Excepciones con `force_cast`/`force=True` (semántica de extensión, no
+pasan por castStandard): los casts internos de zext/sext (`(int64_t)
+(int32_t)a`) y los del árbol de concat en printdoc (el `(uint32_t)low`
+fuerza la extensión de ceros antes del OR). Re-fixtura (verdad Ghidra:
+`curtype == reqtype` → NULL): `uge` con operandos ya uint32 imprime
+`a >= b` sin casts (test_signed_and_unsigned_comparisons...).
+
+RESTO de ruido: el renderer f-string opaco de decompiler.py (expresiones
+no normalizadas, mmx, etc.) escribe sus casts con `{_unsigned_type(...)}`
+a mano — no pasa por la estrategia. 1640 `(uint32_t)` en 300 funciones
+GXSCC vienen de ahí (FUN_401910: 480). Barrido pendiente.

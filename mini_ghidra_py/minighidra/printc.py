@@ -117,6 +117,78 @@ class CastStrategyC:
         self.resolver = resolver
 
     @staticmethod
+    def cast_standard(reqtype: Optional[PrintType], curtype: Optional[PrintType],
+                      care_uint_int: bool = False,
+                      care_ptr_uint: bool = False) -> Optional[PrintType]:
+        """``CastStrategyC::castStandard`` (cast.cc:300): devuelve el tipo con
+        el que castear o ``None`` si no hace falta cast.  La regla C clave:
+        entre enteros del mismo tamaño, int↔uint NO lleva cast salvo que el
+        contexto lo exija (``care_uint_int``)."""
+        if reqtype is None or curtype is None:
+            return reqtype
+        if curtype == reqtype:
+            return None
+        if curtype.metatype == METATYPE_VOID:
+            return reqtype
+        reqbase = reqtype
+        curbase = curtype
+        isptr = False
+        while reqbase.metatype == METATYPE_PTR and curbase.metatype == METATYPE_PTR:
+            if reqbase.size != curbase.size:
+                return reqtype
+            req_next = reqbase.pointer_to
+            cur_next = curbase.pointer_to
+            if req_next is None or cur_next is None:
+                break
+            reqbase = req_next
+            curbase = cur_next
+            care_uint_int = True
+            isptr = True
+        if curbase == reqbase:
+            return None
+        if reqbase.metatype == METATYPE_VOID or curbase.metatype == METATYPE_VOID:
+            return None
+        if reqbase.size != curbase.size:
+            return reqtype
+        meta = reqbase.metatype
+        cur_meta = curbase.metatype
+        # (Mini no modela partial structs/unions: se tratan por sus nombres de
+        # metatipo como en cast.cc.)
+        partial = {"partialstruct", "partialunion"}
+        intish = {
+            METATYPE_UNKNOWN,
+            METATYPE_INT,
+            METATYPE_UINT,
+            METATYPE_BOOL,
+        } | partial
+        if meta == METATYPE_UNKNOWN or meta in partial:
+            return None
+        if meta == METATYPE_UINT:
+            if not care_uint_int:
+                if cur_meta in intish:
+                    return None
+            else:
+                if cur_meta in (METATYPE_UINT, METATYPE_BOOL):
+                    return None
+                if isptr and cur_meta in (partial | {METATYPE_UNKNOWN}):
+                    return None
+            if not care_ptr_uint and cur_meta == METATYPE_PTR:
+                return None
+        elif meta == METATYPE_INT:
+            if not care_uint_int:
+                if cur_meta in intish:
+                    return None
+            else:
+                if cur_meta in (METATYPE_INT, METATYPE_BOOL):
+                    return None
+                if isptr and cur_meta in (partial | {METATYPE_UNKNOWN}):
+                    return None
+        elif meta == METATYPE_CODE:
+            if cur_meta == METATYPE_CODE:
+                return None
+        return reqtype
+
+    @staticmethod
     def is_zext_cast(outtype: Optional[PrintType], intype: Optional[PrintType]) -> bool:
         if outtype is None or intype is None:
             return False
@@ -1320,19 +1392,54 @@ class PrintC(PrintLanguage):
             )
 
     def op_type_cast(self, node: PrintExpr, op: Any) -> None:
-        if not self.option_nocasts and node.ctype is not None:
-            self.push_op(PrintC.typecast, node)
-            self.push_type(node.ctype)
+        if self.option_nocasts or node.ctype is None:
+            self.push_node(node.args[0], node, self.mods)
+            return
+        curtype = getattr(node.args[0], "ctype", None)
+        # PrintC::opTypecast + TypeOp*::getInputCast (typeop.cc:944-1128):
+        # Less/Sless cuidan el signedness (care_uint_int=true); el resto no.
+        care = self._care_uint_int(op)
+        if (
+            not getattr(node, "force_cast", False)
+            and CastStrategyC.cast_standard(node.ctype, curtype, care_uint_int=care)
+            is None
+        ):
+            self.push_node(node.args[0], node, self.mods)
+            return
+        self.push_op(PrintC.typecast, node)
+        self.push_type(node.ctype)
         self.push_node(node.args[0], node, self.mods)
 
-    def push_type_cast(self, ctype: PrintType, node: Any, op: Any) -> None:
-        """Push an explicit cast around an already built expression node."""
+    def push_type_cast(self, ctype: PrintType, node: Any, op: Any,
+                       *, force: bool = False) -> None:
+        """Push an explicit cast around an already built expression node.
+
+        ``force`` keeps the cast even when ``castStandard`` would drop it: the
+        backend materialises extension/concat subtrees where the inner cast
+        carries the extension semantics (e.g. ``(int64_t)(int32_t)a``)."""
         if self.option_nocasts or ctype is None:
+            self.push_node(node, op, self.mods)
+            return
+        curtype = getattr(node, "ctype", None)
+        care = self._care_uint_int(op)
+        if not force and CastStrategyC.cast_standard(ctype, curtype, care_uint_int=care) is None:
             self.push_node(node, op, self.mods)
             return
         self.push_op(PrintC.typecast, op)
         self.push_type(ctype)
         self.push_node(node, op, self.mods)
+
+    @staticmethod
+    def _care_uint_int(parent: Any) -> bool:
+        """¿El padre del cast es una comparación sensible al signedness?
+        (TypeOpIntLess/Sless::getInputCast, typeop.cc:1042-1128.)"""
+        if parent is None or getattr(parent, "kind", None) != "op":
+            return False
+        name = getattr(parent, "name", "")
+        return (
+            name in PrintC._UNSIGNED_COMPARISONS
+            or name in PrintC._SIGNED_COMPARISONS
+        )
 
     def op_hidden_func(self, node: PrintExpr, op: Any) -> None:
         self.push_op(PrintC.hidden, node)
@@ -1362,7 +1469,9 @@ class PrintC(PrintLanguage):
             return
         self.push_op(PrintC.typecast, node)
         self.push_type(outer)
-        self.push_type_cast(inner, operand, node)
+        # El cast interno lleva la SEMÁNTICA de la extensión (p.ej.
+        # ``(int64_t)(int32_t)a``): siempre se materializa.
+        self.push_type_cast(inner, operand, node, force=True)
 
     def op_subpiece(self, node: PrintExpr, op: Any) -> None:
         """SUBPIECE/truncation: the backend prints it as an unsigned cast."""

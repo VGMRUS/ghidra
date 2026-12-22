@@ -1329,6 +1329,9 @@ class ExpressionConverter:
                     "cast", op=op, args=(high,),
                     ctype=self.resolver.integer(total, False), bits=total,
                 )
+                # Los casts del árbol llevan la semántica de extensión/órden
+                # de bits: se materializan siempre (no pasan por castStandard).
+                high_cast.force_cast = True
                 shift = self._synth(
                     "const", op=op, int_value=low_bits,
                     ctype=self.resolver.integer(self.bits, False), bits=self.bits,
@@ -1341,6 +1344,7 @@ class ExpressionConverter:
                     "cast", op=op, args=(low,),
                     ctype=self.resolver.integer(low_bits, False), bits=low_bits,
                 )
+                low_cast.force_cast = True
                 return self._synth(
                     "op", op=op, args=(shifted, low_cast), name="or",
                     ctype=self.resolver.integer(total, False), bits=total,
