@@ -1652,3 +1652,18 @@ y consumidor con etiquetas del modelo). 607 OK.
 operando más estrecho cuando los anchos difieren (mismo tamaño int↔uint
 sigue sin cast — `care_uint_int=false`). Tests: 2 en test_expression_casts
 (13 en el fichero). 609 OK.
+
+### Nota para el siguiente incremento: findGuard vs. normalización INT_ADD
+
+`JumpBasic._trace_path` trata INT_ADD/INT_MULT como cálculo de dirección y
+camina a través, así que para `switch(x+5)` con guardia sobre `x+5` el
+`norm_vn` queda en `x` y `_find_guard` (comparaciones sobre `norm_vn`) no
+encuentra la guarda → el modelo falla y las etiquetas caen a posiciones
+(incorrectas para esa forma). El arreglo fiel es el orden de Ghidra
+(findUnnormalized parte del varnode de la GUARDA y camina hacia abajo por
+ADD/SUB/ZEXT/SEXT hasta switchvn): primero localizar la comparación de
+límites entre los usos de la cadena, luego separar normalización de
+cálculo de dirección desde ahí. No inventar heurísticas.
+
+Regresión verificada tras los cambios de jumptable/blockaction:
+GXSCC 1912 funciones, ICM 25,759 (557.4s) — recuentos exactos.
