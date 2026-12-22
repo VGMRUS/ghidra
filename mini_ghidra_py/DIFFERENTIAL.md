@@ -604,6 +604,13 @@ port rule.py:2358). Bug de fidelidad corregido en el port:
 `RuleLessNotEqual.get_op_list` registraba `INT_AND` pero Ghidra usa
 `CPUI_BOOL_AND`.
 
+**Fidelidad de `RuleLessEqual` corregida**: el port duplicaba el
+`a <= K → a < K+1` de `RuleIntLessEqual` (ya registrado aparte) en vez de la
+forma real de Ghidra sobre `CPUI_BOOL_OR` (ruleaction.cc:2244):
+`(a < b) || (a == b) → a <= b` y `(a < b) || (a != b) → a != b` (la cláusula
+menor es redundante y la OR colapsa al NOTEQUAL). Reescrito con ambas ramas
+de `applyOp`; tests de motor incluidos.
+
 **Cadena APLICADA en arm_print** (`ArmArtifactsBuilder._collapse_bool`,
 enganchado en `_cbranch_condition`): pase bottom-up sobre el árbol de
 condición del CBRANCH que compone las cuatro reglas exactas —
