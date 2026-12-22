@@ -397,3 +397,10 @@ en algunas (intercaladas: hay `0x394a0`/`0x394b0`/`0x394f0`, faltan
 `0x39490`/`0x394e0`/`0x39500`+).  Pendiente: decidir si el mecanismo es la
 tabla de `.data` (aquí las entradas SÍ son funciones, a diferencia de las
 vtables de GXSCC) o llamadas `bl` desde regiones que el cierre no cubre.
+
+  Actualización: descartados como mecanismo las llamadas `bl` (cero callers
+  en .text), los símbolos ELF (symtab/dynsym no apuntan a la zona), los
+  patrones ARM_LE (no contienen `mov r0,#0; bx lr`), EXIDX (el ELF no tiene
+  `.ARM.exidx`) y las relocs (el PLT de GTK, ajeno).  Ghidra crea exactamente
+  7 de los 12 stubs de la tabla; el criterio que los distingue de los otros
+  5 queda abierto.
