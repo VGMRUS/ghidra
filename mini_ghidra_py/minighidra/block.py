@@ -90,6 +90,124 @@ def mark_copy_block(bl: Optional[FlowBlock], fl: int) -> None:
             leaf._set_flag(fl)
 
 
+# Opcodes que en Ghidra llevan la bandera ``PcodeOp::marker``
+# (typeop.cc:2077/2118): sólo MULTIEQUAL e INDIRECT.
+_MARKER_OPCODES = frozenset({"MULTIEQUAL", "INDIRECT"})
+# ``PcodeOp::isFlowBreak`` (op.hh).
+_FLOW_BREAK_OPCODES = frozenset({"BRANCH", "CBRANCH", "BRANCHIND", "RETURN"})
+# ``PcodeOp::isCall`` (op.hh).
+_CALL_OPCODES = frozenset({"CALL", "CALLIND", "CALLOTHER"})
+# ``Architecture::max_implied_ref`` (architecture.cc:1421).
+_MAX_IMPLIED_REF = 2
+
+
+def prune_dead_ops(ops: Sequence[Any]) -> tuple[list[Any], dict[int, list[Any]]]:
+    """``ActionDeadCode`` (coreaction.cc:3753): elimina hasta punto fijo los
+    ops puros cuya salida nadie consume.  En Ghidra esa poda ocurre antes de
+    la estructuración, así que ``isComplex`` nunca ve esos ops; la capa SSA de
+    mini conserva los helpers crudos del SLEIGH (POPCOUNT, INT_SBORROW, ...)
+    y sin esta etapa la cuenta de sentencias se dispara.  Las llamadas nunca
+    se eliminan (se les desata la salida, ``opUnsetOutput``) ni los ops con
+    efectos sobre memoria o el flujo.  Los ``IMARK`` del SLEIGH se tiran como
+    en la traducción de Ghidra: nunca llegan a ser PcodeOp."""
+    removed: set[int] = set()
+    changed = True
+    while changed:
+        changed = False
+        uses: dict[int, list[Any]] = {}
+        for op in ops:
+            if id(op) in removed:
+                continue
+            for operand in getattr(op, "inputs", ()):
+                for value in getattr(operand, "values", ()):
+                    uses.setdefault(value, []).append(op)
+        for op in ops:
+            if id(op) in removed:
+                continue
+            opcode = getattr(op, "opcode", "")
+            if opcode == "IMARK":
+                removed.add(id(op))
+                changed = True
+                continue
+            vn = getattr(op, "output_value", None)
+            if vn is None:
+                continue
+            if opcode in _CALL_OPCODES or opcode in _FLOW_BREAK_OPCODES:
+                continue
+            if opcode in _MARKER_OPCODES:
+                continue
+            if getattr(op, "memory_write_value", None) is not None or getattr(
+                op, "memory_output", None
+            ) is not None:
+                continue
+            if not uses.get(vn):
+                removed.add(id(op))
+                changed = True
+    live = [op for op in ops if id(op) not in removed]
+    uses = {}
+    for op in live:
+        for operand in getattr(op, "inputs", ()):
+            for value in getattr(operand, "values", ()):
+                uses.setdefault(value, []).append(op)
+    return live, uses
+
+
+def statement_complexity(
+    ops: Sequence[Any],
+    uses_by_value: Any,
+    addr_lo: int,
+    addr_hi: int,
+    out_count: int,
+) -> bool:
+    """``BlockBasic::isComplex`` (block.cc:2417): ¿es el bloque demasiado
+    complejo para imprimirse como condición?  Se cuentan las sentencias: el
+    salto condicional (si el bloque tiene dos salidas), las llamadas, los
+    stores (ops sin salida que no cortan el flujo) y los cálculos cuyo
+    resultado se usa fuera del bloque o más de ``maxref`` veces.  Más de dos
+    sentencias implica la sintaxis de desbordamiento del ``while``.
+
+    Desviación documentada: Ghidra trata como sentencia todo varnode
+    ``addr-tied`` ("Being conservative"); mini no tiene ese bit, así que se
+    aplica el análisis de descendientes (la rama ``else``).
+    """
+    statement = 1 if out_count >= 2 else 0
+    for op in ops:
+        opcode = getattr(op, "opcode", "")
+        if opcode in _MARKER_OPCODES:
+            continue
+        vn = getattr(op, "output_value", None)
+        if opcode in _CALL_OPCODES:
+            statement += 1
+        elif vn is None:
+            if opcode in _FLOW_BREAK_OPCODES:
+                continue
+            statement += 1
+        else:
+            uses = uses_by_value.get(vn, ())
+            if not uses:
+                yesstatement = True
+            else:
+                yesstatement = False
+                totalref = 0
+                for use_op in uses:
+                    if getattr(use_op, "opcode", "") in _MARKER_OPCODES or not (
+                        addr_lo
+                        <= (getattr(use_op, "instruction_address", None) or -1)
+                        < addr_hi
+                    ):
+                        yesstatement = True
+                        break
+                    totalref += 1
+                    if totalref > _MAX_IMPLIED_REF:
+                        yesstatement = True
+                        break
+            if yesstatement:
+                statement += 1
+        if statement > 2:
+            return True
+    return False
+
+
 def compare_final_order(bl1: FlowBlock, bl2: FlowBlock) -> int:
     """``FlowBlock::compareFinalOrder`` (block.cc:718) como comparador de
     orden: el bloque de entrada primero, los ``return`` al final, el resto
@@ -786,6 +904,12 @@ class BlockBasic(FlowBlock):
         """``BlockBasic::lastOp`` (block.hh:508): la última instrucción."""
         return self.last_instruction
 
+    def is_complex(self) -> bool:
+        """``BlockBasic::isComplex`` (block.cc:2417). El análisis se ata a la
+        capa SSA con ``complexity_check`` (ver ``statement_complexity``)."""
+        hook = getattr(self, "complexity_check", None)
+        return bool(hook()) if hook is not None else False
+
     def get_start(self) -> Any:
         return self.start_addr
 
@@ -794,10 +918,6 @@ class BlockBasic(FlowBlock):
 
     def get_exit_leaf(self) -> Optional[FlowBlock]:
         return self
-
-    def is_complex(self) -> bool:
-        # Desviación: sin lista de p-code no hay sintaxis de desbordamiento.
-        return False
 
 
 class _BlockContainer(FlowBlock):

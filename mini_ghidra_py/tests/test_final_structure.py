@@ -23,6 +23,8 @@ from minighidra.block import (
     F_BREAK_GOTO,
     F_GOTO_GOTO,
     compare_final_order,
+    prune_dead_ops,
+    statement_complexity,
 )
 
 
@@ -180,6 +182,147 @@ class TestNextFlowAfter(unittest.TestCase):
         first.parent = graph
         second.parent = graph
         self.assertIs(graph.next_flow_after(first), second)
+
+
+class TestPruneDeadOps(unittest.TestCase):
+    """``ActionDeadCode`` (coreaction.cc:3753): ops puros sin consumo fuera."""
+
+    def test_imark_and_dead_helpers_are_pruned(self) -> None:
+        # IMARK: fuera (la traducción de Ghidra lo tira). POPCOUNT sin
+        # consumidores: fuera. INT_ADD consumido por un STORE: se queda.
+        imark = SimpleNamespace(
+            opcode="IMARK", output_value=None, instruction_address=0x100, inputs=()
+        )
+        pop = SimpleNamespace(
+            opcode="POPCOUNT", output_value=2, instruction_address=0x100, inputs=()
+        )
+        add = SimpleNamespace(
+            opcode="INT_ADD",
+            output_value=3,
+            instruction_address=0x104,
+            inputs=(SimpleNamespace(values=(9,)),),
+        )
+        store = SimpleNamespace(
+            opcode="STORE",
+            output_value=None,
+            instruction_address=0x108,
+            inputs=(SimpleNamespace(values=(3,)),),
+        )
+        live, uses = prune_dead_ops([imark, pop, add, store])
+        self.assertEqual([op.opcode for op in live], ["INT_ADD", "STORE"])
+        # El índice de usos se reconstruye sólo con los ops vivos.
+        self.assertEqual(uses.get(3, []), [store])
+
+    def test_chain_of_dead_ops_is_pruned_to_fixpoint(self) -> None:
+        # POPCOUNT -> INT_ADD sin consumidores finales: todo el chain fuera.
+        pop = SimpleNamespace(
+            opcode="POPCOUNT", output_value=2, instruction_address=0x100, inputs=()
+        )
+        add = SimpleNamespace(
+            opcode="INT_ADD",
+            output_value=3,
+            instruction_address=0x104,
+            inputs=(SimpleNamespace(values=(2,)),),
+        )
+        live, _ = prune_dead_ops([pop, add])
+        self.assertEqual(live, [])
+
+    def test_calls_are_never_pruned(self) -> None:
+        call = SimpleNamespace(
+            opcode="CALL", output_value=2, instruction_address=0x100, inputs=()
+        )
+        live, _ = prune_dead_ops([call])
+        self.assertEqual([op.opcode for op in live], ["CALL"])
+
+
+class TestStatementComplexity(unittest.TestCase):
+    """``BlockBasic::isComplex`` (block.cc:2417): más de dos sentencias."""
+
+    def _op(self, opcode, out=None, addr=0x100, uses=()):
+        return SimpleNamespace(
+            opcode=opcode, output_value=out, instruction_address=addr
+        )
+
+    def _uses(self, entries):
+        # entries: value -> [ops que lo usan]
+        return entries
+
+    def test_branch_alone_is_not_complex(self) -> None:
+        ops = [self._op("INT_LESS", out=1), self._op("CBRANCH")]
+        uses = {1: [self._op("CBRANCH", addr=0x104)]}
+        self.assertFalse(statement_complexity(ops, uses, 0x100, 0x108, 2))
+
+    def test_three_calls_are_complex(self) -> None:
+        ops = [self._op("CALL", addr=a) for a in (0x100, 0x104, 0x108)]
+        self.assertTrue(statement_complexity(ops, {}, 0x100, 0x10C, 2))
+
+    def test_markers_are_skipped(self) -> None:
+        ops = [
+            self._op("MULTIEQUAL", out=1),
+            self._op("INDIRECT", out=2),
+            self._op("CBRANCH"),
+        ]
+        self.assertFalse(statement_complexity(ops, {}, 0x100, 0x108, 2))
+
+    def test_store_counts_as_statement(self) -> None:
+        ops = [self._op("STORE", addr=a) for a in (0x100, 0x104, 0x108)]
+        self.assertTrue(statement_complexity(ops, {}, 0x100, 0x10C, 2))
+
+    def test_local_use_below_maxref_is_not_statement(self) -> None:
+        # Valores usados sólo dentro del bloque, a lo sumo maxref=2 veces:
+        # ninguna definición cuenta como sentencia.
+        add = self._op("INT_ADD", out=7, addr=0x108)
+        mult = self._op("INT_MULT", out=8, addr=0x10C)
+        cbr = self._op("CBRANCH", addr=0x110)
+        ops = [self._op("LOAD", out=5, addr=0x100), add, mult, cbr]
+        uses = {5: [add], 7: [mult], 8: [cbr]}
+        self.assertFalse(statement_complexity(ops, uses, 0x100, 0x114, 2))
+
+    def test_use_outside_block_is_statement(self) -> None:
+        # Dos LOAD usados fuera del bloque: 1 (salto) + 2 = 3 > 2.
+        outside1 = self._op("INT_ADD", out=9, addr=0x200)
+        outside2 = self._op("INT_ADD", out=10, addr=0x204)
+        ops = [
+            self._op("LOAD", out=5, addr=0x100),
+            self._op("LOAD", out=6, addr=0x104),
+            self._op("CBRANCH"),
+        ]
+        uses = {5: [outside1], 6: [outside2]}
+        self.assertTrue(statement_complexity(ops, uses, 0x100, 0x108, 2))
+
+    def test_use_by_marker_is_statement(self) -> None:
+        phi1 = self._op("MULTIEQUAL", out=9, addr=0x104)
+        phi2 = self._op("MULTIEQUAL", out=10, addr=0x108)
+        ops = [
+            self._op("LOAD", out=5, addr=0x100),
+            self._op("LOAD", out=6, addr=0x104),
+            self._op("CBRANCH"),
+        ]
+        uses = {5: [phi1], 6: [phi2]}
+        self.assertTrue(statement_complexity(ops, uses, 0x100, 0x108, 2))
+
+    def test_more_than_maxref_local_uses_is_statement(self) -> None:
+        # Un LOAD usado 3 veces dentro del bloque (> maxref) cuenta como
+        # sentencia; con otro más se pasa del límite.
+        cbr = self._op("CBRANCH", addr=0x120)
+        users = [self._op("INT_ADD", out=20 + i, addr=0x104 + i) for i in range(3)]
+        users2 = [self._op("INT_ADD", out=30 + i, addr=0x110 + i) for i in range(3)]
+        ops = (
+            [self._op("LOAD", out=5, addr=0x100)]
+            + users
+            + [self._op("LOAD", out=6, addr=0x10C)]
+            + users2
+            + [cbr]
+        )
+        # Los resultados intermedios se usan una vez dentro del bloque: no
+        # cuentan como sentencia; sólo los dos LOAD (por maxref) lo hacen.
+        uses = {
+            5: users,
+            6: users2,
+            **{20 + i: [cbr] for i in range(3)},
+            **{30 + i: [cbr] for i in range(3)},
+        }
+        self.assertTrue(statement_complexity(ops, uses, 0x100, 0x124, 2))
 
 
 if __name__ == "__main__":

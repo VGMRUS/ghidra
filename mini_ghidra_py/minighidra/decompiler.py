@@ -6188,6 +6188,43 @@ class SemanticDecompiler:
             if pos != -1:
                 fb.set_default_switch(pos)
 
+    def _attach_complexity(self, graph: Any) -> None:
+        """``BlockBasic::isComplex`` (block.cc:2417) sobre la capa SSA.
+
+        El análisis de sentencias se hace con los ops p-code (``SSAOperation``)
+        que caen en el rango de instrucciones del bloque y un índice de usos
+        por valor; ver ``block.statement_complexity``.  Antes se podan los ops
+        muertos como ``ActionDeadCode`` (coreaction.cc:3753).
+        """
+        from .block import prune_dead_ops, statement_complexity
+
+        ssa = getattr(self, "_ssa_function", None)
+        if ssa is None or not getattr(ssa, "operations", None):
+            return
+        live_ops, uses_by_value = prune_dead_ops(ssa.operations)
+        for raw, fb in zip(self._blocks, graph.blocks):
+            instructions = getattr(raw, "instructions", None)
+            if not instructions:
+                continue
+            addr_lo = instructions[0].address
+            addr_hi = instructions[-1].next_address
+            block_ops = [
+                op
+                for op in live_ops
+                if addr_lo <= (op.instruction_address or -1) < addr_hi
+            ]
+            out_count = len(getattr(raw, "successors", ()))
+
+            def check(
+                ops: Any = block_ops,
+                lo: int = addr_lo,
+                hi: int = addr_hi,
+                out: int = out_count,
+            ) -> bool:
+                return statement_complexity(ops, uses_by_value, lo, hi, out)
+
+            fb.complexity_check = check
+
     def _structure_control_flow(self, body: list[str]) -> list[str]:
         from .block import (
             BlockGraph,
@@ -6240,6 +6277,7 @@ class SemanticDecompiler:
         try:
             graph.build_copy(self._blocks)
             self._install_switch_defaults(graph)
+            self._attach_complexity(graph)
             collapse = CollapseStructure(graph)
             collapse.collapse_all()
             # ActionFinalStructure::apply (blockaction.cc:2195): orden
@@ -6489,10 +6527,21 @@ class SemanticDecompiler:
                     b.cond_block, front_addr(b.body_block)
                 )
                 res = []
-                res.append(f"while ({cond}) {{")
-                res.extend(indent(body_stmts))
-                res.extend(indent(render_block(b.body_block)))
-                res.append("}")
+                if b.has_overflow_syntax():
+                    # emitBlockWhileDo con sintaxis de desbordamiento
+                    # (printc.cc:3169): el bloque de condicion es demasiado
+                    # grande para ``while (cond)``; se imprime como cuerpo de
+                    # un ``while (true)`` con su rama como ``break``.
+                    res.append("while (true) {")
+                    res.extend(indent(body_stmts))
+                    res.extend(indent([f"if ({negate_text(cond)}) break;"]))
+                    res.extend(indent(render_block(b.body_block)))
+                    res.append("}")
+                else:
+                    res.append(f"while ({cond}) {{")
+                    res.extend(indent(body_stmts))
+                    res.extend(indent(render_block(b.body_block)))
+                    res.append("}")
                 return res
             elif isinstance(b, BlockDoWhile):
                 # La condicion esta al final del cuerpo y repite el bucle cuando
