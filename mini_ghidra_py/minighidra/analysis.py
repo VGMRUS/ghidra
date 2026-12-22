@@ -988,11 +988,20 @@ class Analyzer:
         for table in self.address_tables:
             table_targets.update(table.targets)
         added = False
+        pointer_slots: set[int] = set()
+        for xref in self.xrefs:
+            if xref.kind == "data":
+                pointer_slots.add(xref.source)
         for xref in self.xrefs:
             if xref.kind != "data":
                 continue
             target = xref.target
             if target in table_targets:
+                continue
+            # Corridas de ≥2 punteros adyacentes = tabla implícita: Ghidra no
+            # crea funciones en sus entradas (GXSCC: 2 aciertos / 75 falsos);
+            # solo los punteros sueltos son entradas (239/113).
+            if (xref.source - 4 in pointer_slots) or (xref.source + 4 in pointer_slots):
                 continue
             if target in self.function_seeds or target in owned:
                 continue
