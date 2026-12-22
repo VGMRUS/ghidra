@@ -7757,6 +7757,65 @@ class SemanticDecompiler:
             return CRawExpression(self._render_legacy(expression))
         return node
 
+    def _operand_is_unsigned(self, expression: _Expr, width: int) -> bool:
+        """¿El operando se imprime ya como ``uintN_t`` exacto (promoción C
+        idéntica a la del pcode)?"""
+        if expression.bits != width:
+            return False
+        if expression.kind in {"var", "load", "const"}:
+            return True
+        if expression.kind in {"zext", "trunc", "extract", "concat"}:
+            return True
+        if expression.kind == "op" and width >= 32:
+            return expression.value in _UNSIGNED_SAFE_BINARY_OPS
+        return (
+            expression.kind == "unary"
+            and expression.value in {"neg", "not", "bitnot"}
+            and width >= 32
+        )
+
+    def _comparison_operand_ast(
+        self,
+        type_name: str,
+        width: int,
+        expression: _Expr,
+        ast: Any,
+        *,
+        signed: bool = False,
+    ) -> Any:
+        """``CastStrategyC::castStandard`` (cast.cc:300) para los operandos
+        de comparación (``TypeOp*::getInputCast``, typeop.cc:944-1128:
+        ``care_uint_int=true``).  El tipo efectivo de un operando en esta
+        ruta es ``uintN_t`` (las variables y cargas se imprimen sin signo);
+        mismo tipo y tamaño → sin cast (la promoción C es la del pcode)."""
+        kind = expression.kind
+        if expression.bits != width:
+            return CCast(type_name, ast)
+        if signed:
+            # El cast a firmado cambia la semántica: sólo sobra en literales
+            # no negativos (el entero C natural ya es firmado).
+            if kind == "const":
+                value = int(expression.value or 0) & ((1 << width) - 1)
+                if value < (1 << (width - 1)) and value < (1 << 31):
+                    return ast
+            return CCast(type_name, ast)
+        if kind in {"var", "load", "const"}:
+            return ast
+        if kind in {"zext", "trunc", "extract", "concat"}:
+            # Se imprimen con cast/árbol sin signo ya.
+            return ast
+        if kind == "sext":
+            # El valor impreso es firmado pero la conversión C a unsigned es
+            # la del pcode bit a bit (misma anchura).
+            return ast
+        if width >= 32:
+            if kind == "op" and expression.value in _UNSIGNED_SAFE_BINARY_OPS:
+                # uintN (N>=32) no promociona a int: el tipo C ya es el pedido.
+                return ast
+            if kind == "unary" and expression.value in {"neg", "not", "bitnot"}:
+                return ast
+        return CCast(type_name, ast)
+
     @staticmethod
     def _or_ast_chain(terms: list[CExpression]) -> CExpression:
         if not terms:
@@ -7853,6 +7912,9 @@ class SemanticDecompiler:
                 else _unsigned_type(expression.bits)
             )
             value = self._expression_child_ast(source)
+            if kind != "sext" and (source.bits or expression.bits) == expression.bits:
+                # zext/trunc al mismo ancho = identidad: sin cast.
+                return value
             if kind in {"zext", "sext"}:
                 source_bits = source.bits or expression.bits
                 source_type = (
@@ -7860,6 +7922,10 @@ class SemanticDecompiler:
                     if kind == "sext"
                     else _unsigned_type(source_bits)
                 )
+                if kind == "zext" and self._operand_is_unsigned(source, source_bits):
+                    # castStandard: el operando ya imprime uintM → el cast
+                    # interno es redundante (la extensión C es la del pcode).
+                    return CCast(type_name, value)
                 value = CCast(source_type, value)
             return CCast(type_name, value)
         if kind == "concat":
@@ -7870,8 +7936,9 @@ class SemanticDecompiler:
                 CCast(_unsigned_type(expression.bits), self._expression_child_ast(high)),
                 CInteger(low_bits),
             )
-            low_value = CCast(
-                _unsigned_type(low_bits), self._expression_child_ast(low)
+            low_value = self._comparison_operand_ast(
+                _unsigned_type(low_bits), low_bits, low,
+                self._expression_child_ast(low),
             )
             return CBinary("|", shifted_high, low_value)
         if kind == "extract":
@@ -7957,13 +8024,21 @@ class SemanticDecompiler:
             if operator is None:
                 return None
             if kind == "op" and operation in {"ult", "ule", "ugt", "uge"}:
-                type_name = _unsigned_type(max(left.bits, right.bits))
-                left_ast = CCast(type_name, left_ast)
-                right_ast = CCast(type_name, right_ast)
+                width = max(left.bits, right.bits)
+                type_name = _unsigned_type(width)
+                left_ast = self._comparison_operand_ast(type_name, width, left, left_ast)
+                right_ast = self._comparison_operand_ast(
+                    type_name, width, right, right_ast
+                )
             elif kind == "op" and operation in {"slt", "sle", "sgt", "sge"}:
-                type_name = _signed_type(max(left.bits, right.bits))
-                left_ast = CCast(type_name, left_ast)
-                right_ast = CCast(type_name, right_ast)
+                width = max(left.bits, right.bits)
+                type_name = _signed_type(width)
+                left_ast = self._comparison_operand_ast(
+                    type_name, width, left, left_ast, signed=True
+                )
+                right_ast = self._comparison_operand_ast(
+                    type_name, width, right, right_ast, signed=True
+                )
             return CBinary(operator, left_ast, right_ast)
         if kind == "fp_cast":
             value = self._expression_ast(expression.args[0])
@@ -10286,6 +10361,18 @@ def _float_type(bits: int) -> str:
 
 def _memory_type(bits: int) -> str:
     return _unsigned_type(bits)
+
+
+_UNSIGNED_SAFE_BINARY_OPS = frozenset(
+    {
+        # Ops cuyo resultado C sobre operandos ``uintN`` (N>=32) ya es el
+        # valor del pcode: la promoción C no cambia los bits.
+        "add", "sub", "mul", "imul",
+        "udiv", "sdiv", "urem", "srem",
+        "and", "or", "xor",
+        "shl", "lshr", "ashr",
+    }
+)
 
 
 def _unsigned_type(bits: int) -> str:

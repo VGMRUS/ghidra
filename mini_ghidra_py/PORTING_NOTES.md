@@ -1581,3 +1581,29 @@ RESTO de ruido: el renderer f-string opaco de decompiler.py (expresiones
 no normalizadas, mmx, etc.) escribe sus casts con `{_unsigned_type(...)}`
 a mano — no pasa por la estrategia. 1640 `(uint32_t)` en 300 funciones
 GXSCC vienen de ahí (FUN_401910: 480). Barrido pendiente.
+
+### castStandard en la ruta C AST (comparaciones/zext/concat) — DONE
+
+La ruta `SemanticDecompiler.decompile` (CEmitter + c_ast) aplica ahora la
+misma regla `castStandard` (cast.cc:300) que la ruta PrintC del incremento
+anterior, con el tipo efectivo del IR (variables/cargas imprimen `uintN_t`
+— verificado: 2434 declaraciones, todas sin signo):
+
+- `_comparison_operand_ast` en los 8 ops de comparación
+  (TypeOp*::getInputCast, typeop.cc:944-1128, care_uint_int=true): unsigned
+  + mismo ancho → sin cast (var/load/const/ops uintN>=32); firmado → cast
+  salvo literales no negativos (< 2^(n-1) y < 2^31).
+- zext: cast interno redundante eliminado cuando el operando ya imprime
+  uintM (`_operand_is_unsigned`); se mantiene para ops estrechas (la
+  truncación antes de ensanchar es semántica: `(uint32_t)(uint8_t)(a-b)`).
+  zext/trunc al mismo ancho = identidad → sin cast.
+- concat: el cast de la parte baja pasa por `_comparison_operand_ast`
+  (misma regla de extensión cero; sext queda con cast: la conversión C a
+  64 bits sign-extiende).
+- `_UNSIGNED_SAFE_BINARY_OPS` (add/sub/mul/imul/udiv/sdiv/urem/srem/and/
+  or/xor/shl/lshr/ashr) con width>=32: uintN no promociona a int.
+
+Medida GXSCC (300 funciones): `(uint32_t)` 1640 → 737; los restantes son
+casts de extensión legítimos (isZextCast de Ghidra los imprime igual:
+`(uint32_t)*(uint8_t *)p`). Tests: test_expression_casts.py (11);
+test_collapse re-fixturado 2 asserts (literales sin cast — verdad Ghidra).
