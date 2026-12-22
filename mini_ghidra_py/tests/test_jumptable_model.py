@@ -12,7 +12,9 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
-from minighidra.jumptable import JumpBasic
+from minighidra.block import BlockGraph
+from minighidra.decompiler import SemanticDecompiler
+from minighidra.jumptable import JumpBasic, JumpTable
 
 
 class StubNode:
@@ -118,6 +120,97 @@ class LabelsTests(unittest.TestCase):
         graph.add(StubOp("INT_LEFT", (0, c40), 1))
         model = _model(graph, indop_vn=5, norm_vn=1, max_cases=2)
         self.assertEqual(model.labels(), [None, None])
+
+
+class JumpTableWiringTests(unittest.TestCase):
+    """``JumpTable`` empareja direcciones y etiquetas por índice de caso."""
+
+    def test_labels_stay_aligned_when_emulation_skips_a_case(self) -> None:
+        # La emulación falla para el caso 1 (LOAD imposible): las etiquetas
+        # deben quedar emparejadas con las direcciones SOBRREVIVIENTES.
+        from types import SimpleNamespace
+
+        from minighidra.jumptable import JumpTable
+
+        c5 = 9
+        graph = StubGraph([32] * 16, {c5: 5})
+        graph.add(StubOp("INT_SUB", (0, c5), 1))
+        # Camino de dirección: LOAD cuya dirección es v1 (= idx sembrado).
+        load = StubOp("LOAD", (2, 1), 3)
+        graph.add(load)
+        indop = StubOp("BRANCHIND", (3,), None)
+        model = JumpBasic(graph, indop)
+        model.path_ops = [load, graph.defs[1]]
+        model.norm_vn = 1
+        model.max_cases = 3
+
+        class _FakeTable(JumpTable):
+            def recover_model(self, analyzer) -> bool:
+                self.model = model
+                return True
+
+        class _Image:
+            def read_memory(self, addr, size):
+                if addr == 1:  # el caso 1 falla
+                    raise OSError("fuera")
+                return (addr & 0xFF).to_bytes(size, "little")
+
+        table = _FakeTable(graph, indop)
+        self.assertTrue(table.recover_model(None))
+        table.build_addresses(SimpleNamespace(image=_Image()))
+        self.assertEqual(table.addresses, [0, 2])  # casos 0 y 2
+        # Etiquetas: backup2Switch(idx) = idx + 5, emparejadas por caso.
+        self.assertEqual(table.label, [5, 7])
+
+    def test_install_switch_defaults_prefers_model_labels(self) -> None:
+        from types import SimpleNamespace
+
+        from minighidra.block import BlockGraph, switch_default_position
+        from minighidra.decompiler import SemanticDecompiler
+
+        raws = [
+            SimpleNamespace(
+                start=0x1000,
+                successors=(0x1010, 0x1020),
+                instructions=(
+                    SimpleNamespace(
+                        address=0x1000,
+                        next_address=0x1004,
+                        computed_targets=(0x1020, 0x1010),
+                        is_jump=True,
+                    ),
+                ),
+            ),
+            SimpleNamespace(start=0x1010, successors=(), instructions=()),
+            SimpleNamespace(start=0x1020, successors=(), instructions=()),
+        ]
+        table = SimpleNamespace(
+            address=0x2000, targets=(0x1020, 0x1010), jump_sources=(0x1000,)
+        )
+        analyzer = SimpleNamespace(
+            address_tables=[table],
+            # backup2Switch: las etiquetas del switch son 5 y 7 (x-3).
+            _switch_label_by_target={0x1000: {0x1020: [5], 0x1010: [7]}},
+        )
+        stub = _make_stub(raws, analyzer)
+        graph = BlockGraph()
+        graph.build_copy(raws)
+        SemanticDecompiler._install_switch_defaults(stub, graph)
+        sw = next(
+            b for b in graph.blocks if getattr(b, "start_addr", None) == 0x1000
+        )
+        # new_block_switch lee el mapa adjunto por bloque contenedor.
+        cases = [sw.get_out(i) for i in range(sw.size_out())]
+        switch = BlockGraph().new_block_switch([sw] + cases, False)
+        self.assertEqual(switch.case_labels, [(7,), (5,)])
+
+
+def _make_stub(raws, analyzer):
+    stub = SimpleNamespace(_blocks=raws, analyzer=analyzer)
+    stub._block_start_for = lambda address: SemanticDecompiler._block_start_for(
+        stub, address
+    )
+    return stub
 
 
 if __name__ == "__main__":

@@ -6200,15 +6200,26 @@ class SemanticDecompiler:
             pos = switch_default_position(targets, edge_targets)
             if pos != -1:
                 fb.set_default_switch(pos)
-            # Etiquetas de caso (JumpBasic::buildLabels con normalización
-            # identidad): el valor del switch es la posición en la tabla.
-            # Se asocian al bloque que CONTIENE el destino (Ghidra mapea por
-            # ``flow.target(addr)->getParent()`` en JumpTable::switchOver).
+            # Etiquetas de caso (JumpBasic::buildLabels): valores originales
+            # de la variable del switch (backup2Switch) si el modelo de
+            # normalización los recuperó; si no, posiciones de la tabla
+            # (normalización identidad).  Se asocian al bloque que CONTIENE
+            # el destino (Ghidra mapea por ``flow.target(addr)->getParent()``
+            # en JumpTable::switchOver).
             label_by_target: dict[Any, list[int]] = {}
-            for index, target in enumerate(targets):
-                block_start = self._block_start_for(target)
-                key = target if block_start is None else block_start
-                label_by_target.setdefault(key, []).append(index)
+            model_labels = getattr(
+                self.analyzer, "_switch_label_by_target", {}
+            ).get(last.address)
+            if model_labels:
+                for target, labels in model_labels.items():
+                    block_start = self._block_start_for(target)
+                    key = target if block_start is None else block_start
+                    label_by_target.setdefault(key, []).extend(labels)
+            else:
+                for index, target in enumerate(targets):
+                    block_start = self._block_start_for(target)
+                    key = target if block_start is None else block_start
+                    label_by_target.setdefault(key, []).append(index)
             fb.switch_label_by_target = label_by_target
 
     def _attach_complexity(self, graph: Any) -> None:

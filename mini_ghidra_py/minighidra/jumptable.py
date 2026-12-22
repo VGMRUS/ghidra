@@ -25,6 +25,10 @@ class JumpTable:
     def build_addresses(self, analyzer: Analyzer) -> None:
         if not self.model: return
         self.addresses = self.model.build_addresses(analyzer)
+        # ``JumpTable::buildLabels``: emparejar cada dirección con su
+        # etiqueta por índice de caso (la emulación puede saltar casos).
+        all_labels = self.model.labels()
+        self.label = [all_labels[i] for i in self.model.built_indices]
 
     def is_labelled(self) -> bool:
         return len(self.addresses) > 0
@@ -39,6 +43,7 @@ class JumpBasic:
         self.norm_vn: int | None = None
         self.max_cases: int = 0
         self.guard_op: PcodeOp | None = None
+        self.built_indices: list[int] = []
 
     def _trace_path(self) -> bool:
         """Trace backward from BRANCHIND to find the switch variable."""
@@ -189,6 +194,7 @@ class JumpBasic:
             addr = self._emulate(exec_path, env, analyzer)
             if addr is not None:
                 addresses.append(addr)
+                self.built_indices.append(case_idx)
                 
         return addresses
         

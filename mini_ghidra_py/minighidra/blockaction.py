@@ -188,6 +188,18 @@ class ActionSwitchNorm(Action):
                         # We recovered the switch target addresses natively!
                         for addr in jt.addresses:
                             analyzer._record_xref(op.address, addr, "switch")
+                        # Etiquetas de caso (JumpTable::buildLabels /
+                        # backup2Switch): destino -> valores del switch.
+                        label_map = getattr(analyzer, "_switch_label_by_target", None)
+                        if label_map is None:
+                            label_map = {}
+                            analyzer._switch_label_by_target = label_map
+                        by_target: dict[int, list[int]] = {}
+                        for addr, lbl in zip(jt.addresses, jt.label):
+                            if lbl is not None:
+                                by_target.setdefault(addr, []).append(lbl)
+                        if by_target:
+                            label_map[op.address] = by_target
                         if hasattr(data, 'structure'):
                             data.structure.clear()
                         count += 1

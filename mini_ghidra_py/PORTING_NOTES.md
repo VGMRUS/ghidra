@@ -1630,3 +1630,17 @@ PENDIENTE (wiring): `case_labels` sigue usando posiciones de tabla en
 `_install_switch_defaults`; conectar `JumpBasic.labels()` cuando el modelo
 de normalización esté disponible para la fuente de salto (el gancho
 `backup2_switch` de la sesión anterior es el mecanismo).
+
+### Wiring de case_labels al modelo JumpBasic — DONE
+
+- `JumpTable.build_addresses` rellena `label` emparejado por
+  `JumpBasic.built_indices` (la emulación puede saltar casos).
+- `ActionSwitchNorm` (blockaction.py) registra
+  `analyzer._switch_label_by_target[branchind_addr] = {destino: [labels]}`
+  cuando el modelo recupera la tabla (None = NO_LABEL se descarta).
+- `_install_switch_defaults` prefiere esas etiquetas (mapeadas al bloque
+  contenedor del destino) y cae a posiciones de tabla si no hay modelo
+  (normalización identidad — verificado en GXSCC: `case 0:`/`case 1:`).
+
+Tests: test_jumptable_model.py 8 (2 de wiring: alineación dirección↔etiqueta
+y consumidor con etiquetas del modelo). 607 OK.
