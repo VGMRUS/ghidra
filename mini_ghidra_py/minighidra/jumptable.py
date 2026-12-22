@@ -112,11 +112,77 @@ class JumpBasic:
         if not self._find_guard(): return False
         return True
 
+    # -- etiquetas: backup2Switch (jumptable.cc:1549) --------------------
+
+    _RECOVERABLE = frozenset(
+        {
+            "COPY", "INT_ZEXT", "INT_SEXT",
+            "INT_ADD", "INT_SUB",
+            "INT_2COMP", "INT_NEGATE",
+            "INT_LEFT", "INT_RIGHT", "INT_SRIGHT",
+        }
+    )
+
+    def normalization_steps(self) -> list[NormStep] | None:
+        """``JumpBasic::findUnnormalized`` (jumptable.cc:1504): la cadena de
+        normalización desde ``switchvn`` hasta ``norm_vn``, en orden directo
+        (switchvn → normalvn), como ``NormStep`` invertibles.  ``None`` si
+        algún paso no es recuperable (sin constante conocida)."""
+        steps: list[NormStep] = []
+        curr = self.norm_vn
+        for _ in range(8):
+            def_op = self.data.get_def(curr)
+            if def_op is None:
+                break
+            if def_op.opcode not in self._RECOVERABLE:
+                break
+            inputs: list[NormInput] = []
+            for vn in def_op.inputs:
+                if self.data.is_constant(vn):
+                    inputs.append(
+                        NormInput(self.data.get_constant_value(vn),
+                                  max(1, self.data.nodes[vn].size_bits // 8))
+                    )
+                else:
+                    inputs.append(NormInput(None, max(1, self.data.nodes[vn].size_bits // 8)))
+            # El walker necesita que la entrada NO recuperada sea conocida;
+            # si no, la cadena termina aquí (findUnnormalized hace break).
+            unknown = [i for i, inp in enumerate(inputs) if inp.value is None]
+            if len(unknown) > 1:
+                break
+            out_size = max(1, self.data.nodes[def_op.output].size_bits // 8)
+            steps.append(NormStep(def_op.opcode, tuple(inputs), out_size))
+            curr = def_op.inputs[unknown[0]] if unknown else def_op.inputs[0]
+        steps.reverse()  # orden switchvn → normalvn
+        return steps
+
+    def labels(self) -> list[int | None]:
+        """``JumpBasic::buildLabels`` (jumptable.cc:1549): la etiqueta del
+        caso ``i`` es ``backup2Switch(i)`` — el valor original de la
+        variable del switch.  ``None`` = ``NO_LABEL`` (el cálculo falló o la
+        cadena no es invertible; el caso puede ser el default)."""
+        steps = self.normalization_steps()
+        if steps is None:
+            return [None] * self.max_cases
+        out: list[int | None] = []
+        for index in range(self.max_cases):
+            try:
+                out.append(backup2_switch(steps, index))
+            except EvaluationError:
+                out.append(None)
+        return out
+
     def build_addresses(self, analyzer: Analyzer) -> list[int]:
-        """Emulate the path for each case index to recover addresses."""
+        """``JumpBasic::buildAddresses`` (jumptable.cc:1477): siembra la
+        variable normalizada y emula sólo el cálculo de dirección (la
+        normalización NO se re-ejecuta: su op define ``norm_vn``)."""
         addresses = []
-        # Reverse path ops to execute from root to indop
-        exec_path = list(reversed(self.path_ops))
+        # Reverse path ops to execute from root to indop; se excluye la op de
+        # normalización (la que define norm_vn) — Ghidra siembra
+        # ``jrange->getStartVarnode()`` = normalvn.
+        exec_path = [
+            op for op in reversed(self.path_ops) if op.output != self.norm_vn
+        ]
         
         for case_idx in range(self.max_cases):
             env = {self.norm_vn: case_idx}

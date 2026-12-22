@@ -1607,3 +1607,26 @@ Medida GXSCC (300 funciones): `(uint32_t)` 1640 → 737; los restantes son
 casts de extensión legítimos (isZextCast de Ghidra los imprime igual:
 `(uint32_t)*(uint8_t *)p`). Tests: test_expression_casts.py (11);
 test_collapse re-fixturado 2 asserts (literales sin cast — verdad Ghidra).
+
+### JumpBasic: normalización no identidad + buildLabels — DONE (wiring de case_labels pendiente)
+
+`JumpBasic` (jumptable.py) ahora porta la semántica de Ghidra para
+normalización no identidad (jumptable.cc:1477/1504/1549):
+
+- `build_addresses`: la emulación SIEMBRA `norm_vn` y ejecuta sólo el
+  cálculo de dirección — la op que define `norm_vn` (la normalización) se
+  excluye del camino (antes se re-ejecutaba y pisaba la semilla).
+- `normalization_steps` (= findUnnormalized): camina hacia abajo desde
+  `norm_vn` recolectando pasos invertibles (`_RECOVERABLE` = la tabla de
+  recover) como `NormStep` en orden switchvn→normalvn; un paso no
+  invertible corta la cadena (switchvn = punto de corte).
+- `labels()` (= buildLabels): `backup2_switch` por posición de tabla;
+  `None` = `NO_LABEL` de Ghidra (EvaluationError o cadena no invertible).
+
+Tests: test_jumptable_model.py (6: semilla no pisada, identidad, SUB
+simple, cadena de dos pasos, corte no invertible, fallo → None).
+
+PENDIENTE (wiring): `case_labels` sigue usando posiciones de tabla en
+`_install_switch_defaults`; conectar `JumpBasic.labels()` cuando el modelo
+de normalización esté disponible para la fuente de salto (el gancho
+`backup2_switch` de la sesión anterior es el mecanismo).
