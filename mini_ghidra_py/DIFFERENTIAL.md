@@ -378,3 +378,11 @@ solo-mini=277 (203 data-pointer, 47 call-target, 11 patrones, 9
 after-return, 6 shared-return, 1 noreturn-fallthrough).  Los extras de
 before (356) bajan a 277; los call-target de más son calls en bytes muertos
 del barrido lineal que Ghidra nunca desensambla.
+
+### ICM (ARM) tras portar el cierre a arm_backend
+
+mini=25.759 vs Ghidra real=23.416 (sin EXTERNAL): comunes 23.183 =
+**99,00%** de cobertura.  Sin cambios significativos respecto a la mañana
+(225→233 huecos): el scan global de ARM ya cubría los calls; el residuo
+sigue concentrado en el clúster Thumb `0x39490-0x39540` (interworking
+ARM↔Thumb con otro criterio de prólogo — pendiente).

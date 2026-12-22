@@ -133,6 +133,11 @@ def initialize_arm_analyzer(analyzer, noreturn_evidence_threshold: int = 3) -> N
     # Sin esta llamada los prólogos stmdb/stp que Ghidra marca no aparecían
     # (verificado con el diferencial Ghidra 12.2: arm32 stmdb y a64 stp;mov).
     analyzer._discover_pattern_function_starts()
+    # Subroutine References (FunctionAnalyzer de Ghidra): funciones en los
+    # destinos de call, iterado hasta punto fijo (cada función nueva trae
+    # instrucciones cuyos calls siembran más funciones).
+    while _promote_subroutine_references(analyzer):
+        _recover_functions(analyzer)
     analyzer.resynced_flow_boundaries = 0
     analyzer.noreturn_catalog = None
     analyzer._catalog_noreturns = set()
@@ -1482,14 +1487,8 @@ def _find_seeds(analyzer) -> None:
         if symbol.imported or not symbol.name or symbol.name.startswith("$"):
             continue
         _add_seed(analyzer, symbol.address, symbol.name, "symbol")
-    for instruction in analyzer.instructions.values():
-        if instruction.is_call and instruction.branch_target is not None:
-            _add_seed(
-                analyzer,
-                instruction.branch_target,
-                f"FUN_{instruction.branch_target:X}",
-                "direct call",
-            )
+    # Los destinos de call se promueven en _promote_subroutine_references
+    # (port de FunctionAnalyzer), no aquí.
     for address, _end in getattr(image, "pe_exception_function_ranges", ()):
         _add_seed(
             analyzer,
@@ -1502,6 +1501,66 @@ def _find_seeds(analyzer) -> None:
     for symbol in (*image.symbols, *image.exports):
         if symbol.name and symbol.address & 1:
             analyzer._name_by_address.setdefault(symbol.address & ~1, symbol.name)
+
+
+def _is_placeholder_function(analyzer, address: int) -> bool:
+    """Réplica de ``isPlaceHolderFunctionThatShouldBeFixed`` (1 byte, no terminal)."""
+    function = analyzer.functions.get(address)
+    if function is None or len(function.instructions) != 1:
+        return False
+    instruction = function.instructions[0]
+    if instruction.size > 1:
+        return False
+    return not (
+        instruction.is_return
+        or instruction.is_trap
+        or (instruction.is_jump and not instruction.is_conditional_jump)
+    )
+
+
+def _promote_subroutine_references(analyzer) -> int:
+    """Port de FunctionAnalyzer ("Subroutine References", Ghidra).
+
+    Crea funciones en los destinos de las referencias call de cada
+    instrucción call — primero dentro de los cuerpos de función, y también en
+    el código huérfano del barrido lineal (el desensamblado de Ghidra llega a
+    esas regiones por los flujos y los prólogos posibles).  Guardas fieles:
+    call al siguiente PC ignorado, funciones existentes no se recrean salvo
+    placeholders de una dirección.
+    """
+    added = 0
+    body_addresses: set[int] = set()
+    for function in analyzer.functions.values():
+        for instruction in function.instructions:
+            body_addresses.add(instruction.address)
+    for instruction in analyzer.instructions.values():
+        if not instruction.is_call:
+            continue
+        if instruction.branch_target is not None:
+            targets = (instruction.branch_target,)
+        else:
+            targets = instruction.computed_targets
+        for target in targets:
+            target = _normalize_target(analyzer, target)
+            if target == instruction.next_address:
+                continue
+            if target not in analyzer.instructions:
+                continue
+            if target in analyzer.function_seeds:
+                if (
+                    not _is_placeholder_function(analyzer, target)
+                    or target in analyzer._placeholder_fixed
+                ):
+                    continue
+                analyzer._placeholder_fixed.add(target)
+            _add_seed(
+                analyzer,
+                target,
+                analyzer._name_by_address.get(target, ""),
+                "call target",
+            )
+            added += 1
+    return added
 
 
 def _discover_thumb_switch_helpers(analyzer) -> None:
