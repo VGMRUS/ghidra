@@ -1285,3 +1285,13 @@ sesión.
 del directorio (`a64_*`, `arm32_*`, `flag_*`, `neg*`, `shl*`, `t_*`, `tb_*`,
 `thumb_compare`, `negconst_x86_64`) descomilan en el mini sin excepción ni
 crash (evidencia: `out/session25_robustness.txt`) — 54 OK, 0 CRASH.
+
+**Delta de loops cuerpo-vs-cuerpo (21:49:54 UTC, `out/session25_loop_matrix.txt`)**:
+para `tb_loop`/`a64_loop` la firma YA es exacta (`int tb_loop(undefined8
+param_1,int param_2)`), pero el cuerpo difiere — el mini imprime `if
+((uint32_t)param_2 != 0) { do { v0 = phi(0,v0 + 1); v4 = phi(param_2,v4 +
+-1); } while (v4 != 1); } v8 = phi(0,...); return v8;` con 4 locales donde
+Ghidra recupera **`for (; param_2 != 0; param_2 = param_2 + -1) { iVar1 =
+iVar1 + 1; } return iVar1;`** con un solo local `int iVar1; iVar1 = 0;`. El
+trabajo restante es el *for-recovery* + el plegado de φs en asignaciones
+simples (los φ de retorno `v8`/`v16` son directamente las variables de retorno).
