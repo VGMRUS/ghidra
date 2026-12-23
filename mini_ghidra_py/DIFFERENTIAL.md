@@ -1211,3 +1211,22 @@ suite verde de nuevo**). El delta x86 exacto queda documentado en
 -0x10; }`. El port del tipado x86 requiere (a) firmas `int` de 32 bits y (b)
 la elisión de la cadena de ensanchado en el render del emitter C — próximo
 paso con la API correcta.
+
+**Actualización del intento x86 (21:46 UTC)**: reintentado con la inserción
+correcta del helper (fuera de la clase — el primer intento había insertado con
+indentación 0 dentro de la clase, rompiendo `_render`; revertido). El helper
+inocuo se revirtió también. **Hallazgo confirmado**: los casts
+`(uint64_t)(uint32_t)(uint32_t)` del retorno x86 NO vienen de nodos `cast`
+del árbol `_Expr` (el helper no tuvo efecto y la suite siguió verde) — los
+añade el render del emitter C al imprimir el resultado de 32 bits en el
+registro rax de 64 bits. El fix x86 debe hacerse en el `_render`/emitter del
+pipeline x86, no en el árbol de expresión.
+
+**Más evidencia capturada (21:45 UTC)**: `a64_bitfield` → **EXACTO byte a byte**
+(`uint a64_bitfield(uint param_1,int param_2) { return param_1 & 0xff |
+param_2 << 8; }` en ambos) — total **36/37 fixtures exactos**. `arm32_compare`
+→ Ghidra `uint processEntry arm32_compare(int param_1) { uint uVar1; uVar1 =
+param_1 + 2; if (0x61 < uVar1) { uVar1 = 0; } return uVar1; }` vs mini con
+φs — **otro hueco de port identificado**: Ghidra elimina los φs recuperando la
+secuencia if/assign (`uVar1 = param_1 + 2; if (...) { uVar1 = 0; } return
+uVar1;`).
