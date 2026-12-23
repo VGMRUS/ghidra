@@ -913,3 +913,25 @@ Tests `PseudocodePolarityTests` re-fijados a la verdad de Ghidra.
     idéntica**, temporales `v18`/`v54` eliminados.
 - **Pruebas**: 632 + 294 subtests OK (tests `test_single_use_loads_inline_like_ghidra`,
   `test_nested_deref_inlines_temporaries`).
+
+### Sesión 23 — tramo 4 (19:57→20:11 UTC): base de constantes + cierre
+
+- **`da4d0e30` — la base de las constantes sigue `push_integer`**: Ghidra
+  imprime `val <= 10` en decimal y, para el resto, `mostNaturalBase(val)`.
+  `push_integer` ya portaba la regla pero `_expression_ast` (la ruta de
+  texto ARM/común) tenía fijado `16 if value > 9 else 10`, de modo que
+  `10` se imprimía `0xa` donde Ghidra imprime `10` (verdad Ghidra 12.2
+  sobre el fixture de rama tomada: `if (10 < in_EDI)`). Ahora ambos
+  caminos aplican la misma regla vía `most_natural_base`. Prueba de
+  regresión re-fixtured a la verdad Ghidra (`10 < ` en `test_collapse`).
+- **Hueco de constantes con signo (documentado, no tocado)**: Ghidra
+  imprime las constantes de tipo `INT` como negativos con signo y deja la
+  suma como suma (`param_2 + -1`, `sp + -0x10` — verdad Ghidra 12.2 en
+  `a64_loop`/`t_while`/`a64_call_frame`); el mini pliega `INT_ADD(x, -c)`
+  en resta (`v4 - 1`) y formatea toda constante sin signo
+  (`CInteger(value, base)`), con lo que `entry_sp + 0xfffffffffffffff0`
+  aparece en `a64_call_frame`. La corrección fiel exige propagar signo
+  en el IR (hoy `arm_infer` tipa todo sin signo) — backlog junto a
+  ParamMeasure.
+- **Matriz final de la sesión**: `/home/user/ghidra_diff/out/session23_matrix_final.txt`.
+- **Pruebas**: 632 + 294 subtests OK.
