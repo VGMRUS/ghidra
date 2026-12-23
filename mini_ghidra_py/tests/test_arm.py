@@ -4786,9 +4786,12 @@ class ArmSupportTests(unittest.TestCase):
         # print_function ya está portado para ARM (arm_print.ArmArtifactsBuilder
         # produce los mismos artifacts que consume PrintC).
         printed = analyzer.print_function(function)
-        self.assertIn("uint64_t", printed)
+        # Verdad Ghidra 12.2 sobre `mov x0,#1; ret`: `undefined8 tb_mov(
+        # void) { return 1; }` -- la constante pura deja el retorno sin
+        # tipar y undefined8 aparece en ambas rutas de salida.
+        self.assertIn("undefined8", printed)
         self.assertIn("return 1;", printed)
-        self.assertIn("uint64_t", analyzer.pseudocode(function))
+        self.assertIn("undefined8", analyzer.pseudocode(function))
         self.assertTrue(analyzer.infer_prototype(function).locked is False)
 
     def test_typesys_bitfield_members(self) -> None:
@@ -4861,9 +4864,14 @@ class ArmSupportTests(unittest.TestCase):
             "arm",
         )
         text = analyzer.pseudocode(analyzer.functions[0x1000])
+        # El pseudocodigo SSA del mini muestra su propio formato; los slots
+        # nunca leidos salen como undefined4 y el uso en INT_ADD tipa con
+        # signo (verdad Ghidra 12.2 del blob: `int processEntry
+        # tb_arm32add(int param_1)` -- Ghidra promueve menos parametros,
+        # taxonomia de over-seeding en el backlog).
         self.assertIn(
-            "uint32_t entry(uint32_t param_1, uint32_t param_2, "
-            "uint32_t param_3, uint32_t param_4, uint32_t param_5)",
+            "int entry(int param_1, int param_2, undefined4 param_3, "
+            "undefined4 param_4, uint32_t param_5)",
             text,
         )
         self.assertIn("entry_sp + 0", text)
@@ -4899,8 +4907,8 @@ class ArmSupportTests(unittest.TestCase):
         console.execute(f"export-pseudo --all {output}")
         text = output.read_text(encoding="utf-8")
         self.assertIn(
-            "uint32_t entry(uint32_t param_1, uint32_t param_2, "
-            "uint32_t param_3, uint32_t param_4, uint32_t param_5)",
+            "int entry(int param_1, int param_2, undefined4 param_3, "
+            "undefined4 param_4, uint32_t param_5)",
             text,
         )
         self.assertIn("param_1 + param_2", text)
@@ -4929,7 +4937,9 @@ class ArmSupportTests(unittest.TestCase):
             "arm",
         )
         signature = analyzer.infer_prototype(0x1000)
-        self.assertEqual(signature.return_type, "uint32_t")
+        # Verdad Ghidra 12.2 sobre este blob: `int processEntry tb_arm32add
+        # (int param_1) { int in_r1; return param_1 + in_r1; }`.
+        self.assertEqual(signature.return_type, "int")
         self.assertEqual(signature.calling_convention, "aapcs")
         self.assertFalse(signature.locked)
         self.assertEqual(
@@ -4972,10 +4982,12 @@ class ArmSupportTests(unittest.TestCase):
         )
 
     def test_aarch64_infer_prototype_banks_and_float_returns(self) -> None:
-        # add x0, x0, x1 ; ret
+        # add x0, x0, x1 ; ret — verdad Ghidra 12.2: `long tb_addx(long
+        # param_1,long param_2) { return param_1 + param_2; }` (el uso en
+        # INT_ADD tipa los operandos y el retorno con signo).
         analyzer = self.analyze(bytes.fromhex("0000018b c0035fd6"), "aarch64")
         signature = analyzer.infer_prototype(0x1000)
-        self.assertEqual(signature.return_type, "uint64_t")
+        self.assertEqual(signature.return_type, "long")
         self.assertEqual(
             [parameter.name for parameter in signature.parameters],
             ["param_1", "param_2"],
@@ -6331,7 +6343,9 @@ class ArmSignatureWidthTests(unittest.TestCase):
             fn = a.functions.get(0x1000)
             self.assertIsNotNone(fn)
             text = a.print_function(fn)
-            self.assertIn("uint32_t f_hi(uint32_t param_1)", text)
+            # Verdad Ghidra 12.2: `uint a64_compare_hi(int param_1)` -- el
+            # parametro usado en INT_ADD con signo es `int`, no `uint32_t`.
+            self.assertIn("int f_hi(int param_1)", text)
 
 
 if __name__ == "__main__":

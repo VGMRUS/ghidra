@@ -32,8 +32,10 @@ class ArmPrintC(unittest.TestCase):
         analyzer = self.analyze(bytes.fromhex("200080d2c0035fd6"), "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
         # ActionMarkImplied + copy propagation: the const reaches the return
-        # site directly, exactly like Ghidra's `return 1;`.
-        self.assertIn("uint64_t entry(void)", printed)
+        # site directly, exactly like Ghidra's `return 1;`.  Verdad Ghidra
+        # 12.2 sobre `mov x0,#1; ret`: `undefined8 tb_mov(void) { return
+        # 1; }` -- una constante pura no tipa el valor devuelto.
+        self.assertIn("undefined8 entry(void)", printed)
         self.assertIn("return 1;", printed)
         # The p-code CFG splits `ret` into its own SSA block: the grouping
         # must not leak a self-goto into the output.
@@ -77,10 +79,12 @@ class ArmPrintC(unittest.TestCase):
         self.assertIn("return", printed)
 
     def test_arm32_prints_through_same_engine(self) -> None:
-        # mov r0, #1; bx lr
+        # mov r0, #1; bx lr — verdad Ghidra 12.2: `undefined4 processEntry
+        # tb_arm32(void) { return 1; }` (la constante pura deja el valor
+        # devuelto sin tipar, y en ARM32 el registro es de 4 bytes).
         analyzer = self.analyze(bytes.fromhex("0100a0e31eff2fe1"), "arm")
         printed = analyzer.print_function(analyzer.functions[0x1000])
-        self.assertIn("uint32_t", printed)
+        self.assertIn("undefined4", printed)
         self.assertIn("return 1;", printed)
 
     def test_copy_aliases_do_not_print_temporaries(self) -> None:
@@ -175,8 +179,9 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         # (int64_t) desapareceran con el port de signosidad de parametros.)
         printed = self.analyze("1f0001ebe0d79f1ac0035fd6")
         self.assertIn("bool entry(", printed)
-        self.assertIn("return (int64_t)param_2 < (int64_t)param_1;", printed)
-        self.assertNotIn("param_1 < (int64_t)param_2", printed)
+        self.assertIn("bool entry(long param_1,long param_2)", printed)
+        self.assertIn("return param_2 < param_1;", printed)
+        self.assertNotIn("param_1 < param_2", printed)
 
     def test_return_drops_widening_and_identity_casts(self) -> None:
         # sub w0,w0,#1; ret — verdad Ghidra 12.2:
@@ -209,7 +214,11 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         # retorno no lleva la cadena (uint64_t)(uint8_t) de ensanchado.
         printed = self.analyze("1f0000f1e0a79f1ac0035fd6")
         self.assertIn("bool entry(", printed)
-        self.assertIn("return (int64_t)param_1 < (int64_t)0;", printed)
+        self.assertIn("bool entry(long param_1)", printed)
+        # Verdad Ghidra 12.2: `bool tb_lt0(long param_1) { return param_1 <
+        # 0; }` -- el (int64_t) sobre la constante 0 es ruido de cast que
+        # Ghidra no imprime (backlog: casts de operandos constantes).
+        self.assertIn("return param_1 < (int64_t)0;", printed)
         self.assertNotIn("(uint64_t)(uint8_t)", printed)
 
 

@@ -34,7 +34,7 @@ from .arm_abi import ArmPrototypeResolver
 from .arm_backend import _register_writes
 from .model import Function, FunctionParameter, FunctionSignature
 from .sleigh import SleighTranslator, SleighVarnode
-from .ssa import SSAFunction, SSAOperand
+from .ssa import SSAFunction, SSAOperand, SSAOperation
 
 _MAX_STACK_SPAN = 64
 _MAX_STACK_PARAMS = 8
@@ -550,6 +550,7 @@ def infer_arm_signature(
         input_bytes,
         convention,
         extend_full_bank=bool(stack_specs) and convention.name != "aapcs_softfp",
+        ssa=ssa,
     )
     parameter_specs.extend(
         _vector_register_parameters(registers, input_bytes, convention, is_aarch64)
@@ -604,12 +605,26 @@ def _span_read(span: SleighVarnode | None, input_bytes: set[int]) -> int:
     )
 
 
+def _defs_by_output(ssa: SSAFunction) -> dict[int, object]:
+    defs: dict[int, object] = {}
+    for operation in ssa.operations:
+        outputs = list(operation.output_parts or ())
+        if operation.output_value is not None:
+            outputs.append(operation.output_value)
+        for part in outputs:
+            if part is None:
+                continue
+            defs.setdefault(part, operation)
+    return defs
+
+
 def _integer_register_parameters(
     registers: dict[str, SleighVarnode],
     input_bytes: set[int],
     convention,
     *,
     extend_full_bank: bool,
+    ssa: SSAFunction | None = None,
 ) -> list[dict]:
     specs: list[dict] = []
     slots = convention.argument_registers
@@ -621,18 +636,64 @@ def _integer_register_parameters(
         # Stack arguments only exist after the register bank is exhausted:
         # unread register slots before them are existing positional gaps.
         highest = len(slots) - 1
-    word = "uint64_t" if any(name.startswith("x") for name in slots) else "uint32_t"
+    # Valores SSA de entrada vivos en el span de cada registro de argumento.
+    value_ids_by_register: dict[str, set[int]] = {}
+    if ssa is not None:
+        for value in ssa.values:
+            if (
+                value.kind == "input"
+                and value.storage is not None
+                and value.storage.space == "register"
+            ):
+                for register in slots:
+                    span = registers.get(register)
+                    if span is None:
+                        continue
+                    if span.offset <= value.storage.offset < span.offset + span.size:
+                        value_ids_by_register.setdefault(register, set()).add(
+                            value.identifier
+                        )
+                        break
+    defs_by_output = _defs_by_output(ssa) if ssa is not None else {}
+    ssa_users = _value_users(ssa) if ssa is not None else {}
+    ssa_return_ids: set[int] = set()
+    if ssa is not None:
+        for site in ssa.return_sites:
+            for _family, operand in site.register_values:
+                ssa_return_ids.update(operand.values)
     for index, register in enumerate(slots):
         if index > highest:
             break
         coverage = _span_read(registers.get(register), input_bytes)
-        # Ghidra's DataTypeAnalysis defaults an unknown parameter to the
-        # data type matching the width it is actually read at: a slot only
-        # read through its w-register half is a 4-byte parameter.
-        if word == "uint64_t":
-            slot_type = "uint32_t" if 0 < coverage <= 4 else "uint64_t"
+        span = registers.get(register)
+        slot_bytes = span.size if span is not None else (8 if any(
+            name.startswith("x") for name in slots) else 4)
+        value_ids = value_ids_by_register.get(register, set())
+        users = (
+            _user_opcodes(ssa, value_ids, ssa_users, ssa_return_ids)
+            if ssa is not None
+            else set()
+        )
+        if not observed[index] or (ssa is not None and not users):
+            # Ghidra tipa un slot nunca leido como undefinedN (verdad Ghidra
+            # 12.2: `int a64_loop(undefined8 param_1, int param_2)`).
+            slot_type = f"undefined{slot_bytes}"
         else:
-            slot_type = word
+            # Ghidra's DataTypeAnalysis: el ancho del parametro es el ancho al
+            # que se lee el valor (un slot leido solo por su mitad w es de 4
+            # bytes), y la signosidad sale de los metatypes de los ops que lo
+            # consumen (typeop.cc): INT_LESS/AND/OR/CARRY/... -> uint/ulong,
+            # resto -> int/long.  Spelling del BuiltInDataTypeManager.
+            if coverage <= 1:
+                width = 1
+            elif coverage == 2:
+                width = 2
+            elif coverage <= 4:
+                width = 4
+            else:
+                width = slot_bytes
+            unsigned = _value_is_unsigned(ssa, value_ids, defs_by_output)
+            slot_type = _signed_type_name(width, not unsigned)
         specs.append(
             {
                 "name": f"param_{index + 1}",
@@ -1057,6 +1118,185 @@ def _ranges_overlap(left: tuple[int, int], right: tuple[int, int] | None) -> boo
     return left[0] < right[0] + right[1] and right[0] < left[0] + left[1]
 
 
+# Metatipos de entrada de los ops de Ghidra (typeop.cc, constructores
+# TypeOpBinary/Unary/Func): el tipo por defecto de los operandos de cada op.
+# El primer metatipo es el de salida, el segundo el de entrada.
+#   INT_LESS/LESSEQUAL/CARRY/AND/OR/XOR/NEGATE/RIGHT/DIV/REM/ZEXT -> in=TYPE_UINT
+#   INT_EQUAL/NOTEQUAL/SLESS/SLESSEQUAL/SCARRY/SBORROW/ADD/SUB/MULT/LEFT/
+#   SRIGHT/SDIV/SREM/SEXT/2COMP -> in=TYPE_INT
+_UINT_INPUT_OPCODES = {
+    "INT_LESS", "INT_LESSEQUAL", "INT_CARRY", "INT_AND", "INT_OR",
+    "INT_XOR", "INT_NEGATE", "INT_RIGHT", "INT_DIV", "INT_REM", "INT_ZEXT",
+}
+_UINT_OUTPUT_OPCODES = {
+    "INT_AND", "INT_OR", "INT_XOR", "INT_NEGATE", "INT_RIGHT", "INT_DIV",
+    "INT_REM", "INT_ZEXT",
+}
+_BOOL_OUTPUT_OPCODES = {
+    "INT_EQUAL", "INT_NOTEQUAL", "INT_SLESS", "INT_SLESSEQUAL", "INT_LESS",
+    "INT_LESSEQUAL", "INT_CARRY", "INT_SCARRY", "INT_SBORROW",
+    "BOOL_AND", "BOOL_OR", "BOOL_XOR", "BOOL_NEGATE",
+}
+# Spelling de los enteros recien inferidos en Ghidra (BuiltInDataTypeManager):
+# con signo `char`/`short`/`int`/`long`, sin signo `uchar`/`ushort`/`uint`/`ulong`.
+_SIGNED_TYPE_NAMES = {1: "char", 2: "short", 4: "int", 8: "long"}
+_UNSIGNED_TYPE_NAMES = {1: "uchar", 2: "ushort", 4: "uint", 8: "ulong"}
+
+
+def _value_users(ssa: SSAFunction) -> dict[int, list]:
+    """Mapa valor -> lista de usuarios (ops que lo consumen + slices que lo
+    referencian via source), transitivo a traves de COPYs."""
+    users: dict[int, list] = {}
+    for operation in ssa.operations:
+        for operand in operation.inputs:
+            for value_id in operand.values:
+                users.setdefault(value_id, []).append(operation)
+    for value in ssa.values:
+        if value.source is not None:
+            users.setdefault(value.source, []).append(value)
+    return users
+
+
+def _output_has_semantic_use(
+    value_id: int,
+    users: dict[int, list],
+    return_value_ids: set[int],
+    ssa: SSAFunction,
+    seen: set[int] | None = None,
+) -> bool:
+    """Ghidra 12.2 funde los flags en su SLEIGH (el p-code va directo a
+    INT_SLESS/INT_LESS), mientras que el IR del mini emite ops de flag para
+    los snapshots NZCV: un op solo restringe el tipo de sus entradas si su
+    salida alcanza un uso semantico -- una op real (no COPY) o el return
+    site (verdad Ghidra 12.2 sobre 25 fixtures: `cmp x0,x1; cset w0,lt` ->
+    `long,long` aunque el INT_LESSEQUAL del flag C exista en el IR)."""
+    if seen is None:
+        seen = set()
+    if value_id in seen:
+        return False
+    seen.add(value_id)
+    if value_id in return_value_ids:
+        return True
+    value = ssa.value(value_id)
+    if value is not None and value.source is not None and value_id in return_value_ids:
+        return True
+    for user in users.get(value_id, ()):
+        if isinstance(user, int):
+            continue
+        if isinstance(user, SSAOperation):
+            # usuario op: cuenta si es una op real (no COPY) o su propia
+            # salida alcanza un uso semantico.
+            if user.opcode != "COPY":
+                return True
+            if user.output_value is not None and _output_has_semantic_use(
+                user.output_value, users, return_value_ids, ssa, seen
+            ):
+                return True
+        else:
+            # slice: sigue hacia arriba.
+            if _output_has_semantic_use(
+                user.identifier, users, return_value_ids, ssa, seen
+            ):
+                return True
+    return False
+
+
+def _user_opcodes(
+    ssa: SSAFunction,
+    value_ids: set[int],
+    users: dict[int, list] | None = None,
+    return_value_ids: set[int] | None = None,
+    excluded_ops: set[int] | None = None,
+) -> set[str]:
+    """Opcodes de los ops que consumen los valores, atravesando las cadenas
+    de COPY y slices del IR hasta los ops reales.  Solo cuentan los ops cuya
+    salida tiene uso semantico: los calculos de flags muertos del SLEIGH no
+    restringen el tipo (ver _output_has_semantic_use)."""
+    opcodes: set[str] = set()
+    if users is None:
+        users = _value_users(ssa)
+    if return_value_ids is None:
+        return_value_ids = _return_value_ids(ssa)
+    excluded_ops = excluded_ops or set()
+    seen: set[int] = set(value_ids)
+    frontier: list[int] = list(value_ids)
+    while frontier:
+        value_id = frontier.pop()
+        for user in users.get(value_id, ()):
+            if isinstance(user, int):
+                continue
+            if isinstance(user, SSAOperation):
+                if user.output_value is not None and user.output_value in excluded_ops:
+                    # Cadena de ensanchado del registro de retorno: es un
+                    # artefacto del modelado, no un uso semantico.
+                    continue
+                if user.opcode == "COPY":
+                    if (
+                        user.output_value is not None
+                        and user.output_value not in seen
+                    ):
+                        seen.add(user.output_value)
+                        frontier.append(user.output_value)
+                else:
+                    if user.output_value is None or _output_has_semantic_use(
+                        user.output_value, users, return_value_ids, ssa
+                    ):
+                        opcodes.add(user.opcode)
+            else:
+                # slice: el valor fluye hacia el usuario del slice.
+                if user.identifier not in seen:
+                    seen.add(user.identifier)
+                    frontier.append(user.identifier)
+    return opcodes
+
+
+def _signed_type_name(width_bytes: int, signed: bool) -> str:
+    table = _SIGNED_TYPE_NAMES if signed else _UNSIGNED_TYPE_NAMES
+    return table.get(width_bytes, "long" if width_bytes > 4 else "int")
+
+
+def _value_is_unsigned(
+    ssa: SSAFunction,
+    value_ids: set[int],
+    defs_by_output,
+    excluded_ops: set[int] | None = None,
+) -> bool:
+    """Ghidra's DataTypeAnalysis: un valor es sin signo si alguno de los ops
+    que lo consumen tiene metatypeIn=TYPE_UINT, o si el op que lo produce
+    tiene metatypeOut=TYPE_UINT (verdad Ghidra 12.2 sobre 25 fixtures:
+    `and w0,w0,w1` -> `uint t_andw(uint,uint)`; `cmp x0,x1; cset w0,lo`
+    -> `ulong`; `adds x0,x0,x1; cset w0,cs` -> `ulong` aunque el ADD sea
+    con signo; `add w0,w0,#2` -> `int`).  El valor por defecto es con signo."""
+    if _user_opcodes(ssa, value_ids, excluded_ops=excluded_ops).intersection(
+        _UINT_INPUT_OPCODES
+    ):
+        return True
+    for value_id in value_ids:
+        node = defs_by_output.get(value_id)
+        if node is None or node.opcode not in _UINT_OUTPUT_OPCODES:
+            continue
+        if node.output_value is not None and excluded_ops and (
+            node.output_value in excluded_ops
+        ):
+            continue
+        if node.output_value is None or _output_has_semantic_use(
+            node.output_value,
+            _value_users(ssa),
+            _return_value_ids(ssa),
+            ssa,
+        ):
+            return True
+    return False
+
+
+def _return_value_ids(ssa: SSAFunction) -> set[int]:
+    ids: set[int] = set()
+    for site in ssa.return_sites:
+        for _family, operand in site.register_values:
+            ids.update(operand.values)
+    return ids
+
+
 def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[str]]:
     evidence: set[str] = set()
     family_defined: dict[str, list[bool]] = {}
@@ -1192,17 +1432,156 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
         if boolean_return():
             evidence.add("return-value-boolean")
             return "bool", confidence, evidence
-        if primary.startswith("x"):
-            # Ghidra's DataTypeAnalysis: a return value only defined through
-            # the w-half of x0 is a 4-byte return.
-            width = family_widths.get(_family_of(primary), 0)
-            if 0 < width <= 4:
-                return "uint32_t", confidence, evidence
-        return (
-            "uint64_t" if primary.startswith("x") else "uint32_t",
-            confidence,
-            evidence,
+        # Ghidra's DataTypeAnalysis: el tipo del valor devuelto sale del
+        # metatypeOut del op que lo produce y de los metatypeIn de los ops
+        # que lo consumen (typeop.cc).  Un valor devuelto definido solo por
+        # la mitad w de x0 es de 4 bytes (verdad Ghidra 12.2 sobre 25
+        # fixtures: `int negadd_w(int param_1)`, `long negadd_l(long)`,
+        # `uint t_andw(uint,uint)`, `ulong negand(ulong)`, `int a64_loop`).
+        returned_ids: set[int] = set()
+        for site in ssa.return_sites:
+            for _family, operand in site.register_values:
+                for value_id in operand.values:
+                    if ssa.value(value_id).kind != "input":
+                        returned_ids.add(value_id)
+        # El ensanchado del registro de retorno (INT_ZEXT/INT_SEXT hacia x0)
+        # es un artefacto del modelado del IR, no semantica: Ghidra devuelve
+        # el valor semantico directamente (`int negadd_w(int param_1) {
+        # return param_1 + -1; }`, p-code `COPY [unique] -> w0; RETURN`).
+        # Se salta el ensanchado y el tipo sale del valor semantico.
+        semantic_ids: set[int] = set()
+        widening_ops: set[int] = set()
+        for value_id in returned_ids:
+            current = value_id
+            seen: set[int] = set()
+            while current not in seen:
+                seen.add(current)
+                node = defs_by_output.get(current)
+                if (
+                    node is not None
+                    and node.opcode in {"INT_ZEXT", "INT_SEXT", "COPY"}
+                    and node.inputs
+                    and node.inputs[0].values
+                ):
+                    if node.output_value is not None:
+                        widening_ops.add(node.output_value)
+                    current = node.inputs[0].values[0]
+                    continue
+                value = ssa.value(current)
+                if value is not None and value.source is not None:
+                    current = value.source
+                    continue
+                break
+            semantic_ids.add(current)
+        # Un valor devuelto sin op que lo tipe -- constante pura o input
+        # devuelto tal cual -- es undefinedN en Ghidra, igual que un slot
+        # nunca leido (verdad Ghidra 12.2: `undefined8 tb_mov(void) {
+        # return 1; }`, `undefined8 tb_copy(undefined8 param_1) { return
+        # param_1; }`).
+        typed = False
+        for value_id in semantic_ids:
+            node = defs_by_output.get(value_id)
+            value = ssa.value(value_id)
+            if node is not None and node.opcode not in {"COPY"}:
+                typed = True
+                break
+            if value is not None and value.kind == "phi":
+                # Un valor devuelto por un phi de bucle esta tipado por sus
+                # entradas (verdad Ghidra 12.2: `int tb_loop(undefined8
+                # param_1,int param_2)`).
+                typed = True
+                break
+            if _user_opcodes(
+                ssa, {value_id}, _value_users(ssa), _return_value_ids(ssa)
+            ):
+                typed = True
+                break
+        if not typed:
+            evidence.add("return-value-untyped")
+            return f"undefined{8 if primary.startswith('x') else 4}", confidence, evidence
+        unsigned = _value_is_unsigned(
+            ssa, semantic_ids, defs_by_output, excluded_ops=widening_ops
         )
+        width = family_widths.get(_family_of(primary), 0)
+        if width <= 0:
+            width = 8 if primary.startswith("x") else 4
+        elif width <= 1:
+            width = 1
+        elif width == 2:
+            width = 2
+        elif width <= 4:
+            width = 4
+        else:
+            width = 8
+        # El ancho semantico del valor devuelto manda sobre el del registro.
+        # Para un phi de bucle, el ancho sale de sus valores incoming (verdad
+        # Ghidra 12.2: `int tb_loop(undefined8 param_1,int param_2)`).
+        def _semantic_width_bytes(value_id: int, seen: set[int]) -> int:
+            if value_id in seen:
+                return 0
+            seen.add(value_id)
+            node = defs_by_output.get(value_id)
+            value = ssa.value(value_id)
+            if node is not None:
+                if value is not None and value.size_bits:
+                    return max(1, value.size_bits // 8)
+                return 0
+            if value is not None and value.kind == "phi":
+                widths: list[int] = []
+                for _block, incoming_id in value.incoming:
+                    if incoming_id is not None:
+                        widths.append(_semantic_width_bytes(incoming_id, seen))
+                return max(widths) if widths else 0
+            return 0
+
+        for value_id in semantic_ids:
+            value = ssa.value(value_id)
+            if value is not None and value.kind == "phi":
+                continue  # el ancho del phi lo decide el conteo non_filler
+            semantic_width = _semantic_width_bytes(value_id, set())
+            if 0 < semantic_width < width:
+                width = semantic_width
+        # Un valor devuelto por phis de bucle: el ancho excluye los bytes de
+        # relleno del ensanchado w0->x0 (mismo concepto que
+        # zext_filler_slice; verdad Ghidra 12.2: `int tb_loop(undefined8
+        # param_1,int param_2)`).
+        def _is_filler_byte(value_id: int, seen: set[int] | None = None) -> bool:
+            if seen is None:
+                seen = set()
+            if value_id in seen:
+                return False
+            seen.add(value_id)
+            value = ssa.value(value_id)
+            if value is None:
+                return False
+            if value.kind == "phi":
+                incomings = [
+                    incoming_id
+                    for _block, incoming_id in value.incoming
+                    if incoming_id is not None
+                ]
+                return bool(incomings) and all(
+                    _is_filler_byte(incoming_id, seen) for incoming_id in incomings
+                )
+            return value_id in constant_fillers or zext_filler_slice(value_id)
+
+        if any(
+            ssa.value(value_id) is not None and ssa.value(value_id).kind == "phi"
+            for value_id in semantic_ids
+        ):
+            non_filler = 0
+            for site in ssa.return_sites:
+                for family, operand in site.register_values:
+                    if family != _family_of(primary):
+                        continue
+                    for value_id in operand.values:
+                        if not _is_filler_byte(value_id):
+                            non_filler += 1
+            if 0 < non_filler < width:
+                width = non_filler
+        if unsigned:
+            evidence.add("return-value-unsigned-usage")
+        return _signed_type_name(width, not unsigned), confidence, evidence
 
     if convention.floating_return_registers:
         primary = convention.floating_return_registers[0]

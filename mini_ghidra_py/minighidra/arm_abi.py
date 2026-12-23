@@ -388,7 +388,10 @@ class ArmPrototypeResolver:
             ctype = self.types.pointer(base.target)
         elif base.kind == TypeKind.FUNCTION:
             ctype = self.types.pointer(base)
-        if ctype.kind in {TypeKind.UNKNOWN, TypeKind.VOID} or ctype.size is None:
+        # Ghidra imprime los tipos undefinedN como parametros de las firmas
+        # ARM (verdad Ghidra 12.2: `undefined8 tb_copy(undefined8 param_1)`);
+        # solo un UNKNOWN sin tamano conocido sigue siendo incompleto.
+        if ctype.kind == TypeKind.VOID or ctype.size is None:
             raise ValueError(
                 f"Tipo de parámetro AAPCS incompleto o no válido: {ctype.name}"
             )
