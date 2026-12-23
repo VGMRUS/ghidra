@@ -773,3 +773,85 @@ x86-64 gcc) — brechas medidas, con la verdad de Ghidra a la vista:
   `test_ptradd_addresses_use_array_notation`, `test_ptrsub_offsets_fall_back_to_plus`,
   `test_ptrsub_renders_struct_members`, `test_ptrsub_array_fields_append_subscript_zero`);
   0x581a0 147 líneas 0 unknown; barrido 60 fns ARM 0 errores.
+
+## Sesión 23 (2026-12-23, 19:11→20:11 UTC)
+
+Entorno reconstruido tras reset de sandbox (venv, Ghidra 12.2, PyGhidra en
+`~/.config/ghidra`, fixtures). Evidencia completa de la matriz en
+`/home/user/ghidra_diff/out/session23_matrix.txt`.
+
+### 1. Estructuración ARM habilitada (gap 3 de la sesión 22 — CERRADO)
+
+`arm_print.build()` ya llamaba a `_structure_control_flow`, pero el guard
+`self._ssa_function is None` (solo lo puebla el motor x86) devolvía
+siempre el cuerpo plano. La precondición real del estructurador es
+`_blocks` + texto por bloque + registros de terminador, que el builder
+ARM puebla con el mismo formato (`loc_X:`, `cbranch` con
+`condition/true_target/fallthrough`). Verificado: `_ordered_successors`
+reordena `(target, fallthrough)` a la convención de Ghidra (falsa
+primero) también para `b.cond`/ramas ARM (`is_conditional_jump` por
+grupos capstone).
+
+Resultado medido: `a64_compare_hi` pasó de goto-form a la misma forma
+if/return que Ghidra; `a64_loop` ganó estructura `do {} while` real.
+Commit `f5055b30`.
+
+### 2. Canonicalización de condiciones (gap 2 de la sesión 22 — CERRADO)
+
+Leído en el fuente de Ghidra 12.2 (dist local):
+`get_booleanflip` (opcodes.cc:94): `!(A < B) => B <= A` con
+**reorder=true** (swap de operandos), igualdad sin swap;
+`RuleTermOrder`: constantes al final solo en ops conmutativas;
+`Funcdata::replaceLessequal` (funcdata_op.cc): `V <= c => V < (c+1)`,
+`c <= V => (c-1) < V`, con guards de overflow;
+`Funcdata::opNormalizeFlip` (funcdata_op.cc:1263): al estructurar un if
+cuyo cuerpo es la caida, reescribe el op de condición (opcode negado +
+`opSwapInput` + `replaceLessequal`) — el p-code final de Ghidra para
+`a64_compare_hi` es `INT_LESS(x, 0x62)` (verificado con sonda de p-code
+contra Ghidra real).
+
+Portado en ambos caminos de condición: `_negate_condition` +
+`_canonicalize_condition` sobre `_Expr` (pseudocódigo) y
+`_op_normalize_flip`/`_canonicalize_condition_node` sobre `PrintExpr`
+(PrintC.emit_condition, que ahora canonicaliza SIEMPRE, no solo al
+negar). Resultados medidos vs Ghidra real:
+
+| fixture | Ghidra 12.2 | mini (antes) | mini (ahora) |
+|---|---|---|---|
+| a64_compare_hi | `if (param_1 + 2U < 0x62)` | `if ((uint32_t)0x61 >= ...)` | `if ((uint32_t)((uint32_t)param_1 + 2) < (uint32_t)0x62)` |
+| x86 t_taken | `if (10 < in_EDI)` | `if (... > 0xa)` | `if (0xa < ...)` |
+| x86 t_while | `for (; 0 < in_EDI; ...)` | `while (... > 0)` | `while (0 < ...)` |
+
+(los bytes de t_taken/t_while se decompilaron con Ghidra 12.2 real:
+imprime exactamente `10 < in_EDI` y `0 < in_EDI`.) Commit `491f8667`.
+Tests `PseudocodePolarityTests` re-fijados a la verdad de Ghidra.
+
+### 3. Gaps restantes medidos al cierre
+
+- **Ruido de casts en condiciones/returns**: Ghidra imprime
+  `param_1 + 2U < 0x62` sin casts porque su p-code tiene várnodos de
+  registro de 4 bytes (sin SUBPIECE/INT_ZEXT); el IR ARM de mini
+  materializa `trunc`/`zext` (byte-runs de 64 bits) y PrintC los imprime
+  siempre. La elisión fiel es `isExtensionCastImplied` +
+  `intPromotionType` (cast.cc) — análisis de grafo de promoción entera,
+  backlog. El `cast_standard` de cast.cc:300 ya está portado y se
+  consulta en `op_type_cast`, pero las extensiones materializadas lo
+  esquivan.
+- **Sufijo `U` en constantes** (`2U` vs `2`): Ghidra lo marca en
+  `ActionSetCasts::castInput` → `CastStrategy::markExplicitUnsigned`
+  (cast.cc:44) que necesita `loneDescend`/conteo de usos entre
+  sentencias (en `a64_compare_hi` el 2 sale con U porque el resultado
+  del add tiene DOS usos: la condición y el return). El formato base
+  (decimal si `val<=10`, si no `mostNaturalBase`) YA está portado en
+  `push_integer` y produce `2`/`0x62` correctamente.
+- **arm32_compare** (ejecución condicional ARM `movhi`/`addls`): sigue
+  imprimiendo la cadena φ (`v0 = phi(param_1,v71); v4 = phi(v0,...)`)
+  donde Ghidra recupera `uVar1 = param_1 + 2; if (0x61 < uVar1) uVar1 = 0;
+  return uVar1;` — es `condexe.cc` (`ActionConditionalExecution`), cuyo
+  puerto en `condexe.py` está incompleto (`pass # Parity` en execute()).
+- **a64_loop**: la estructura do/while ya existe pero la torre de φ por
+  bytes (gap 4 de la sesión 22) sigue; Ghidra imprime `iVar1 = 0; for
+  (; param_2 != 0; param_2 = param_2 + -1) iVar1 = iVar1 + 1;`.
+- **a64_call_frame / a64_load_store**: ParamMeasure (el mini ve 8
+  parámetros donde Ghidra demuestra `void f(void)`) y tipos puntero.
+- **Pruebas**: 629 + 294 subtests OK. Commits `f5055b30`, `491f8667`.
