@@ -1389,3 +1389,41 @@ tipo unsigned), `6d631800` (widening-walk intermediates → 37/37), `7499ff8b`
 - **Re-verificación final de la matriz: 37/37 EXACTOS TOTALES, 37/37 firmas
   exactas** después de todos los cambios de la sesión (el bool x86 no rompió
   nada) — anexado a `out/session26_matrix.txt`.
+
+### Sesión 26 — extensión final (22:38→22:50 UTC): undefinedN en retornos de LOAD
+
+- **ARM: retorno de LOAD sin tipo → `undefinedN`** (`ebe3a5be`): un valor
+  devuelto producido solo por un LOAD sin tipo conocido se tipa
+  `undefined{ancho semantico del LOAD}`, no el `int`/`long` por defecto
+  (Ghidra DataTypeAnalysis). **a64_deref_chain: `undefined4 a64_deref_chain
+  (long param_1)` — firma EXACTA Ghidra** (antes `int`). Los retornos por
+  constante/parámetro/φ no cambian (tb_copy, tb_mov, tb_loop,
+  a64_compare_hi intactos).
+- **x86: retorno bool** (`520a7988`): bsf64_flag `bool entry(uint64_t
+  param_1) { return param_1 == 0; }` — tipo y cuerpo coinciden con Ghidra.
+- **Robustez: 55/55 binarios, 0 crashes** (`out/session26_robustness.txt`).
+- **Re-verificación final: 37/37 EXACTOS, 37/37 firmas exactas** tras todos
+  los cambios de la sesión (`out/session26_matrix.txt`, 22:37:54 UTC).
+
+#### Investigación: casts undefinedN en los LOAD/STORE (pendiente, sesión 27+)
+
+La verdad Ghidra está capturada (`void a64_load_store(undefined8 *param_1,
+long param_2) { *(undefined8 *)(param_2 + 0x18) = *param_1; *(undefined4 *)
+((long)param_1 + 4) = *(undefined4 *)(param_2 + 0x20); return; }` — todos
+los casts de load/store son undefinedN). Hallazgos del rastreo:
+
+1. El cast final del retorno ARM se construye en el pipeline printdoc/printc:
+   `_expression_ast` produce `CCast(type_name='uint32_t *', ...,
+   type_ast=CTypeName(base=CPrimitiveType(name='uint32_t')))` y
+   `_render_expr` delega en `engine._render`.
+2. Forzar `_memory_type` a undefinedN SÍ cambia el AST (`CCast(type_name=
+   'undefined4 *')`, verificado con spy) pero **el texto final impreso sigue
+   siendo `*(uint32_t *)`** — el texto se reconstruye en otro punto del
+   pipeline (probablemente `printdoc._convert` + `TypeResolver` con
+   `_CORE_TYPE_NAMES`, printdoc.py:475/517 — `undefined4` no está en esa
+   lista). La pieza exacta queda por localizar.
+3. Cambiar `_memory_type` a undefinedN globalmente (x86) rompe 18 tests de
+   la suite que afirman casts `uintN_t` de store x86 — re-fixturables solo
+   capturando la verdad Ghidra de cada caso. Cambiar solo el camino ARM
+   (`_unsigned_type` en arm_print.py:1273 para stores) es el camino a
+   explorar primero, con re-fixture de los tests ARM que afirmen `*(uintN_t *)`.
