@@ -641,7 +641,16 @@ dist de Ghidra desde los volúmenes 7z de `origin/master` + jdk4py +
 stub javac documentada en `AGENTS_INSTRUCTIONS_FOR_INSTALLING.md` (la
 receta funcionó tal cual; TRAMPA extra encontrada: los binarios nativos
 `Ghidra/Features/*/os/linux_x86_64/*` también necesitan `chmod +x`, no
-solo el `os/` de primer nivel).### Sesión 22: estado tras las reglas de anchura (evidencia re-ejecutada)
+solo el `os/` de primer nivel).
+
+- **Cast muerto en return ARM** (`return (uint64_t)(uint32_t)(expr)` vs
+  `return expr`): los casts reflejan p-code real (zext del `mov w0`); su
+  elisión corresponde al `castStandard` del C AST tipado (printc), que el
+  render ARM de return aún no invoca con el tipo de retorno. El sitio de
+  return ya expande el valor al ancho del tipo de retorno (preparado);
+  falta la elisión de cast en la capa tipada.
+
+### Sesión 22: estado tras las reglas de anchura (evidencia re-ejecutada)
 
 Firmas comparadas (dump completo en `/home/user/ghidra_diff/out/`) tras
 los fixes de anchura — **todas las anchuras de parámetro/retorno ARM
