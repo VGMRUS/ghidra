@@ -625,10 +625,18 @@ def _integer_register_parameters(
     for index, register in enumerate(slots):
         if index > highest:
             break
+        coverage = _span_read(registers.get(register), input_bytes)
+        # Ghidra's DataTypeAnalysis defaults an unknown parameter to the
+        # data type matching the width it is actually read at: a slot only
+        # read through its w-register half is a 4-byte parameter.
+        if word == "uint64_t":
+            slot_type = "uint32_t" if 0 < coverage <= 4 else "uint64_t"
+        else:
+            slot_type = word
         specs.append(
             {
                 "name": f"param_{index + 1}",
-                "type_name": word,
+                "type_name": slot_type,
                 "register": register,
                 "read": observed[index],
                 "evidence": (
@@ -1110,6 +1118,12 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
                     return "uint64_t", min(confidence, 0.6), evidence
                 confidence = min(confidence, 0.5)
                 evidence.add("wide-return-approximated")
+        if primary.startswith("x"):
+            # Ghidra's DataTypeAnalysis: a return value only defined through
+            # the w-half of x0 is a 4-byte return.
+            width = family_widths.get(_family_of(primary), 0)
+            if 0 < width <= 4:
+                return "uint32_t", confidence, evidence
         return (
             "uint64_t" if primary.startswith("x") else "uint32_t",
             confidence,

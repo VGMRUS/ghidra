@@ -627,6 +627,60 @@ de `b.hi` pasa de la expansión de flags en bruto
 de Ghidra con la rama conmutada). Suite 620+294 OK; invariantes
 0x581a0=147/0 y 0x8f298=138/0; barrido 60 funciones 0 errores.
 
+## Sesión 22 — Comparación directa contra Ghidra 12.2 original (2026-12-23)
+
+Infraestructura nueva (todo verificado funcionando hoy contra el Ghidra
+REAL, no contra dumps): `tools/make_elf.py` (builder de ELF mínimo con
+símbolos para fixtures sin toolchain), `tools/compare_print.py` +
+`tools/compare_fixtures.py` (driver que ejecuta `pyghidraRun -H` con
+`tools/dump_decompile.py` y `Analyzer.print_function` sobre los mismos
+binarios, con volcados en `/home/user/ghidra_diff/out/`), y el
+`dump_decompile.py` ampliado (DUMP_ADDRS vacío = todas las funciones;
+lookup también por offset de imagen para ELFs DYN). Reinstalación del
+dist de Ghidra desde los volúmenes 7z de `origin/master` + jdk4py +
+stub javac documentada en `AGENTS_INSTRUCTIONS_FOR_INSTALLING.md` (la
+receta funcionó tal cual; TRAMPA extra encontrada: los binarios nativos
+`Ghidra/Features/*/os/linux_x86_64/*` también necesitan `chmod +x`, no
+solo el `os/` de primer nivel).
+
+### Resultados de la comparación (fixtures keystone AArch64/ARM/Thumb +
+x86-64 gcc) — brechas medidas, con la verdad de Ghidra a la vista:
+
+1. **Anchuras de parámetro (ARREGLADO hoy)**: la regla de
+   `DataTypeAnalysis` de Ghidra (parámetro desconocido → tipo de su
+   anchura de lectura) se portó a `_integer_register_parameters`: slot
+   leído solo por su mitad `w` → `uint32_t`, lectura completa → 64-bit,
+   sin leer → 64-bit (como el `undefined8` de Ghidra). Antes todos los
+   slots salían `uint64_t` y el cuerpo entero iba lleno de casts
+   `(uint32_t)`. Suite 628+294 OK sin tocar tests.
+2. **Retorno 4 bytes (PENDIENTE, matiz localizado)**: el operando del
+   return llega como 8 slices de un `INT_ZEXT` de 64 bits; los bytes de
+   relleno del zext no pasan el filtro `constant_fillers` (son slices,
+   no salidas de COPY-constante) y la anchura sale 8 en vez de 4.
+   Ghidra da `uint a64_compare_hi(int param_1)`; hay que contar como
+   relleno los slices más allá de la anchura de la entrada del zext.
+3. **`if/else` estructurado vs goto-form (ARM)**: el camino x86 ya
+   estructura (if/else, do-while, ternarios — ver `x86_elf` en
+   `/home/user/ghidra_diff/out/`), pero `arm_print` imprime la forma
+   `if (c) goto A; goto B;` incluso para el diamante trivial con returns.
+   Ghidra da `if (param_1 + 2U < 0x62) { return param_1 + 2U; } return 0;`.
+   El estructurador portado (BlockGraph/CollapseStructure de `block.py`,
+   con tests en test_collapse.py) está disponible pero `arm_print` no lo
+   usa para estos casos.
+4. **Canonización de comparaciones**: Ghidra imprime `param_1 + 2U < 0x62`
+   (= `NOT(LESS(0x61, x))` vía la polaridad del if + `RuleIntLessEqual`
+   `<= K → < K+1`) y `0x5f < param_1`; mini imprime `0x61 < x` /
+   `x >= 0x60`. La cadena de reglas completa está identificada en la
+   entrada de sesión 21; falta la vuelta de polaridad del structuring y
+   el commute constante-a-la-derecha de printc.
+5. **Phis de bucle por bytes (conocido)**: el counter-loop de AArch64
+   (`a64_loop`) aún despliega el reensamblaje shift-or de bytes de phi
+   (`v7 << 24 | v6 << 16 | …`) — el gap "loop phis mixed incoming runs"
+   de siempre; Ghidra da `for (; param_2 != 0; param_2 = param_2 + -1)`.
+6. **f2/f4 (x86) ya casi idénticos** módulo nombres de tipos
+   (`*(uint64_t *)(p + 8)` vs `*(long *)(p + 8)`): la semántica de
+   carga/desplazamiento coincide.
+
 ## Sesión 21 — PTRADD del motor + fix de targets `tbz`/`cbz` (2026-12-22)
 
 - **Array-deref del motor (`param_1[1]`-style)**: port de `PrintC::opLoad`/`opStore`
