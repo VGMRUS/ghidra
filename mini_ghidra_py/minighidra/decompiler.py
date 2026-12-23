@@ -271,6 +271,11 @@ class DecompileArtifacts:
     is_thunk: bool = False
 
 
+# Ops del arbol _Expr con booloutput (comparaciones): su resultado es bool en
+# Ghidra (DataTypeAnalysis; la misma lista que boolean_return() en arm_infer).
+_BOOL_OUTPUT_OPS = {"eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"}
+
+
 def _strip_return_widening(expression: _Expr) -> _Expr:
     """Elide el ensanchado del registro de retorno en el arbol de retorno.
 
@@ -5324,17 +5329,29 @@ class SemanticDecompiler:
                     instruction=instruction,
                     use_kind="return",
                 )
-                emit(f"return {self._render(_strip_return_widening(result))};")
+                return_tree = _strip_return_widening(result)
+                emit(f"return {self._render(return_tree)};")
                 if collect:
                     self._saw_value_return = True
-                    # Width of the returned value, not the register bank
-                    # (Ghidra's DataTypeAnalysis returns int for a 4-byte
-                    # eax result on x86-64).
-                    ret_bits = result.bits or self.bits
-                    if ret_bits in (8, 16, 32) and ret_bits < self.bits:
-                        self._return_type = f"uint{ret_bits}_t"
+                    # Ghidra's DataTypeAnalysis: un valor devuelto producido
+                    # por un op booloutput (comparaciones) tipa el registro de
+                    # retorno como bool (verdad Ghidra 12.2: `bool processEntry
+                    # entry(void) { ... return in_RDI == 0; }`, el mismo
+                    # boolean_return() ya portado para ARM).
+                    if (
+                        return_tree.kind == "op"
+                        and str(return_tree.value) in _BOOL_OUTPUT_OPS
+                    ):
+                        self._return_type = "bool"
                     else:
-                        self._return_type = f"uint{self.bits}_t"
+                        # Width of the returned value, not the register bank
+                        # (Ghidra's DataTypeAnalysis returns int for a 4-byte
+                        # eax result on x86-64).
+                        ret_bits = result.bits or self.bits
+                        if ret_bits in (8, 16, 32) and ret_bits < self.bits:
+                            self._return_type = f"uint{ret_bits}_t"
+                        else:
+                            self._return_type = f"uint{self.bits}_t"
             elif self.bits == 32 and state.x87_stack:
                 self._record_pcode_register_read(
                     "st0", state.x87_stack[0], state.x87_stack[0].bits, instruction
