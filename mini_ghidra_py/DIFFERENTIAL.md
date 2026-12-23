@@ -1376,3 +1376,16 @@ empujados: `f59c6adf` (markExplicitUnsigned/U-suffix), `cad8fb10` (U propaga
 tipo unsigned), `6d631800` (widening-walk intermediates → 37/37), `7499ff8b`
 (x86 eax→rax widening strip). Evidencia: `out/session26_matrix.txt` (37/37),
 `out/session26_x86_matrix.txt` (deltas x86 con verdad Ghidra capturada).
+
+### Cierre de la sesión 26 (22:37 UTC) — bool de retorno x86 + barridos finales
+
+- **x86: tipo de retorno `bool`** (`520a7988`): el valor devuelto producido
+  por un op booloutput (comparaciones) tipa el retorno como `bool` — la misma
+  regla que `arm_infer.boolean_return()`. **bsf64_flag: `bool entry(uint64_t
+  param_1) { return param_1 == 0; }`** — coincide con Ghidra 12.2 (`bool
+  processEntry entry(void) { ... return in_RDI == 0; }`) en tipo y cuerpo.
+- **Robustez: 55/55 binarios** (54 ELFs + negconst_x86_64) decompilan, **0
+  crashes** (`out/session26_robustness.txt`).
+- **Re-verificación final de la matriz: 37/37 EXACTOS TOTALES, 37/37 firmas
+  exactas** después de todos los cambios de la sesión (el bool x86 no rompió
+  nada) — anexado a `out/session26_matrix.txt`.
