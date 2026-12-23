@@ -1075,3 +1075,93 @@ sesión 25.
   param_1 + -0x10; }` (cuerpo EXACTO); `negshl` → `long negshl(long param_1) {
   return param_1 * 8 + -0x18; }` (cuerpo EXACTO tras RuleShift2Mult).
 - **Pruebas finales de la sesión**: 637 + 294 subtests OK.
+
+## Sesión 25 (21:08:36→22:08:36 UTC) — port del tipado de firmas de Ghidra: 30/31 fixtures EXACTOS
+
+**Resultado principal**: 30 de 31 fixtures diferenciales contra Ghidra 12.2 son
+ahora **exactos en firma Y cuerpo, byte a byte** (evidencia completa:
+`/home/user/ghidra_diff/out/session25_matrix_final.txt`). El único delta
+restante es `a64_compare_hi` (ver abajo).
+
+### Lo portado (todo derivado del fuente C++ de Ghidra y verificado contra salidas reales de Ghidra 12.2)
+
+1. **Metatipos de operandos (`typeop.cc`)** — la regla de signosidad:
+   un operando es *unsigned* si algún usuario semántico lo consume con
+   `metatypeIn=TYPE_UINT` (`INT_LESS/LESSEQUAL/CARRY/AND/OR/XOR/NEGATE/RIGHT/
+   DIV/REM/ZEXT`) o su productor tiene `metatypeOut=TYPE_UINT`; en caso
+   contrario **signed por defecto**. Ancho: 1→char/uchar, 2→short/ushort,
+   4→int/uint, 8→long/ulong (`_signed_type_name`/`_UNSIGNED_TYPE_NAMES`).
+   `arm_infer.py` con `_value_users` + `_user_opcodes` (BFS a través de
+   cadenas COPY/slice) + `_output_has_semantic_use` (un usuario solo restringe
+   el tipo si su salida alcanza un uso semántico — los snapshots NZCV huérfanos
+   de la SLEIGH de pypcode no restringen; Ghidra 12.2 fusiona los flags en su
+   SLEIGH y no los emite).
+2. **Retornos** — los `INT_ZEXT/INT_SEXT/COPY` de ensanchado del registro de
+   retorno son artefactos del IR y se saltan (`excluded_ops`); un retorno
+   *sin tipar* (constante pura `mov x0,#1`, o entrada devuelta tal cual) se
+   imprime `undefinedN` (verdad Ghidra 12.2: `undefined8 tb_mov(void) { return
+   1; }`, `undefined8 tb_copy(undefined8 param_1) { return param_1; }`);
+   un retorno de φ sí está tipado (verdad Ghidra 12.2: `int tb_loop(...)`), y
+   su ancho sale del recuento de bytes *no-filler* de los entrantes de la φ
+   (excluye el relleno de ensanchado w0→x0).
+3. **`undefinedN` es un tipo de parámetro AAPCS legal** (`arm_abi.py`
+   `_resolve_parameter` lo acepta; Ghidra imprime
+   `undefined8 tb_copy(undefined8 param_1)` en las firmas). Solo un VOID o un
+   UNKNOWN sin tamaño siguen siendo incompletos.
+4. **`castStandard` (`cast.cc`) en el printer** — `printc.op_comparison` toma
+   el ancho de la comparación del *ctype real* de los operandos (no del tamaño
+   del registro) y **omite el cast explícito** cuando el operando ya tiene el
+   tipo esperado o es una constante que cabe sin pérdida. `arm_print._render_expr`
+   aplica la misma elisión de identidades (cast al propio tipo, trunc/extract
+   identidad, casts de constantes que caben). Verdad Ghidra 12.2 verificada
+   byte a byte: `bool flag_lt(int param_1,int param_2) { return param_1 <
+   param_2; }`, `bool tb_lt0(long param_1) { return param_1 < 0; }`,
+   `bool flag_lt0(int param_1) { return param_1 < 0; }`.
+5. **`arithmeticOutputStandard` (`printdoc.py`)** — el bug del convert de nodos
+   "op": `width` incluía `self.bits` (64) contaminando TODO resultado
+   aritmético a `uint64_t`, y `signed` estaba fijado a False. Corregido: el
+   tipo del resultado sigue a los operandos con las constantes promovidas
+   (`int + const` → `int`, no `uint64_t`). Verdad Ghidra 12.2:
+   `bool negcmp(int param_1) { return param_1 + -10 < 0; }`.
+
+### Fixtures nuevos de verdad Ghidra capturados esta sesión (tb_*)
+
+`undefined8 tb_mov(void) { return 1; }`, `undefined4 processEntry tb_arm32(void)
+{ return 1; }`, `undefined8 tb_copy(undefined8 param_1) { return param_1; }`,
+`int tb_loop(undefined8 param_1,int param_2) { ... }`, `bool tb_lt0(long
+param_1) { return param_1 < 0; }`, `long tb_addx(long param_1,long param_2)
+{ return param_1 + param_2; }`, `int processEntry tb_arm32add(int param_1)
+{ int in_r1; return param_1 + in_r1; }` — el prefijo de convención
+`processEntry` de ARM32 en la salida de Ghidra no se replica en el mini (delta
+aceptado y documentado).
+
+### Delta restante (1/31): `a64_compare_hi` — hallazgo de SLEIGH
+
+Ghidra imprime `uint a64_compare_hi(int param_1) { if (param_1 + 2U < 0x62) {
+return param_1 + 2U; } return 0; }`; el mini imprime `int a64_compare_hi(int
+param_1)` con `(uint32_t)param_1 + 2 < 0x62`. **Causa raíz identificada**: la
+condición sale de `cmp w8,#0x61; b.hi` (branch *unsigned higher*) — la SLEIGH
+de Ghidra 12.2 emite `INT_LESS` (metatypeIn=TYPE_UINT → `uint` + sufijo `U`),
+mientras que la SLEIGH de pypcode emite `INT_SLESS` (metatypeIn=TYPE_INT →
+`int`). El port de signosidad es fiel; el delta está en el IR de entrada. El
+sufijo `U` (`markExplicitUnsigned`, cast.cc:25-110) es el siguiente paso
+natural: un operando constante de un op que hereda signo imprime `U` si su tipo
+de lectura es UINT y el otro operando es INT.
+
+### x86 (trabajo pendiente identificado, evidencia capturada)
+
+Verdad Ghidra 12.2 x86: `int faddneg(int param_1) { return param_1 + -0x10; }`,
+`int fsub16(int param_1) { return param_1 + -0x10; }`,
+`int fsubv(int param_1,int param_2) { return param_1 - param_2; }` — los
+parámetros y el retorno x86 son `int` de 32 bits donde el mini imprime
+`uint64_t`. La misma causa raíz ya está diagnosticada (sesión 24, tramo 3):
+el port del tipado de firmas al pipeline x86 (`decompiler.py::_parameter_specs`
+usa `_unsigned_type(self.bits)` por defecto) es el siguiente paso.
+
+### Pruebas de la sesión
+
+Suite completa: **637 passed + 294 subtests, 0 failed** (21:36:57 UTC). Todos
+los tests con spellings obsoletos se re-fixturearon a la verdad Ghidra capturada
+(regla dura: nunca debilitar; re-fixturear a la verdad). 4 commits empujados:
+`01f87184` (tipado de firmas ARM), `da73bf04` (castStandard en el printer),
+`ead617e4` (re-fixtures de casts), `c9cf96ec` (arithmeticOutputStandard).
