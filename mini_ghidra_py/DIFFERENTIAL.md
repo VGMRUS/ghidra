@@ -641,7 +641,31 @@ dist de Ghidra desde los volúmenes 7z de `origin/master` + jdk4py +
 stub javac documentada en `AGENTS_INSTRUCTIONS_FOR_INSTALLING.md` (la
 receta funcionó tal cual; TRAMPA extra encontrada: los binarios nativos
 `Ghidra/Features/*/os/linux_x86_64/*` también necesitan `chmod +x`, no
-solo el `os/` de primer nivel).
+solo el `os/` de primer nivel).### Sesión 22: estado tras las reglas de anchura (evidencia re-ejecutada)
+
+Firmas comparadas (dump completo en `/home/user/ghidra_diff/out/`) tras
+los fixes de anchura — **todas las anchuras de parámetro/retorno ARM
+coinciden con Ghidra**; las diferencias restantes son de nombres de tipo
+(convención mini `uintN_t` vs los `uint`/`int`/`undefinedN` de Ghidra,
+convención documentada) o de estructura:
+
+| fixture | Ghidra | mini | estado |
+|---|---|---|---|
+| a64_compare_hi | `uint f(int)` | `uint32_t f(uint32_t)` | anchuras ✓ |
+| a64_deref_chain | `undefined4 f(long)` | `uint32_t f(uint64_t)` | anchuras ✓ |
+| a64_loop | `int f(undefined8, int)` | `uint64_t f(uint64_t, uint32_t)` | params ✓; retorno = monstruo loop-φ (gap 4) |
+| a64_call_frame | `void f(void)` | `uint64_t f(uint64_t×2)` | ParamMeasure (backlog) |
+| a64_bitfield | `uint f(uint, int)` | `uint32_t f(uint32_t×2)` | anchuras ✓ |
+| arm32_compare | `uint processEntry f(int)` | `uint32_t f(uint32_t)` | anchuras ✓; φ→local sin estructurar (abajo) |
+
+**Hallazgo arm32 (gap nuevo)**: el φ de un diamante (if/else sin bucle)
+se imprime como dos sentencias φ crudas encadenadas
+(`v0 = phi(param_1,v71); v4 = phi(v0,param_1+2);`) en lugar de plegarse
+al local único de Ghidra (`uVar1 = param_1 + 2; if (...) uVar1 = 0;
+return uVar1;`). Los φ de bucle ya se pliegan (gap 4); el plegado de
+φ de unión requiere el estructurador if/else (gap 3) — mismo clúster.
+
+
 ### Sesión 22 (continuación): anchuras en el camino x86 + matiz medido
 
 Se portó la misma regla de anchuras al motor x86: `_parameter_specs` toma
