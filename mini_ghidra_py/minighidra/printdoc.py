@@ -974,8 +974,27 @@ class ExpressionConverter:
             operator = str(value)
             converted = tuple(self.convert(arg, op) for arg in args)
             signed = operator in _SIGNED_COMPARISONS or operator in {"sdiv", "srem", "ashr"}
-            width = max([arg.bits for arg in converted] + [bits, self.bits])
-            ctype = self.resolver.integer(1 if _is_boolean_op(operator) else width, False)
+            # arithmeticOutputStandard de Ghidra: el tipo del resultado sigue
+            # al de los operandos (con las constantes promovidas), sin que el
+            # tamano del registro de la arquitectura contamine el ancho (verdad
+            # Ghidra 12.2: `bool negcmp(int param_1) { return param_1 + -10 <
+            # 0; }`, donde `param_1 + -10` es int y no uint64_t).
+            operand_signed = any(
+                getattr(arg, "signed", False)
+                or getattr(getattr(arg, "ctype", None), "signed", False)
+                for arg in converted
+                if getattr(arg, "kind", "") != "const"
+            )
+            signed = signed or operand_signed
+            widths = []
+            for arg in converted:
+                arg_type = getattr(arg, "ctype", None)
+                if arg_type is not None and getattr(arg_type, "size", None):
+                    widths.append(arg_type.size * 8)
+                elif getattr(arg, "bits", 0):
+                    widths.append(arg.bits)
+            width = max(widths + [bits, 8])
+            ctype = self.resolver.integer(1 if _is_boolean_op(operator) else width, signed)
             return PrintExpr(
                 kind="op",
                 args=converted,
