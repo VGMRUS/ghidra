@@ -6320,7 +6320,13 @@ class SemanticDecompiler:
             for start, lines in block_lines.items()
         }
 
-        if not hasattr(self, "_ssa_function") or self._ssa_function is None:
+        # Precondiciones reales del estructurador: el grafo de bloques, el
+        # texto por bloque y los registros de terminador.  El backend x86 y
+        # el constructor de artefactos ARM (arm_print) los pueblan ambos;
+        # el antiguo guard sobre _ssa_function desactivaba la estructuracion
+        # para ARM, cuando ActionStructure de Ghidra corre para toda
+        # arquitectura.
+        if not getattr(self, "_blocks", None):
             return body
 
         # Build graph

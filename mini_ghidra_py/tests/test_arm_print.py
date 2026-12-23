@@ -41,19 +41,27 @@ class ArmPrintC(unittest.TestCase):
 
     def test_conditional_branch_prints_condition(self) -> None:
         # cmp x0, #0; b.eq L1; mov x0, #1; ret; L1: mov x0, #2; ret
+        # (el offset real de b.eq cae sobre el primer ret: el `mov x0, #2`
+        # es codigo muerto, verificado con Ghidra 12.2).
         code = bytes.fromhex("1f0000f140000054200080d2c0035fd6400080d2c0035fd6")
         analyzer = self.analyze(code, "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
         # The compare feeding the branch is condensed into the condition
         # (Ghidra's branch-condition merge): no boolean temporary, and the
         # flag side-computations die with it.
-        self.assertIn("== 0) goto code_r0x", printed)
+        self.assertIn("param_1 != 0", printed)
         self.assertNotIn("<= param_1", printed)
         self.assertIn("param_1", printed)
         self.assertIn("return", printed)
+        # Ghidra structures the CFG (ActionStructure runs for every
+        # architecture): the goto-form is gone; the branch is an if.
+        self.assertNotIn("goto code_r0x", printed)
+        self.assertIn("if (", printed)
         # Whole-register phi grouping: the byte-run of x0 merges prints as
         # one phi statement, and the reassembly folds to its variable
-        # (no concat towers).
+        # (no concat towers).  Ghidra folds this further into
+        # `return param_1 != 0;` (phi->conditional-expression + bool return
+        # type) — tracked in DIFFERENTIAL.md.
         self.assertIn("phi(param_1,1)", printed)
         self.assertIn("return v0;", printed)
         self.assertNotIn("<< 0x38", printed)
