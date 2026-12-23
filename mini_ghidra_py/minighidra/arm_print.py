@@ -164,6 +164,70 @@ def _unsigned_type(width: int) -> str:
         return "uint64_t"
     return "unsigned __int128"
 
+def _integer_type_bits(type_name: str) -> int:
+    """Bits de un tipo entero del lenguaje C (0 si no se conoce)."""
+    digits = "".join(ch for ch in type_name if ch.isdigit())
+    if digits:
+        try:
+            return int(digits)
+        except ValueError:
+            return 0
+    if type_name in {"char", "signed char", "unsigned char", "uchar", "bool"}:
+        return 8
+    if type_name in {"short", "signed short", "unsigned short", "ushort"}:
+        return 16
+    if type_name in {"int", "signed int", "unsigned", "unsigned int", "uint"}:
+        return 32
+    if type_name in {"long", "long int", "unsigned long", "ulong", "long long"}:
+        return 64
+    return 0
+
+
+def _elide_return_casts(
+    expression: _Expr, ret_type: str, var_types: dict[str, str]
+) -> _Expr:
+    """Quita del retorno los casts que Ghidra's castStandard no imprimiria:
+    la cadena de ensanchado (uint64_t)(uint32_t)(...) del registro de
+    retorno y los casts redundantes cuyo tipo destino coincide con el tipo
+    ya conocido del operando (cast.cc: un cast al propio tipo no se
+    imprime)."""
+    node = expression
+    while node.kind in {"zext", "sext"} and node.args:
+        node = node.args[0]
+
+    def strip(node: _Expr) -> _Expr:
+        if node.kind == "cast" and node.args:
+            inner = strip(node.args[0])
+            target = str(node.value)
+            if inner.kind in {"var", "const"} and target == ret_type:
+                return inner
+            if inner.kind == "var" and var_types.get(str(inner.value)) == target:
+                return inner
+            return _Expr("cast", target, (inner,), node.bits)
+        if node.kind in {"trunc", "extract"} and node.args:
+            inner = strip(node.args[0])
+            # Un trunc al ancho del propio operando es la identidad: Ghidra
+            # no imprime `uint32_t` sobre un param ya de 32 bits (verdad
+            # Ghidra 12.2: `int negadd_w(int param_1) { return param_1 + -1; }`).
+            if inner.kind == "var":
+                known = var_types.get(str(inner.value))
+                if known and _integer_type_bits(known) <= (node.bits or 0):
+                    return inner
+            if node.args[0] is inner:
+                return node
+            return _Expr(node.kind, node.value, (inner,), node.bits)
+        if node.args:
+            args = tuple(strip(arg) for arg in node.args)
+            if args != node.args:
+                return _Expr(node.kind, node.value, args, node.bits)
+        return node
+
+    node = strip(node)
+    if node.kind == "cast" and node.args and str(node.value) == ret_type:
+        return node.args[0]
+    return node
+
+
 def _peel_boolean_expression(expression: _Expr) -> _Expr | None:
     """Desenvuelve zext/sext/cast/trunc y devuelve el nodo si ya es booleano
     (comparacion, op de flag o boolnot); Ghidra no imprime casts en los
@@ -1296,6 +1360,17 @@ class ArmArtifactsBuilder:
                 text=tuple(lines),
             )
 
+    def _variable_type_map(self) -> dict[str, str]:
+        """Tipos conocidos de variables por nombre (parametros de la firma);
+        usado por la elision de casts redundantes del retorno (cast.cc)."""
+        result: dict[str, str] = {}
+        for parameter in getattr(self.signature, "parameters", ()) or ():
+            name = getattr(parameter, "name", None)
+            type_name = getattr(parameter, "type_name", None)
+            if name and type_name:
+                result[name] = type_name
+        return result
+
     def _return_statement(self, operation) -> str:
         site = None
         for candidate in self.ssa.return_sites:
@@ -1325,6 +1400,16 @@ class ArmArtifactsBuilder:
                 peeled = _peel_boolean_expression(expression)
                 if peeled is not None:
                     expression = peeled
+            else:
+                # castStandard de Ghidra elide los casts redundantes del
+                # retorno (verdad Ghidra 12.2: `int negadd_w(int param_1)
+                # { return param_1 + -1; }`, `uint a64_compare_hi(int
+                # param_1) { ... return param_1 + 2U; }`): se quita la cadena
+                # de ensanchado al registro de retorno y los casts cuyo tipo
+                # destino coincide con el tipo del operando.
+                expression = _elide_return_casts(
+                    expression, ret_type, self._variable_type_map()
+                )
             return f"return {self._render_expr(expression)};"
         return "return;"
 
