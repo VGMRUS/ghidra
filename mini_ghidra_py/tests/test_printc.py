@@ -681,7 +681,10 @@ class FunctionPrintingTests(unittest.TestCase):
         analyzer, function = self._analyze(LOOP_SAMPLE)
         text = analyzer.print_function(function, max_line_size=400)
         # jge exits the loop, so the printed condition must be the negation.
-        self.assertIn("< (int32_t)10", text)
+        # La constante 10 cabe sin perdida en int32_t, asi que Ghidra no
+        # imprime el cast (cast.cc; la misma regla verificada en los fixtures
+        # ARM flag_lt0/tb_lt0, exactos byte a byte contra Ghidra 12.2).
+        self.assertIn("< 10", text)
         self.assertNotIn(">= (int32_t)10", text)
 
     def test_loop_variable_is_recovered_as_a_for_loop(self) -> None:

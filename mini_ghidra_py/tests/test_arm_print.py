@@ -217,9 +217,8 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertIn("bool entry(", printed)
         self.assertIn("bool entry(long param_1)", printed)
         # Verdad Ghidra 12.2: `bool tb_lt0(long param_1) { return param_1 <
-        # 0; }` -- el (int64_t) sobre la constante 0 es ruido de cast que
-        # Ghidra no imprime (backlog: casts de operandos constantes).
-        self.assertIn("return param_1 < (int64_t)0;", printed)
+        # 0; }` -- exacto byte a byte, sin ningun cast.
+        self.assertIn("return param_1 < 0;", printed)
         self.assertNotIn("(uint64_t)(uint8_t)", printed)
 
 
