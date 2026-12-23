@@ -317,6 +317,30 @@ def _peel_boolean_expression(expression: _Expr) -> _Expr | None:
 
 
 
+def _untyped_load_cast(rendered: str, bits: int) -> str:
+    """Ghidra imprime los casts de LOAD sin tipo como undefinedN.
+
+    El texto del render del engine es ``*(uintN_t *)(...)``; Ghidra lo
+    imprime ``*(undefinedN *)(...)`` cuando el destino de memoria no tiene un
+    tipo de dato conocido (verdad Ghidra 12.2: a64_load_store, a64_deref_chain).
+    Solo se reescribe el cast inicial de la expresion.
+    """
+    width = bits or 0
+    if width <= 8:
+        target = "undefined1"
+    elif width <= 16:
+        target = "undefined2"
+    elif width <= 32:
+        target = "undefined4"
+    else:
+        target = "undefined8"
+    for prefix in ("uint8_t", "uint16_t", "uint32_t", "uint64_t"):
+        needle = f"*({prefix} *)("
+        if rendered.startswith(needle):
+            return f"*({target} *)(" + rendered[len(needle):]
+    return rendered
+
+
 class ArmArtifactsBuilder:
     """Recover one ARM function into printer-ready ``DecompileArtifacts``."""
 
@@ -1150,7 +1174,16 @@ class ArmArtifactsBuilder:
         # retorno: los casts redundantes no se imprimen (verdad Ghidra 12.2:
         # `bool negcmp(int param_1) { return param_1 + -10 < 0; }`).
         expression = _elide_redundant_casts(expression, self._variable_type_map())
-        return self.engine._render(expression)
+        rendered = self.engine._render(expression)
+        # Ghidra: un LOAD de memoria sin tipo de dato conocido imprime el cast
+        # undefinedN, no uintN_t (verdad Ghidra 12.2: `void a64_load_store(
+        # undefined8 *param_1,long param_2) { *(undefined8 *)(param_2 +
+        # 0x18) = *param_1; *(undefined4 *)((long)param_1 + 4) =
+        # *(undefined4 *)(param_2 + 0x20); return; }`).  El reemplazo se
+        # aplica solo al camino ARM (el x86 usa el render legacy del engine).
+        if expression.kind == "load":
+            rendered = _untyped_load_cast(rendered, expression.bits)
+        return rendered
 
     def _append_statement(self, block_lines: list, address: int, text: str) -> None:
         block_lines.append(f"/* {address:#x} */ {text}")
@@ -1269,8 +1302,23 @@ class ArmArtifactsBuilder:
             if len(inputs) >= 3:
                 pointer = self._operand_expr(inputs[1], self.bits)
                 value = self._operand_expr(inputs[2], 0)
+                # Ghidra: un STORE a memoria sin tipo de dato conocido imprime
+                # el cast undefinedN, no uintN_t (verdad Ghidra 12.2: `void
+                # a64_load_store(undefined8 *param_1,long param_2) {
+                # *(undefined8 *)(param_2 + 0x18) = *param_1; *(undefined4
+                # *)((long)param_1 + 4) = *(undefined4 *)(param_2 + 0x20);
+                # return; }`).
+                store_bits = value.bits or 8
+                if store_bits <= 8:
+                    store_type = "undefined1"
+                elif store_bits <= 16:
+                    store_type = "undefined2"
+                elif store_bits <= 32:
+                    store_type = "undefined4"
+                else:
+                    store_type = "undefined8"
                 text = (
-                    f"*({_unsigned_type(value.bits or 8)} *)"
+                    f"*({store_type} *)"
                     f"({self._render_expr(pointer)}) = {self._render_expr(value)};"
                 )
             else:

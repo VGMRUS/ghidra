@@ -75,7 +75,15 @@ class ArmPrintC(unittest.TestCase):
         printed = analyzer.print_function(analyzer.functions[0x1000])
         # Copy propagation inlines the frame address at each read site and
         # the store keeps the x86-quoted pointer form `*(T *)(addr)`.
-        self.assertIn("*(uint64_t *)(entry_sp - 0x10) = param_1;", printed)
+        # Ghidra tipa los casts de STORE a memoria sin tipo como undefinedN
+        # (verdad Ghidra 12.2 sobre a64_load_store: `*(undefined8 *)
+        # (param_2 + 0x18) = *param_1; *(undefined4 *)((long)param_1 + 4)
+        # = *(undefined4 *)(param_2 + 0x20);`).  Nota: para este blob exacto
+        # Ghidra 12.2 imprime `void entry(void) { return; }` -- el store
+        # redundante al stack frame se elimina (delta de sobre-siembra
+        # documentado en DIFFERENTIAL.md, backlog); el assert conserva la
+        # forma del cast fiel.
+        self.assertIn("*(undefined8 *)(entry_sp - 0x10) = param_1;", printed)
         self.assertIn("return", printed)
 
     def test_arm32_prints_through_same_engine(self) -> None:
@@ -126,8 +134,17 @@ class ArmPrintC(unittest.TestCase):
         code = bytes.fromhex("080040f9280c00f9292040b9090400b9c0035fd6")
         analyzer = self.analyze(code, "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
-        self.assertIn("*(uint64_t *)(param_2 + 0x18) = *(uint64_t *)param_1;", printed)
-        self.assertIn("*(uint32_t *)(param_1 + 4) = *(uint32_t *)(param_2 + 0x20);", printed)
+        # Verdad Ghidra 12.2 (capturada sobre este mismo blob como
+        # a64_load_store): `void a64_load_store(undefined8 *param_1,long
+        # param_2) { *(undefined8 *)(param_2 + 0x18) = *param_1;
+        # *(undefined4 *)((long)param_1 + 4) = *(undefined4 *)(param_2 +
+        # 0x20); return; }` -- los casts de STORE y de LOAD son undefinedN
+        # (memoria sin tipo de dato conocido).  Quedan como backlog: el
+        # load izquierdo que Ghidra imprime sin cast (`*param_1`, por el
+        # puntero tipado `undefined8 *param_1`) y el cast interno
+        # `*(long *)` de la direccion.
+        self.assertIn("*(undefined8 *)(param_2 + 0x18) = *(uint64_t *)param_1;", printed)
+        self.assertIn("*(undefined4 *)(param_1 + 4) = *(undefined4 *)(param_2 + 0x20);", printed)
         self.assertNotIn("v18 =", printed)
         self.assertNotIn("v54 =", printed)
 
@@ -135,10 +152,16 @@ class ArmPrintC(unittest.TestCase):
         # a64_deref_chain: ldr x8,[x0,#8]; ldr w0,[x8,#16]; ret — both
         # single-use loads inline into the nested expression exactly as
         # Ghidra prints it: return *(T *)(*(T *)(param_1 + 8) + 0x10);
+        # Verdad Ghidra 12.2 (capturada sobre este mismo blob como
+        # a64_deref_chain): `undefined4 a64_deref_chain(long param_1) {
+        # return *(undefined4 *)(*(long *)(param_1 + 8) + 0x10); }` -- el
+        # cast del LOAD externo es undefined4 (memoria sin tipo); el cast
+        # interno `*(long *)` (puntero conocido) queda como backlog del
+        # tipado de punteros.
         code = bytes.fromhex("080440f9001140b9c0035fd6")
         analyzer = self.analyze(code, "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
-        self.assertIn("*(uint32_t *)(*(uint64_t *)(param_1 + 8) + 0x10)", printed)
+        self.assertIn("*(undefined4 *)(*(uint64_t *)(param_1 + 8) + 0x10)", printed)
         self.assertNotIn("v18 =", printed)
         self.assertNotIn("v36 =", printed)
 
