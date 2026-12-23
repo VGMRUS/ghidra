@@ -93,6 +93,8 @@ from .printlanguage import (
     PrintLanguageCapability,
     ReversePolish,
     TagType,
+    constant_value,
+    is_constant,
 )
 
 # Ghidra's FlowBlock goto types (block.hh).
@@ -885,10 +887,18 @@ class PrintC(PrintLanguage):
                 display_format = symbol.display_format
         if sign and display_format != DisplayFormat.force_char.value:
             mask = _calc_mask(sz)
-            flip = (val ^ mask) & mask
-            print_negsign = flip < val
-            if print_negsign:
-                val = (flip + 1) & mask
+            if val < 0:
+                # Ya llega con signo (el pipeline x86): la magnitud se
+                # transforma ANTES de elegir la base, como hace Ghidra
+                # (push_integer recibe un uintb y flip<val produce la
+                # magnitud positiva; la base se elige sobre la magnitud).
+                print_negsign = True
+                val = -val
+            else:
+                flip = (val ^ mask) & mask
+                print_negsign = flip < val
+                if print_negsign:
+                    val = (flip + 1) & mask
             force_unsigned_token = False
 
         if display_format != 0:
@@ -1123,6 +1133,21 @@ class PrintC(PrintLanguage):
         if ct is None and resolver is not None:
             ct = resolver.integer(4, False)
         metatype = ct.metatype if ct is not None else METATYPE_UNKNOWN
+        if metatype in (METATYPE_UINT, METATYPE_UNKNOWN):
+            # Ghidra: INT_ADD inherits sign from its operands, so a constant
+            # input with the sign bit set is typed INT and pushConstant prints
+            # it as a signed negative (`param_1 + -0x10`, verified against
+            # Ghidra 12.2 on A64 and x86; AND/OR/CMP contexts keep the same
+            # constant unsigned).
+            parent_name = getattr(op, "name", "") if op is not None else ""
+            size_bits = (ct.size if ct is not None else 0) * 8
+            if (
+                parent_name == "add"
+                and size_bits > 0
+                and (val >> (size_bits - 1)) & 1
+            ):
+                self.push_integer(val, ct.size, True, tag, vn, op, display_format)
+                return
         if metatype in (METATYPE_UINT, METATYPE_INT):
             if ct.char_print:
                 self.push_char_constant(val, ct, tag, vn, op)
@@ -1322,7 +1347,30 @@ class PrintC(PrintLanguage):
         self.push_node(node.args[0], node, self.mods)
 
     def op_arithmetic(self, node: PrintExpr, op: Any) -> None:
-        token = getattr(PrintC, self._BINARY_TOKENS[node.name])
+        name = node.name
+        token = getattr(PrintC, self._BINARY_TOKENS[name])
+        if (
+            name == "sub"
+            and len(node.args) == 2
+            and is_constant(node.args[1])
+        ):
+            # Ghidra's RuleSub2Add + RuleCollapseConstants: INT_SUB(x, c) with
+            # a constant c is printed as INT_ADD(x, -c); the add inherits sign
+            # from the constant, so push_constant prints it as a signed
+            # negative (`param_1 + -0x10`, verified against Ghidra 12.2).
+            constant = node.args[1]
+            size_bits = constant.bits or node.bits or 32
+            mask = (1 << size_bits) - 1
+            negated = (-int(constant_value(constant))) & mask
+            token = PrintC.binary_plus
+            node = PrintExpr(
+                kind="op",
+                name="add",
+                args=(node.args[0], _negated_constant_node(constant, negated, size_bits)),
+                bits=node.bits,
+                ctype=node.ctype,
+                op=node.op,
+            )
         self.op_binary_token(token, node, op)
 
     def op_comparison(self, node: PrintExpr, op: Any) -> None:
@@ -3288,6 +3336,23 @@ def _probe_goto_targets(printer: "PrintC", fd: PrintableFunction) -> set:
     for comment in fd.header_comments:
         comment.set_emitted(False)
     return targets
+
+
+def _negated_constant_node(
+    constant: PrintExpr, value: int, size_bits: int
+) -> PrintExpr:
+    """Una constante negada (complemento a dos) para el puente sub2add."""
+    return PrintExpr(
+        kind=constant.kind,
+        args=constant.args,
+        bits=size_bits,
+        ctype=constant.ctype,
+        int_value=value,
+        name=constant.name,
+        op=constant.op,
+        display_format=constant.display_format,
+        signed=True,
+    )
 
 
 def _cast_node(ctype: PrintType, node: PrintExpr, op: Any) -> PrintExpr:

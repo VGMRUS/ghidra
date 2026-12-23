@@ -723,6 +723,12 @@ class ArmArtifactsBuilder:
         if opcode in _BINARY_OPS and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
+            # El rewrite de RuleSub2Add (INT_SUB(x, c) -> INT_ADD(x, -c)) NO
+            # se aplica aqui: los arboles de condicion de `_collapse_bool`
+            # esperan los nodos `sub` crudos del modelado de flags de cmp
+            # (`RuleSub2Add + RuleEqual2Zero` se aplica dentro de la
+            # propia cascada de reglas).  La forma `x + -c` del texto final
+            # la produce PrintC al renderizar (ver printc.push_constant).
             return _binary(_BINARY_OPS[opcode], left, right, bits)
         if opcode in _UNARY_OPS and inputs:
             return _unary(_UNARY_OPS[opcode], self._operand_expr(inputs[0], bits), bits)

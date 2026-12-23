@@ -7867,6 +7867,28 @@ class SemanticDecompiler:
         return CCast(type_name, ast)
 
     @staticmethod
+    def _signed_add_operand(expression: _Expr, ast):
+        """Un operando constante de INT_ADD con el bit de signo puesto se
+        imprime negativo con signo (pushConstant de Ghidra: la herencia de
+        signo de INT_ADD tipa la constante como INT)."""
+        if expression.kind != "const":
+            return ast
+        value = int(expression.value)
+        if value < 0:
+            return ast
+        width = expression.bits or 32
+        if width <= 0 or not (value >> (width - 1)) & 1:
+            return ast
+        magnitude = (1 << width) - value
+        if magnitude <= 10:
+            base = 10
+        else:
+            from .printlanguage import PrintLanguage
+
+            base = 16 if PrintLanguage.most_natural_base(magnitude) == 16 else 10
+        return CInteger(-magnitude, base)
+
+    @staticmethod
     def _or_ast_chain(terms: list[CExpression]) -> CExpression:
         if not terms:
             return CInteger(0)
@@ -7895,16 +7917,20 @@ class SemanticDecompiler:
         """Lower the core symbolic expression operators into C expression AST."""
         kind = expression.kind
         if kind == "const":
-            # Ghidra's push_integer (printc.cc): val <= 10 prints decimal,
-            # otherwise mostNaturalBase(val) picks the natural base (16 when
-            # the value has no decimal-ish trailing digits).
+            # Ghidra's push_integer (printc.cc): the sign is transformed to a
+            # magnitude FIRST, then the base rule applies to the magnitude
+            # (val <= 10 prints decimal, else mostNaturalBase(val)); the
+            # minus sign is emitted as its own token.  So -16 prints as -0x10.
             value = int(expression.value)
-            if value <= 10:
+            magnitude = -value if value < 0 else value
+            if magnitude <= 10:
                 base = 10
             else:
                 from .printlanguage import PrintLanguage
 
-                base = 16 if PrintLanguage.most_natural_base(value) == 16 else 10
+                base = (
+                    16 if PrintLanguage.most_natural_base(magnitude) == 16 else 10
+                )
             return CInteger(value, base)
         if kind == "aggregate_value":
             return self._aggregate_value_ast(expression)
@@ -8074,6 +8100,14 @@ class SemanticDecompiler:
             if right_ast is None:
                 right_ast = CRawExpression(self._render_legacy(right))
             operation = str(expression.value)
+            if kind == "op" and operation == "add":
+                # Ghidra: INT_ADD inherits sign from its operands, so a
+                # constant input with the sign bit set is typed INT and
+                # pushConstant prints it as a signed negative (`param_1 +
+                # -0x10`, verified with Ghidra 12.2).  AND/OR/CMP contexts
+                # keep the same constant unsigned.
+                left_ast = self._signed_add_operand(left, left_ast)
+                right_ast = self._signed_add_operand(right, right_ast)
             if kind == "fp_compare":
                 operator = {"eq": "==", "ne": "!=", "lt": "<", "le": "<="}.get(
                     operation, "=="
