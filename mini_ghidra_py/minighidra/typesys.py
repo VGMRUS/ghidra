@@ -367,6 +367,14 @@ class TypeDatabase:
         add("uint32_t", TypeKind.INTEGER, 4, signed=False)
         add("int64_t", TypeKind.INTEGER, 8, signed=True)
         add("uint64_t", TypeKind.INTEGER, 8, signed=False)
+        # Built-in types of Ghidra's BuiltInDataTypeManager (verdad Ghidra
+        # 12.2: las firmas decodificadas imprimen `int`/`long`/`uint`/`ulong`
+        # y `undefined8` -- nunca `uint32_t`/`uint64_t` -- para los tipos
+        # enteros recien inferidos).
+        add("uint", TypeKind.INTEGER, 4, signed=False)
+        add("ulong", TypeKind.INTEGER, long_size, signed=False)
+        for width in range(1, 9):
+            add(f"undefined{width}", TypeKind.UNKNOWN, width, signed=False)
         # 128-bit integers are known unconditionally: helper signatures
         # (e.g. __aeabi_ldivmod's r0-r3 pair) reference them on 32-bit too.
         add("__int128", TypeKind.INTEGER, 16, signed=True, alignment=16)
