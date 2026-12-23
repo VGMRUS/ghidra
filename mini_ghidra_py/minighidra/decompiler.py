@@ -271,6 +271,40 @@ class DecompileArtifacts:
     is_thunk: bool = False
 
 
+def _strip_return_widening(expression: _Expr) -> _Expr:
+    """Elide el ensanchado del registro de retorno en el arbol de retorno.
+
+    El IR modela una operacion de N bits (N in {8,16,32}) en un registro de
+    retorno mas ancho como zext(sext)(trunc(N, X)) hacia rax/eax: es modelado
+    del registro, no semantica, y Ghidra nunca lo imprime (cast.cc: el valor
+    de retorno se imprime con su tipo; verdad Ghidra 12.2 x86-64: `int
+    fsub16(int param_1) { return param_1 + -0x10; }`).  Solo se elide cuando
+    el trunc intermedio es al ancho de un registro de retorno parcial (8, 16
+    o 32 bits) -- un truncacion a un ancho mayor sigue siendo semantica."""
+    node = expression
+    # Quitar zext/sext exteriores (ensanchado al registro de retorno).
+    while node.kind in ("zext", "sext") and node.args:
+        node = node.args[0]
+    # Quitar el trunc al ancho de un registro de retorno parcial: el
+    # modelado eax/ax/al -> rax del IR.
+    if node.kind == "trunc" and node.bits in (8, 16, 32) and node.args:
+        return node.args[0]
+    # Quitar tambien los nodos cast de ensanchado puros (zext/sext ya
+    # quitados arriba; un cast al propio ancho es identidad).
+    if node.kind == "cast" and node.args:
+        inner = node.args[0]
+        target_bits = 0
+        for prefix, bits in (("int8_t", 8), ("uint8_t", 8), ("int16_t", 16),
+                             ("uint16_t", 16), ("int32_t", 32), ("uint32_t", 32),
+                             ("int64_t", 64), ("uint64_t", 64)):
+            if str(node.value) == prefix:
+                target_bits = bits
+                break
+        if target_bits and inner.bits and target_bits >= inner.bits:
+            return inner
+    return node
+
+
 class SemanticDecompiler:
     """Translate a recovered function into conservative C-like pseudocode.
 
@@ -5290,7 +5324,7 @@ class SemanticDecompiler:
                     instruction=instruction,
                     use_kind="return",
                 )
-                emit(f"return {self._render(result)};")
+                emit(f"return {self._render(_strip_return_widening(result))};")
                 if collect:
                     self._saw_value_return = True
                     # Width of the returned value, not the register bank

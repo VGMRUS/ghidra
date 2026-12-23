@@ -343,7 +343,10 @@ class SleighTranslationTests(unittest.TestCase):
                 "bsf64-zero-flag",
                 "x86_64",
                 "48 0f bc c7 0f 94 c3 0f b6 db 89 d8 c3",
-                "(param_1 == 0)",
+                # Verdad Ghidra 12.2 sobre este blob: `bool processEntry
+                # entry(void) { ... return in_RDI == 0; }` -- sin los
+                # parentesis del cast (castStandard, cast.cc).
+                "return param_1 == 0;",
                 "uint64_t param_1",
             ),
             (
