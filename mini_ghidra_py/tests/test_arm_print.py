@@ -138,5 +138,66 @@ class ArmPrintC(unittest.TestCase):
         self.assertNotIn("v36 =", printed)
 
 
+class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
+    """Regresiones de la sesion 24: ops de flag, pliegues de comparacion,
+    retorno bool y elision de casts, contra la verdad Ghidra 12.2.
+
+    El hex esta derivado con tools/compare_fixtures.py::asm64, no a mano.
+    """
+
+    def setUp(self) -> None:
+        self.path = Path(tempfile.mktemp())
+
+    def tearDown(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+    def analyze(self, hexcode: str) -> str:
+        self.path.write_bytes(bytes.fromhex(hexcode))
+        analyzer = Analyzer(BinaryImage.load(self.path, raw_arch="aarch64", base=0x1000))
+        return analyzer.print_function(analyzer.functions[0x1000])
+
+    def test_carry_flag_op_prints_carry_call(self) -> None:
+        # adds x0,x0,x1; cset w0,cs; ret — Ghidra 12.2 imprime
+        # `bool flag_cs(ulong param_1,ulong param_2) { return
+        # CARRY8(param_1,param_2); }` (TypeOpFunc + getOperatorName,
+        # typeop.cc:1355-1397).  La version vieja lo renderizaba como una
+        # suma -- bug semantico -- y el retorno no era bool.
+        printed = self.analyze("000001abe0379f1ac0035fd6")
+        self.assertIn("bool entry(", printed)
+        self.assertIn("return CARRY8(param_1,param_2);", printed)
+        self.assertNotIn("CARRY8(param_1,param_2) +", printed)
+
+    def test_cset_gt_prints_ghidra_operand_direction(self) -> None:
+        # cmp x0,x1; cset w0,gt; ret — verdad Ghidra 12.2:
+        # `bool flag_gt(long,long) { return param_2 < param_1; }`.  Ghidra
+        # SIEMPRE imprime las relaciones "mayor" como "menor" con los
+        # operandos intercambiados, tambien en valores.  (Los casts
+        # (int64_t) desapareceran con el port de signosidad de parametros.)
+        printed = self.analyze("1f0001ebe0d79f1ac0035fd6")
+        self.assertIn("bool entry(", printed)
+        self.assertIn("return (int64_t)param_2 < (int64_t)param_1;", printed)
+        self.assertNotIn("param_1 < (int64_t)param_2", printed)
+
+    def test_return_drops_widening_and_identity_casts(self) -> None:
+        # sub w0,w0,#1; ret — verdad Ghidra 12.2:
+        # `int negadd_w(int param_1) { return param_1 + -1; }`:
+        # castStandard no imprime la cadena de ensanchado ni el cast
+        # identidad sobre el propio tipo del parametro (cast.cc).
+        printed = self.analyze("00040051c0035fd6")
+        self.assertIn("return param_1 + -1;", printed)
+        self.assertNotIn("(uint32_t)param_1", printed)
+        self.assertNotIn("(uint64_t)(uint32_t)", printed)
+
+    def test_cset_lt_bool_return_no_widening_casts(self) -> None:
+        # cmp x0,#0; cset w0,lt; ret — verdad Ghidra 12.2:
+        # `bool flag_lt0(int param_1) { return param_1 < 0; }`.  El tipo de
+        # retorno es bool (DataTypeAnalysis: ops con booloutput) y el
+        # retorno no lleva la cadena (uint64_t)(uint8_t) de ensanchado.
+        printed = self.analyze("1f0000f1e0a79f1ac0035fd6")
+        self.assertIn("bool entry(", printed)
+        self.assertIn("return (int64_t)param_1 < (int64_t)0;", printed)
+        self.assertNotIn("(uint64_t)(uint8_t)", printed)
+
+
 if __name__ == "__main__":
     unittest.main()
