@@ -317,6 +317,21 @@ def _peel_boolean_expression(expression: _Expr) -> _Expr | None:
 
 
 
+def _nested_pointer_cast(rendered: str) -> str:
+    """Ghidra imprime ``long`` para el cast del LOAD cuyo resultado se usa
+    como puntero (deref anidado): ``*(undefined4 *)(*(long *)(param_1 + 8)
+    + 0x10)``, no ``*(undefined4 *)(*(uint64_t *)(param_1 + 8) + 0x10)``
+    (verdad Ghidra 12.2 capturada sobre a64_deref_chain).  El patron anidado
+    ``(*(uintN_t *)(...)`` aparece cuando el render del load externo contiene
+    el render del load interno como direccion del deref.
+    """
+    for prefix in ("uint8_t", "uint16_t", "uint32_t", "uint64_t"):
+        needle = f"(*({prefix} *)("
+        if needle in rendered:
+            rendered = rendered.replace(needle, "(*(long *)(", 1)
+    return rendered
+
+
 def _untyped_load_cast(rendered: str, bits: int) -> str:
     """Ghidra imprime los casts de LOAD sin tipo como undefinedN.
 
@@ -1187,6 +1202,7 @@ class ArmArtifactsBuilder:
         # aplica solo al camino ARM (el x86 usa el render legacy del engine).
         if expression.kind == "load":
             rendered = _untyped_load_cast(rendered, expression.bits)
+            rendered = _nested_pointer_cast(rendered)
         return rendered
 
     def _append_statement(self, block_lines: list, address: int, text: str) -> None:

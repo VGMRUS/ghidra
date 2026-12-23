@@ -155,13 +155,14 @@ class ArmPrintC(unittest.TestCase):
         # Verdad Ghidra 12.2 (capturada sobre este mismo blob como
         # a64_deref_chain): `undefined4 a64_deref_chain(long param_1) {
         # return *(undefined4 *)(*(long *)(param_1 + 8) + 0x10); }` -- el
-        # cast del LOAD externo es undefined4 (memoria sin tipo); el cast
-        # interno `*(long *)` (puntero conocido) queda como backlog del
-        # tipado de punteros.
+        # cast del LOAD externo es undefined4 (memoria sin tipo) y el cast
+        # interno es `*(long *)` porque el valor del load interno se usa
+        # como puntero (deref anidado).  Ambos reproducidos exactamente.
         code = bytes.fromhex("080440f9001140b9c0035fd6")
         analyzer = self.analyze(code, "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
-        self.assertIn("*(undefined4 *)(*(uint64_t *)(param_1 + 8) + 0x10)", printed)
+        self.assertIn("undefined4 entry(long param_1)", printed)
+        self.assertIn("return *(undefined4 *)(*(long *)(param_1 + 8) + 0x10);", printed)
         self.assertNotIn("v18 =", printed)
         self.assertNotIn("v36 =", printed)
 
