@@ -454,8 +454,9 @@ class PseudocodePolarityTests(unittest.TestCase):
         # TypeOpIntSless::getInputCast sólo castea lo que cambia de signo).
         # Ghidra imprime la relacion mayor como forma menor con los operandos
         # intercambiados (`if (10 < in_EDI)` verificado con Ghidra 12.2 real
-        # sobre estos bytes): su p-code no tiene ops mayor.
-        self.assertIn("0xa < ", lines[index])
+        # sobre estos bytes): su p-code no tiene ops mayor.  El literal 10 se
+        # imprime decimal (push_integer de Ghidra: val <= 10 -> dec).
+        self.assertIn("10 < ", lines[index])
         self.assertIn("= 0x2a;", lines[index + 1])
 
     def test_loop_condition_is_negated_when_body_is_the_fallthrough(self) -> None:

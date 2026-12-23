@@ -7895,8 +7895,17 @@ class SemanticDecompiler:
         """Lower the core symbolic expression operators into C expression AST."""
         kind = expression.kind
         if kind == "const":
+            # Ghidra's push_integer (printc.cc): val <= 10 prints decimal,
+            # otherwise mostNaturalBase(val) picks the natural base (16 when
+            # the value has no decimal-ish trailing digits).
             value = int(expression.value)
-            return CInteger(value, 16 if value > 9 else 10)
+            if value <= 10:
+                base = 10
+            else:
+                from .printlanguage import PrintLanguage
+
+                base = 16 if PrintLanguage.most_natural_base(value) == 16 else 10
+            return CInteger(value, base)
         if kind == "aggregate_value":
             return self._aggregate_value_ast(expression)
         if kind == "var":
