@@ -1427,3 +1427,40 @@ los casts de load/store son undefinedN). Hallazgos del rastreo:
    capturando la verdad Ghidra de cada caso. Cambiar solo el camino ARM
    (`_unsigned_type` en arm_print.py:1273 para stores) es el camino a
    explorar primero, con re-fixture de los tests ARM que afirmen `*(uintN_t *)`.
+
+### Sesión 26 — cierre real (22:46→22:55 UTC): casts undefinedN en LOAD/STORE ARM — RESUELTO
+
+La investigación anterior encontró el camino y el port se completó en ARM:
+
+- **STORE/LOAD ARM sin tipo conocido → cast `undefinedN`** (`572b23c7`,
+  `144b5f46`): `arm_print` reescribe los casts de los LOAD/STORE ARM a
+  `undefined1/2/4/8` cuando la memoria no tiene tipo de dato conocido (el
+  `_untyped_load_cast` sobre el render del engine, ambas formas con y sin
+  paréntesis). El camino x86 legacy (`_memory_type`) no se toca.
+  **a64_load_store: `void a64_load_store(long param_1,long param_2) {
+  *(undefined8 *)(param_2 + 0x18) = *(undefined8 *)param_1; *(undefined4
+  *)(param_1 + 4) = *(undefined4 *)(param_2 + 0x20); return; }`** — los tres
+  casts undefinedN coinciden con Ghidra 12.2 (`void a64_load_store(
+  undefined8 *param_1,long param_2) { *(undefined8 *)(param_2 + 0x18) =
+  *param_1; *(undefined4 *)((long)param_1 + 4) = *(undefined4 *)(param_2 +
+  0x20); return; }`); quedan como backlog: el puntero tipado `undefined8
+  *param_1` (Ghidra imprime `*param_1` sin cast) y el `((long)param_1)` del
+  offset.
+- **Cast de puntero anidado → `long`** (`9dedb2d1`): el LOAD cuyo resultado
+  se usa como puntero (deref anidado) imprime `*(long *)` en Ghidra, no
+  `*(uintN_t *)` (`_nested_pointer_cast`).
+  **a64_deref_chain: `undefined4 a64_deref_chain(long param_1) { return
+  *(undefined4 *)(*(long *)(param_1 + 8) + 0x10); }` — IDÉNTICO BYTE A BYTE
+  A GHIDRA 12.2 (firma y cuerpo).** Fixture adicional exacto fuera de la
+  matriz de 37.
+- Los 3 tests ARM que afirmaban los casts `uintN_t` se re-fixturaron con la
+  verdad Ghidra capturada (a64_load_store, a64_deref_chain, y el store a
+  stack cuyo blob Ghidra 12.2 imprime como `void entry(void) { return; }` —
+  la eliminación del store redundante al stack es el delta de sobre-siembra
+  ya documentado).
+- **Verificación final de la sesión: 37/37 EXACTOS, 37/37 firmas exactas tras
+  todos los cambios (22:55 UTC); suite 637 passed + 294 subtests, 0 failed.**
+
+Commits de la sesión 26 (13 en total, todos empujados): `f59c6adf`,
+`cad8fb10`, `6d631800`, `7499ff8b`, `4faea9aa`, `520a7988`, `5f0ddec2`,
+`ebe3a5be`, `69f14b19`, `572b23c7`, `144b5f46`, `9dedb2d1` + este doc.
