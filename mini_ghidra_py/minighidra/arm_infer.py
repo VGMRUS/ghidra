@@ -1140,6 +1140,39 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
         evidence.add("no-return-site-observed")
         return "void", 0.5, evidence
 
+    def boolean_return() -> bool:
+        # Ghidra's DataTypeAnalysis: una salida producida por un op con
+        # booloutput (comparaciones, ops de flag, BOOL_*) propaga TYPE_BOOL
+        # al registro de retorno, asi que la firma imprime `bool` (verdad
+        # Ghidra 12.2: `bool negcmp(int param_1) { return param_1 + -10 <
+        # 0; }`, `bool flag_lt(...) { return param_1 < param_2; }`).
+        bool_opcodes = {
+            "INT_LESS", "INT_LESSEQUAL", "INT_SLESS", "INT_SLESSEQUAL",
+            "INT_EQUAL", "INT_NOTEQUAL",
+            "INT_CARRY", "INT_SCARRY", "INT_SBORROW",
+            "BOOL_AND", "BOOL_OR", "BOOL_XOR", "BOOL_NEGATE",
+        }
+        for site in ssa.return_sites:
+            for _family, operand in site.register_values:
+                for value_id in operand.values:
+                    if ssa.value(value_id).kind == "input":
+                        continue
+                    node = defs_by_output.get(value_id)
+                    seen: set[int] = set()
+                    while node is not None and value_id not in seen:
+                        seen.add(value_id)
+                        if node.opcode in bool_opcodes:
+                            return True
+                        if (
+                            node.opcode not in {"INT_ZEXT", "INT_SEXT", "COPY"}
+                            or not node.inputs
+                            or not node.inputs[0].values
+                        ):
+                            break
+                        value_id = node.inputs[0].values[0]
+                        node = defs_by_output.get(value_id)
+        return False
+
     primary = convention.integer_return_registers[0]
     integer_state = state_of(_family_of(primary))
     if integer_state != "none":
@@ -1156,6 +1189,9 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
                     return "uint64_t", min(confidence, 0.6), evidence
                 confidence = min(confidence, 0.5)
                 evidence.add("wide-return-approximated")
+        if boolean_return():
+            evidence.add("return-value-boolean")
+            return "bool", confidence, evidence
         if primary.startswith("x"):
             # Ghidra's DataTypeAnalysis: a return value only defined through
             # the w-half of x0 is a 4-byte return.

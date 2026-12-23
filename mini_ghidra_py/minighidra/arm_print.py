@@ -164,6 +164,24 @@ def _unsigned_type(width: int) -> str:
         return "uint64_t"
     return "unsigned __int128"
 
+def _peel_boolean_expression(expression: _Expr) -> _Expr | None:
+    """Desenvuelve zext/sext/cast/trunc y devuelve el nodo si ya es booleano
+    (comparacion, op de flag o boolnot); Ghidra no imprime casts en los
+    retornos bool porque su valor es booleano de 1 byte sin ensanchar."""
+    node = expression
+    while node.kind in {"zext", "sext", "trunc", "extract", "cast"} and node.args:
+        node = node.args[0]
+    if node.kind == "flag_call":
+        return node
+    if node.kind == "unary" and node.value == "boolnot":
+        return node
+    if node.kind == "op" and node.value in {
+        "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge", "eq", "ne",
+    }:
+        return node
+    return None
+
+
 
 class ArmArtifactsBuilder:
     """Recover one ARM function into printer-ready ``DecompileArtifacts``."""
@@ -1299,6 +1317,14 @@ class ArmArtifactsBuilder:
                 except ValueError:
                     ret_width = self.bits
             expression = self._operand_expr(operand, ret_width)
+            if ret_type == "bool":
+                # Ghidra imprime los retornos bool sin la cadena de casts de
+                # ensanchado del registro (verdad Ghidra 12.2: `bool
+                # negcmp(int param_1) { return param_1 + -10 < 0; }`): la
+                # expresion ya es booleana y no necesita materializarse.
+                peeled = _peel_boolean_expression(expression)
+                if peeled is not None:
+                    expression = peeled
             return f"return {self._render_expr(expression)};"
         return "return;"
 
