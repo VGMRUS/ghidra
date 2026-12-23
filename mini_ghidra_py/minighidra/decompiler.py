@@ -7932,6 +7932,21 @@ class SemanticDecompiler:
                     16 if PrintLanguage.most_natural_base(magnitude) == 16 else 10
                 )
             return CInteger(value, base)
+        if kind == "const_unsigned":
+            # Constante marcada por markExplicitUnsigned (cast.cc): se
+            # imprime con el sufijo U (verdad Ghidra 12.2: `return param_1 +
+            # 2U;` en a64_compare_hi).
+            value = int(expression.value)
+            magnitude = -value if value < 0 else value
+            if magnitude <= 10:
+                base = 10
+            else:
+                from .printlanguage import PrintLanguage
+
+                base = (
+                    16 if PrintLanguage.most_natural_base(magnitude) == 16 else 10
+                )
+            return CInteger(value, base, "U")
         if kind == "aggregate_value":
             return self._aggregate_value_ast(expression)
         if kind == "var":
@@ -8508,6 +8523,8 @@ class SemanticDecompiler:
         kind = expression.kind
         if kind == "const":
             return _format_integer(int(expression.value))
+        if kind == "const_unsigned":
+            return f"{_format_integer(int(expression.value))}U"
         if kind == "var":
             return str(expression.value)
         if kind == "fp_const":

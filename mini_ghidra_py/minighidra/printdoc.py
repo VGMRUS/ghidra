@@ -999,6 +999,17 @@ class ExpressionConverter:
                 for arg in converted
                 if getattr(arg, "kind", "") != "const"
             )
+            # markExplicitUnsigned (cast.cc): una constante marcada con U
+            # convierte la operacion en unsigned, y arithmeticOutputStandard
+            # propaga ese tipo al resultado (verdad Ghidra 12.2: `uint
+            # a64_compare_hi(int param_1) { if (param_1 + 2U < 0x62) {
+            # return param_1 + 2U; } return 0; }` -- la suma `param_1 + 2U`
+            # es uint32_t, sin ningun cast).
+            operand_unsigned_print = any(
+                getattr(arg, "unsigned_print", False) for arg in converted
+            )
+            if operand_unsigned_print:
+                operand_signed = False
             signed = signed or operand_signed
             widths = []
             for arg in converted:
@@ -1030,6 +1041,19 @@ class ExpressionConverter:
         if kind in {"zext", "sext", "trunc"}:
             operand = self.convert(args[0], op) if args else None
             signed = kind == "sext"
+            # Un trunc al propio ancho del operando es identidad y no se
+            # imprime (castStandard, cast.cc; verdad Ghidra 12.2: `if
+            # (param_1 + 2U < 0x62)` sin ningun cast sobre param_1, que ya
+            # es un varnode int de 32 bits).
+            if kind == "trunc" and operand is not None:
+                operand_type = getattr(operand, "ctype", None)
+                operand_bits = (
+                    operand_type.size * 8
+                    if operand_type is not None and getattr(operand_type, "size", None)
+                    else 0
+                )
+                if operand_bits and operand_bits == bits:
+                    return operand
             return PrintExpr(
                 kind=kind,
                 args=(operand,) if operand is not None else (),

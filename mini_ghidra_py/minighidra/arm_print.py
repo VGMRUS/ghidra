@@ -1030,6 +1030,13 @@ class ArmArtifactsBuilder:
             return operand
         if operand.kind != "const":
             return operand
+        if opcode == "INT_SUB":
+            # RuleSub2Add (ruleaction.cc) corre ANTES de ActionSetCasts:
+            # INT_SUB(x, c) pasa a INT_ADD(x, -c) con la constante ya
+            # negativa, y pushConstant nunca imprime U en una constante con
+            # signo (printc.cc:1383).  Verdad Ghidra 12.2: `bool negcmp(int
+            # param_1) { return param_1 + -10 < 0; }` -- sin U.
+            return operand
         if int(operand.value or 0) < 0:
             # pushConstant imprime con signo las constantes negativas y
             # entonces borra force_unsigned_token (printc.cc:1383).
