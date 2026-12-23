@@ -1490,10 +1490,20 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
         # return 1; }`, `undefined8 tb_copy(undefined8 param_1) { return
         # param_1; }`).
         typed = False
+        load_only = False
         for value_id in semantic_ids:
             node = defs_by_output.get(value_id)
             value = ssa.value(value_id)
             if node is not None and node.opcode not in {"COPY"}:
+                if node.opcode == "LOAD":
+                    # Un valor devuelto que viene solo de un LOAD sin tipo
+                    # conocido es undefinedN en Ghidra, con el ancho
+                    # semantico del propio LOAD (verdad Ghidra 12.2:
+                    # `undefined4 a64_deref_chain(long param_1) { return
+                    # *(undefined4 *)(*(long *)(param_1 + 8) + 0x10); }` --
+                    # el retorno es undefined4, no int).
+                    load_only = True
+                    continue
                 typed = True
                 break
             if value is not None and value.kind == "phi":
@@ -1507,7 +1517,7 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
             ):
                 typed = True
                 break
-        if not typed:
+        if not typed and not load_only:
             evidence.add("return-value-untyped")
             return f"undefined{8 if primary.startswith('x') else 4}", confidence, evidence
         unsigned = _value_is_unsigned(
@@ -1527,6 +1537,13 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
             width = 4
         else:
             width = 8
+        if load_only:
+            # Ghidra: un retorno de LOAD sin tipo conocido es undefinedN con
+            # el ancho semantico del LOAD, no el int/long por defecto.
+            evidence.add("return-value-untyped-load")
+            if width in (1, 2, 4):
+                return f"undefined{width}", confidence, evidence
+            return f"undefined{8 if primary.startswith('x') else 4}", confidence, evidence
         # El ancho semantico del valor devuelto manda sobre el del registro.
         # Para un phi de bucle, el ancho sale de sus valores incoming (verdad
         # Ghidra 12.2: `int tb_loop(undefined8 param_1,int param_2)`).
