@@ -889,3 +889,27 @@ Tests `PseudocodePolarityTests` re-fijados a la verdad de Ghidra.
   { iVar1 = 0; } return iVar1;`) es de **formado** (el plegado a expresión
   condicional del mini diverge de Ghidra), no de canonicalización —
   "canonicalizar también los SELECT" sería INFELIZ a Ghidra.
+
+### Sesión 23 — tramo 3 (19:50→20:11 UTC): `ActionMarkImplied` fiel
+
+- **`1eb95324` — los loads se incrustan sin la puerta de "único uso"**:
+  el source de Ghidra (`coreaction.cc:3570` `ActionMarkImplied::apply`)
+  marca **todo várnodo como implied por defecto** y solo lo deja
+  explícito si `checkImpliedCover` falla (store/call dentro del cover del
+  várnodo, o intersección de covers de entrada) — **no existe requisito
+  de un solo uso**: la expresión definidora se imprime inline en CADA
+  lectura. El mini exigía un lector único; en el heritage por bytes toda
+  LOAD parecía multi-usada (sus slices llegan como valores de operando
+  separados → 8 `note()` → `single_user=False`) y nunca se incrustaba.
+  Ahora el cover del valor se mide de la definición al último uso (usos de
+  operación, bordes de entrada de φ y el retorno cuentan como usos).
+  Resultado medido vs Ghidra 12.2 (`out/session23_matrix3.txt`):
+  - `a64_deref_chain` — Ghidra `return *(undefined4 *)(*(long *)(param_1 + 8) + 0x10);`
+    / mini `return (uint64_t)(uint32_t)*(uint32_t *)(*(uint64_t *)(param_1 + 8) + 0x10);`
+    — **forma del deref anidado idéntica**, solo ruido de cast y nombres
+    de tipo (backlog conocido).
+  - `a64_load_store` — Ghidra `*(undefined8 *)(param_2 + 0x18) = *param_1;`
+    / mini `*(uint64_t *)(param_2 + 0x18) = *(uint64_t *)param_1;` — **estructura
+    idéntica**, temporales `v18`/`v54` eliminados.
+- **Pruebas**: 632 + 294 subtests OK (tests `test_single_use_loads_inline_like_ghidra`,
+  `test_nested_deref_inlines_temporaries`).
