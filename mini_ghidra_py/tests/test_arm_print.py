@@ -188,6 +188,20 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertNotIn("(uint32_t)param_1", printed)
         self.assertNotIn("(uint64_t)(uint32_t)", printed)
 
+    def test_shift2mult_in_arithmetic_context(self) -> None:
+        # lsl x0,x0,#3; add x0,x0,#-24; ret — verdad Ghidra 12.2:
+        # `long negshl(long param_1) { return param_1 * 8 + -0x18; }`.
+        # RuleShift2Mult (ruleaction.cc): un shift constante < 32 consumido
+        # por ADD/SUB/MULT se reescribe como multiplicacion, y la constante
+        # sale por most_natural_base (8 decimal; 16 -> 0x10 hex).
+        # Hex derivado con tools/compare_fixtures.py::asm64.
+        printed = self.analyze("00f87fd3006000d1c0035fd6")  # lsl #1 + add
+        self.assertIn("return param_1 * 2 + -0x18;", printed)
+        printed = self.analyze("00ec7cd3006000d1c0035fd6")  # lsl #4 + add
+        self.assertIn("return param_1 * 0x10 + -0x18;", printed)
+        printed = self.analyze("00ec7cd3c0035fd6")  # lsl #4 suelto
+        self.assertIn("return param_1 << 4;", printed)
+
     def test_cset_lt_bool_return_no_widening_casts(self) -> None:
         # cmp x0,#0; cset w0,lt; ret — verdad Ghidra 12.2:
         # `bool flag_lt0(int param_1) { return param_1 < 0; }`.  El tipo de

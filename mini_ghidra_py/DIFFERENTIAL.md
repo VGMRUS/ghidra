@@ -1052,3 +1052,26 @@ retorno de Ghidra (signosidad + spelling + ancho), no la impresión.** Elidir
 el `zext(trunc(...))` en el retorno x86 NO sería fiel en general (truncaciones
 semánticas reales) — el trabajo correcto es el port de tipado de firmas de la
 sesión 25.
+
+### Sesión 24 — tramo 4 (20:46→20:50 UTC): RuleShift2Mult + cierre de evidencia
+
+- **Nuevo hueco diferencial descubierto y cerrado (`2992b8a5`)**: Ghidra
+  imprime `lsl x0,x0,#3; add x0,x0,#-24; ret` como
+  `return param_1 * 8 + -0x18;` — multiplicación donde el mini imprimía
+  `(param_1 << 3) + -0x18`. Regla portada del fuente:
+  `RuleShift2Mult::applyOp` (`ruleaction.cc`, "shift2mult") — `INT_LEFT(x, c)`
+  con `c` constante `< 32` se reescribe a `INT_MULT(x, 1<<c)` cuando el op que
+  produce `x` O el que consume la salida del shift es `INT_ADD`/`INT_SUB`/
+  `INT_MULT`; un desplazamiento suelto sigue siendo `<<` (verdad Ghidra 12.2:
+  `lsl #4` suelto → `param_1 << 4`; `lsl #4` + add → `param_1 * 0x10 + -0x18`;
+  `lsl #1` + add → `param_1 * 2 + -0x18`; shift variable →
+  `param_1 << (param_2 & 0x3f)`, ya exacto). La constante de la multiplicación
+  sale por `most_natural_base` (8 decimal, `0x10` hex). `negshl` ahora EXACTO
+  y regresión nueva en `test_arm_print.py` (hex derivado con
+  `compare_fixtures.py::asm64`).
+- **Evidencia Ghidra adicional capturada este tramo** (completa la tabla):
+  `negor` → `ulong negor(ulong param_1) { return param_1 | 0xfffffffffffffff0; }`
+  (cuerpo del mini EXACTO); `negadd_u` → `long negadd_u(long param_1) { return
+  param_1 + -0x10; }` (cuerpo EXACTO); `negshl` → `long negshl(long param_1) {
+  return param_1 * 8 + -0x18; }` (cuerpo EXACTO tras RuleShift2Mult).
+- **Pruebas finales de la sesión**: 637 + 294 subtests OK.
