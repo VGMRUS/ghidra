@@ -935,3 +935,105 @@ Tests `PseudocodePolarityTests` re-fijados a la verdad de Ghidra.
   ParamMeasure.
 - **Matriz final de la sesión**: `/home/user/ghidra_diff/out/session23_matrix_final.txt`.
 - **Pruebas**: 632 + 294 subtests OK.
+
+## Sesión 24 (2026-12-23, ~20:05→21:05 UTC): constantes con signo + ops de flag + pliegues de comparación
+
+### Tramo 1 (20:05→20:23 UTC) — constantes con signo (push_integer) — `64226203`
+
+- **Regla de Ghidra portada (fuente + verdad)**: Ghidra imprime una constante
+  CON signo si y solo si es el operando constante de un `INT_ADD` con el bit
+  de signo activo (`param_1 + -0x10`); en contextos `AND`/`OR`/`LESS` imprime
+  la misma constante como hexadecimal SIN signo (`0xfffffffffffffff0`), y
+  `a - b` sigue siendo resta. `printc.push_constant` aplica la regla de signo
+  en contexto ADD, `op_arithmetic` reescribe `x - c` como `x + -c`
+  (`RuleSub2Add`) y `push_integer` formatea la magnitud con la base natural
+  (`most_natural_base`).
+- **Verdad Ghidra 12.2 verificada EXACTA** (cuerpo) en x86 y AArch64:
+  `negadd_l`/`negadd_u` `return param_1 + -0x10;`, `negand`
+  `return param_1 & 0xfffffffffffffff0;`, `negadd_w` `((uint32_t)param_1 + -1)`,
+  `negshl` `(param_1 << 3) + -0x18`, x86 `fsub16` `param_1 + -0x10`,
+  `fsubv` `param_1 - param_2`, `faddneg` `param_1 + -0x10`.
+- Prueba re-fixtured a la verdad Ghidra (`test_arm_print.py:107`:
+  `v4 - 1` → `v4 + -1`, que es lo que imprime Ghidra).
+
+### Tramo 2 (20:23→20:32 UTC) — BUG SEMÁNTICO de las ops de flag + pliegues — `c9d78d89`, `36a012c5`
+
+- **Bug semántico real corregido**: `INT_CARRY`/`INT_SCARRY`/`INT_SBORROW` se
+  renderizaban como una suma `_binary("add", …)`, de modo que `sborrow(x,0)`
+  plegaba a `x` y `cset w0,lt` tras `cmp w8,#0` devolvía `1` para
+  `param_1=15` donde Ghidra devuelve `0`. Ahora se renderizan como llamadas
+  `CARRY8(a,b)`/`SCARRY8(a,b)`/`SBORROW8(a,b)` (Ghidra: `TypeOpFunc` +
+  `getOperatorName` añade el tamaño en bytes de `in[0]`, `typeop.cc:1355-1397`;
+  se imprimen vía `opFunc`, `printc.hh:296-298`). Pliegues triviales portados
+  del fuente Ghidra: `sborrow(x,0)`→`COPY(0)` (solo `in[1]`), `scarry` con
+  cero en cualquier lado, `carry(x,0)`→`COPY(0)` y `carry(x,c)`→`ule(-c, x)`
+  (`RuleCarryElim`).
+- **Pliegues de comparación portados del fuente Ghidra** (`ruleaction.cc`
+  RuleSborrow, `opcodes.cc` get_booleanflip, `funcdata_op.cc`):
+  - RuleSborrow, segunda mitad: patrón N≠V → `NOTEQUAL`→`INT_SLESS(avn@1-zside,
+    bvn@zside)` y `EQUAL`→`INT_SLESSEQUAL(avn@zside, bvn@1-zside)` con la
+    colocación de operandos `zside` EXACTA del fuente.
+  - `RuleBoolNegate` sobre comparaciones: `!(a <= b) => a > b` (mismos
+    operandos) y `boolnot(eq/ne)` → `ne/eq`.
+  - `RuleEqual2Zero` en el camino de valor: `(A - B) == 0 → A == B`.
+  - **Regla universal de Ghidra: las relaciones "mayor" SIEMPRE se imprimen
+    como "menor" con los operandos intercambiados** — verificado contra Ghidra
+    12.2 en VALORES, no solo en ramas: `cset w0,gt` → `return param_2 < param_1;`
+    y `cset w0,ge` → `return param_2 <= param_1;`.
+  - `a != b && X <= Y` con `{X,Y}={a,b}` plega a `X < Y` conservando los nodos
+    operando del `(s)lessequal` (los bits de la constante se preservan, como
+    hace RuleLessNotEqual) — `flag_gt` ahora imprime `param_2 < param_1` EXACTO.
+
+### Tramo 3 (20:32→20:43 UTC) — tipo de retorno `bool` + elisión de casts — `2927a7d1`, `3f758255`
+
+- **Tipo de retorno `bool`**: cuando el valor del registro de retorno (siguiendo
+  cadenas ZEXT/SEXT/COPY) lo produce un op con `booloutput` (comparaciones,
+  ops de flag, `BOOL_*`), Ghidra lo tipa `bool` (DataTypeAnalysis) y la firma
+  imprime `bool`. Portado en `arm_infer._infer_return_type` (verdad Ghidra
+  12.2: `bool negcmp(int param_1) { return param_1 + -10 < 0; }`,
+  `bool flag_lt(int,int) { return param_1 < param_2; }`).
+- **Elisión de casts de retorno** (`castStandard` de Ghidra, `cast.cc`): la
+  cadena de ensanchado del registro de retorno y los casts redundantes al tipo
+  propio del operando (incluido `trunc`/`extract` identidad sobre variables ya
+  estrechas) no se imprimen. Cuerpos ahora EXACTOS vs Ghidra 12.2:
+  `negadd_w` `return param_1 + -1;`, `negadd_l`/`negadd_u` `return param_1 + -0x10;`,
+  `flag_eq` `return param_1 == param_2;`, `negcmpu` `return param_1 < 0xfffffffffffffff0;`,
+  `flag_cs` `return CARRY8(param_1,param_2);`, `flag_vs` `return SCARRY8(param_1,param_2);`.
+
+### Tabla diferencial de la sesión (Ghidra 12.2 vs mini, cuerpos + firmas)
+
+| fixture | Ghidra 12.2 | mini (sesión 24) | estado |
+|---|---|---|---|
+| negcmp | `bool negcmp(int param_1) { return param_1 + -10 < 0; }` | `bool negcmp(uint32_t param_1) { return (int32_t)((uint32_t)param_1 + -10) < (int32_t)0; }` | ✅ semántica (casts + signo de param pendientes) |
+| negcmpu | `bool negcmpu(ulong param_1) { return param_1 < 0xfffffffffffffff0; }` | `bool negcmpu(uint64_t param_1) { return param_1 < 0xfffffffffffffff0; }` | ✅ cuerpo EXACTO (firma: spelling) |
+| flag_cs | `bool flag_cs(ulong,ulong) { return CARRY8(param_1,param_2); }` | `bool flag_cs(uint64_t,uint64_t) { return CARRY8(param_1,param_2); }` | ✅ cuerpo EXACTO (firma: spelling) |
+| flag_vs | `bool flag_vs(long,long) { return SCARRY8(param_1,param_2); }` | `bool flag_vs(uint64_t,uint64_t) { return SCARRY8(param_1,param_2); }` | ✅ cuerpo EXACTO (firma: spelling) |
+| flag_lt | `bool flag_lt(int,int) { return param_1 < param_2; }` | `bool flag_lt(uint32_t,uint32_t) { return (int32_t)(uint32_t)param_1 < (int32_t)(uint32_t)param_2; }` | ✅ dirección correcta (casts + signo) |
+| flag_ge | `bool flag_ge(long,long) { return param_2 <= param_1; }` | `bool flag_ge(uint64_t,uint64_t) { return (int64_t)param_2 <= (int64_t)param_1; }` | ✅ dirección correcta (casts + signo) |
+| flag_gt | `bool flag_gt(long,long) { return param_2 < param_1; }` | `bool flag_gt(uint64_t,uint64_t) { return (int64_t)param_2 < (int64_t)param_1; }` | ✅ dirección correcta (casts + signo) |
+| flag_lo | `bool flag_lo(ulong,ulong) { return param_1 < param_2; }` | `bool flag_lo(uint64_t,uint64_t) { return param_1 < param_2; }` | ✅ cuerpo EXACTO (firma: spelling) |
+| flag_eq | `bool flag_eq(long,long) { return param_1 == param_2; }` | `bool flag_eq(uint64_t,uint64_t) { return param_1 == param_2; }` | ✅ cuerpo EXACTO (firma: spelling) |
+| flag_lt0 | `bool flag_lt0(int param_1) { return param_1 < 0; }` | `bool flag_lt0(uint32_t param_1) { return (int32_t)(uint32_t)param_1 < (int32_t)0; }` | ✅ semántica (casts + signo) |
+| negadd_l | `long negadd_l(long param_1) { return param_1 + -0x10; }` | `uint64_t negadd_l(uint64_t param_1) { return param_1 + -0x10; }` | ✅ cuerpo EXACTO |
+| negadd_w | `int negadd_w(int param_1) { return param_1 + -1; }` | `uint32_t negadd_w(uint32_t param_1) { return param_1 + -1; }` | ✅ cuerpo EXACTO |
+| negand | `ulong negand(ulong param_1) { return param_1 & 0xfffffffffffffff0; }` | `uint64_t negand(uint64_t param_1) { return param_1 & 0xfffffffffffffff0; }` | ✅ cuerpo EXACTO |
+
+Matriz completa: `/home/user/ghidra_diff/out/session24_matrix_final.txt`.
+
+### Hueco sistemático NUEVAMENTE EXPUESTO: spelling y signosidad de las firmas
+
+Verdad Ghidra 12.2 capturada esta sesión (12 fixtures): Ghidra NO imprime
+`uint32_t`/`uint64_t` en firmas — imprime `int` (32 con signo), `long` (64 con
+signo), `uint` (32 sin signo), `ulong` (64 sin signo) y `undefined8` (64 sin
+uso conocido); el DEFAULT es con signo (`a64_loop`: `int a64_loop(undefined8
+param_1, int param_2)`, `negadd_l`: `long negadd_l(long param_1)`,
+`a64_compare_hi`: `uint a64_compare_hi(int param_1)`), y el uso en ops sin
+signo (`LESS`/`LESSEQUAL`/`CARRY`, `AND` con constante de bit alto) lo cambia a
+sin signo (`negcmpu`/`negand`: `ulong`). El mini imprime SIEMPRE
+`uint32_t`/`uint64_t` — divergencia sistemática que también genera los casts
+`(int32_t)(uint32_t)` residuales de las comparaciones con signo. Portarlo
+exige tocar las aserciones de firma de ~73 sitios en `test_arm.py`/`test_arm_print.py`
+(re-fixture a la verdad Ghidra) — backlog explícito de la sesión 25.
+
+- **Pruebas**: 632 + 294 subtests OK en cada commit de la sesión
+  (`64226203`, `c9d78d89`, `36a012c5`, `2927a7d1`, `3f758255`).
