@@ -10228,9 +10228,9 @@ def _unary(op: str, value: _Expr, bits: int) -> _Expr:
         and value.kind == "op"
         and value.value in {"eq", "ne"}
         and len(value.args) == 2
-        and value.args[1].kind == "const"
-        and int(value.args[1].value) == 0
     ):
+        # RuleBoolNegate: negar una igualdad la vuelve desigualdad (y al
+        # reves) con los mismos operandos.
         inverse = "ne" if value.value == "eq" else "eq"
         return _binary(inverse, value.args[0], value.args[1], 1)
     if (
@@ -10263,7 +10263,7 @@ def _fold_neqv_to_signed_compare(op: str, left: _Expr, right: _Expr):
     comparacion firmada equivalente: ``NOTEQUAL(SLESS(a-b, 0), SBORROW(a, b))``
     -> ``a < b`` y ``EQUAL(...)`` -> ``a <= b``."""
     def peel(node: _Expr) -> _Expr:
-        while node.kind in {"zext", "sext", "trunc", "extract"} and node.args:
+        while node.kind in {"zext", "sext", "trunc", "extract", "cast"} and node.args:
             node = node.args[0]
         return node
 
@@ -10313,6 +10313,42 @@ def _fold_neqv_to_signed_compare(op: str, left: _Expr, right: _Expr):
     return None
 
 
+def _fold_ne_and_le_to_less(left: _Expr, right: _Expr):
+    """``a != b && b <= a`` (o ``a == b && a < b``) se pliega a la
+    comparacion estricta equivalente; Ghidra imprime ``cset gt`` tras
+    ``cmp x0,x1`` como ``param_2 < param_1``."""
+    def peel(node: _Expr) -> _Expr:
+        while node.kind in {"zext", "sext", "trunc", "extract", "cast"} and node.args:
+            node = node.args[0]
+        return node
+
+    def same(x: _Expr, y: _Expr) -> bool:
+        x, y = peel(x), peel(y)
+        if x.kind != y.kind or x.value != y.value:
+            return False
+        xa, ya = x.args or (), y.args or ()
+        return len(xa) == len(ya) and all(same(a, b) for a, b in zip(xa, ya))
+
+    for ne_side, le_side in ((left, right), (right, left)):
+        ne_node = peel(ne_side)
+        le_node = peel(le_side)
+        if ne_node.kind != "op" or ne_node.value != "ne" or len(ne_node.args or ()) != 2:
+            continue
+        if le_node.kind != "op" or le_node.value not in {"ule", "sle"} or len(le_node.args or ()) != 2:
+            continue
+        a, b = ne_node.args
+        la, lb = le_node.args
+        # Ghidra's RuleLessNotEqual conserva los operandos del (s)lessequal al
+        # cambiar el opcode a (s)less: se reutilizan sus nodos tal cual (con
+        # sus bits).  La desigualdad es simetrica (a != b), asi que el orden
+        # de la comparacion estricta es SIEMPRE el del (s)lessequal:
+        #   a != b && X <= Y  <=>  X < Y   (con {X, Y} = {a, b}).
+        if (same(a, la) and same(b, lb)) or (same(a, lb) and same(b, la)):
+            strict = "ult" if le_node.value == "ule" else "slt"
+            return _binary(strict, la, lb, le_node.bits or 1)
+    return None
+
+
 def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
     if op in {"ugt", "uge", "sgt", "sge"}:
         # Ghidra impre SIEMPRE las relaciones mayores como formas menores con
@@ -10344,6 +10380,12 @@ def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
         or (right.kind == "const" and int(right.value) == 0)
     ):
         return _const(0, bits)
+    if op == "land":
+        # a != b && b <= a  <=>  b < a (identidad entera; Ghidra imprime
+        # 'cset gt' como `param_2 < param_1`, verdad Ghidra 12.2).
+        folded = _fold_ne_and_le_to_less(left, right)
+        if folded is not None:
+            return folded
     if op in {"eq", "ne"} and left == right:
         return _const(int(op == "eq"), 1)
     if op in {"eq", "ne"}:
