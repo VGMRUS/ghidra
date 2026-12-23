@@ -348,7 +348,6 @@ class ArmArtifactsBuilder:
         definition and its last read inlines the same way.
         """
         use_count: dict[int, int] = {}
-        single_user: dict[int, object] = {}
         use_addresses: dict[int, list[int]] = {}
 
         def root(value_id: int) -> int:
@@ -372,10 +371,6 @@ class ArmArtifactsBuilder:
             if user is not None:
                 use_addresses.setdefault(value_id, []).append(
                     user.instruction_address
-                )
-                previous = single_user.get(value_id)
-                single_user[value_id] = (
-                    user if previous is None and use_count[value_id] == 1 else False
                 )
 
         block_last_address: dict[int, int] = {}
