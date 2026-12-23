@@ -1212,7 +1212,15 @@ class ArmArtifactsBuilder:
             and site.register_values
         ):
             _name, operand = site.register_values[0]
-            expression = self._operand_expr(operand, self.bits)
+            ret_width = self.bits
+            ret_type = self.signature.return_type
+            if ret_type.startswith(("uint", "int")) and ret_type.endswith("_t"):
+                digits = ret_type[4:-2] if ret_type.startswith("uint") else ret_type[3:-2]
+                try:
+                    ret_width = min(self.bits, int(digits))
+                except ValueError:
+                    ret_width = self.bits
+            expression = self._operand_expr(operand, ret_width)
             return f"return {self._render_expr(expression)};"
         return "return;"
 
