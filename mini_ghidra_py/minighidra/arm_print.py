@@ -335,9 +335,13 @@ def _untyped_load_cast(rendered: str, bits: int) -> str:
     else:
         target = "undefined8"
     for prefix in ("uint8_t", "uint16_t", "uint32_t", "uint64_t"):
-        needle = f"*({prefix} *)("
-        if rendered.startswith(needle):
-            return f"*({target} *)(" + rendered[len(needle):]
+        # El render del engine es ``*(uintN_t *)(addr)`` pero el derecho de
+        # un store puede llegar como ``*(uintN_t *)addr`` sin parentesis:
+        # ambas formas se reescriben al cast undefinedN.
+        for needle in (f"*({prefix} *)(", f"*({prefix} *)"):
+            if rendered.startswith(needle):
+                suffix = "(" if needle.endswith("(") else ""
+                return f"*({target} *)" + suffix + rendered[len(needle):]
     return rendered
 
 

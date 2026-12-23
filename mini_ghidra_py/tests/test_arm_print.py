@@ -143,7 +143,7 @@ class ArmPrintC(unittest.TestCase):
         # load izquierdo que Ghidra imprime sin cast (`*param_1`, por el
         # puntero tipado `undefined8 *param_1`) y el cast interno
         # `*(long *)` de la direccion.
-        self.assertIn("*(undefined8 *)(param_2 + 0x18) = *(uint64_t *)param_1;", printed)
+        self.assertIn("*(undefined8 *)(param_2 + 0x18) = *(undefined8 *)param_1;", printed)
         self.assertIn("*(undefined4 *)(param_1 + 4) = *(undefined4 *)(param_2 + 0x20);", printed)
         self.assertNotIn("v18 =", printed)
         self.assertNotIn("v54 =", printed)
