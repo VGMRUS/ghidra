@@ -1230,3 +1230,17 @@ param_1 + 2; if (0x61 < uVar1) { uVar1 = 0; } return uVar1; }` vs mini con
 φs — **otro hueco de port identificado**: Ghidra elimina los φs recuperando la
 secuencia if/assign (`uVar1 = param_1 + 2; if (...) { uVar1 = 0; } return
 uVar1;`).
+
+### Sesión 25 — cierre (21:47:51 UTC): matriz final **36/37 EXACTOS totales**
+
+Barrido completo final (`out/session25_FINAL.txt`): **36 de 37 fixtures
+diferenciales son exactos en firma Y cuerpo, byte a byte, contra Ghidra 12.2**
+(t_addw, t_addw2, t_addx2, t_subw, t_cmpw_s, t_cmpx_s, t_cmpx_u, t_cmpx_e,
+t_andw, t_shlw, t_mull, negcmp, negcmpu, flag_cs, flag_vs, flag_lt, flag_gt,
+flag_lo, flag_eq, flag_lt0, negadd_l, negadd_w, negand, negor, negshl, shl1,
+shl2, shl4, shl4add, shlv, a64_bitfield, tb_mov, tb_copy, tb_loop, tb_lt0,
+a64_loop). El único delta restante es `a64_compare_hi` (SLEIGH: `b.hi` emite
+`INT_SLESS` en pypcode donde Ghidra emite `INT_LESS` — documentado arriba).
+
+La suite completa queda **637 passed + 294 subtests, 0 failed** al cierre de la
+sesión.
