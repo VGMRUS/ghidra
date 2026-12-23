@@ -8165,6 +8165,11 @@ class SemanticDecompiler:
             if value is None:
                 value = CRawExpression(self._render_legacy(expression.args[0]))
             return CCall(CIdentifier("isnan"), (value,))
+        if kind == "flag_call" and len(expression.args) == 2:
+            arguments = tuple(
+                self._expression_child_ast(argument) for argument in expression.args
+            )
+            return CCall(CIdentifier(str(expression.value)), arguments)
         if kind == "fp_func" and len(expression.args) == 2:
             left, right = (
                 self._expression_child_ast(argument)
@@ -10228,10 +10233,95 @@ def _unary(op: str, value: _Expr, bits: int) -> _Expr:
     ):
         inverse = "ne" if value.value == "eq" else "eq"
         return _binary(inverse, value.args[0], value.args[1], 1)
+    if (
+        op == "boolnot"
+        and value.kind == "op"
+        and value.value in {"ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"}
+        and len(value.args) == 2
+    ):
+        # Ghidra's RuleBoolNegate (ruleaction.cc) sobre una comparacion:
+        # negar una comparacion la invierte con los MISMOS operandos
+        # (!(a <= b) => a > b); la forma canonica menor con los operandos
+        # intercambiados la aplica despues la regla de normalizacion.
+        flipped = {
+            "ult": "uge",
+            "ule": "ugt",
+            "ugt": "ule",
+            "uge": "ult",
+            "slt": "sge",
+            "sle": "sgt",
+            "sgt": "sle",
+            "sge": "slt",
+        }[value.value]
+        return _binary(flipped, value.args[0], value.args[1], value.bits or 1)
     return _Expr("unary", op, args=(value,), bits=bits)
 
 
+def _fold_neqv_to_signed_compare(op: str, left: _Expr, right: _Expr):
+    """Ghidra's ``RuleSborrow`` (ruleaction.cc), segunda mitad: el patron
+    ``N != V`` / ``N == V`` de los flags con signo de ARM se pliega a la
+    comparacion firmada equivalente: ``NOTEQUAL(SLESS(a-b, 0), SBORROW(a, b))``
+    -> ``a < b`` y ``EQUAL(...)`` -> ``a <= b``."""
+    def peel(node: _Expr) -> _Expr:
+        while node.kind in {"zext", "sext", "trunc", "extract"} and node.args:
+            node = node.args[0]
+        return node
+
+    def same(x: _Expr, y: _Expr) -> bool:
+        x, y = peel(x), peel(y)
+        if x.kind != y.kind or x.value != y.value:
+            return False
+        xa, ya = x.args or (), y.args or ()
+        if len(xa) != len(ya):
+            return False
+        return all(same(a, b) for a, b in zip(xa, ya))
+
+    for flag_side, sign_side in ((right, left), (left, right)):
+        flag = peel(flag_side)
+        if flag.kind != "flag_call" or not str(flag.value).startswith("SBORROW"):
+            continue
+        if len(flag.args or ()) != 2:
+            continue
+        sign = peel(sign_side)
+        if sign.kind != "op" or sign.value not in {"slt", "sge"} or len(sign.args or ()) != 2:
+            continue
+        zero_side = sign.args[1]
+        if zero_side.kind == "const" and int(zero_side.value or 0) == 0:
+            # INT_SLESS(xvn, 0): zside = 1
+            zside = 1
+            diff = peel(sign.args[0])
+        elif sign.args[0].kind == "const" and int(sign.args[0].value or 0) == 0:
+            # INT_SLESS(0, xvn): zside = 0
+            zside = 0
+            diff = peel(sign.args[1])
+        else:
+            continue
+        if diff.kind != "op" or diff.value != "sub" or len(diff.args or ()) != 2:
+            continue
+        # gatherTwoTermsSubtract/Root: la resta de los dos lados debe coincidir
+        # con los operandos del sborrow (tras desenvolver casts).
+        a, b = flag.args
+        if same(diff.args[0], a) and same(diff.args[1], b):
+            # Ghidra coloca los operandos segun zside:
+            #   NOTEQUAL -> INT_SLESS(avn en 1-zside, bvn en zside)
+            #   EQUAL    -> INT_SLESSEQUAL(avn en zside, bvn en 1-zside)
+            if op == "ne":
+                first, second = (a, b) if zside == 1 else (b, a)
+                return _binary("slt", first, second, sign.bits or 1)
+            first, second = (b, a) if zside == 1 else (a, b)
+            return _binary("sle", first, second, sign.bits or 1)
+    return None
+
+
 def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
+    if op in {"ugt", "uge", "sgt", "sge"}:
+        # Ghidra impre SIEMPRE las relaciones mayores como formas menores con
+        # los operandos intercambiados (verdad Ghidra 12.2: `cset gt` tras
+        # `cmp x0,x1` imprime `param_2 < param_1`; la misma regla vale para
+        # ramas y para valores).  Solo aplica a comparaciones enteras: las
+        # flotantes (fgt/fge) no pasan por aqui.
+        flipped = {"ugt": "ult", "uge": "ule", "sgt": "slt", "sge": "sle"}[op]
+        return _binary(flipped, right, left, bits)
     if op in {"eq", "ne"}:
         if right.kind == "const" and int(right.value) in {0, 1}:
             unwrapped = _unwrap_sleigh_boolean(left)
@@ -10256,6 +10346,18 @@ def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
         return _const(0, bits)
     if op in {"eq", "ne"} and left == right:
         return _const(int(op == "eq"), 1)
+    if op in {"eq", "ne"}:
+        folded = _fold_neqv_to_signed_compare(op, left, right)
+        if folded is not None:
+            return folded
+    if op in {"eq", "ne"} and right.kind == "const" and int(right.value or 0) == 0:
+        # Ghidra's RuleEqual2Zero (ruleaction.cc), tambien en el path de
+        # valores: (A - B) ==/!= 0 -> A ==/!= B.
+        if left.kind == "op" and left.value == "sub" and len(left.args) == 2:
+            return _binary(op, left.args[0], left.args[1], left.bits or bits)
+    if op in {"eq", "ne"} and left.kind == "const" and int(left.value or 0) == 0:
+        if right.kind == "op" and right.value == "sub" and len(right.args) == 2:
+            return _binary(op, right.args[0], right.args[1], right.bits or bits)
     if op in {"add", "or", "xor"} and right.kind == "const" and int(right.value) == 0:
         return _resize(left, bits)
     if op in {"add", "or", "xor"} and left.kind == "const" and int(left.value) == 0:

@@ -751,7 +751,30 @@ class ArmArtifactsBuilder:
         if opcode in {"INT_CARRY", "INT_SCARRY", "INT_SBORROW"} and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
-            return _binary("add", left, right, bits)
+            # Los ops de flag NO son sumas: Ghidra los imprime como llamadas
+            # con el tamano en bytes del primer operando como sufijo
+            # (TypeOpIntCarry::getOperatorName: "CARRY" + size) y sus reglas
+            # (RuleSborrow/RuleScarry/RuleCarryElim) pliegan los casos triviales
+            # a la constante falsa.
+            right_zero = right.kind == "const" and int(right.value or 0) == 0
+            left_zero = left.kind == "const" and int(left.value or 0) == 0
+            if right_zero and opcode in {"INT_SBORROW", "INT_SCARRY", "INT_CARRY"}:
+                return _const(0, 1)
+            if left_zero and opcode == "INT_SCARRY":
+                return _const(0, 1)
+            if opcode == "INT_CARRY" and right.kind == "const":
+                # RuleCarryElim: carry(x, c) -> (-c) <= x (unsigned).
+                const_bits = right.bits or bits or 32
+                mask = (1 << const_bits) - 1
+                negated = (-int(right.value or 0)) & mask
+                return _binary("ule", _const(negated, const_bits), left, 1)
+            name = {
+                "INT_CARRY": "CARRY",
+                "INT_SCARRY": "SCARRY",
+                "INT_SBORROW": "SBORROW",
+            }[opcode]
+            size_bytes = max(1, (inputs[0].size_bits or bits or 8) // 8)
+            return _Expr("flag_call", f"{name}{size_bytes}", (left, right), 1)
         name = self.renderer.name_of(operation.output_value)
         return _Expr("var", self._resolve_alias(name), (), bits)
 

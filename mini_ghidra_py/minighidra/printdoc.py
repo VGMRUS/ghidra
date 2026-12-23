@@ -1292,6 +1292,17 @@ class ExpressionConverter:
                     ctype=self.resolver.integer(1, False),
                     bits=1,
                 )
+        if kind == "flag_call":
+            # Los ops de flag de Ghidra se imprimen como llamadas con el
+            # tamano del operando en bytes (CARRY8/SCARRY8/SBORROW8).
+            converted = tuple(self.convert(arg, op) for arg in args)
+            return self._func(
+                str(value),
+                converted,
+                self.resolver.integer(1, False) if self.resolver else None,
+                op,
+                bits=1,
+            )
         if kind == "fp_func":
             converted = tuple(self.convert(arg, op) for arg in args)
             width = bits or 80
