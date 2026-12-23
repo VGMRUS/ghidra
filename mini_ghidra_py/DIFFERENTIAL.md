@@ -1165,3 +1165,49 @@ los tests con spellings obsoletos se re-fixturearon a la verdad Ghidra capturada
 (regla dura: nunca debilitar; re-fixturear a la verdad). 4 commits empujados:
 `01f87184` (tipado de firmas ARM), `da73bf04` (castStandard en el printer),
 `ead617e4` (re-fixtures de casts), `c9cf96ec` (arithmeticOutputStandard).
+
+### Sesión 25 — tramo final (21:39→21:45 UTC): barrido ampliado — 5 shl* EXACTOS y la taxonomía de over-seeding con evidencia concreta
+
+**Nuevos EXACTOS byte a byte contra Ghidra 12.2** (firmas Y cuerpos):
+`shl1` → `long shl1(long param_1) { return param_1 * 2 + -0x18; }`,
+`shl2` → `long shl2(long param_1) { return param_1 << 2; }`,
+`shl4` → `long shl4(long param_1) { return param_1 << 4; }`,
+`shl4add` → `long shl4add(long param_1) { return param_1 * 0x10 + -0x18; }`,
+`shlv` → `long shlv(long param_1,ulong param_2) { return param_1 <<
+(param_2 & 0x3f); }`. Total de la matriz: **35/36 fixtures exactos en firma
+y cuerpo** (evidencia: `out/session25_matrix_final.txt`,
+`out/session25_more_truth.txt`, `out/session25_more_matrix.txt`).
+
+**Deltas de over-seeding/DCE descubiertos con evidencia concreta** (todos
+capturados contra Ghidra 12.2 real; son la taxonomía de over-seeding del
+backlog, ahora con casos reproducibles):
+
+| fixture | mini (sobre-declara) | Ghidra 12.2 (verdad) |
+|---|---|---|
+| `negadd` | `long negadd(long param_1)` con store/load de pila visibles | `undefined8 negadd(undefined8 param_1) { return param_1; }` — **DCE elimina el par store/load sin efecto** |
+| `neglive` | 8 parámetros | `undefined8 neglive(undefined8 param_1) { FUN_00001018(); return param_1; }` — **solo declara el usado** |
+| `neglive2` | 8 parámetros | `undefined8 neglive2(undefined8 param_1,undefined8 param_2,undefined8 param_3,code *param_4) { (*param_4)(); return param_1; }` — **`code *param_4`: puntero a función** |
+| `t_taken` (x86) | `void taken(uint32_t param_1) { if (10 < (int32_t)(uint32_t)param_1) { *(uint32_t *)(0x3011) = 0x2a; } }` | `void processEntry taken(void) { int in_EDI; if (10 < in_EDI) { _DAT_00003011 = 0x2a; } }` — **sin parámetros; `in_EDI` es registro de entrada y la global es `_DAT_00003011`** |
+| `t_while` (x86) | `void whilef(uint32_t param_1)` con `phi_rdi_loc_1000` | `void processEntry whilef(void) { int in_EDI; for (; 0 < in_EDI; in_EDI = in_EDI + -1) { } return; }` |
+| `a64_call_frame` | 8 parámetros `undefined8` | `void a64_call_frame(void) { FUN_00001014(); return; }` — **0 parámetros: la llamada no consume argumentos** |
+
+Otros deltas de flujo capturados (`out/session25_flow_matrix.txt`):
+`a64_load_store` — Ghidra tipa el primer parámetro como **puntero**
+(`undefined8 *param_1`) y los loads sin tipo salen `undefined8`/`undefined4`
+(el mini imprime `uint64_t`/`uint32_t`); `a64_deref_chain` — el retorno de un
+load es `undefined4` (sin tipar), no `int`; `t_cond` — Ghidra pliega
+`if/return` en **`bool entry(long param_1) { return param_1 != 0; }`** mientras
+el mini deja `if (param_1 != 0) { } v0 = phi(param_1,1); return v0;` — el
+patrón IR exacto del pliegue (return condense): CBRANCH(INT_EQUAL(param_1,0))
+con φ(param_1,1) en el retorno, que es literalmente `param_1 != 0`.
+
+**Intento de fix x86 revertido**: aplicar la elisión de casts de retorno en el
+emit x86 (`decompiler.py`) falló porque `_render` pertenece al `_c_emitter`,
+no a `SemanticDecompiler` (218 tests roto → **revertido con `git checkout`,
+suite verde de nuevo**). El delta x86 exacto queda documentado en
+`out/session25_x86_matrix.txt`: `fsub16/fsubv/faddneg` — mini
+`uint64_t fsub16(uint64_t param_1) { return (uint64_t)(uint32_t)(uint32_t)
+(param_1 + -0x10); }` vs Ghidra `int fsub16(int param_1) { return param_1 +
+-0x10; }`. El port del tipado x86 requiere (a) firmas `int` de 32 bits y (b)
+la elisión de la cadena de ensanchado en el render del emitter C — próximo
+paso con la API correcta.
