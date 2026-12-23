@@ -94,6 +94,20 @@ class ArmPrintC(unittest.TestCase):
         ]
         self.assertEqual(assignments, [])
 
+    def test_loop_counter_phis_group_as_32_bit_variables(self) -> None:
+        # a64_loop: mov w0,#0; cbz w1, ret; loop: add w0,w0,#1; sub w1,w1,#1;
+        # cbnz w1, loop; ret — the byte-granular heritage phis of the two
+        # w-register counters must regroup as whole 32-bit merges (Ghidra's
+        # varnode heritage: w0 IS a 4-byte varnode), not as per-byte locals
+        # with shift/or reassembly towers.
+        code = bytes.fromhex("00008052810000340004001121040051c1ffff35c0035fd6")
+        analyzer = self.analyze(code, "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn("v0 = phi(0,v0 + 1);", printed)
+        self.assertIn("v4 = phi((uint32_t)param_2,v4 - 1);", printed)
+        self.assertNotIn("<< 0x18", printed)
+        self.assertNotIn("uint8_t v8", printed)
+
 
 if __name__ == "__main__":
     unittest.main()

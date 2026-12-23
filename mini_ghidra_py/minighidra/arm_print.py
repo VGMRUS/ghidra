@@ -472,23 +472,51 @@ class ArmArtifactsBuilder:
         for phi in self._phis:
             by_block.setdefault(phi.block_id, []).append(phi)
         for block_id, phis in by_block.items():
-            by_register: dict[str, list] = {}
-            for phi in phis:
-                location = phi.location
-                if location is None or location.space != "register":
+            # El heritage de Ghidra vive sobre várnodos (registro, offset,
+            # tamaño): un acceso de 4 bytes a w0 ES un várnodo de 4 bytes
+            # en el offset de x0, y su MULTIEQUAL se imprime como una sola
+            # fusion de 4 bytes.  Se agrupan las rachas contiguas de phis
+            # de bytes y se busca el registro cuyo span coincide EXACTAMENTE
+            # con la racha (w0 para 4 bytes, x0 para 8); el requisito
+            # anterior de registro completo dejaba sin agrupar los contadores
+            # de bucle de 32 bits y sus torres de bytes se imprimian crudas.
+            located = [
+                phi
+                for phi in phis
+                if phi.location is not None and phi.location.space == "register"
+            ]
+            located.sort(key=lambda phi: phi.location.offset)
+            byte_register = getattr(self.renderer, "byte_register", {})
+            runs: list[list] = []
+            run_register: list[str | None] = []
+            for phi in located:
+                mapping = byte_register.get(phi.location.offset)
+                reg_name = mapping[0] if mapping is not None else None
+                # Los registros contiguos en el espacio (x0 y x1 lo estan)
+                # no forman una sola racha: se corta donde cambia el
+                # registro que contiene el byte.
+                if (
+                    runs
+                    and reg_name is not None
+                    and phi.location.offset == runs[-1][-1].location.offset + 1
+                    and reg_name == run_register[-1]
+                ):
+                    runs[-1].append(phi)
+                else:
+                    runs.append([phi])
+                    run_register.append(reg_name)
+            for members in runs:
+                start = members[0].location.offset
+                size = len(members)
+                register_name = None
+                for candidate, span in registers.items():
+                    if span.offset == start and span.size == size:
+                        register_name = candidate
+                        break
+                if register_name is None:
                     continue
-                span = getattr(self.renderer, "byte_register", {}).get(location.offset)
-                if span is None:
-                    continue
-                by_register.setdefault(span[0], []).append(phi)
-            for register_name, members in by_register.items():
                 span = registers.get(register_name)
                 if span is None:
-                    continue
-                start = span.offset
-                members.sort(key=lambda phi: phi.location.offset)
-                offsets = [phi.location.offset for phi in members]
-                if offsets != list(range(start, start + span.size)):
                     continue
                 name = self._resolve_alias(
                     self.renderer.name_of(members[0].output_value)
@@ -497,14 +525,16 @@ class ArmArtifactsBuilder:
                 for phi in members:
                     for block, value_id in phi.incoming:
                         incoming.setdefault(block, []).append(value_id)
-                runs = tuple(tuple(incoming[block]) for block in sorted(incoming))
+                incoming_runs = tuple(
+                    tuple(incoming[block]) for block in sorted(incoming)
+                )
                 group = {
                     "name": name,
                     "block_id": block_id,
                     "bytes": tuple(phi.output_value for phi in members),
                     "offset": start,
                     "size_bits": span.size * 8,
-                    "incoming": runs,
+                    "incoming": incoming_runs,
                 }
                 self._phi_groups.append(group)
                 for value_id in group["bytes"]:
