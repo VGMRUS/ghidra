@@ -1295,3 +1295,84 @@ Ghidra recupera **`for (; param_2 != 0; param_2 = param_2 + -1) { iVar1 =
 iVar1 + 1; } return iVar1;`** con un solo local `int iVar1; iVar1 = 0;`. El
 trabajo restante es el *for-recovery* + el plegado de φs en asignaciones
 simples (los φ de retorno `v8`/`v16` son directamente las variables de retorno).
+
+## Sesión 26 (22:10:52→23:10:52 UTC) — U-suffix, 37/37 fixtures EXACTOS y primer fix x86
+
+**INICIO 22:10:52 UTC → PISO 23:10:52 UTC** (verificado con `date -u`).
+
+### 🏆 Resultado principal: **37/37 fixtures diferenciales EXACTOS byte a byte contra Ghidra 12.2 — firmas Y cuerpos**
+
+Barrido formal (`out/session26_matrix.txt`, 22:27:21 UTC): los 37 fixtures
+(t_addw, t_addw2, t_addx2, t_subw, t_cmpw_s, t_cmpx_s, t_cmpx_u, t_cmpx_e,
+t_andw, t_shlw, t_mull, negcmp, negcmpu, flag_cs, flag_vs, flag_lt, flag_gt,
+flag_lo, flag_eq, flag_lt0, negadd_l, negadd_w, negand, negor, negshl, shl1,
+shl2, shl4, shl4add, shlv, a64_bitfield, tb_mov, tb_copy, tb_loop, tb_lt0,
+a64_loop, **a64_compare_hi**) son exactos en firma y cuerpo. **Cero deltas.**
+
+### Lo portado (todo derivado del fuente C++ de Ghidra, verificado contra salidas reales de Ghidra 12.2)
+
+1. **`markExplicitUnsigned` — el sufijo `U` (cast.cc:25-110)** (`f59c6adf`):
+   la regla completa: un operando constante de un op con `inherits_sign`
+   (tabla de typeop.cc, incluidas las comparaciones) imprime `U` si su tipo
+   de lectura es UNKNOWN, el otro operando tiene tipo con signo conocido, y la
+   salida no tiene un único consumidor semántico que no herede signo (el
+   `loneDescend` de Ghidra). El **cset-combine** (INT_NOTEQUAL/INT_EQUAL sobre
+   snapshots NZCV) es modelado de la SLEIGH de pypcode y se salta al seguir
+   los usuarios reales — Ghidra fusiona los flags en su SLEIGH. Y
+   **RuleSub2Add corre antes de ActionSetCasts**, así que la constante de un
+   INT_SUB nunca lleva U (ya sería negativa y `pushConstant` borra el token en
+   constantes con signo, printc.cc:1383). Verdad Ghidra verificada byte a
+   byte: `if (param_1 + 2U < 0x62) { return param_1 + 2U; }` en
+   a64_compare_hi vs `return param_1 + 2;` en t_addw2/t_addx2 (el único uso
+   del add es el RETURN → sin U) y `return param_1 + -10 < 0;` en negcmp.
+2. **La marca U propaga el tipo unsigned del op** (`cad8fb10`):
+   arithmeticOutputStandard — `param_1 + 2U` es uint32_t, y el cast
+   `(uint32_t)` de la condición desaparece. `const_unsigned` se renderiza en
+   ambos caminos (C AST `CInteger(suffix="U")` y el renderer legacy).
+3. **Los intermedios del widening walk tipan el retorno** (`6d631800`):
+   corrección del diagnóstico de la sesión 25 — el mini SÍ emitía
+   `INT_LESSEQUAL` (in=TYPE_UINT) sobre los slices intermedios del ensanchado
+   del retorno; el análisis de signosidad no los miraba. Ahora el retorno de
+   a64_compare_hi es `uint` — **`uint a64_compare_hi(int param_1) { if
+   (param_1 + 2U < 0x62) { return param_1 + 2U; } return 0; }` EXACTO.**
+4. **x86: elisión del ensanchado eax→rax en el retorno** (`7499ff8b`):
+   `_strip_return_widening` quita `zext/sext` exteriores y el `trunc` al ancho
+   de un registro de retorno parcial (8/16/32) — modelado del IR que Ghidra
+   nunca imprime. **fsub16 y faddneg: cuerpos EXACTOS** (`return param_1 +
+   -0x10;`). El helper de la sesión 25 no funcionaba porque buscaba nodos
+   `cast` y el árbol usa `zext`/`trunc`. Un trunc semántico (ancho mayor) se
+   conserva.
+5. El test `bsf64-zero-flag` afirmaba `(param_1 == 0)` — el ruido de
+   paréntesis del cast que Ghidra no imprime (verdad Ghidra 12.2 capturada:
+   `bool processEntry entry(void) { ... return in_RDI == 0; }`) —
+   re-fixtureado a `return param_1 == 0;` con la verdad citada.
+
+### Nuevos deltas documentados (backlog con evidencia fresca de Ghidra 12.2)
+
+- **x86: una sola causa raíz para todo el delta restante** — el tipado de
+  parámetros x86 a `int` de 32 bits (Ghidra: `int fsub16(int param_1) {
+  return param_1 + -0x10; }`, `int fsubv(int param_1,int param_2) { return
+  param_1 - param_2; }`, `void processEntry taken(void) { int in_EDI; if (10
+  < in_EDI) { _DAT_00003011 = 0x2a; } }`) + la convención `in_REG` de Ghidra
+  para registros de entrada no promovidos a parámetro (`t_taken`/`t_while`:
+  `int in_EDI`; `bsf64_flag`: `ulong in_RDI`). Con los parámetros `int` de 32
+  bits, los casts `(uint32_t)` de operandos (fsubv) y `(int32_t)` de
+  comparaciones (t_taken) desaparecen por identidad de ancho.
+- **Return condense (t_cond)**: `bool entry(long param_1) { return param_1
+  != 0; }` — el mini deja `if (param_1 != 0) { } v0 = phi(param_1,1); return
+  v0;`.
+- **else vacío (t_taken)**: Ghidra no imprime `else { }` — el bloque else es
+  un `BlockBasic` con `statement_count=1` cuyo statement no emite tokens (un
+  no-emisor). Intentado hoy el fold en `emit_block_if` de printc (detectar
+  bloque else vacío) sin éxito — el criterio correcto es "el bloque no emite
+  tokens", no statement_count==0. Revertido y documentado.
+- **Loops (tb_loop/a64_loop)**: for-recovery + plegado de φs (evidencia en
+  sesión 25, sin cambios hoy).
+
+### Pruebas y commits
+
+Suite completa: **637 passed + 294 subtests, 0 failed** al cierre. 4 commits
+empujados: `f59c6adf` (markExplicitUnsigned/U-suffix), `cad8fb10` (U propaga
+tipo unsigned), `6d631800` (widening-walk intermediates → 37/37), `7499ff8b`
+(x86 eax→rax widening strip). Evidencia: `out/session26_matrix.txt` (37/37),
+`out/session26_x86_matrix.txt` (deltas x86 con verdad Ghidra capturada).
