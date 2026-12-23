@@ -1244,3 +1244,39 @@ a64_loop). El único delta restante es `a64_compare_hi` (SLEIGH: `b.hi` emite
 
 La suite completa queda **637 passed + 294 subtests, 0 failed** al cierre de la
 sesión.
+
+### Sesión 25 — plan accionable de los siguientes ports (evidencia capturada hoy)
+
+1. **Loads sin tipar → `undefinedN`** (la extensión natural de la regla "untyped
+   return → undefinedN"): verdad Ghidra 12.2 `void a64_load_store(undefined8
+   *param_1,long param_2) { *(undefined8 *)(param_2 + 0x18) = *param_1;
+   *(undefined4 *)((long)param_1 + 4) = *(undefined4 *)(param_2 + 0x20); }` y
+   `undefined4 a64_deref_chain(long param_1) { return *(undefined4 *)(*(long
+   *)(param_1 + 8) + 0x10); }` — el VALOR de un load cuyo resultado no se tipa
+   por uso sale `undefinedN`, y el puntero se tipa a partir del valor cargado
+   (`undefined8 *param_1`). El mini imprime `uint64_t`/`uint32_t` en ambos.
+   Cambio sistémico (afecta todos los loads) — hacerlo con la suite como red
+   de seguridad y re-fixtureando a la verdad Ghidra.
+2. **Over-seeding de parámetros** (6 fixtures con evidencia en la tabla de
+   arriba): Ghidra no declara parámetros no usados (`neglive`: solo param_1;
+   `a64_call_frame`: 0 parámetros), nombra registros de entrada `in_REG` en
+   lugar de promoverlos a parámetros (`t_taken`/`t_while` x86: `int in_EDI`),
+   y tipa punteros a función (`neglive2`: `code *param_4`).
+3. **Return condense** (`t_cond`): plegar `if (cond) { } v = phi(A,B); return
+   v;` — donde el CBRANCH decide entre A y B y el resultado es booleano — a
+   `return cond;` (verdad Ghidra 12.2: `bool entry(long param_1) { return
+   param_1 != 0; }`). Patrón IR exacto documentado arriba.
+4. **Eliminación de φs en secuencias if/assign** (`arm32_compare`): verdad
+   Ghidra 12.2 `uint processEntry arm32_compare(int param_1) { uint uVar1;
+   uVar1 = param_1 + 2; if (0x61 < uVar1) { uVar1 = 0; } return uVar1; }` — el
+   mini deja `v0 = phi(param_1,v71)` con 3 locales.
+5. **x86**: (a) firmas `int` de 32 bits (Ghidra `int fsub16(int param_1)`);
+   (b) la elisión de la cadena de ensanchado `(uint64_t)(uint32_t)` debe
+   hacerse en el `_render`/emitter C del pipeline x86 (los casts los añade el
+   render, no el árbol `_Expr` — verificado hoy).
+6. **Sufijo `U`** (`markExplicitUnsigned`, cast.cc:25-110): un operando
+   constante de un op que hereda signo imprime `U` si su tipo de lectura es
+   UINT y el otro operando es INT (verdad Ghidra 12.2: `return param_1 + 2U <
+   0x62;` en a64_compare_hi) — cerraría el cuerpo del único fixture restante.
+7. **Cast de constante en el cuerpo de `a64_compare_hi`**: mini imprime
+   `(uint32_t)param_1 + 2 < 0x62` — Ghidra `param_1 + 2U < 0x62`.
