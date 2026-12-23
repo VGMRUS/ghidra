@@ -1280,3 +1280,8 @@ sesión.
    0x62;` en a64_compare_hi) — cerraría el cuerpo del único fixture restante.
 7. **Cast de constante en el cuerpo de `a64_compare_hi`**: mini imprime
    `(uint32_t)param_1 + 2 < 0x62` — Ghidra `param_1 + 2U < 0x62`.
+
+**Robustez verificada al cierre (21:49:38 UTC)**: los **54 binarios de fixture**
+del directorio (`a64_*`, `arm32_*`, `flag_*`, `neg*`, `shl*`, `t_*`, `tb_*`,
+`thumb_compare`, `negconst_x86_64`) descomilan en el mini sin excepción ni
+crash (evidencia: `out/session25_robustness.txt`) — 54 OK, 0 CRASH.
