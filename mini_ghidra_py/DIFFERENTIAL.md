@@ -1037,3 +1037,18 @@ exige tocar las aserciones de firma de ~73 sitios en `test_arm.py`/`test_arm_pri
 
 - **Pruebas**: 632 + 294 subtests OK en cada commit de la sesión
   (`64226203`, `c9d78d89`, `36a012c5`, `2927a7d1`, `3f758255`).
+
+### Sesión 24 — nota x86: el mismo ruido de casts tiene la MISMA raíz
+
+Comprobado sobre `negconst_x86_64` (20:45 UTC): el retorno x86 de `faddneg`
+imprime `(uint64_t)(uint32_t)(uint32_t)(param_1 + -0x10)` donde Ghidra
+imprime `param_1 + -0x10`. El árbol del IR es `zext(trunc(add(param_1, -16)))`
+— la truncación a 32 bits del retorno `int` es SEMÁNTICA REAL en x86-64 — pero
+Ghidra no imprime casts porque tipa el parámetro y el retorno como `int` de 32
+bits (todo el cálculo es de 32 bits, sin truncar). El mini los tipa
+`uint64_t`, de ahí los casts. **Conclusión: el ruido de casts residuales de
+ambas arquitecturas comparte una sola causa — el tipado de parámetros y
+retorno de Ghidra (signosidad + spelling + ancho), no la impresión.** Elidir
+el `zext(trunc(...))` en el retorno x86 NO sería fiel en general (truncaciones
+semánticas reales) — el trabajo correcto es el port de tipado de firmas de la
+sesión 25.
