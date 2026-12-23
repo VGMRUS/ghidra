@@ -339,15 +339,17 @@ class ArmArtifactsBuilder:
         ``PrintLanguage::recurse`` inlines the defining expression of every
         ``isImplied()`` varnode at its read sites and leaves named locals for
         the rest.  Which varnodes get implied is decided by
-        ``ActionMarkImplied``: propagate the expression when the covers of its
-        inputs survive the inflation (trivially true for SSA value ids), and
-        keep loads/calls explicit when they cross calls or stores
-        (``checkImpliedCover``).  Multi-use pure temporaries DO propagate in
-        Ghidra (``param_1 + 2U`` prints twice in the APK truth dumps); loads
-        and call results stay named locals.
+        ``ActionMarkImplied``: every varnode is implied by DEFAULT and stays
+        explicit only when ``checkImpliedCover`` fails -- a store or call
+        inside the varnode's cover, or an input cover intersection.  There is
+        no single-use requirement: multi-use temporaries DO propagate
+        (``param_1 + 2U`` prints at every read site in the Ghidra truth
+        dumps), and a load with no clobbering store or call between its
+        definition and its last read inlines the same way.
         """
         use_count: dict[int, int] = {}
         single_user: dict[int, object] = {}
+        use_addresses: dict[int, list[int]] = {}
 
         def root(value_id: int) -> int:
             # Byte-granular heritage: uses of a whole value arrive as uses of
@@ -368,11 +370,24 @@ class ArmArtifactsBuilder:
             value_id = root(value_id)
             use_count[value_id] = use_count.get(value_id, 0) + 1
             if user is not None:
+                use_addresses.setdefault(value_id, []).append(
+                    user.instruction_address
+                )
                 previous = single_user.get(value_id)
                 single_user[value_id] = (
                     user if previous is None and use_count[value_id] == 1 else False
                 )
 
+        block_last_address: dict[int, int] = {}
+        return_address = None
+        for block in self.ssa.blocks:
+            if block.operations:
+                block_last_address[block.identifier] = (
+                    block.operations[-1].instruction_address
+                )
+            for operation in block.operations:
+                if operation.opcode == "RETURN":
+                    return_address = operation.instruction_address
         for block in self.ssa.blocks:
             for operation in block.operations:
                 if (
@@ -384,10 +399,18 @@ class ArmArtifactsBuilder:
                     for value_id in operand.values:
                         note(value_id, operation)
         for phi in self._phis:
-            for _block_id, value_id in phi.incoming:
+            for block_id, value_id in phi.incoming:
                 note(value_id, None)
+                # El uso del phi ocurre en el borde final de su bloque de
+                # entrada: el cover del valor se extiende hasta alli.
+                address = block_last_address.get(block_id)
+                if address is not None:
+                    use_addresses.setdefault(root(value_id), []).append(address)
         for value_id, count in self._return_uses.items():
-            use_count[root(value_id)] = use_count.get(root(value_id), 0) + count
+            rid = root(value_id)
+            use_count[rid] = use_count.get(rid, 0) + count
+            if return_address is not None:
+                use_addresses.setdefault(rid, []).append(return_address)
 
         clobbers = sorted(
             operation.instruction_address
@@ -412,16 +435,17 @@ class ArmArtifactsBuilder:
                 if use_count.get(out, 0) == 0:
                     continue
                 if operation.opcode == "LOAD":
-                    # Loads inline like Ghidra's single-use expressions only
-                    # when no call or store can clobber memory between the
-                    # load and its unique read site.
-                    user = single_user.get(out)
-                    if (
-                        user is None
-                        or user is False
-                        or user is operation
-                        or crosses_clobber(operation, user.instruction_address)
-                    ):
+                    # Ghidra's ActionMarkImplied marks a varnode implied by
+                    # DEFAULT and keeps it explicit only when checkImpliedCover
+                    # fails: a store or call inside the varnode's cover, or an
+                    # input cover intersection.  In particular there is NO
+                    # single-use requirement -- the defining expression is
+                    # inlined at every read site (Ghidra prints `param_1 + 2U`
+                    # at each use of the value).
+                    addresses = use_addresses.get(out, [])
+                    if not addresses:
+                        continue
+                    if crosses_clobber(operation, max(addresses)):
                         continue
                     self._implied.add(out)
                     continue

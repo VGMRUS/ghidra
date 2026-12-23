@@ -109,5 +109,31 @@ class ArmPrintC(unittest.TestCase):
         self.assertNotIn("uint8_t v8", printed)
 
 
+    def test_single_use_loads_inline_like_ghidra(self) -> None:
+        # a64_load_store: ldr x8,[x0]; str x8,[x1,#24]; ldr w9,[x1,#32];
+        # str w9,[x0,#4]; ret — Ghidra's ActionMarkImplied marks loads
+        # implied by default (no single-use requirement) when no store or
+        # call clobbers them inside the varnode's cover, so each load
+        # prints inline at its read site instead of as a named local.
+        code = bytes.fromhex("080040f9280c00f9292040b9090400b9c0035fd6")
+        analyzer = self.analyze(code, "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn("*(uint64_t *)(param_2 + 0x18) = *(uint64_t *)param_1;", printed)
+        self.assertIn("*(uint32_t *)(param_1 + 4) = *(uint32_t *)(param_2 + 0x20);", printed)
+        self.assertNotIn("v18 =", printed)
+        self.assertNotIn("v54 =", printed)
+
+    def test_nested_deref_inlines_temporaries(self) -> None:
+        # a64_deref_chain: ldr x8,[x0,#8]; ldr w0,[x8,#16]; ret — both
+        # single-use loads inline into the nested expression exactly as
+        # Ghidra prints it: return *(T *)(*(T *)(param_1 + 8) + 0x10);
+        code = bytes.fromhex("080440f9001140b9c0035fd6")
+        analyzer = self.analyze(code, "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn("*(uint32_t *)(*(uint64_t *)(param_1 + 8) + 0x10)", printed)
+        self.assertNotIn("v18 =", printed)
+        self.assertNotIn("v36 =", printed)
+
+
 if __name__ == "__main__":
     unittest.main()
