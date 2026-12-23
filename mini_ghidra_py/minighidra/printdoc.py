@@ -232,6 +232,7 @@ class PrintExpr:
     slot: int = -1
     display_format: int = DisplayFormat.none.value
     signed: bool = False
+    unsigned_print: bool = False
 
     @property
     def size(self) -> int:
@@ -948,6 +949,19 @@ class ExpressionConverter:
                 int_value=int_value,
                 ctype=self.resolver.integer(bits or self.bits, signed),
                 signed=signed,
+                **common,
+            )
+        if kind == "const_unsigned":
+            # Constante marcada por markExplicitUnsigned (cast.cc:25-110):
+            # pushConstant la imprime con el sufijo U (verdad Ghidra 12.2:
+            # `return param_1 + 2U < 0x62;` en a64_compare_hi).
+            int_value = int(value or 0)
+            return PrintExpr(
+                kind="const",
+                int_value=int_value,
+                ctype=self.resolver.integer(bits or self.bits, False),
+                signed=False,
+                unsigned_print=True,
                 **common,
             )
         if kind == "fp_const":

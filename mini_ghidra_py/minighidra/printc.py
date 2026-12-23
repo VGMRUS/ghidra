@@ -876,7 +876,9 @@ class PrintC(PrintLanguage):
     ) -> None:
         """Push an integer constant, choosing hex/dec/oct/char/bin as Ghidra does."""
         print_negsign = False
-        force_unsigned_token = False
+        # Ghidra's pushConstant: force_unsigned_token = vn->isUnsignedPrint()
+        # (printc.cc:1373); una constante impresa con signo nunca lleva U.
+        force_unsigned_token = bool(getattr(vn, "unsigned_print", False)) if vn is not None else False
         force_sized_token = False
         symbol = getattr(vn, "symbol", None) if vn is not None else None
         if symbol is not None:

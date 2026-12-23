@@ -76,6 +76,26 @@ _BINARY_OPS = {
     "BOOL_XOR": "ne",
 }
 
+# Opcodes cuyo TypeOp tiene inherits_sign (typeop.cc addlflags).  Un
+# operando constante de uno de estos ops puede imprimirse con el sufijo U
+# (CastStrategy::markExplicitUnsigned, cast.cc:25-110).
+_INHERITS_SIGN_OPCODES = {
+    "INT_EQUAL", "INT_NOTEQUAL", "INT_SLESS", "INT_SLESSEQUAL",
+    "INT_LESS", "INT_LESSEQUAL", "INT_ADD", "INT_SUB", "INT_2COMP",
+    "INT_NEGATE", "INT_XOR", "INT_AND", "INT_OR", "INT_LEFT", "INT_RIGHT",
+    "INT_SRIGHT", "INT_MULT", "INT_DIV", "INT_SDIV", "INT_REM", "INT_SREM",
+}
+# inherits_sign_zero == inheritsSignFirstParamOnly: solo el primer operando
+# hereda signo (el operando derecho de un shift/rem nunca lleva U).
+_INHERITS_SIGN_FIRST_ONLY = {"INT_LEFT", "INT_RIGHT", "INT_SRIGHT", "INT_REM", "INT_SREM"}
+# Nombre del operador en el arbol _Expr para los opcodes con inherits_sign
+# (el mapeo inverso de _BINARY_OPS/_UNARY_OPS).
+def _expr_op_name(opcode: str) -> str:
+    if opcode in _BINARY_OPS:
+        return _BINARY_OPS[opcode]
+    return _UNARY_OPS.get(opcode, "")
+
+
 _UNARY_OPS = {
     "INT_NEGATE": "bitnot",
     "INT_NOT": "bitnot",
@@ -841,6 +861,200 @@ class ArmArtifactsBuilder:
             return None
         return _Expr("var", names.pop(), (), self.ssa.value(ids[0]).size_bits * len(ids))
 
+    def _semantic_user_ops(self, value_id: int) -> list:
+        """Usos reales del valor siguiendo cadenas COPY/slice (el loneDescend
+        de Ghidra sigue los varnodes high-level).  Devuelve una lista
+        deduplicada de (opcode, op) donde el retorno aparece como
+        ("RETURN", None).  NO cuentan como uso: los snapshots NZCV huerfanos
+        (cuya salida no alcanza un uso semantico) ni los ensanchados
+        INT_ZEXT/INT_SEXT que solo alimentan el retorno (artefactos del IR;
+        verdad Ghidra 12.2: `int t_addw2(int param_1) { return param_1 + 2; }`
+        -- sin U porque el unico uso real del add es el RETURN, y
+        `return param_1 + 2U < 0x62;` en a64_compare_hi -- con U porque el
+        add tiene dos usos reales, el LESS de la condicion y el return)."""
+        from .arm_infer import (
+            _value_users,
+            _return_value_ids,
+            _output_has_semantic_use,
+        )
+        from .ssa import SSAOperation
+        users = _value_users(self.ssa)
+        ret_ids = _return_value_ids(self.ssa)
+        result: list = []
+        seen_users: set = set()
+        seen_values: set = set()
+        stack = [value_id]
+        while stack:
+            vid = stack.pop()
+            if vid in seen_values:
+                continue
+            seen_values.add(vid)
+            if vid in ret_ids:
+                if "RETURN" not in seen_users:
+                    seen_users.add("RETURN")
+                    result.append(("RETURN", None))
+            for u in users.get(vid, ()):
+                if isinstance(u, SSAOperation):
+                    if u.opcode == "COPY":
+                        if u.output_value is not None:
+                            stack.append(u.output_value)
+                        continue
+                    if u.opcode in ("INT_ZEXT", "INT_SEXT"):
+                        # Ensanchado del retorno: artefacto del IR.
+                        if u.output_value in ret_ids:
+                            continue
+                        # Ensanchado real: seguir su cadena.
+                        if u.output_value is not None:
+                            stack.append(u.output_value)
+                        continue
+                    if self._is_cset_combine(u):
+                        # El cset-combine (INT_NOTEQUAL/INT_EQUAL que combina
+                        # flags NG/OV de un cmp+cset) es modelado de la SLEIGH
+                        # de pypcode: Ghidra fusiona los flags en su SLEIGH y
+                        # el op no existe en su IR cuando corren los casts.
+                        # Se sigue su cadena como un COPY (verdad Ghidra 12.2:
+                        # `bool flag_lt0(int param_1) { return param_1 < 0; }`
+                        # -- sin U).
+                        if u.output_value is not None:
+                            stack.append(u.output_value)
+                        continue
+                    key = (u.opcode, id(u))
+                    if key in seen_users:
+                        continue
+                    out = getattr(u, "output_value", None)
+                    if out is None:
+                        # CBRANCH/RETURN/CALL sin salida: uso semantico real.
+                        seen_users.add(key)
+                        result.append((u.opcode, u))
+                    elif _output_has_semantic_use(out, users, ret_ids, self.ssa):
+                        seen_users.add(key)
+                        result.append((u.opcode, u))
+                    # Si la salida es un snapshot huerfano (tmpNG/tmpZR),
+                    # no cuenta como uso semantico.
+                else:
+                    # SSAValue slice: seguir su cadena de usuarios.
+                    ident = getattr(u, "identifier", None)
+                    if ident is not None:
+                        stack.append(ident)
+        return result
+
+    def _is_cset_combine(self, operation) -> bool:
+        """True si el op es el modelado de cset de la SLEIGH: un
+        INT_NOTEQUAL/INT_EQUAL cuyos dos inputs provienen (tras COPYs) de
+        opcodes de flag-comparacion (INT_SLESS/INT_LESSEQUAL/INT_EQUAL/
+        INT_SBORROW/INT_CARRY/INT_SCARRY)."""
+        from .ssa import SSAOperation
+        if getattr(operation, "opcode", "") not in ("INT_NOTEQUAL", "INT_EQUAL"):
+            return False
+        flag_opcodes = {
+            "INT_SLESS", "INT_LESSEQUAL", "INT_SBORROW", "INT_CARRY", "INT_SCARRY",
+        }
+        for operand in operation.inputs:
+            source = None
+            for vid in operand.values:
+                value = self.ssa.value(vid)
+                if value.kind == "slice" and value.source is not None:
+                    source = value.source
+                    break
+                if value.kind == "operation":
+                    source = vid
+                    break
+            if source is None:
+                return False
+            # seguir COPYs hasta el op productor
+            guard = 0
+            while guard < 8:
+                guard += 1
+                producer = None
+                for blk in self.ssa.blocks:
+                    for op in blk.operations:
+                        if op.output_value == source:
+                            producer = op
+                            break
+                    if producer is not None:
+                        break
+                if producer is None:
+                    return False
+                if producer.opcode == "COPY":
+                    nxt = None
+                    for i in producer.inputs:
+                        if i.values:
+                            nxt = i.values[0]
+                    if nxt is None:
+                        return False
+                    source = nxt
+                    continue
+                if producer.opcode in flag_opcodes:
+                    break
+                return False
+        return True
+
+    def _signed_type_of_var(self, expr: _Expr) -> str | None:
+        """Tipo con signo del operando (var) si se conoce, si no None.
+
+        Sigue los nodos trunc/zext/sext hasta el var subyacente: Ghidra opera
+        sobre varnodes tipados de 32 bits, y el trunc a ese ancho es
+        identidad (verdad Ghidra 12.2: `param_1 + 2U < 0x62` sin ningun cast
+        sobre param_1)."""
+        node = expr
+        while node.kind in ("trunc", "zext", "sext") and node.args:
+            node = node.args[0]
+        if node.kind != "var":
+            return None
+        name = str(node.value)
+        type_name = self._variable_type_map().get(name)
+        if type_name is None:
+            return None
+        if type_name in ("char", "short", "int", "long", "int8_t", "int16_t",
+                         "int32_t", "int64_t"):
+            return type_name
+        return None
+
+    def _mark_explicit_unsigned(
+        self, operation, slot: int, operand: _Expr, other: _Expr, bits: int
+    ) -> _Expr:
+        """CastStrategy::markExplicitUnsigned (cast.cc:25-110) portado.
+
+        Marca una constante para imprimirse con sufijo U cuando: el op
+        hereda signo, el operando es constante, el otro operando tiene tipo
+        con signo conocido, y la salida no tiene un unico consumidor cuyo
+        opcode no herede signo (el loneDescend de Ghidra: en `t_addw2` el
+        unico uso del add es el RETURN, que no hereda signo -> sin U; en
+        `a64_compare_hi` el add lo usan el LESS y el return -> loneDescend
+        es NULL -> con U).
+        """
+        opcode = operation.opcode
+        if opcode not in _INHERITS_SIGN_OPCODES:
+            return operand
+        if slot == 1 and opcode in _INHERITS_SIGN_FIRST_ONLY:
+            return operand
+        if operand.kind != "const":
+            return operand
+        if int(operand.value or 0) < 0:
+            # pushConstant imprime con signo las constantes negativas y
+            # entonces borra force_unsigned_token (printc.cc:1383).
+            return operand
+        other_type = self._signed_type_of_var(other)
+        if other_type is None:
+            # El otro operando es constante o de tipo desconocido/sin signo:
+            # no se fuerza unsigned (regla 6 de cast.cc).
+            return operand
+        # Regla 8 (loneDescend): los usos reales de la salida del op.
+        output_value = getattr(operation, "output_value", None)
+        if output_value is not None:
+            real_users = self._semantic_user_ops(output_value)
+            if len(real_users) == 0:
+                # Sin usos reales conocidos: conservador, sin U.
+                return operand
+            if len(real_users) == 1:
+                only_opcode = real_users[0][0]
+                if only_opcode == "RETURN" or only_opcode not in _INHERITS_SIGN_OPCODES:
+                    # Un unico consumidor que no hereda signo (el RETURN no
+                    # hereda signo): sin U (verdad Ghidra 12.2: `int
+                    # t_addw2(int param_1) { return param_1 + 2; }`).
+                    return operand
+        return _Expr("const_unsigned", operand.value, (), operand.bits or bits)
+
     def _operation_expr(self, operation, bits: int) -> _Expr:
         """Expression tree for the operation's right-hand side.
 
@@ -855,6 +1069,18 @@ class ArmArtifactsBuilder:
         if opcode in _BINARY_OPS and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
+            # Los smart constructors pliegan identidades (x + 0 -> x) ANTES
+            # de cualquier marca, como en Ghidra (RuleAdd0 corre antes de
+            # ActionSetCasts/markExplicitUnsigned).  La marca se aplica solo
+            # si el op resultante conserva la forma con la constante.
+            result = _binary(_BINARY_OPS[opcode], left, right, bits)
+            if result.kind == "op" and result.value == _BINARY_OPS[opcode] and len(result.args) == 2:
+                rl, rr = result.args
+                lm = self._mark_explicit_unsigned(operation, 0, rl, rr, bits)
+                rm = self._mark_explicit_unsigned(operation, 1, rr, rl, bits)
+                if lm is not rl or rm is not rr:
+                    return _Expr("op", result.value, (lm, rm), result.bits)
+            return result
             # El rewrite de RuleSub2Add (INT_SUB(x, c) -> INT_ADD(x, -c)) NO
             # se aplica aqui: los arboles de condicion de `_collapse_bool`
             # esperan los nodos `sub` crudos del modelado de flags de cmp
