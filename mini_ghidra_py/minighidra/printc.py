@@ -2245,17 +2245,28 @@ class PrintC(PrintLanguage):
             if yesparen
             else self.emit.open_group()
         )
-        if boolean_flip:
-            # Ghidra's isBooleanFlip/isFallthruTrue path: the structured body is
-            # the fall-through edge, so the printed condition is negated.  When
-            # the top operator can be flipped, negatetoken does it instead.
-            if self.check_print_negation(term.condition):
-                m |= Modifier.negatetoken.value
+        condition = term.condition
+        if condition is not None:
+            # El p-code de Ghidra solo tiene ops menor (INT_LESS/INT_SLESS):
+            # una relacion mayor ya esta normalizada a la forma menor con
+            # los operandos intercambiados, y replaceLessequal ya aplicado,
+            # antes de imprimir — siempre, no solo al negar.
+            condition = _canonicalize_condition_node(condition)
+        if boolean_flip and condition is not None:
+            # ``Funcdata::opNormalizeFlip`` (funcdata_op.cc:1263): the
+            # structured body is the fall-through edge, so the condition
+            # expression itself is rewritten — the negated opcode with the
+            # operand swap for the relational ops (get_booleanflip,
+            # opcodes.cc:94) and then replaceLessequal.  Ghidra does not
+            # print a negated token here; the CBRANCH's boolean_flip flag is
+            # removed because the comparison op has been changed.
+            if self.check_print_negation(condition):
+                condition = _op_normalize_flip(condition)
                 boolean_flip = False
         if boolean_flip:
             self.push_op(PrintC.boolean_not, term.op)
-        if term.condition is not None:
-            self.push_node(term.condition, term.op, m)
+        if condition is not None:
+            self.push_node(condition, term.op, m)
         self.recurse()
         if yesparen:
             self.emit.close_paren(self.CLOSE_PAREN, id)
@@ -3479,6 +3490,193 @@ def _deciding_leaf(printer: "PrintC", bl: Any) -> Any:
             if term is not None and term.kind in ("cbranch", "cbranch_indirect"):
                 return leaf
     return leaves[-1] if leaves else None
+
+
+_COMPARISON_FLIP = {
+    # ``get_booleanflip`` (opcodes.cc:94): the complementary opcode and
+    # whether the inputs have to be reordered.  Negating a comparison
+    # flips the opcode AND reorders the operands (``!(A < B) => B <= A``);
+    # equality flips without reordering.
+    "ult": ("ule", True),
+    "ule": ("ult", True),
+    "slt": ("sle", True),
+    "sle": ("slt", True),
+    "eq": ("ne", False),
+    "ne": ("eq", False),
+}
+_GREATER_TO_LESS = {"ugt": "ult", "uge": "ule", "sgt": "slt", "sge": "sle"}
+
+
+def _const_bits(node: PrintExpr) -> int:
+    return int(node.bits or 0)
+
+
+def _new_const_like(node: PrintExpr, value: int) -> PrintExpr:
+    """A new constant in the same place, keeping the data type (copySymbol)."""
+    return PrintExpr(
+        kind="const",
+        int_value=value,
+        bits=node.bits,
+        ctype=node.ctype,
+        signed=node.signed,
+        op=node.op,
+        create_index=node.create_index,
+    )
+
+
+def _negate_condition_node(node: PrintExpr) -> PrintExpr:
+    """``get_booleanflip`` (opcodes.cc:94) sobre el nodo de impresion."""
+    if node.kind != "op" or len(node.args) != 2:
+        return PrintExpr(
+            kind="unary",
+            args=(node,),
+            name="not",
+            bits=1,
+            ctype=node.ctype,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    op = node.name
+    left, right = node.args
+    if op in _GREATER_TO_LESS:
+        # El p-code de Ghidra no tiene ops mayor: normaliza a la forma menor
+        # con los operandos intercambiados.
+        op = _GREATER_TO_LESS[op]
+        left, right = right, left
+    flip = _COMPARISON_FLIP.get(op)
+    if flip is None:
+        return PrintExpr(
+            kind="unary",
+            args=(node,),
+            name="not",
+            bits=1,
+            ctype=node.ctype,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    new_op, reorder = flip
+    if reorder:
+        left, right = right, left
+    return PrintExpr(
+        kind="op",
+        args=(left, right),
+        name=new_op,
+        bits=1,
+        ctype=node.ctype,
+        signed=node.signed,
+        op=node.op,
+        create_index=node.create_index,
+    )
+
+
+def _canonicalize_condition_node(node: PrintExpr) -> PrintExpr:
+    """``RuleIntLessEqual`` + ``Funcdata::replaceLessequal`` (funcdata_op.cc).
+
+    ``V <= c  =>  V < (c+1)`` y ``c <= V  =>  (c-1) < V`` (y las variantes
+    signed), con los guards de overflow de Ghidra; los tipos de las
+    constantes nuevas se preservan (``newvn->copySymbol(vn)``).
+    """
+    if node.kind != "op" or len(node.args) != 2:
+        return node
+    op = node.name
+    left, right = node.args
+    if op in {"land", "lor"}:
+        return PrintExpr(
+            kind="op",
+            args=(
+                _canonicalize_condition_node(left),
+                _canonicalize_condition_node(right),
+            ),
+            name=op,
+            bits=1,
+            ctype=node.ctype,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    if op in _GREATER_TO_LESS:
+        op = _GREATER_TO_LESS[op]
+        left, right = right, left
+    if op not in {"ule", "sle"}:
+        return node if node.name == op else PrintExpr(
+            kind="op",
+            args=(left, right),
+            name=op,
+            bits=1,
+            ctype=node.ctype,
+            signed=node.signed,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    signed = op == "sle"
+    less_op = "slt" if signed else "ult"
+    bits = max(_const_bits(left), _const_bits(right), 1)
+    if left.kind == "const":
+        value = int(left.int_value)
+        if signed:
+            sign_bit = 1 << (bits - 1)
+            value = (value & ((1 << bits) - 1))
+            if value & sign_bit:
+                value -= 1 << bits
+            if value == -(1 << (bits - 1)):
+                return node
+        else:
+            value &= (1 << bits) - 1
+            if value == 0:
+                return node
+        return PrintExpr(
+            kind="op",
+            args=(_new_const_like(left, value - 1), right),
+            name=less_op,
+            bits=1,
+            ctype=node.ctype,
+            signed=node.signed,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    if right.kind == "const":
+        value = int(right.int_value)
+        if signed:
+            sign_bit = 1 << (bits - 1)
+            value = (value & ((1 << bits) - 1))
+            if value & sign_bit:
+                value -= 1 << bits
+            if value == (1 << (bits - 1)) - 1:
+                return node
+        else:
+            value &= (1 << bits) - 1
+            if value == (1 << bits) - 1:
+                return node
+        return PrintExpr(
+            kind="op",
+            args=(left, _new_const_like(right, value + 1)),
+            name=less_op,
+            bits=1,
+            ctype=node.ctype,
+            signed=node.signed,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    return node if node.name == op else PrintExpr(
+        kind="op",
+        args=(left, right),
+        name=op,
+        bits=1,
+        ctype=node.ctype,
+        signed=node.signed,
+        op=node.op,
+        create_index=node.create_index,
+    )
+
+
+def _op_normalize_flip(node: PrintExpr) -> PrintExpr:
+    """``Funcdata::opNormalizeFlip`` (funcdata_op.cc:1263).
+
+    Reescribe la condicion de un CBRANCH cuya rama estructurada es la
+    caida: opcode negado, operandos reordenados en las relacionales y
+    ``replaceLessequal``.  Equivalente exacto del camino que lleva el
+    p-code de Ghidra a ``INT_LESS(x, 0x62)`` en el fixture a64_compare_hi.
+    """
+    return _canonicalize_condition_node(_negate_condition_node(node))
 
 
 def _if_condition_flipped(printer: "PrintC", bl: Any) -> bool:

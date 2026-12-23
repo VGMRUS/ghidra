@@ -6503,7 +6503,23 @@ class SemanticDecompiler:
         ) -> tuple[str, list[str]]:
             """Condicion orientada a la rama estructurada + sentencias previas."""
             cond, statements = extract_condition(render_block(cond_block))
-            if needs_negation(cond_block, entry):
+            negated = needs_negation(cond_block, entry)
+            # Ghidra niega y canonicaliza la condicion a nivel de p-code
+            # (get_booleanflip con reordenacion de operandos + las reglas
+            # RuleIntLessEqual/replaceLessequal): la condicion impresa es ya
+            # la de la rama estructurada.  El registro de terminador conserva
+            # la expresion original; se rehace el texto desde ella.
+            expression = None
+            leaf = deciding_leaf(cond_block)
+            if leaf is not None:
+                term = self._terminators.get(leaf.start_addr)
+                if term is not None:
+                    expression = getattr(term, "condition", None)
+            if expression is not None:
+                if negated:
+                    expression = _negate_condition(expression)
+                cond = self._render(_canonicalize_condition(expression))
+            elif negated:
                 cond = negate_text(cond)
             return cond, statements
 
@@ -10319,6 +10335,97 @@ def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
         ),
         bits=result_bits,
     )
+
+
+def _negate_condition(expression: _Expr) -> _Expr:
+    """Negacion de condicion a nivel de p-code (opcodes.cc:94, get_booleanflip).
+
+    El conjunto de ops de comparacion de p-code no tiene ``>`` ni ``>=``:
+    una relacion mayor ES una relacion menor con los operandos intercambiados.
+    Negar una comparacion voltea el opcode Y reordena las entradas
+    (``!(A < B) => B <= A``); la igualdad voltea sin reordenar.  Es la
+    transformacion detras del estado final del CBRANCH de Ghidra para un
+    ``if`` cuyo cuerpo es la caida: la condicion impresa ya es la de la
+    rama estructurada.
+    """
+    if expression.kind != "op" or len(expression.args) != 2:
+        return _unary("not", expression, 1)
+    op = str(expression.value)
+    left, right = expression.args
+    # Normaliza las formas mayor al conjunto de ops del p-code de Ghidra.
+    greater = {"ugt": "ult", "uge": "ule", "sgt": "slt", "sge": "sle"}
+    if op in greater:
+        op = greater[op]
+        left, right = right, left
+    flip = {
+        "ult": ("ule", True),
+        "ule": ("ult", True),
+        "slt": ("sle", True),
+        "sle": ("slt", True),
+        "eq": ("ne", False),
+        "ne": ("eq", False),
+    }
+    if op not in flip:
+        return _unary("not", expression, 1)
+    new_op, reorder = flip[op]
+    if reorder:
+        left, right = right, left
+    return _binary(new_op, left, right, 1)
+
+
+def _canonicalize_condition(expression: _Expr) -> _Expr:
+    """RuleIntLessEqual + ``Funcdata::replaceLessequal`` (funcdata_op.cc).
+
+    ``V <= c  =>  V < (c+1)`` y ``c <= V  =>  (c-1) < V`` (y las variantes
+    signed), con los guards de overflow de Ghidra.  La regla se aplica a
+    toda comparacion con constante, antes de imprimir.  Primero normaliza
+    las formas mayor (el p-code de Ghidra no puede representarlas).
+    """
+    if expression.kind != "op" or len(expression.args) != 2:
+        return expression
+    op = str(expression.value)
+    if op in {"land", "lor"}:
+        return _binary(
+            op,
+            _canonicalize_condition(expression.args[0]),
+            _canonicalize_condition(expression.args[1]),
+            1,
+        )
+    greater = {"ugt": "ult", "uge": "ule", "sgt": "slt", "sge": "sle"}
+    left, right = expression.args
+    if op in greater:
+        op = greater[op]
+        left, right = right, left
+    if op not in {"ule", "sle"}:
+        return _binary(op, left, right, 1) if op in {"ult", "slt", "eq", "ne"} else expression
+    signed = op == "sle"
+    less_op = "slt" if signed else "ult"
+    bits = max(left.bits, right.bits, 1)
+    if left.kind == "const":
+        # c <= V  =>  (c-1) < V, con guard de desbordamiento.
+        value = int(left.value) & _mask(bits)
+        if signed:
+            minimum = -(1 << (bits - 1))
+            value = _signed_value(int(left.value), bits)
+            if value == minimum:
+                return _binary(op, left, right, 1)
+        elif value == 0:
+            return _binary(op, left, right, 1)
+        return _binary(less_op, _const(value - 1, bits), right, 1)
+    if right.kind == "const":
+        # V <= c  =>  V < (c+1), con guard de desbordamiento.
+        if signed:
+            maximum = (1 << (bits - 1)) - 1
+            value = _signed_value(int(right.value), bits)
+            if value == maximum:
+                return _binary(op, left, right, 1)
+        else:
+            maximum = _mask(bits)
+            value = int(right.value) & maximum
+            if value == maximum:
+                return _binary(op, left, right, 1)
+        return _binary(less_op, left, _const(value + 1, bits), 1)
+    return _binary(op, left, right, 1)
 
 
 def _select(condition: _Expr, yes: _Expr, no: _Expr, bits: int) -> _Expr:
