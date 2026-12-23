@@ -1061,15 +1061,53 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
     evidence: set[str] = set()
     family_defined: dict[str, list[bool]] = {}
     family_widths: dict[str, int] = {}
-    constant_fillers = {
-        part
-        for operation in ssa.operations
-        if operation.opcode == "COPY"
-        and operation.inputs
-        and operation.inputs[0].kind == "constant"
-        for part in (operation.output_parts or (operation.output_value,))
-        if part is not None
-    }
+    constant_fillers = set()
+    defs_by_output: dict[int, object] = {}
+    for operation in ssa.operations:
+        outputs = list(operation.output_parts or ())
+        if operation.output_value is not None:
+            outputs.append(operation.output_value)
+            defs_by_output[operation.output_value] = operation
+        for part in outputs:
+            if part is None:
+                continue
+            defs_by_output.setdefault(part, operation)
+            if (
+                operation.opcode == "COPY"
+                and operation.inputs
+                and operation.inputs[0].kind == "constant"
+            ):
+                constant_fillers.add(part)
+
+    def zext_filler_slice(value_id: int) -> bool:
+        # Slices beyond the semantic width of their source are the
+        # zero/sign fill of the widened register, not part of the value.
+        # The width is the input width of the defining INT_ZEXT/INT_SEXT,
+        # following COPY chains (a widened register write can surface as
+        # COPY-of-zext slices).
+        value = ssa.value(value_id)
+        source = value.source
+        if source is None or value.offset_bits is None:
+            return False
+        if source in constant_fillers:
+            return True
+        width = 0
+        seen: set[int] = set()
+        node = defs_by_output.get(source)
+        while node is not None and source not in seen:
+            seen.add(source)
+            if node.inputs and node.opcode in ("INT_ZEXT", "INT_SEXT", "COPY"):
+                width = max(width, node.inputs[0].size_bits or 0)
+            if (
+                node.opcode != "COPY"
+                or not node.inputs
+                or not node.inputs[0].values
+            ):
+                break
+            source = node.inputs[0].values[0]
+            node = defs_by_output.get(source)
+        return width > 0 and value.offset_bits >= width
+
     for site in ssa.return_sites:
         for family, operand in site.register_values:
             defined = [
@@ -1083,11 +1121,11 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
             informative = [
                 value_id
                 for value_id in defined
-                if value_id not in constant_fillers
+                if value_id not in constant_fillers and not zext_filler_slice(value_id)
             ]
             family_widths[family] = max(
                 family_widths.get(family, 0),
-                len(informative) if informative else len(defined),
+                len(informative),
             )
 
     def state_of(family: str) -> str:

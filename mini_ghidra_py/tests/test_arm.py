@@ -6299,5 +6299,40 @@ class RuleLessNotEqualPoolTests(unittest.TestCase):
         self.assertEqual(result.inputs, (3,))
 
 
+class ArmSignatureWidthTests(unittest.TestCase):
+    """Ghidra DataTypeAnalysis widths for ARM parameter/return slots.
+
+    A slot only read through its w-register half is a 4-byte parameter and
+    a 4-byte return, not the register-bank word.  The AArch64 bytes below
+    were assembled with keystone and verified against real Ghidra 12.2
+    output (``uint a64_compare_hi(int param_1)``).
+    """
+
+    def test_w_register_reads_infer_32bit_types(self):
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        sys.path.insert(
+            0, str(Path(__file__).resolve().parent.parent / "tools")
+        )
+        from make_elf import build_elf
+
+        # add w8, w0, #2 ; cmp w8, #0x61 ; b.hi +0x10 ;
+        # mov w0, w8 ; ret ; nop ; mov w0, #0 ; ret
+        code = bytes.fromhex(
+            "080800111f85017188000054e003082ac0035fd61f2003d500008052c0035fd6"
+        )
+        elf = build_elf("aarch64", 0x1000, [("f_hi", code, False)])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "f.elf"
+            path.write_bytes(elf)
+            a = Analyzer(BinaryImage.load(path))
+            fn = a.functions.get(0x1000)
+            self.assertIsNotNone(fn)
+            text = a.print_function(fn)
+            self.assertIn("uint32_t f_hi(uint32_t param_1)", text)
+
+
 if __name__ == "__main__":
     unittest.main()
