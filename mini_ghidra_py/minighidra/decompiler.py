@@ -10349,6 +10349,29 @@ def _fold_ne_and_le_to_less(left: _Expr, right: _Expr):
     return None
 
 
+def _shift_to_mult_operand(expression: _Expr) -> _Expr:
+    """RuleShift2Mult (ruleaction.cc): `x << c` con c constante, 0 < c < 32,
+    como operando de ADD/SUB/MULT se convierte en `x * (1 << c)`."""
+    if (
+        expression.kind == "op"
+        and expression.value == "shl"
+        and len(expression.args) == 2
+        and expression.args[1].kind == "const"
+    ):
+        try:
+            amount = int(expression.args[1].value)
+        except (TypeError, ValueError):
+            return expression
+        if 0 < amount < 32:
+            return _binary(
+                "mul",
+                expression.args[0],
+                _const(1 << amount, expression.bits or 0),
+                expression.bits or 0,
+            )
+    return expression
+
+
 def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
     if op in {"ugt", "uge", "sgt", "sge"}:
         # Ghidra impre SIEMPRE las relaciones mayores como formas menores con
@@ -10400,6 +10423,21 @@ def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
     if op in {"eq", "ne"} and left.kind == "const" and int(left.value or 0) == 0:
         if right.kind == "op" and right.value == "sub" and len(right.args) == 2:
             return _binary(op, right.args[0], right.args[1], right.bits or bits)
+    if op in {"add", "sub", "mul"}:
+        # RuleShift2Mult de Ghidra (ruleaction.cc, "shift2mult"): un
+        # INT_LEFT(x, c) con desplazamiento constante < 32 cuyo resultado lo
+        # consume un INT_ADD/INT_SUB/INT_MULT se reescribe como INT_MULT(x,
+        # 1<<c) (verdad Ghidra 12.2: `lsl x0,x0,#3; add x0,x0,#-24` imprime
+        # `param_1 * 8 + -0x18`, mientras un desplazamiento suelto sigue
+        # siendo `param_1 << 4`).  Caso del usuario del shift.
+        left = _shift_to_mult_operand(left)
+        right = _shift_to_mult_operand(right)
+    if op == "shl" and left.kind == "op" and left.value in {"add", "sub", "mul"}:
+        # Misma regla, caso del productor del valor desplazado: si x lo
+        # produce un ADD/SUB/MULT, `x << c` tambien se reescribe a `x * 2^c`.
+        mult = _shift_to_mult_operand(_Expr("op", "shl", (left, right), bits))
+        if mult.kind == "op" and mult.value == "mul":
+            return mult
     if op in {"add", "or", "xor"} and right.kind == "const" and int(right.value) == 0:
         return _resize(left, bits)
     if op in {"add", "or", "xor"} and left.kind == "const" and int(left.value) == 0:
