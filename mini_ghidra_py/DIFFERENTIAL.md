@@ -855,3 +855,37 @@ Tests `PseudocodePolarityTests` re-fijados a la verdad de Ghidra.
 - **a64_call_frame / a64_load_store**: ParamMeasure (el mini ve 8
   parámetros donde Ghidra demuestra `void f(void)`) y tipos puntero.
 - **Pruebas**: 629 + 294 subtests OK. Commits `f5055b30`, `491f8667`.
+
+### Sesión 23 — tramo 2 (19:45→20:11 UTC): grupos φ por registro exacto
+
+- **`f78bcf80` — grupos φ por várnodo de registro exacto** (`arm_print._collect_phi_groups`):
+  el heritage de Ghidra vive sobre várnodos `(registro, offset, tamaño)` —
+  un acceso de 4 bytes a `w0` ES un várnodo de 4 bytes en el offset de
+  `x0`, y su MULTIEQUAL se imprime como una sola fusión de 32 bits. El
+  agrupador anterior exigía rachas que cubriesen el registro completo
+  (8 bytes), así que los contadores de bucle de 32 bits (rachas de 4)
+  nunca se agrupaban y sus locales por byte se imprimían crudos con
+  torres de desplazamiento/o. Ahora las rachas contiguas se cortan donde
+  cambia el registro que contiene el byte (`x0` y `x1` son contiguos en
+  el espacio de registros) y se emparejan con el registro cuyo
+  `(offset, size)` coincide exactamente — `w0` para 4 bytes, `x0` para 8.
+  **`a64_loop` ya imprime** `do { v0 = phi(0,v0 + 1); v4 = phi((uint32_t)
+  param_2,v4 - 1); } while (v4 != 1);` en vez de ocho `uint8_t` y torres
+  `<< 0x18 | …`; el cuerpo del bucle es legible y semánticamente fiel
+  (`v4 != 1` ≡ `(v4-1) != 0`; `v8 = phi(0, v0+1)` es el SSA exacto de la
+  salida tras el último incremento). Ghidra sigue ganando en formado
+  (`iVar1 = 0; for (…)`): el plegado φ→local y la recuperación de `for`
+  siguen en el backlog.
+- **Prueba**: 630 + 294 subtests OK (nuevo test de regresión
+  `test_loop_counter_phis_group_as_32_bit_variables`).
+- **Hallazgo Ghidra (condiciones de SELECT)**: `opNormalizeFlip` solo se
+  invoca sobre `CBRANCH` (`block.cc:2484` `BlockBasic::finalTransform`,
+  `ruleaction.cc:5466` `RuleCondNegate::applyOp` — `oplist.push_back(CPUI_CBRANCH)`).
+  **Las condiciones de un SELECT/ternario NO se canonicalizan en Ghidra**;
+  la canonicalización de la sesión 23 es fiel precisamente porque se
+  aplica solo a condiciones de rama. La diferencia de `f1` en x86
+  (mini pliega `if (…) return a*4; return 0;` en un ternario `… >= 0x60
+  ? 0 : …` sin canonicalizar, Ghidra lo deja como `if (0x5f < param_1)
+  { iVar1 = 0; } return iVar1;`) es de **formado** (el plegado a expresión
+  condicional del mini diverge de Ghidra), no de canonicalización —
+  "canonicalizar también los SELECT" sería INFELIZ a Ghidra.
