@@ -5293,7 +5293,14 @@ class SemanticDecompiler:
                 emit(f"return {self._render(result)};")
                 if collect:
                     self._saw_value_return = True
-                    self._return_type = f"uint{self.bits}_t"
+                    # Width of the returned value, not the register bank
+                    # (Ghidra's DataTypeAnalysis returns int for a 4-byte
+                    # eax result on x86-64).
+                    ret_bits = result.bits or self.bits
+                    if ret_bits in (8, 16, 32) and ret_bits < self.bits:
+                        self._return_type = f"uint{ret_bits}_t"
+                    else:
+                        self._return_type = f"uint{self.bits}_t"
             elif self.bits == 32 and state.x87_stack:
                 self._record_pcode_register_read(
                     "st0", state.x87_stack[0], state.x87_stack[0].bits, instruction
@@ -9258,8 +9265,16 @@ class SemanticDecompiler:
                     confidence = 0.2
                 type_name = self._parameter_types.get(name)
                 if type_name is None:
-                    type_name = default_type
-                    evidence.add(f"type-fallback:{default_type}")
+                    widths = self._parameter_read_widths.get(name, ())
+                    max_width = max(widths) if widths else 0
+                    # Ghidra's DataTypeAnalysis: an unknown parameter takes
+                    # the data type matching its widest observed read.
+                    if max_width in (8, 16, 32) and max_width < self.bits:
+                        type_name = f"uint{max_width}_t"
+                        evidence.add(f"type-from-read-width:{max_width}")
+                    else:
+                        type_name = default_type
+                        evidence.add(f"type-fallback:{default_type}")
                 parameters.append(
                     FunctionParameter(
                         name,

@@ -642,6 +642,25 @@ stub javac documentada en `AGENTS_INSTRUCTIONS_FOR_INSTALLING.md` (la
 receta funcionó tal cual; TRAMPA extra encontrada: los binarios nativos
 `Ghidra/Features/*/os/linux_x86_64/*` también necesitan `chmod +x`, no
 solo el `os/` de primer nivel).
+### Sesión 22 (continuación): anchuras en el camino x86 + matiz medido
+
+Se portó la misma regla de anchuras al motor x86: `_parameter_specs` toma
+el tipo del máximo ancho de lectura observado (`_parameter_read_widths`,
+ya registrado por `_record_parameter_sources`) cuando no hay tipo
+declarado, y el retorno usa la anchura del valor devuelto en lugar del
+banco de registros. Suite 629+294 OK (incluye el test de regresión de
+anchuras ARM con bytes de keystone validados contra Ghidra real).
+
+**Matiz medido en x86 (backlog ParamMeasure)**: en el flujo SSA de x86,
+`_parameter_read_widths` de un parámetro de 4 bytes mezcla anchuras
+`{64, 32}` — la lectura de 64 es el propio var de parámetro (registro
+completo) en el árbol de expresiones, no un uso real. El caso de una
+sola anchura (el patrón ARM w-half) ya tipa correctamente; elegir entre
+min/max cuando hay mezcla pertenece al `ParamMeasure` de Ghidra (sin
+portar), así que la regla conservadora deja `uint64_t` ahí y queda
+registrado. Mismo efecto en el retorno x86 cuando el árbol devuelve el
+valor ya ensanchado a 64 bits.
+
 
 ### Resultados de la comparación (fixtures keystone AArch64/ARM/Thumb +
 x86-64 gcc) — brechas medidas, con la verdad de Ghidra a la vista:
