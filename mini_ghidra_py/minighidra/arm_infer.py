@@ -1451,6 +1451,7 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
         # Se salta el ensanchado y el tipo sale del valor semantico.
         semantic_ids: set[int] = set()
         widening_ops: set[int] = set()
+        widening_input_ids: set[int] = set()
         for value_id in returned_ids:
             current = value_id
             seen: set[int] = set()
@@ -1465,10 +1466,20 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
                 ):
                     if node.output_value is not None:
                         widening_ops.add(node.output_value)
+                    # Los inputs de la cadena de ensanchado son los valores
+                    # semánticos intermedios: sus usos reales (p.ej. el
+                    # INT_LESSEQUAL unsigned de un `b.hi`) tipan el valor
+                    # devuelto (verdad Ghidra 12.2: `uint a64_compare_hi(int
+                    # param_1)` -- el retorno es uint porque el valor
+                    # intermedio del ensanchado se compara sin signo).
+                    for inp in node.inputs:
+                        for iv in inp.values:
+                            widening_input_ids.add(iv)
                     current = node.inputs[0].values[0]
                     continue
                 value = ssa.value(current)
                 if value is not None and value.source is not None:
+                    widening_input_ids.add(value.source)
                     current = value.source
                     continue
                 break
@@ -1500,7 +1511,10 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
             evidence.add("return-value-untyped")
             return f"undefined{8 if primary.startswith('x') else 4}", confidence, evidence
         unsigned = _value_is_unsigned(
-            ssa, semantic_ids, defs_by_output, excluded_ops=widening_ops
+            ssa,
+            semantic_ids | widening_input_ids,
+            defs_by_output,
+            excluded_ops=widening_ops,
         )
         width = family_widths.get(_family_of(primary), 0)
         if width <= 0:
