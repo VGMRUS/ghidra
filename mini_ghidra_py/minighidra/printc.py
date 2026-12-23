@@ -1374,11 +1374,22 @@ class PrintC(PrintLanguage):
         self.op_binary_token(token, node, op)
 
     def op_comparison(self, node: PrintExpr, op: Any) -> None:
-        """Signed/unsigned comparisons keep the backend's explicit casts."""
+        """Ghidra's opBinary/castStandard: el ancho de la comparacion sale del
+        tipo real de los operandos (varnodes tipados), y un operando cuyo tipo
+        ya es el esperado no lleva cast explicito (cast.cc; verdad Ghidra
+        12.2: `bool flag_lt(int param_1,int param_2) { return param_1 <
+        param_2; }`, `bool tb_lt0(long param_1) { return param_1 < 0; }`)."""
         token = getattr(PrintC, self._BINARY_TOKENS[node.name])
         resolver = self.resolver
         args = node.args
-        width = max([arg.bits for arg in args] + [node.bits, 32])
+        widths: list[int] = []
+        for arg in args:
+            arg_type = getattr(arg, "ctype", None)
+            if arg_type is not None and getattr(arg_type, "size", None):
+                widths.append(arg_type.size * 8)
+            else:
+                widths.append(arg.bits or 0)
+        width = max(widths + [node.bits, 32])
         signed = node.name in self._SIGNED_COMPARISONS
         if resolver is None or not signed and node.name not in self._UNSIGNED_COMPARISONS:
             self.op_binary_token(token, node, op)
@@ -1392,8 +1403,19 @@ class PrintC(PrintLanguage):
         self.push_op(token, node)
         # Implied nodes are queued in reverse order (see PrintLanguage.push_node)
         # so that args[0] is printed first, exactly like Ghidra's opBinary.
-        self.push_node(_cast_node(ctype, args[1], node), node, self.mods)
-        self.push_node(_cast_node(ctype, args[0], node), node, self.mods)
+        for arg in reversed(args):
+            arg_type = getattr(arg, "ctype", None)
+            if arg_type is not None and getattr(arg_type, "name", None) == ctype.name:
+                self.push_node(arg, node, self.mods)
+            elif arg.kind in ("const", "int", "integer") and _constant_fits_print(
+                arg, ctype
+            ):
+                # Una constante que cabe en el tipo de la comparacion no
+                # lleva cast explicito (cast.cc; verdad Ghidra 12.2: `bool
+                # tb_lt0(long param_1) { return param_1 < 0; }`).
+                self.push_node(arg, node, self.mods)
+            else:
+                self.push_node(_cast_node(ctype, arg, node), node, self.mods)
 
     def op_unary(self, node: PrintExpr, op: Any) -> None:
         if node.name == "boolnot":
@@ -3353,6 +3375,22 @@ def _negated_constant_node(
         display_format=constant.display_format,
         signed=True,
     )
+
+
+def _constant_fits_print(node: PrintExpr, ctype: PrintType) -> bool:
+    """Si una constante cabe sin perdida en el tipo destino (Ghidra no imprime
+    el cast en ese caso)."""
+    if ctype is None or not getattr(ctype, "size", None):
+        return False
+    try:
+        value = node.int_value
+    except AttributeError:
+        return False
+    if value == 0 and getattr(node, "text", None) is None:
+        pass
+    bits = ctype.size * 8
+    limit = 1 << bits
+    return -limit <= value < limit
 
 
 def _cast_node(ctype: PrintType, node: PrintExpr, op: Any) -> PrintExpr:

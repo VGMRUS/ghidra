@@ -110,8 +110,9 @@ class ArmPrintC(unittest.TestCase):
         self.assertIn("v0 = phi(0,v0 + 1);", printed)
         # Ghidra imprime las restas con constante como suma con negativo con
         # signo (`param_2 = param_2 + -1`, verdad Ghidra 12.2 sobre a64_loop:
-        # pushConstant tipa como INT la constante de INT_ADD).
-        self.assertIn("v4 = phi((uint32_t)param_2,v4 + -1);", printed)
+        # pushConstant tipa como INT la constante de INT_ADD) y sin el cast
+        # (uint32_t) sobre el parametro, que ya es `int` con signo.
+        self.assertIn("v4 = phi(param_2,v4 + -1);", printed)
         self.assertNotIn("<< 0x18", printed)
         self.assertNotIn("uint8_t v8", printed)
 

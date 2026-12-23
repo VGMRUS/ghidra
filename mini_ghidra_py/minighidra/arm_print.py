@@ -183,6 +183,31 @@ def _integer_type_bits(type_name: str) -> int:
     return 0
 
 
+def _type_name_bits(type_name: str) -> int:
+    """Bits de un tipo entero C por nombre (0 si no se conoce)."""
+    return _integer_type_bits(type_name)
+
+
+def _constant_fits(value: int, type_name: str) -> bool:
+    """Si una constante cabe sin perdida en el tipo entero destino."""
+    bits = _type_name_bits(type_name)
+    if bits <= 0:
+        return False
+    limit = 1 << bits
+    return -limit <= value < limit
+
+
+def _elide_redundant_casts(
+    expression: _Expr, var_types: dict[str, str]
+) -> _Expr:
+    """castStandard de Ghidra (cast.cc): un cast al propio tipo del operando,
+    una truncacion identidad sobre una variable ya estrecha o un cast de
+    constante que cabe sin perdida no se imprimen (verdad Ghidra 12.2:
+    `bool negcmp(int param_1) { return param_1 + -10 < 0; }`,
+    `bool tb_lt0(long param_1) { return param_1 < 0; }`)."""
+    return _strip_redundant_casts(expression, var_types, ret_type=None)
+
+
 def _elide_return_casts(
     expression: _Expr, ret_type: str, var_types: dict[str, str]
 ) -> _Expr:
@@ -195,14 +220,34 @@ def _elide_return_casts(
     while node.kind in {"zext", "sext"} and node.args:
         node = node.args[0]
 
+    return _strip_redundant_casts(node, var_types, ret_type=ret_type)
+
+
+def _strip_redundant_casts(
+    expression: _Expr,
+    var_types: dict[str, str],
+    ret_type: str | None,
+) -> _Expr:
+    """Elimina los casts redundantes de un arbol de expresiones."""
     def strip(node: _Expr) -> _Expr:
         if node.kind == "cast" and node.args:
             inner = strip(node.args[0])
             target = str(node.value)
-            if inner.kind in {"var", "const"} and target == ret_type:
+            if inner.kind in {"var", "const"} and ret_type is not None and target == ret_type:
                 return inner
             if inner.kind == "var" and var_types.get(str(inner.value)) == target:
                 return inner
+            # Cast al ancho exacto del operando: conversion sin efecto.
+            target_bits = _type_name_bits(target)
+            if target_bits and inner.bits and target_bits == inner.bits:
+                return inner
+            # Cast de constante que cabe sin perdida en el tipo destino.
+            if inner.kind == "const":
+                try:
+                    if _constant_fits(int(inner.value), target):
+                        return inner
+                except (TypeError, ValueError):
+                    pass
             return _Expr("cast", target, (inner,), node.bits)
         if node.kind in {"trunc", "extract"} and node.args:
             inner = strip(node.args[0])
@@ -222,8 +267,13 @@ def _elide_return_casts(
                 return _Expr(node.kind, node.value, args, node.bits)
         return node
 
-    node = strip(node)
-    if node.kind == "cast" and node.args and str(node.value) == ret_type:
+    node = strip(expression)
+    if (
+        ret_type is not None
+        and node.kind == "cast"
+        and node.args
+        and str(node.value) == ret_type
+    ):
         return node.args[0]
     return node
 
@@ -863,6 +913,10 @@ class ArmArtifactsBuilder:
     # -- statements ------------------------------------------------------
 
     def _render_expr(self, expression: _Expr) -> str:
+        # castStandard de Ghidra (cast.cc) aplica a toda expresion, no solo al
+        # retorno: los casts redundantes no se imprimen (verdad Ghidra 12.2:
+        # `bool negcmp(int param_1) { return param_1 + -10 < 0; }`).
+        expression = _elide_redundant_casts(expression, self._variable_type_map())
         return self.engine._render(expression)
 
     def _append_statement(self, block_lines: list, address: int, text: str) -> None:
