@@ -1581,3 +1581,28 @@ Commits de la sesión 27 (4 hasta ahora, todos empujados): `9a137bc7`,
    `void entry(int param_1) { *(uint32_t *)(0x3011) = 0x2a; return; }` — el
    structurer elimina el if entero (documentado 06:51:51); el patrón de dos
    ret (`...c3 c3`) sí estructura bien.
+
+### ARM: tipado de parámetro puntero (`1eca7c65`) — a64_load_store BYTE-EXACT
+
+- **Verdad Ghidra 12.2 capturada (a64_load_store)**: `void a64_load_store(
+  undefined8 *param_1,long param_2) { *(undefined8 *)(param_2 + 0x18) =
+  *param_1; *(undefined4 *)((long)param_1 + 4) = *(undefined4 *)(param_2 +
+  0x20); return; }`.
+- `arm_infer._direct_load_bytes`: el parámetro de registro usado como puntero
+  directo de un LOAD (solo COPYs de por medio — `_value_users` sigue COPYs y
+  slices, no PTRADDs) se tipa `undefinedN *` con N = ancho del load. Un
+  parámetro usado solo con offsets (`[x1,#0x18]`) queda `long`, exactamente
+  como param_2 en la verdad capturada. `a64_deref_chain` (param_1 usado vía
+  `param_1 + 8`) queda intacto.
+- `arm_print._strip_typed_pointer_load`: el load vía parámetro puntero del
+  mismo ancho se imprime `*param_1` sin cast.
+- `arm_print._cast_pointer_arithmetic`: la aritmética con parámetro puntero
+  imprime `((long)param_1 + off)` en direcciones de store (y el formato del
+  store no añade paréntesis extra en ese caso).
+- **Mini BYTE-EXACT vs Ghidra** (blob raw): `void entry(undefined8
+  *param_1,long param_2) { *(undefined8 *)(param_2 + 0x18) = *param_1;
+  *(undefined4 *)((long)param_1 + 4) = *(undefined4 *)(param_2 + 0x20);
+  return; }` — solo difiere el nombre del símbolo (`entry` vs
+  `a64_load_store`, correcto para el blob sin símbolo).
+- `test_single_use_loads_inline_like_ghidra` re-fixturado a la verdad
+  capturada que su propio comentario citaba como backlog.
