@@ -2169,9 +2169,24 @@ class SemanticDecompiler:
                     width,
                 )
             if collect:
-                emitted.append(
-                    f"*({_memory_type(width)} *)({self._render(address)}) = {self._render(value)};"
-                )
+                address_text = self._render(address)
+                value_text = self._render(value)
+                # Ghidra nombra los stores a una direccion literal sin simbolo
+                # como `_DAT_<hex8>` y los imprime sin cast ni declaracion
+                # local (verdad Ghidra 12.2 capturada sobre t_taken:
+                # `_DAT_00003011 = 0x2a;` para `mov [0x3011], 0x2a`).  Solo
+                # el caso capturado: direccion literal hexadecimal pura y
+                # store de 4 bytes; el resto conserva el formato con cast.
+                import re as _re
+                literal = _re.fullmatch(r"0x([0-9a-fA-F]+)", address_text)
+                if literal is not None and width == 32:
+                    emitted.append(
+                        f"_DAT_{int(literal.group(1), 16):08X} = {value_text};"
+                    )
+                else:
+                    emitted.append(
+                        f"*({_memory_type(width)} *)({address_text}) = {value_text};"
+                    )
 
     def _carry_flag(self, flags: _Flags | None) -> _Expr:
         if flags is None:

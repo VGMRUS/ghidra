@@ -1110,7 +1110,10 @@ class MiniGhidraTests(unittest.TestCase):
         pseudocode = analyzer.pseudocode(analyzer.functions[0x9F00])
 
         self.assertIn("if", pseudocode)
-        self.assertIn("*(uint32_t *)0xbf0e = 1;", pseudocode)
+        # Verdad Ghidra 12.2 capturada sobre t_taken (`_DAT_00003011 =
+        # 0x2a;` para un store de 4 bytes a direccion literal): mismo
+        # patron exacto aqui.
+        self.assertIn("_DAT_0000BF0E = 1;", pseudocode)
         self.assertNotIn("goto loc_9F0E;", pseudocode)
 
     def test_semantic_pseudocode_structures_single_block_do_while(self) -> None:
@@ -1125,7 +1128,11 @@ class MiniGhidraTests(unittest.TestCase):
         # sale del salto condicional que vuelve a la cabecera, sin gotos.
         self.assertIn("do {", pseudocode)
         self.assertIn("} while ((uint32_t)param_1 != 0);", pseudocode)
-        self.assertIn("*(uint32_t *)0xc00c = 1;", pseudocode)
+        # Ghidra nombra los stores a una direccion literal sin simbolo como
+        # `_DAT_<hex8>` (verdad Ghidra 12.2 capturada sobre t_taken:
+        # `_DAT_00003011 = 0x2a;` para `mov [0x3011], 0x2a`; mismo patron
+        # exacto de store de 4 bytes a direccion literal).
+        self.assertIn("_DAT_0000C00C = 1;", pseudocode)
         self.assertNotIn("goto loc_A002;", pseudocode)
 
     def test_semantic_pseudocode_keeps_gotos_for_loop_cfg(self) -> None:
