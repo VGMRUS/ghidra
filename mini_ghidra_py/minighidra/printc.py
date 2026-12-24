@@ -2237,6 +2237,35 @@ class PrintC(PrintLanguage):
             self.emit.end_block(id)
         self.pop_mod()
 
+    def _ifnoexit_inner_return_redundant(self, true_block: Any, follow_block: Any) -> bool:
+        """``return;`` vacio redundante dentro de un cuerpo ``ifnoexit``.
+
+        Devuelve True solo si ``true_block`` es un bloque basico cuyo
+        ultimo statement es ``return;`` (sin valor) y ``follow_block`` es un
+        bloque basico cuyos statements son exactamente ``return;``.  Verdad
+        Ghidra 12.2 (t_taken): ``if (10 < in_EDI) { _DAT_00003011 = 0x2a; }
+        return;``.
+        """
+        from .block import BlockBasic
+        if not isinstance(true_block, BlockBasic) or not isinstance(follow_block, BlockBasic):
+            return False
+        doc = self.doc
+        if doc is None:
+            return False
+        tstart = getattr(true_block, "start_addr", None)
+        fstart = getattr(follow_block, "start_addr", None)
+        if tstart is None or fstart is None:
+            return False
+        tstmts = list(doc.statements_by_block.get(tstart, ()))
+        fstmts = list(doc.statements_by_block.get(fstart, ()))
+        if not tstmts or not fstmts:
+            return False
+        if [s.text.strip() for s in fstmts] != ["return;"]:
+            return False
+        if tstmts[-1].text.strip() != "return;":
+            return False
+        return True
+
     def emit_block_basic(self, bb: Any, boolean_flip: bool = False) -> None:
         doc = self.doc
         if doc is None:
@@ -2253,7 +2282,11 @@ class PrintC(PrintLanguage):
             return
         separator = False
         defer = self._phi_defer[-1] if self._phi_defer else None
-        for stmt in doc.statements_by_block.get(start, ()):
+        suppress = getattr(self, "_suppress_trailing_return", False)
+        stmt_list = list(doc.statements_by_block.get(start, ()))
+        if suppress and stmt_list and stmt_list[-1].text.strip() == "return;":
+            stmt_list = stmt_list[:-1]
+        for stmt in stmt_list:
             if stmt.kind == "phi" and defer is not None:
                 # Ghidra never prints a MULTIEQUAL: heritage has already
                 # folded it into the variable names.  The AST backend keeps it
@@ -2751,8 +2784,25 @@ class PrintC(PrintLanguage):
             id = self.emit.open_brace_indent(self.OPEN_CURLY, self.option_brace_ifelse)
             true_block = getattr(bl, "true_block", None)
             if true_block is not None:
+                # Ghidra omite el `return;` vacio dentro del cuerpo de un
+                # ifnoexit cuando la rama de seguimiento (follow) es un
+                # bloque basico que solo contiene `return;` (verdad Ghidra
+                # 12.2 capturada sobre t_taken: `if (10 < in_EDI) {
+                # _DAT_00003011 = 0x2a; } return;` -- sin return dentro
+                # del if, porque ambos retornos son el return final de la
+                # funcion).  Solo se suprime ese caso exacto: ambos bloques
+                # basicos, ambos statements `return;` sin valor.
+                suppress_inner_return = False
+                if block_type == "ifnoexit":
+                    follow = getattr(bl, "false_block", None)
+                    suppress_inner_return = self._ifnoexit_inner_return_redundant(
+                        true_block, follow
+                    )
                 id1 = self.emit.begin_block(true_block)
+                if suppress_inner_return:
+                    self._suppress_trailing_return = True
                 self.emit_block(true_block)
+                self._suppress_trailing_return = False
                 self.emit.end_block(id1)
             self.emit.close_brace_indent(self.CLOSE_CURLY, id)
             if block_type == "ifelse":
