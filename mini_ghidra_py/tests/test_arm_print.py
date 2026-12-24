@@ -48,24 +48,19 @@ class ArmPrintC(unittest.TestCase):
         code = bytes.fromhex("1f0000f140000054200080d2c0035fd6400080d2c0035fd6")
         analyzer = self.analyze(code, "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
-        # The compare feeding the branch is condensed into the condition
-        # (Ghidra's branch-condition merge): no boolean temporary, and the
-        # flag side-computations die with it.
-        self.assertIn("param_1 != 0", printed)
+        # Verdad Ghidra 12.2 capturada sobre este blob (t_cond):
+        #   bool entry(long param_1) { return param_1 != 0; }
+        # El compare que alimenta la rama se condensa en la condicion
+        # (branch-condition merge de Ghidra) y el pliegue return-condense
+        # (phi->expresion-condicional + tipo de retorno bool) produce el
+        # return directo.
+        self.assertIn("bool entry(long param_1)", printed)
+        self.assertIn("return param_1 != 0;", printed)
         self.assertNotIn("<= param_1", printed)
-        self.assertIn("param_1", printed)
-        self.assertIn("return", printed)
-        # Ghidra structures the CFG (ActionStructure runs for every
-        # architecture): the goto-form is gone; the branch is an if.
         self.assertNotIn("goto code_r0x", printed)
-        self.assertIn("if (", printed)
-        # Whole-register phi grouping: the byte-run of x0 merges prints as
-        # one phi statement, and the reassembly folds to its variable
-        # (no concat towers).  Ghidra folds this further into
-        # `return param_1 != 0;` (phi->conditional-expression + bool return
-        # type) — tracked in DIFFERENTIAL.md.
-        self.assertIn("phi(param_1,1)", printed)
-        self.assertIn("return v0;", printed)
+        self.assertNotIn("phi(", printed)
+        self.assertNotIn("return v0;", printed)
+        self.assertNotIn("if (", printed)
         self.assertNotIn("<< 0x38", printed)
 
     def test_stack_frame_stores_reference_parameters(self) -> None:

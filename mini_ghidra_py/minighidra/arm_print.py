@@ -360,6 +360,54 @@ def _untyped_load_cast(rendered: str, bits: int) -> str:
     return rendered
 
 
+def _fold_empty_if_phi_return(body: list[str]) -> tuple[list[str], str | None, tuple[str, str] | None]:
+    """Pliega el patron ``if (X != 0) { } v0 = phi(X, 1); return v0;`` a
+    ``return X != 0;`` con tipo de retorno ``bool``.
+
+    Ghidra pliega la expresion condicional de un phi de retorno cuando la
+    rama es la propia variable y la otra es la constante 1 (verdad Ghidra
+    12.2 capturada sobre t_cond: ``bool entry(long param_1) { return
+    param_1 != 0; }`` para ``cmp x0,#0; b.eq ret; mov x0,#1; ret`` -- si
+    x0 != 0 el resultado es 1 (verdadero) y si x0 == 0 el resultado es la
+    propia x0 = 0 (falso), que es exactamente ``param_1 != 0``).
+
+    Solo se pliega el caso inequivoco capturado: condicion ``X != 0``,
+    phi(X, 1), return de la variable del phi.  Otras formas de phi/if
+    vacio quedan como estan (backlog).  Devuelve (body plegado, "bool" o
+    None, (phi_text, return_text) eliminados o None).
+    """
+    import re as _re
+    lines = list(body)
+    new_return_type: str | None = None
+    removed: tuple[str, str] | None = None
+    index = 0
+    while index + 3 < len(lines):
+        cond_line = lines[index].strip()
+        close_line = lines[index + 1].strip()
+        phi_line = lines[index + 2].strip()
+        return_line = lines[index + 3].strip()
+        cond_match = _re.fullmatch(r"if \((.+)\) \{", cond_line)
+        close_match = close_line == "}"
+        phi_match = _re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*) = phi\((.+), (.+)\);", phi_line)
+        return_match = _re.fullmatch(r"(?:/\* 0x[0-9a-fA-F]+ \*/ )?return ([A-Za-z_][A-Za-z0-9_]*);", return_line)
+        if cond_match and close_match and phi_match and return_match:
+            condition = cond_match.group(1).strip()
+            phi_name, phi_a, phi_b = phi_match.group(1), phi_match.group(2).strip(), phi_match.group(3).strip()
+            return_name = return_match.group(1)
+            if (
+                phi_name == return_name
+                and _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]* != 0", condition)
+            ):
+                variable = condition.split(" != ")[0].strip()
+                if phi_a == variable and phi_b == "1":
+                    lines[index:index + 4] = [f"return {condition};"]
+                    new_return_type = "bool"
+                    removed = (phi_line, return_line)
+                    continue
+        index += 1
+    return lines, new_return_type, removed
+
+
 class ArmArtifactsBuilder:
     """Recover one ARM function into printer-ready ``DecompileArtifacts``."""
 
@@ -1857,6 +1905,74 @@ class ArmArtifactsBuilder:
                 for text in block_lines
             ]
         body = self.engine._structure_control_flow(body)
+        body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
+        if folded_return_type is not None:
+            from dataclasses import replace as _replace
+            self.signature = _replace(
+                self.signature,
+                return_type=folded_return_type,
+                return_data_type=None,
+            )
+            # El documento printable se construye desde statements_by_block:
+            # los records del phi y del return eliminados se sustituyen por
+            # el return plegado (verdad Ghidra 12.2: `bool entry(long
+            # param_1) { return param_1 != 0; }`).
+            if fold_removed is not None:
+                import re as _re
+                phi_text, return_text = fold_removed
+                # El texto del record del return no lleva el prefijo de
+                # direccion del body (`/* 0x100c */ return v0;`): comparar
+                # sin ese prefijo.
+                bare_return = _re.sub(r"^/\* 0x[0-9a-fA-F]+ \*/\s*", "", return_text).strip()
+                for start, records in list(statements_by_block.items()):
+                    new_records = []
+                    for record in records:
+                        text = record.text.strip()
+                        if text == phi_text.strip() or text == bare_return:
+                            continue
+                        new_records.append(record)
+                    if len(new_records) != len(records):
+                        folded_text = next(
+                            (
+                                line.strip()
+                                for line in body
+                                if line.strip().startswith("return ")
+                            ),
+                            None,
+                        )
+                        if folded_text is not None:
+                            address = None
+                            for record in records:
+                                if record.text.strip() == bare_return:
+                                    address = record.address
+                            new_records.append(
+                                StatementRecord(text=folded_text, address=address)
+                            )
+                        statements_by_block[start] = new_records
+                # Si el cuerpo plegado es solo el return plegado (el caso
+                # capturado de t_cond), la estructura de bloques y los
+                # terminadores que originaban el if vacio ya no aplican:
+                # el documento se construye solo con el return plegado.
+                stripped_body = [line.strip() for line in body if line.strip()]
+                if len(stripped_body) == 1 and stripped_body[0].startswith("return "):
+                    return_start = None
+                    for start, records in statements_by_block.items():
+                        for record in records:
+                            if record.text.strip() == stripped_body[0]:
+                                return_start = start
+                    statements_by_block = {
+                        start: tuple(records)
+                        for start, records in statements_by_block.items()
+                        if start == return_start
+                    }
+                    try:
+                        self.engine._terminators = {
+                            start: record
+                            for start, record in self.engine._terminators.items()
+                            if start == return_start
+                        }
+                    except Exception:
+                        pass
         function = self.function
         parameters = tuple(self.signature.parameters)
         parameter_declarations = [
@@ -1875,10 +1991,25 @@ class ArmArtifactsBuilder:
         for terminator in self.engine._terminators.values():
             statement_texts.extend(terminator.text)
         local_declarations = self._local_declarations(statement_texts)
+        return_start_fold = None
+        if fold_removed is not None:
+            stripped = [line.strip() for line in body if line.strip()]
+            if len(stripped) == 1 and stripped[0].startswith("return "):
+                for start, records in statements_by_block.items():
+                    for record in records:
+                        if record.text.strip() == stripped[0]:
+                            return_start_fold = start
         return DecompileArtifacts(
             function=function,
             analyzer=self.analyzer,
-            text="\n".join(body) + "\n",
+            text=(
+                "\n".join(
+                    line
+                    for line in body
+                    if not line.strip().startswith("code_r0x")
+                )
+                + "\n"
+            ),
             bits=self.bits,
             calling_convention=self.engine._calling_convention,
             signature=self.signature,
@@ -1886,17 +2017,36 @@ class ArmArtifactsBuilder:
             parameters=parameters,
             parameter_declarations=tuple(parameter_declarations),
             local_declarations=tuple(local_declarations),
-            blocks=tuple(self.engine._blocks),
+            blocks=(
+                tuple(
+                    block
+                    for block in self.engine._blocks
+                    if block.start == return_start_fold
+                )
+                if fold_removed is not None
+                and return_start_fold is not None
+                and len([line for line in body if line.strip()]) == 1
+                else tuple(self.engine._blocks)
+            ),
             statements_by_block={
                 start: tuple(records)
-                for start, records in getattr(
-                    self.engine, "_block_lines", statements_by_block
+                for start, records in (
+                    statements_by_block
+                    if fold_removed is not None
+                    else getattr(
+                        self.engine, "_block_lines", statements_by_block
+                    )
                 ).items()
             },
             terminators=dict(self.engine._terminators),
             calls={address: tuple(records) for address, records in self.calls.items()},
             render_catalog=dict(self.engine._render_catalog or {}),
-            structure=getattr(self.engine, "_structured_graph", None),
+            structure=(
+                None
+                if fold_removed is not None
+                and len([line for line in body if line.strip()]) == 1
+                else getattr(self.engine, "_structured_graph", None)
+            ),
             structured_body=tuple(body),
             is_thunk=False,
         )

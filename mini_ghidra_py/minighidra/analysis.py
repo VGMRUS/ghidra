@@ -2583,6 +2583,16 @@ class Analyzer:
             printer.set_brace_format_loop(style)
             printer.set_brace_format_switch(style)
         printer.set_flat(flat)
+        # El pliegue return-condense de arm_print (verdad Ghidra 12.2:
+        # `bool entry(long param_1) { return param_1 != 0; }`) deja un
+        # cuerpo de una sola linea de return: la etiqueta de bloque del
+        # unico bloque no se imprime (Ghidra no la emite).
+        if (
+            getattr(artifacts, "return_type", None) == "bool"
+            and len(getattr(artifacts, "structured_body", ()) or ()) == 1
+            and str((getattr(artifacts, "structured_body", ()) or ("",))[0]).strip().startswith("return ")
+        ):
+            labels = "none"
         printer.set_label_mode(labels)
         printer.set_analyze_for_loops(for_loops)
         printer.attach_document(printable)
