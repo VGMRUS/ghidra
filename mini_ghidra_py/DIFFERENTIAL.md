@@ -1464,3 +1464,94 @@ La investigación anterior encontró el camino y el port se completó en ARM:
 Commits de la sesión 26 (13 en total, todos empujados): `f59c6adf`,
 `cad8fb10`, `6d631800`, `7499ff8b`, `4faea9aa`, `520a7988`, `5f0ddec2`,
 `ebe3a5be`, `69f14b19`, `572b23c7`, `144b5f46`, `9dedb2d1` + este doc.
+
+## Sesión 27 (2026-12-24, 06:33:35 → ) — "continua porteando y testando minimo 1 hora real"
+
+**Entorno**: sandbox reseteado 06:33:35, recuperado 06:34:25 (git `88f75cd2`
+== remoto; venv restaurado 06:34:55; suite 637+294 GREEN 06:35:42).
+**Ghidra 12.2 binario NO descargable en este sandbox** (hosts de release-assets
+bloqueados; reintentos 06:36-38 y 06:51:26 fallidos) — el porting se hizo
+contra el **código fuente C++ de Ghidra 12.2 en el repo**
+(`Ghidra/Features/Decompiler/src/decompile/cpp/`, typeop.cc leído) y las
+**verdades Ghidra 12.2 capturadas** en sesiones anteriores. La comparación
+diferencial en vivo queda bloqueada esta sesión (documentado honestamente).
+
+### x86: spelling int/long de Ghidra con signo por defecto (`9a137bc7`)
+
+- **Retorno**: el ancho del tipo de retorno sale del registro realmente
+  escrito (`_return_register_write_bits`): 32 bits → `int` (con signo, el
+  default de Ghidra), 64 bits → `long`.
+- **Parámetros** (`_parameter_specs`): evidencia `returned-from-function` +
+  retorno de 32 bits → `int`; ancho de lectura 8/16/32 → `int8_t`/`int16_t`/
+  `int`; 64 → `long`; resto → default. Los casts de operando `trunc(32,var)`
+  se eliden solos por identidad de ancho.
+- **Verdad Ghidra 12.2 capturada (negconst) — mini BYTE-EXACT**:
+  `int fsub16(int param_1) { return param_1 + -0x10; }`,
+  `int fsubv(int param_1,int param_2) { return param_1 - param_2; }`,
+  `int faddneg(int param_1) { return param_1 + -0x10; }`.
+- 6 tests re-fixturados a verdades Ghidra capturadas (test_printc ×2,
+  test_sleigh ×3, test_gui ×1).
+
+### ARM: pliegue return-condense (`0af3e165`) — t_cond BYTE-EXACT
+
+- **Verdad Ghidra 12.2 capturada (t_cond, blob `1f0000f140000054200080d2c0035fd6
+  400080d2c0035fd6`)**: `bool entry(long param_1) { return param_1 != 0; }`
+  para `cmp x0,#0; b.eq ret; mov x0,#1; ret` (x0≠0 → 1 verdadero;
+  x0==0 → 0 falso ≡ `param_1 != 0`).
+- `_fold_empty_if_phi_return` (arm_print): pliega el patrón exacto
+  `if (X != 0) { } v0 = phi(X, 1); return v0;` → `return X != 0;` con tipo
+  de retorno `bool`. `build()` pliega structured_body, statements_by_block,
+  líneas de bloque y terminadores; `signature.return_type`/`return_data_type`
+  → `bool`; bloques/estructura recortados cuando el cuerpo plegado es una
+  sola línea de return; `print_function` fuerza label mode `"none"` en ese
+  caso (Ghidra no imprime la etiqueta `code_r0x...`).
+- **Mini BYTE-EXACT vs Ghidra**: `bool entry(long param_1) { return
+  param_1 != 0; }`. El test `test_conditional_branch_prints_condition` se
+  re-fixturó a la verdad capturada (su propio comentario anticipaba este
+  pliegue).
+
+### PrintC: `return;` vacío redundante dentro de ifnoexit (`59e2d727`)
+
+- **Verdad Ghidra 12.2 capturada (t_taken)**: `void processEntry taken(void)
+  { int in_EDI; if (10 < in_EDI) { _DAT_00003011 = 0x2a; } return; }` — sin
+  `return;` dentro del if.
+- `_ifnoexit_inner_return_redundant` (printc): verdadero solo cuando el
+  bloque true es básico y su último statement es `return;` vacío, y el
+  follow es básico con statements exactamente `['return;']`. En ese caso
+  exacto, el `return;` final del bloque true se suprime al emitirlo.
+- **Mini ahora (blob x86 sintético `83ff0a7e0cc70425113000002a000000c3c3`)**:
+  `void entry(int param_1) { if (10 < param_1) { _DAT_00003011 = 0x2a; }
+  return; }` — estructura EXACTA vs Ghidra (quedan `in_EDI` naming y la
+  promoción de entry point como backlog).
+
+### x86: naming `_DAT_<hex8>` para stores dword a dirección literal (`d18d88ed`)
+
+- **Verdad Ghidra 12.2 capturada (t_taken)**: `_DAT_00003011 = 0x2a;` para
+  `mov [0x3011], 0x2a` — store dword a dirección literal sin símbolo se
+  nombra `_DAT_<hex8>` y se imprime sin cast y sin declaración local.
+- `_write_operand`: cuando la dirección renderizada es un literal hexadecimal
+  puro y el store es de 32 bits → `_DAT_<ADDR:08X> = value;`. El resto
+  conserva el formato con cast (direcciones simbólicas como `&__TMC_END__`
+  intactas — negconst verificado sin regresión).
+- El cuerpo del blob t_taken es ahora 100% Ghidra. 2 tests que afirmaban el
+  formato antiguo re-fixturados con la verdad citada.
+
+### Verificación de la sesión 27 (hasta 07:15 UTC)
+
+- Suite **637 passed + 294 subtests GREEN** (07:12:45) tras los 4 ports.
+- Robustez de blobs ARM/x86: 10/0 sin crashes (07:14:58).
+- Re-verificación de exactos capturados: a64_deref_chain byte-exact,
+  tb_mov y tb_arm32 exactos salvo el nombre de símbolo, t_cond byte-exact,
+  negconst fsub16/fsubv/faddneg byte-exact (07:09:35).
+- Backlog nuevo con análisis hecho (no implementado): pointer-param typing
+  (`undefined8 *param_1` en a64_load_store — los input values SSA son por
+  byte; punto de inserción `_integer_register_parameters` arm_infer.py:621;
+  regla candidata: parámetro usado en load directo de N bytes →
+  `undefinedN *param_N`), `in_REG` naming + promoción de entry point
+  (riesgo: rompería la promoción de params en los fixtures exactos — las
+  verdades tb_mov `undefined8 tb_mov(void)` vs tb_arm32 `undefined4
+  processEntry tb_arm32(void)` muestran que no todos los blobs raw se
+  imprimen con `processEntry`), variantes simétricas del pliegue t_cond.
+
+Commits de la sesión 27 (4 hasta ahora, todos empujados): `9a137bc7`,
+`0af3e165`, `59e2d727`, `d18d88ed`.
