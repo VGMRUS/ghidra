@@ -1606,3 +1606,20 @@ Commits de la sesión 27 (4 hasta ahora, todos empujados): `9a137bc7`,
   `a64_load_store`, correcto para el blob sin símbolo).
 - `test_single_use_loads_inline_like_ghidra` re-fixturado a la verdad
   capturada que su propio comentario citaba como backlog.
+
+### ARM: naming `_DAT_<hex8>` análogo (`a15ccf91`)
+
+- La regla de nombres de globales de Ghidra es independiente de la
+  arquitectura: un store dword a dirección literal sin símbolo se imprime
+  `_DAT_<hex8> = value;` sin cast. Mismo alcance exacto que el port x86
+  (`d18d88ed`): dirección literal hexadecimal pura + store de 4 bytes.
+- La verdad capturada es la del blob x86 t_taken; los stores ARM a dirección
+  literal no se pudieron verificar positivamente porque el bug de semántica
+  ARM `mov wN,#imm; str wN,[xM]` (documentado arriba) elimina los stores
+  sintéticos ARM, pero todos los fixtures ARM verificados quedan intactos y
+  la suite está GREEN.
+
+Commits de la sesión 27 (6, todos empujados): `9a137bc7` (x86 int/long),
+`0af3e165` (t_cond return-condense), `59e2d727` (return; redundante ifnoexit),
+`d18d88ed` (x86 _DAT_), `00d0ac17` (docs), `b15ab2a6` (docs hallazgos),
+`1eca7c65` (ARM pointer-param typing), `b3750cdf` (docs), `a15ccf91` (ARM _DAT_).
