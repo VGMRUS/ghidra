@@ -134,12 +134,12 @@ class ArmPrintC(unittest.TestCase):
         # param_2) { *(undefined8 *)(param_2 + 0x18) = *param_1;
         # *(undefined4 *)((long)param_1 + 4) = *(undefined4 *)(param_2 +
         # 0x20); return; }` -- los casts de STORE y de LOAD son undefinedN
-        # (memoria sin tipo de dato conocido).  Quedan como backlog: el
-        # load izquierdo que Ghidra imprime sin cast (`*param_1`, por el
-        # puntero tipado `undefined8 *param_1`) y el cast interno
-        # `*(long *)` de la direccion.
-        self.assertIn("*(undefined8 *)(param_2 + 0x18) = *(undefined8 *)param_1;", printed)
-        self.assertIn("*(undefined4 *)(param_1 + 4) = *(undefined4 *)(param_2 + 0x20);", printed)
+        # (memoria sin tipo de dato conocido), el load via el puntero
+        # tipado `undefined8 *param_1` se imprime sin cast (`*param_1`) y
+        # la aritmetica con el puntero lleva cast `((long)param_1 + 4)`.
+        self.assertIn("void entry(undefined8 *param_1,long param_2)", printed)
+        self.assertIn("*(undefined8 *)(param_2 + 0x18) = *param_1;", printed)
+        self.assertIn("*(undefined4 *)((long)param_1 + 4) = *(undefined4 *)(param_2 + 0x20);", printed)
         self.assertNotIn("v18 =", printed)
         self.assertNotIn("v54 =", printed)
 

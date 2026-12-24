@@ -694,6 +694,18 @@ def _integer_register_parameters(
                 width = slot_bytes
             unsigned = _value_is_unsigned(ssa, value_ids, defs_by_output)
             slot_type = _signed_type_name(width, not unsigned)
+            # Ghidra tipa un parametro usado como puntero directo de un LOAD
+            # (sin aritmetica previa: solo COPYs de por medio, que es lo que
+            # _value_users sigue) como puntero al tipo del ancho del load
+            # (verdad Ghidra 12.2 capturada sobre a64_load_store:
+            # `void a64_load_store(undefined8 *param_1,long param_2)` para
+            # `ldr x8,[x0]` -- el ancho del load de 8 bytes da `undefined8 *`;
+            # un parametro usado solo con offsets como `[x1,#0x18]` queda
+            # `long`, como param_2 en esa misma verdad).
+            if ssa is not None:
+                direct_load = _direct_load_bytes(ssa, value_ids, ssa_users)
+                if direct_load is not None:
+                    slot_type = f"undefined{direct_load} *"
         specs.append(
             {
                 "name": f"param_{index + 1}",
@@ -1141,6 +1153,42 @@ _BOOL_OUTPUT_OPCODES = {
 # con signo `char`/`short`/`int`/`long`, sin signo `uchar`/`ushort`/`uint`/`ulong`.
 _SIGNED_TYPE_NAMES = {1: "char", 2: "short", 4: "int", 8: "long"}
 _UNSIGNED_TYPE_NAMES = {1: "uchar", 2: "ushort", 4: "uint", 8: "ulong"}
+
+
+def _direct_load_bytes(ssa: SSAFunction, value_ids: set[int], users: dict[int, list]) -> int | None:
+    """Bytes del primer LOAD cuyo puntero es exactamente uno de ``value_ids``
+    (solo COPYs de por medio).  None si no hay tal load."""
+    seen: set[int] = set()
+    queue = list(value_ids)
+    while queue:
+        value_id = queue.pop()
+        if value_id in seen:
+            continue
+        seen.add(value_id)
+        for user in users.get(value_id, ()):
+            if isinstance(user, int):
+                continue
+            is_operation = hasattr(user, "inputs") and hasattr(user, "output_value")
+            if is_operation and getattr(user, "opcode", None) == "LOAD":
+                parts = getattr(user, "output_parts", ()) or ()
+                if parts:
+                    return len(parts)
+                output = getattr(user, "output_value", None)
+                value = ssa.value(output) if output is not None else None
+                if value is not None:
+                    size = getattr(value, "size_bits", None)
+                    if size:
+                        return size // 8
+            elif is_operation and getattr(user, "opcode", None) == "COPY":
+                output = getattr(user, "output_value", None)
+                if output is not None:
+                    queue.append(output)
+            else:
+                # SSAValue (slice): el operando del load usa los slices del COPY
+                identifier = getattr(user, "identifier", None)
+                if identifier is not None:
+                    queue.append(identifier)
+    return None
 
 
 def _value_users(ssa: SSAFunction) -> dict[int, list]:

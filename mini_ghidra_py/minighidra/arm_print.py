@@ -1236,6 +1236,59 @@ class ArmArtifactsBuilder:
 
     # -- statements ------------------------------------------------------
 
+    def _pointer_parameters(self) -> dict[str, int]:
+        """Mapa nombre -> bytes del puntero para los parametros tipados como
+        puntero ``undefinedN *`` (p. ej. ``undefined8 *param_1`` -> 8)."""
+        result: dict[str, int] = {}
+        try:
+            parameters = tuple(self.signature.parameters)
+        except Exception:
+            return result
+        for parameter in parameters:
+            type_name = getattr(parameter, "type_name", "") or ""
+            if type_name.endswith(" *") and type_name.startswith("undefined"):
+                digits = type_name[len("undefined"):-2]
+                if digits.isdigit():
+                    result[parameter.name] = int(digits)
+        return result
+
+    def _strip_typed_pointer_load(self, rendered: str, bits: int) -> str:
+        """Ghidra imprime ``*param_1`` sin cast cuando el puntero del load es
+        un parametro puntero al mismo ancho del load (verdad Ghidra 12.2
+        capturada sobre a64_load_store: ``= *param_1;`` para el load de 8
+        bytes via ``undefined8 *param_1``)."""
+        import re as _re
+        pointers = self._pointer_parameters()
+        if not pointers or not bits:
+            return rendered
+        bytes_ = bits // 8
+        match = _re.fullmatch(r"\*\((undefined[0-9]+) \*\)\(?([A-Za-z_][A-Za-z0-9_]*)\)?", rendered)
+        if match is None:
+            return rendered
+        type_name, variable = match.group(1), match.group(2)
+        digits = type_name[len("undefined"):]
+        if digits.isdigit() and pointers.get(variable) == int(digits) == bytes_:
+            return f"*{variable}"
+        return rendered
+
+    def _cast_pointer_arithmetic(self, rendered: str) -> str:
+        """Ghidra imprime ``((long)param_1 + 4)`` cuando se hace aritmetica
+        con un parametro puntero (verdad Ghidra 12.2 capturada sobre
+        a64_load_store: ``*(undefined4 *)((long)param_1 + 4) = ...``)."""
+        import re as _re
+        pointers = self._pointer_parameters()
+        if not pointers:
+            return rendered
+        stripped = rendered.strip()
+        inner = stripped[1:-1] if stripped.startswith("(") and stripped.endswith(")") else stripped
+        match = _re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*) \+ (.+)", inner)
+        if match is None:
+            return rendered
+        variable, rest = match.group(1), match.group(2)
+        if variable in pointers:
+            return f"((long){variable} + {rest})"
+        return rendered
+
     def _render_expr(self, expression: _Expr) -> str:
         # castStandard de Ghidra (cast.cc) aplica a toda expresion, no solo al
         # retorno: los casts redundantes no se imprimen (verdad Ghidra 12.2:
@@ -1251,6 +1304,7 @@ class ArmArtifactsBuilder:
         if expression.kind == "load":
             rendered = _untyped_load_cast(rendered, expression.bits)
             rendered = _nested_pointer_cast(rendered)
+            rendered = self._strip_typed_pointer_load(rendered, expression.bits)
         return rendered
 
     def _append_statement(self, block_lines: list, address: int, text: str) -> None:
@@ -1385,10 +1439,21 @@ class ArmArtifactsBuilder:
                     store_type = "undefined4"
                 else:
                     store_type = "undefined8"
-                text = (
-                    f"*({store_type} *)"
-                    f"({self._render_expr(pointer)}) = {self._render_expr(value)};"
-                )
+                pointer_text = self._render_expr(pointer)
+                pointer_text = self._cast_pointer_arithmetic(pointer_text)
+                if pointer_text.startswith("((long)"):
+                    # Ghidra imprime `*(undefined4 *)((long)param_1 + 4)`:
+                    # el cast de aritmetica de puntero ya aporta los
+                    # parentesis del deref.
+                    text = (
+                        f"*({store_type} *)"
+                        f"{pointer_text} = {self._render_expr(value)};"
+                    )
+                else:
+                    text = (
+                        f"*({store_type} *)"
+                        f"({pointer_text}) = {self._render_expr(value)};"
+                    )
             else:
                 text = "/* store */;"
             self._append_statement(block_lines, address, text)
