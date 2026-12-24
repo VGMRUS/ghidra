@@ -1441,7 +1441,19 @@ class ArmArtifactsBuilder:
                     store_type = "undefined8"
                 pointer_text = self._render_expr(pointer)
                 pointer_text = self._cast_pointer_arithmetic(pointer_text)
-                if pointer_text.startswith("((long)"):
+                # Ghidra nombra los stores dword a una direccion literal sin
+                # simbolo como `_DAT_<hex8>` y los imprime sin cast (verdad
+                # Ghidra 12.2 capturada sobre t_taken x86: `_DAT_00003011 =
+                # 0x2a;` para `mov [0x3011], 0x2a`; la regla de nombres de
+                # globales es independiente de la arquitectura, mismo caso
+                # exacto: literal hexadecimal puro + store de 4 bytes).
+                import re as _re
+                literal = _re.fullmatch(r"0x([0-9a-fA-F]+)", pointer_text.strip())
+                if literal is not None and store_bits == 32:
+                    address_value = int(literal.group(1), 16)
+                    value_text = self._render_expr(value)
+                    text = f"_DAT_{address_value:08X} = {value_text};"
+                elif pointer_text.startswith("((long)"):
                     # Ghidra imprime `*(undefined4 *)((long)param_1 + 4)`:
                     # el cast de aritmetica de puntero ya aporta los
                     # parentesis del deref.
