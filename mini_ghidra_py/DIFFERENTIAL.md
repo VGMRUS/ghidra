@@ -1555,3 +1555,29 @@ diferencial en vivo queda bloqueada esta sesión (documentado honestamente).
 
 Commits de la sesión 27 (4 hasta ahora, todos empujados): `9a137bc7`,
 `0af3e165`, `59e2d727`, `d18d88ed`.
+
+### Hallazgos nuevos (07:16 UTC) — bugs abiertos de semántica ARM y del structurer
+
+1. **Semántica ARM `mov wN,#imm; str wN,[xM]` incorrecta** (repro exacto,
+   blobs crudos en aarch64@0x1000):
+   - `48008052 000000b9 c0035fd6` (`mov w8,#0x2a; str w8,[x0]; ret`) → mini
+     imprime `void entry(long param_1) { *(undefined4 *)(param_1) =
+     (uint32_t)param_1; return; }` — almacena `param_1` en vez de `0x2a`.
+   - `48008052 040000b9 c0035fd6` (`mov w8,#0x2a; str w8,[x0,#4]; ret`) →
+     mini imprime `void entry(long param_1,undefined8 param_2,undefined8
+     param_3,undefined8 param_4,int param_5) { *(undefined4 *)(param_1) =
+     param_5; return; }` — inventa `param_5` (w8 interpretado como parámetro)
+     y pierde el offset `+4`.
+   - Sin verdad Ghidra capturada para estos blobs (no están entre los
+     capturados) — pero el valor almacenado es semánticamente incorrecto.
+     Ningún test de la suite los cubre (suite GREEN). Backlog con repro exacto.
+2. **El structurer/DCE ARM elimina el if entero** en el patrón
+   `cmp x0,#10; b.le L; mov w8,#0x2a; str w8,[x9]; ret; L: ret`
+   (`1f2800f1e400005448008052280140b9c0035fd6c0035fd6`) → `void entry(long
+   param_1) { return; }` — mismo bug ya documentado en s27 06:51:51 para el
+   blob x86 de un solo ret, ahora también en ARM con dos ret. El if vacío se
+   elimina completo (probable DCE del store vía registro + structurer).
+3. **Blob x86 de un solo ret** (`83ff0a7e0cc70425113000002a000000c3`) →
+   `void entry(int param_1) { *(uint32_t *)(0x3011) = 0x2a; return; }` — el
+   structurer elimina el if entero (documentado 06:51:51); el patrón de dos
+   ret (`...c3 c3`) sí estructura bien.
