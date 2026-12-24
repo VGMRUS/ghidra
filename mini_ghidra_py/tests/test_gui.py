@@ -145,7 +145,9 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(report.rstrip().endswith("*/"))
         self.assertIn(f"{len(document.lines)} líneas", report)
         self.assertIn("tokens marcados", report)
-        self.assertIn("firma: uint64_t entry(", report)
+        # Ghidra tipa el retorno escrito en eax (32 bits) como `int`, no como
+        # `uint64_t` (verdad Ghidra 12.2 x86-64: `int fsub16(int param_1)`).
+        self.assertIn("firma: int entry(", report)
 
     def test_the_spans_of_the_document_are_the_text_of_the_tab(self) -> None:
         document, analyzer, function, directory = _document()

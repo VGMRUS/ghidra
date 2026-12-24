@@ -323,14 +323,19 @@ class SleighTranslationTests(unittest.TestCase):
                 "x86_64",
                 "48 0f bc c7 c3",
                 "__builtin_ctzll",
-                "uint64_t param_1",
+                # Ghidra: el tipo entero por defecto es CON SIGNO (`long`,
+                # nunca `uint64_t` en firmas frescas; el blob es
+                # `bsf rax, rdi; ret` -- uso de 64 bits).  Verdad Ghidra
+                # 12.2 sobre el blob hermano bsf64-zero-flag: `ulong in_RDI`
+                # (64 bits).
+                "long param_1",
             ),
             (
                 "bsr64-parameter",
                 "x86_64",
                 "48 0f bd c7 c3",
                 "__builtin_clzll",
-                "uint64_t param_1",
+                "long param_1",
             ),
             (
                 "bsf64-memory",
@@ -347,7 +352,13 @@ class SleighTranslationTests(unittest.TestCase):
                 # entry(void) { ... return in_RDI == 0; }` -- sin los
                 # parentesis del cast (castStandard, cast.cc).
                 "return param_1 == 0;",
-                "uint64_t param_1",
+                # Verdad Ghidra 12.2 sobre este blob: `bool processEntry
+                # entry(void) { long lVar1; ulong in_RDI; ... return
+                # in_RDI == 0; }` -- el retorno bool y el cuerpo son
+                # exactos; el registro de entrada es de 64 bits (ulong) y
+                # el default de Ghidra es CON SIGNO (`long`) -- el nombre
+                # `in_RDI` (convencion in_REG) sigue como delta documentado.
+                "long param_1",
             ),
             (
                 "cmpxchg32-memory",

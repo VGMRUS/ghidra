@@ -627,7 +627,10 @@ class FunctionPrintingTests(unittest.TestCase):
     def test_complete_function_is_emitted(self) -> None:
         analyzer, function = self._analyze(CALL_SAMPLE)
         text = analyzer.print_function(function)
-        self.assertIn("uint64_t entry(", text)
+        # Ghidra tipa el retorno escrito en eax (32 bits) como `int`, no como
+        # `uint64_t` (verdad Ghidra 12.2: `int fsub16(int param_1) { return
+        # param_1 + -0x10; }`; este blob cierra con `mov eax, 0x2a; ret`).
+        self.assertIn("int entry(", text)
         self.assertIn("uint64_t param_1,", text)
         self.assertIn("{", text)
         self.assertIn("uint64_t call_result_40100C;", text)
@@ -793,7 +796,9 @@ class FunctionPrintingTests(unittest.TestCase):
         document = build_printable_function(artifacts)
         self.assertEqual(document.name, "entry")
         self.assertEqual(len(document.prototype.parameters), 7)
-        self.assertEqual(document.prototype.output_type.name, "uint64_t")
+        # El retorno de este blob se escribe en eax (32 bits): Ghidra lo
+        # tipa `int` (verdad Ghidra 12.2 x86-64).
+        self.assertEqual(document.prototype.output_type.name, "int")
         identifiers = [symbol.symbol_id for symbol in document.symbols.values()]
         self.assertEqual(len(identifiers), len(set(identifiers)))
 

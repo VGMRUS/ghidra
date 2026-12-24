@@ -276,6 +276,68 @@ class DecompileArtifacts:
 _BOOL_OUTPUT_OPS = {"eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"}
 
 
+# Aliases de registros enteros x86-64: nombre -> (registro, ancho, offset).
+# Se rellena desde SemanticDecompiler._ALIASES_64 mas los alias de escritura
+# habituales (eax/ax/al...).
+_RETURN_REGISTER_WRITE_BITS = {
+    "rax": 64, "eax": 32, "ax": 16, "al": 8,
+    "rbx": 64, "ebx": 32, "bx": 16, "bl": 8,
+    "rcx": 64, "ecx": 32, "cx": 16, "cl": 8,
+    "rdx": 64, "edx": 32, "dx": 16, "dl": 8,
+    "rsi": 64, "esi": 32, "si": 16, "sil": 8,
+    "rdi": 64, "edi": 32, "di": 16, "dil": 8,
+    "r8": 64, "r8d": 32, "r8w": 16, "r8b": 8,
+    "r9": 64, "r9d": 32, "r9w": 16, "r9b": 8,
+}
+
+
+def _return_register_write_bits(instructions, return_register: str) -> int:
+    """Ancho del registro escrito por la ultima escritura al registro de
+    retorno antes del ret.
+
+    Ghidra's DataTypeAnalysis: un resultado escrito en la mitad de 32 bits de
+    rax tipa el retorno como `int`, no como `long` (verdad Ghidra 12.2 x86-64:
+    `int fsub16(int param_1) { return param_1 + -0x10; }` sobre
+    `lea eax, [rdi - 0x10]; ret`).  Se recorre el bloque del ret hacia atras
+    buscando la primera instruccion cuyo operando destino es un alias del
+    registro de retorno; se devuelve su ancho (eax -> 32, rax -> 64) o 0 si
+    no se encuentra.
+    """
+    import re as _re
+    register = (return_register or "").lower()
+    if not register:
+        return 0
+    aliases = {
+        register,
+        register.replace("r", "e", 1) if register.startswith("r") else register,
+    }
+    for instruction in reversed(list(instructions or ())):
+        op_str = (getattr(instruction, "op_str", "") or "").strip()
+        if not op_str:
+            continue
+        destination = op_str.split(",")[0].strip().lower()
+        destination = destination.split()[0] if destination else ""
+        destination = destination.lstrip("%")
+        if destination in aliases or destination in _RETURN_REGISTER_WRITE_BITS:
+            # Solo cuenta si el destino es un alias del registro de retorno.
+            if destination in _RETURN_REGISTER_WRITE_BITS:
+                family = destination
+                # eax/rax comparten familia; comparar por familia del registro
+                # de retorno pedido.
+                requested = register
+                if requested.startswith("r") and len(requested) == 3:
+                    requested32 = "e" + requested[1:]
+                else:
+                    requested32 = requested
+                if destination in (requested, requested32):
+                    return _RETURN_REGISTER_WRITE_BITS[destination]
+                if requested.startswith("r") and destination.startswith("e") and destination[1:] == requested[1:]:
+                    return _RETURN_REGISTER_WRITE_BITS[destination]
+                if requested.startswith("r") and destination == requested:
+                    return _RETURN_REGISTER_WRITE_BITS[destination]
+    return 0
+
+
 def _strip_return_widening(expression: _Expr) -> _Expr:
     """Elide el ensanchado del registro de retorno en el arbol de retorno.
 
@@ -5346,10 +5408,22 @@ class SemanticDecompiler:
                     else:
                         # Width of the returned value, not the register bank
                         # (Ghidra's DataTypeAnalysis returns int for a 4-byte
-                        # eax result on x86-64).
-                        ret_bits = result.bits or self.bits
+                        # eax result on x86-64).  El ancho real de la escritura
+                        # al registro de retorno manda: `lea eax, [rdi - 0x10];
+                        # ret` tipa el retorno como `int` (verdad Ghidra 12.2:
+                        # `int fsub16(int param_1) { return param_1 + -0x10;
+                        # }`).  El tipo entero por defecto de Ghidra es CON
+                        # SIGNO (`int`/`long`); `uint`/`ulong` solo cuando el
+                        # uso es unsigned.
+                        write_bits = _return_register_write_bits(
+                            getattr(self._function, "instructions", None),
+                            return_family,
+                        )
+                        ret_bits = write_bits or result.bits or self.bits
                         if ret_bits in (8, 16, 32) and ret_bits < self.bits:
-                            self._return_type = f"uint{ret_bits}_t"
+                            self._return_type = "int" if ret_bits == 32 else f"int{ret_bits}_t"
+                        elif write_bits == 64:
+                            self._return_type = "long"
                         else:
                             self._return_type = f"uint{self.bits}_t"
             elif self.bits == 32 and state.x87_stack:
@@ -9406,10 +9480,28 @@ class SemanticDecompiler:
                     widths = self._parameter_read_widths.get(name, ())
                     max_width = max(widths) if widths else 0
                     # Ghidra's DataTypeAnalysis: an unknown parameter takes
-                    # the data type matching its widest observed read.
-                    if max_width in (8, 16, 32) and max_width < self.bits:
-                        type_name = f"uint{max_width}_t"
+                    # the data type matching its widest observed read.  El
+                    # tipo entero por defecto de Ghidra es CON SIGNO
+                    # (`int`/`long`, nunca `uint32_t`/`uint64_t` en firmas
+                    # frescas): verdad Ghidra 12.2 x86-64 `int fsub16(int
+                    # param_1) { return param_1 + -0x10; }`, `int fsubv(int
+                    # param_1,int param_2) { return param_1 - param_2; }`.
+                    # Un parametro que alimenta un retorno de 32 bits (eax)
+                    # hereda el ancho y el tipo del retorno.
+                    return_is_32 = (
+                        self._return_type in {"int", "uint"}
+                        or self._return_type in {"int8_t", "int16_t"}
+                    )
+                    feeds_return = "returned-from-function" in evidence
+                    if return_is_32 and feeds_return and self.bits == 64:
+                        type_name = "int"
+                        evidence.add("type-from-32-bit-return")
+                    elif max_width in (8, 16, 32) and max_width < self.bits:
+                        type_name = {8: "int8_t", 16: "int16_t", 32: "int"}[max_width]
                         evidence.add(f"type-from-read-width:{max_width}")
+                    elif max_width == 64 and self.bits == 64:
+                        type_name = "long"
+                        evidence.add("type-from-read-width:64")
                     else:
                         type_name = default_type
                         evidence.add(f"type-fallback:{default_type}")
