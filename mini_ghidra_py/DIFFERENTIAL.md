@@ -2223,3 +2223,4 @@ difieren en algo de esta lista.
 - **Cierre hora 5, 22:06 UTC:** muestra limpia v78 completa, 40/40 válidos (errores de oráculo transitorios, reejecutados). Retorno 16→18/40; tipos 36/88 y firmas 5/40 sin cambio; sin regresiones.
 - **Hora 5, 22:09 UTC:** `*(T *)name + x` cuenta como desreferencia directa (puntero). corpus120 tipos 110/179 firmas 64/120; holdout34 tipos 33/63; pool37 tipos 34/54; v78 sin cambio; sin regresiones.
 - **Pendiente abierto 22:10 UTC:** lecturas internas sin ancho ensanchan `param_N` a 64 bits; la evidencia limpia da casos en ambos sentidos (v16 vs v03). Sin regla simple. Ver evidence/s33/README.md.
+- **Hora 5, 22:16 UTC:** muestra de libm (`libm-2.36.a`, 40 válidos, población distinta): inicio de hora = HEAD (retorno 20/40, tipos 12/29, firmas 21/40, exactos 0/40). Sin mejora ni regresión: las mejoras de la hora no se transfieren a esta población.

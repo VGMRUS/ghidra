@@ -524,3 +524,12 @@ Cambio: alternativa exacta `*(T *)name` (sin paréntesis ni desplazamiento), sol
 - Para seguir validando fuera de muestra hace falta ampliar la población: funciones con `call` resueltas
   o más objetos (no solo `libc.a` de `corpus/objs`). No se ha hecho.
 - Estado al cierre de hora 5: HEAD `7bd6c436`; muestra limpia v78 (40) es la referencia más fiable.
+
+### Muestra libm (22:16 UTC): población nueva, 40 casos válidos
+- Fuente nueva: `libm-2.36.a` (`libm.a` es un script de enlace). 141 hojas ≤300 bytes, sin solape; 40 muestreadas.
+  Oráculo vivo (`live_fn_batch.py`), 40/40 válidos.
+- Inicio de hora (`005b9ccb`) y HEAD dan EXACTAMENTE lo mismo: retorno 20/40, nº params 31/40, tipos 12/29,
+  firmas 21/40, exactos 0/40.
+- Lectura honesta: en una población distinta (matemáticas, SSE, x87) las mejoras de la hora no se transfieren:
+  ni mejora ni regresión, pero el motor sigue lejos del original en esta población.
+- Archivo: `s33_libm40.json` (con `ghidra` y `stub: true`).
