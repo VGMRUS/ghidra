@@ -205,3 +205,10 @@ exclusión de la tanda 10 se levanta cuando el mismo nombre aparece también com
 `*name` directo (forma con o sin cast).
 - Corpus120: tipos 90 → **98/179**; firmas completas 50 → **57/120**. Idénticos 11.
 - Holdout34: tipos 27 → **29/63**. Specs y suite (24F) sin cambios ni fallos nuevos.
+
+## Decimoséptima tanda (20:27 UTC): carga con `&`/`|` de 32 bits → `uint *`
+
+Verdad Ghidra (c037): `*param_1 & 0xf000dff` tipa `param_1` como `uint *`. La
+regla de carga de la tanda 11 (solo `>>`) se amplía a `&` y `|`.
+- Corpus120: tipos 98 → **101/179**; firmas 57 → **60/120**. Idénticos 11.
+- Holdout34: tipos 29/63 sin cambio. Specs sin cambio; suite 24F sin fallos nuevos.

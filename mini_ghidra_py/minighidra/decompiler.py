@@ -10493,7 +10493,7 @@ class SemanticDecompiler:
                     # Verdad Ghidra 12.2 (corpus libc, s33): un acceso de 32 bits
                     # cuyo valor se desplaza logicamente (`*param_1 >> 0x1f`) es
                     # `uint *`, no `undefined4 *`.
-                    loaded = rf"\*\(\s*{re.escape(base)}\s*\*\s*\)\s*\(?\s*{escaped}\b\s*\)?\s*>>"
+                    loaded = rf"\*\(\s*{re.escape(base)}\s*\*\s*\)\s*\(?\s*{escaped}\b\s*\)?\s*(?:>>|(?<!&)&(?!&)|(?<!\|)\|(?!\|))"
                     # Verdad Ghidra 12.2 (corpus libc, s33, c003): el destino de
                     # un store cuyo valor es un desplazamiento logico tambien es
                     # `uint *` (`*param_2 = *param_1 >> 0x1f;`).
