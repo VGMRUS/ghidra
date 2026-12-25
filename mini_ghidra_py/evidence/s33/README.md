@@ -196,3 +196,12 @@ Pendientes documentados: (1) parámetros sin tipo `uint64_t` vs `undefined8` (li
 confirma `undefined8`, pero 2 tests fijan `uint64_t` y 7 parámetros de CALL_SAMPLE
 frente a 3 vivos); (2) void→long (9, liveness de rax); (3) c039 `if (c) {} else {}`
 y c011 SSE; (4) nº parámetros sobre-siembra restante (c004, c082 `in_stack`).
+
+## Decimosexta tanda (20:26 UTC, hora 3): acceso con desplazamiento + `*name` directo
+
+Verdad Ghidra (c005): `*param_1` directo (`*(uint *)param_1 >> 0x13`) junto a
+`param_1[4]` (desplazamiento 0x10) tipa `param_1` como `uint *`, no `long`. La
+exclusión de la tanda 10 se levanta cuando el mismo nombre aparece también como
+`*name` directo (forma con o sin cast).
+- Corpus120: tipos 90 → **98/179**; firmas completas 50 → **57/120**. Idénticos 11.
+- Holdout34: tipos 27 → **29/63**. Specs y suite (24F) sin cambios ni fallos nuevos.
