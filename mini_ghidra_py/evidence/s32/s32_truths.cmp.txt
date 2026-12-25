@@ -24,7 +24,7 @@ x64_movsxd_dword_input	IDENTICO	x86_64	4863c7c3
   mini  : long processEntry entry(void) { int in_EDI; return (long)in_EDI; }
 x64_movsx_byte_subreg_BH	DIFIERE	x86_64	0fbec7c3
   ghidra: int processEntry entry(void) { char in_BH; return (int)in_BH; }
-  mini  : int processEntry entry(void) { char in_BL; return (int)(char)(in_BL >> 8 & 0xff); }
+  mini  : int processEntry entry(void) { undefined1 in_BL; return (int)(char)(in_BL >> 8 & 0xff); }
 x64_movzx_byte_subreg_BH	DIFIERE	x86_64	0fb6c7c3
   ghidra: undefined1 processEntry entry(void) { undefined1 in_BH; return in_BH; }
-  mini  : undefined1 processEntry entry(void) { char in_BL; return in_BL >> 8 & 0xff; }
+  mini  : undefined1 processEntry entry(void) { undefined1 in_BL; return in_BL >> 8 & 0xff; }
