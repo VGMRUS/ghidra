@@ -517,3 +517,10 @@ Cambio: alternativa exacta `*(T *)name` (sin paréntesis ni desplazamiento), sol
 - La evidencia limpia cuenta en ambos sentidos: no hay una regla simple que separe los casos. NO cambiado.
   Pendiente: distinguir lecturas internas que son de 64 bits reales (ver sus consumidores) de las que no.
 - Pendiente (nombre): `long *` (Ghidra) vs `undefined8 *` (mini) en 26 casos de v78. Ya documentado como bloqueado.
+
+### Límite de población (22:11 UTC): pool de hojas agotado
+- `corpus_build` con tamaño ≤300 bytes: 435 hojas elegibles en total, **todas ya usadas** en muestras anteriores
+  (corpus120, holdout34, pool37, fresh40, seed77, v78). Con ≤200 bytes el pool también estaba agotado (v78).
+- Para seguir validando fuera de muestra hace falta ampliar la población: funciones con `call` resueltas
+  o más objetos (no solo `libc.a` de `corpus/objs`). No se ha hecho.
+- Estado al cierre de hora 5: HEAD `7bd6c436`; muestra limpia v78 (40) es la referencia más fiable.
