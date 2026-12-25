@@ -271,3 +271,7 @@ sin signo y sin comparación con signo se tipa `ulong` aunque aparezca en una su
   `if (0)` se emite desde `printc.py` a partir de bloques estructurados y no desde texto; plegar la
   rama en el render de texto no tuvo efecto. Pendiente: plegar en la construcción de bloques.
   c019 es distinto: Ghidra toma la rama `then`, mini la `else`; el problema de fondo es `rax` tras syscall.
+
+### Vigesimosegunda (20:54 UTC): `nombre >>` (desplazamiento lógico) → `ulong`
+Verdad Ghidra (c045): `param_1 >> lVar1` tipa `ulong param_1`. Regla acotada a funciones normales.
+Corpus120 tipos 104→105/179 (firmas 63 sin cambio). Holdout34 sin cambio. Specs sin regresión; suite 24F sin nuevos.

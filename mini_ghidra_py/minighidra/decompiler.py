@@ -10580,6 +10580,14 @@ class SemanticDecompiler:
                 width = self._input_variable_bits(name)
                 types[name] = _ghidra_unsigned_type(width, machine_bits)
                 continue
+            # Verdad Ghidra 12.2 (corpus libc, s33, c045): un desplazamiento
+            # logico (`param_1 >> lVar1`) hace el operando `ulong`.
+            if not self._x86_process_entry and re.search(
+                r"\b" + escaped + r"\s*>>(?!>)", text
+            ):
+                width = self._input_variable_bits(name)
+                types[name] = _ghidra_unsigned_type(width, machine_bits)
+                continue
         for name, bits in getattr(self, "_signed_pointee", {}).items():
             pointee = {8: "char", 16: "short", 32: "int", 64: "long"}.get(bits)
             if pointee is not None:
