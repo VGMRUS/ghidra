@@ -9746,9 +9746,7 @@ class SemanticDecompiler:
                     index + 2 < len(body)
                     and body[index + 2].strip().startswith("else")
                 )
-                and not re.search(
-                    r"FUN_|syscall|call_result|\bcall\b", head.group("cond")
-                )
+                and not re.search(r"FUN_|syscall|\bcall\b", head.group("cond"))
             ):
                 index += 2
                 continue
