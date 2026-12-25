@@ -431,3 +431,9 @@ Generaliza la corrección anterior: `_initial_register(family)` sin ancho (4 lla
 - corpus120 tipos 106 → **109/179**, firmas 63 → **65/120**; holdout34 tipos 31 → **32/63**, firmas 20/40;
   pool37 tipos 33 → **35/54**, firmas 17 → **18/37**; fresh40 sin cambio (48/62, 31/40).
 - Retorno sin cambio. Specs s30–s33 sin regresión. Suite 24F = línea base.
+
+### Hora 5, 21:50 UTC: desplazamiento lógico gana a la igualdad en la signedness
+Causa (c065, `int fn(uint param_1)` con `param_1 != 0` y `param_1 >> iVar1`): la regla de comparación trataba
+`!= 0` como señal de signo y `int` ganaba antes que el desplazamiento lógico. La igualdad es neutra al signo.
+Cambio: si la variable se desplaza con `>>` lógico y no aparece en `<`/`>`, es `uint`/`ulong` (funciones normales).
+- corpus120 tipos 109 → **110/179**; holdout34, pool37, fresh40 y specs sin cambio. Suite 24F = línea base.

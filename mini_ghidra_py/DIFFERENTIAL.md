@@ -2215,3 +2215,4 @@ difieren en algo de esta lista.
 - **Hora 5, 21:43 UTC:** constante de 32 bits en retorno conserva el tipo `int`/`uint` de otro retorno de 32 bits (c248). corpus120 retorno 101/120; holdout34 29/40; fresh40 31/40 (muestra nueva); sin regresiones.
 - **Hora 5, 21:46 UTC:** la comprobación del registro alto de retorno (`rdx`) ya no registra una lectura de 64 bits de la entrada (`int param_3` en lugar de `long`). corpus120 tipos 106/179; holdout34 tipos 31/63, firmas 20/40; sin regresiones.
 - **Hora 5, 21:48 UTC:** consultas internas de registro sin ancho no ensanchan `param_N` (generaliza la corrección anterior). corpus120 tipos 109/179, firmas 65/120; holdout34 tipos 32/63; pool37 tipos 35/54; sin regresiones.
+- **Hora 5, 21:50 UTC:** desplazamiento lógico (`param >> n`) sin `<`/`>` gana a la igualdad como señal de signo (c065). corpus120 tipos 110/179; sin regresiones.

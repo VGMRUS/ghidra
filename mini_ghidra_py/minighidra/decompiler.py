@@ -10627,7 +10627,23 @@ class SemanticDecompiler:
                 width = self._input_variable_bits(name)
                 unsigned_vars = getattr(self, "_unsigned_compare_vars", set())
                 signed_vars = getattr(self, "_signed_compare_vars", set())
-                if name in unsigned_vars and name not in signed_vars:
+                # Verdad Ghidra 12.2 (corpus libc, s33, c065): la igualdad
+                # (`param != 0`) es neutra al signo; si la misma variable se
+                # desplaza logicamente (`param >> n`) y no se ordena con `<`/`>`,
+                # es `uint`/`ulong`.
+                ordered = re.search(
+                    r"(?:(?<![<>])[<>](?![<>])\s*" + escaped + r"\b|\b" + escaped
+                    + r"\s*(?<![<>])[<>](?![<>]))",
+                    text,
+                ) is not None
+                logical_shift = (
+                    not self._x86_process_entry
+                    and not ordered
+                    and re.search(r"\b" + escaped + r"\s*>>(?!>)", text) is not None
+                )
+                if (name in unsigned_vars and name not in signed_vars) or (
+                    logical_shift and name not in signed_vars
+                ):
                     types[name] = _ghidra_unsigned_type(width, machine_bits)
                 else:
                     types[name] = _ghidra_signed_type(width, machine_bits)
