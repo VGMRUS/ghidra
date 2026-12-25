@@ -2004,3 +2004,13 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   `test_collapse.py::…loop_condition…`, `test_install_switch_defaults.py` ×4,
   `test_jumptable_model.py`, `test_minighidra.py` ×4 y `test_printc.py` ×1:
   fallos conocidos desde la sesión 31; re-fixturear sólo con verdades vivas.
+
+- **Pendiente s32 (17:42): punto de integración de la regla slot 2.**
+  `_process_entry_stack_name` (decompiler.py ~2073) nombra slot 0 y 1 como
+  `param_N` y el resto como `in_stack_*`. Para portar la hipótesis A hay que
+  decidir si slot 2 es parámetro según si EDX/RDX o slot 1 se LEEN antes de
+  nombrar la pila. Ese orden lo fija `_initial_stack_value` durante la
+  elevación SSA, así que no basta mirar el texto ni renombrar después (ver
+  intento descartado). No portado: un parche sin esa dependencia de orden
+  rompería los casos de slot 2 local. Pytest tras la sesión: 27 failed /
+  625 passed / 279 subtests (igual que la base).
