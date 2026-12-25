@@ -10365,7 +10365,7 @@ class SemanticDecompiler:
                 continue
             escaped = re.escape(name)
             access = re.search(
-                r"\*\(" + r"([A-Za-z_][A-Za-z0-9_ ]*?)" + r"\s*\*\s*\)\s*\(\s*" + escaped + r"\b",
+                r"\*\(" + r"([A-Za-z_][A-Za-z0-9_ ]*?)" + r"\s*\*\s*\)\s*\(?\s*" + escaped + r"\b",
                 text,
             )
             if name == "unaff_retaddr":

@@ -969,6 +969,11 @@ def type_size_bits(type_name: str) -> int:
         return 0
     if name in _BUILTIN_TYPE_BITS:
         return _BUILTIN_TYPE_BITS[name]
+    # `undefinedN` counts BYTES (`undefined4` = 32 bits); `intN_t`/`uintN_t`
+    # count bits. Verdad Ghidra 12.2: `undefined4 *` is a 4-byte access.
+    undefined = re.fullmatch(r"undefined(\d+)", name)
+    if undefined:
+        return int(undefined.group(1)) * 8
     match = re.fullmatch(
         r"(?:u?int|undefined)(\d+)_?t?", name
     ) or re.fullmatch(r"__u?int(\d+)_?t?", name)

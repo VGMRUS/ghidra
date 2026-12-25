@@ -2170,3 +2170,11 @@ difieren en algo de esta lista.
 - **Estado de la suite (18:38):** 24 fallidos / 626 pasados / 288 subtests. Sin
   fallos nuevos frente a la línea base de la sesión; el test de parser nuevo
   pasa. Specs s30/s31/s32 sin cambio.
+- **Tercera tanda (18:38–18:40 UTC).**
+  - `type_size_bits("undefined4")` devolvía 4 (bytes) mientras `int32_t` devuelve
+    bits: ahora `undefinedN` = N·8 (`minighidra/typesys.py`).
+  - La regex de acceso de uso (`*(T *)name`) exigía paréntesis alrededor del nombre;
+    Ghidra imprime `*(undefined4 *)param_1 >> 0x1f` sin ellos. Ahora acepta ambas formas.
+    Corpus: ptipos 15→16/51, firmas completas 8→9/40. Specs sin cambio; sin fallos nuevos.
+  - Pendientes observados en el corpus: tipo `uint *` frente a `undefined4 *` (Ghidra
+    elige por signo del uso), rama `if` volteada, cast redundante `(uchar)(ulong)`.
