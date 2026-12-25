@@ -2064,3 +2064,9 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   Medidas tras STORE: s32_stack 10/12, s32_stack2 10/10, s32_stack3 5/5,
   s32_truths 7/10, s32_holdout 6/7, s32_holdout2 4/6, s30_reg_entry 63/97,
   s30_foo 17/24, s30_sig 67/69, s31_ret 24/25.
+
+- **Corrección x64 de la siembra por slot 1 (17:53):** la constante de `[esp+N]` era
+  fija a 4; ahora es `pointer_size` (x64 slot 1 está en `[rsp+8]`). Medidas:
+  s32_stack **11/12** (antes 10/12), s32_stack2 10/10, s32_stack3 5/5,
+  s32_truths 7/10, s32_holdout 6/7, s32_holdout2 4/6, s30_reg_entry 63/97,
+  s30_foo 17/24, s30_sig 67/69, s31_ret 24/25; pytest 27 failed / 625 passed (igual).
