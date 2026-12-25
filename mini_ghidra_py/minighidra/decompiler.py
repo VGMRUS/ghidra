@@ -6039,7 +6039,32 @@ class SemanticDecompiler:
             return emitted
 
         if mnemonic == "lea" and len(operands) >= 2 and operands[1].kind == "mem":
-            address = self._memory_address(operands[1], state, instruction)
+            address = None
+            # Verdad Ghidra 12.2 (corpus libc, s33, h015): `lea eax, [rdi+9]` lee
+            # solo EDI (ancho del destino, 32 bits); `int param_1`, no `long`.
+            dest_alias = (
+                self._register_alias(operands[0].reg)
+                if operands[0].kind == "reg"
+                else None
+            )
+            base_reg = operands[1].base or ""
+            if (
+                self.bits == 64
+                and dest_alias is not None
+                and dest_alias[1] == 32
+                and re.fullmatch(r"r(?:[abcd]x|[sd]i|[89]|1[0-5])", base_reg)
+                and not operands[1].index
+                and not operands[1].segment
+                and base_reg not in {"rsp", "rbp", "rip"}
+            ):
+                legacy = base_reg[1:] if base_reg[1:] in {"ax", "bx", "cx", "dx", "si", "di"} else None
+                base32 = ("e" + legacy) if legacy else base_reg + "d"
+                value = self._read_register(state, base32, instruction, use_kind="indirect")
+                if operands[1].displacement:
+                    value = _binary("add", value, _const(operands[1].displacement, 32), 32)
+                address = value
+            if address is None:
+                address = self._memory_address(operands[1], state, instruction)
             self._write_operand(
                 state, operands[0], address, instruction, emitted, collect=collect
             )

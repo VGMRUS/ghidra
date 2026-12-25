@@ -437,3 +437,11 @@ Causa (c065, `int fn(uint param_1)` con `param_1 != 0` y `param_1 >> iVar1`): la
 `!= 0` como señal de signo y `int` ganaba antes que el desplazamiento lógico. La igualdad es neutra al signo.
 Cambio: si la variable se desplaza con `>>` lógico y no aparece en `<`/`>`, es `uint`/`ulong` (funciones normales).
 - corpus120 tipos 109 → **110/179**; holdout34, pool37, fresh40 y specs sin cambio. Suite 24F = línea base.
+
+### Hora 5, 21:51 UTC: `lea r32, [r64+disp]` lee el registro base a 32 bits
+Causa (h015: `lea eax,[rdi+9]; and; add; ret` → Ghidra `int fn(int param_1)`): `lea` leía la base a 64 bits
+y ensanchaba `param_1` a `long`. Ghidra lee la mitad del ancho del destino.
+Cambio acotado: destino de 32 bits, base r(a-d,si,di,r8-r15) sin índice, segmento ni rsp/rbp/rip.
+- corpus120 sin cambio (110/179); holdout34 tipos 32 → **33/63**, firmas 20 → **21/40**;
+  fresh40 tipos 48 → **49/62**, firmas 31 → **32/40** (nota: c225/h015 se miraron durante el diagnóstico);
+  pool37 sin cambio. Specs y suite sin regresión (24F = línea base).
