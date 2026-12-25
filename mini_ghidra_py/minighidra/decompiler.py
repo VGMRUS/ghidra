@@ -10508,7 +10508,7 @@ class SemanticDecompiler:
             if re.search(
                 r"(?:[A-Za-z0-9_)]\s*[+\-*]\s*" + escaped + r"\b|\b"
                 + escaped
-                + r"\s*[+\-*]\s*[A-Za-z0-9_(]|(?<![A-Za-z0-9_)])-\s*"
+                + r"\s*[+\-*]\s*[A-Za-z0-9_(*]|(?<![A-Za-z0-9_)])-\s*"
                 + escaped
                 + r"\b)",
                 text,

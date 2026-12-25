@@ -212,3 +212,17 @@ Verdad Ghidra (c037): `*param_1 & 0xf000dff` tipa `param_1` como `uint *`. La
 regla de carga de la tanda 11 (solo `>>`) se amplía a `&` y `|`.
 - Corpus120: tipos 98 → **101/179**; firmas 57 → **60/120**. Idénticos 11.
 - Holdout34: tipos 29/63 sin cambio. Specs sin cambio; suite 24F sin fallos nuevos.
+
+## Decimoctava tanda (20:30 UTC): operando `*(...)` tras `+ - *` cuenta como uso aritmético
+
+Verdad Ghidra (c028): `param_2 - *(long *)(...)` tipa `param_2` como `long`. La
+regla aritmética exigía `[A-Za-z0-9_(]` tras el operador; se admite también `*`.
+- Corpus120: tipos 101 → **102/179**; firmas 60 → **61/120**. Idénticos 11.
+- Holdout34, specs y suite (24F): sin cambios ni fallos nuevos.
+
+### Pruebas descartadas en esta hora (20:24–20:30)
+- Invalidar `rax` tras `syscall` (resultado nuevo `syscall_result_*`): idénticos
+  11 → 2 y retorno 88 → 81. Ghidra pliega `cmp eax,0xfffff000` con el `rax` previo
+  (0xdd) en c010: su modelo NO invalida rax. **Revertido.**
+- `if (0) {` en c019/c067: no es un pliegue simple; Ghidra toma la rama contraria
+  a la que sugiere el constante. No tocado.
