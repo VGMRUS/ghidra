@@ -1,6 +1,6 @@
-x32_slot2_plus_slot0_add	DIFIERE	x86	8b04248b54240801d0c3
+x32_slot2_plus_slot0_add	IDENTICO	x86	8b04248b54240801d0c3
   ghidra: int processEntry entry(undefined4 param_1,int param_2,undefined4 param_3,int param_4) { return param_2 + param_4; }
-  mini  : int processEntry entry(undefined4 param_1, int param_2) { int in_stack_00000008; return param_2 + in_stack_00000008; }
+  mini  : int processEntry entry(undefined4 param_1, int param_2, undefined4 param_3, int param_4) { return param_2 + param_4; }
 x32_slot2_add_eax	IDENTICO	x86	8b44240801d0c3
   ghidra: int processEntry entry(int param_1,undefined4 param_2,undefined4 param_3,int param_4) { return param_4 + param_1; }
   mini  : int processEntry entry(int param_1, undefined4 param_2, undefined4 param_3, int param_4) { return param_4 + param_1; }

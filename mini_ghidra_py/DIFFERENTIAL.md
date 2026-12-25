@@ -2070,3 +2070,12 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   s32_stack **11/12** (antes 10/12), s32_stack2 10/10, s32_stack3 5/5,
   s32_truths 7/10, s32_holdout 6/7, s32_holdout2 4/6, s30_reg_entry 63/97,
   s30_foo 17/24, s30_sig 67/69, s31_ret 24/25; pytest 27 failed / 625 passed (igual).
+
+- **Siembra por slot 0 (17:54):** `LOAD` cuya dirección es el propio ESP/RSP
+  (`[esp]`) también siembra el taint: `x32_slot2_plus_slot0_add` (slot 0 y slot 2
+  usados → slot 2 param_4). Medidas: s32_stack **12/12**, s32_stack2 10/10,
+  s32_stack3 5/5, s32_truths 7/10, s32_holdout 6/7, s32_holdout2 4/6,
+  s30_reg_entry 63/97, s30_foo 17/24, s30_sig 67/69, s31_ret 24/25.
+  **Aviso de honestidad:** esta siembra la guió un caso que también está en
+  `s32_stack`, así que ese 12/12 NO es evidencia independiente. El control puro
+  (`s32_holdout2`) no se movió (4/6).
