@@ -1877,6 +1877,7 @@ salían como `void entry(void)`), decompila con `Analyzer.pseudocode` y escribe
 | `s31_ret` | 25 | 24/25 | **24/25** |
 | `s32_truths` (nuevo, verdades vivas 17:24-17:30) | 10 | — | **7/10** |
 | `s32_stack` (nuevo, 12 sondas vivas de pila 17:33) | 12 | — | **9/12** |
+| `s32_stack2` (nuevo, 10 sondas vivas de pila 17:38) | 10 | — | **7/10** |
 
 Suite: **27 failed, 625 passed, 279 subtests** (mismo conjunto de fallos que
 al empezar la sesión; ningún test nuevo en rojo).
@@ -1954,6 +1955,20 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   leerse y Ghidra igualmente declara `param_4`. Pendiente: la regla completa
   es "slot de pila leído con hueco más bajo <= 1, O registro de parámetro leído",
   verificar con más sondas antes de implementar.
+- **Batería 2 de pila (`evidence/s32/s32_stack2.json`, 17:38): sólo importa el
+  VALOR VIVO.** Verdades: `89d08b442408c3` (EDX leído y sobrescrito antes de
+  retornar) → `undefined4 processEntry entry(void){undefined4 in_stack_00000008;
+  return in_stack_00000008;}` (EDX no es parámetro); `8b4424048b442408c3`
+  (slots 1 y 2, sin EDX, slot 0 sin leer) → `…(undefined4 param_1,undefined4
+  param_2,…)`: el slot 1 es parámetro `param_3`... pero el slot 2 queda local
+  cuando sólo se lee `[esp+8]` sin slot 0/1 vivos (`8b442408c3`, `8b4424088b5c2404…`).
+  Slot 4 nunca es parámetro: `8b44241001d0c3` (con EDX vivo) → `int
+  processEntry entry(int param_1){int in_stack_00000010; return in_stack_00000010
+  + param_1;}`. Hipótesis de trabajo (A: slot 2 es parámetro si EDX/RDX está vivo
+  o si slot 0 o 1 también es un parámetro vivo; B: slot ≥ 3 nunca es parámetro).
+  Los tres casos que faltan en `s32_stack2` son exactamente el slot 2 con
+  EDX/RDX vivo o con slot 1 vivo: `x32_slot2_imul_edx`, `x32_slot2_slot1_no_edx`,
+  `x64_slot2_add_rdx`. Mini los deja como `in_stack_00000008` local.
 - **Regla de slots de pila (causa localizada, no corregida).** Verdades vivas
   (`s32_stack`): `8b04248b54240801d0c3` → `…(undefined4 param_1,int param_2,
   undefined4 param_3,int param_4){return param_2 + param_4;}`; `8b44240801d0c3`
