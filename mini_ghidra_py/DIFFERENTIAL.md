@@ -2198,3 +2198,4 @@ difieren en algo de esta lista.
 - **Decimoséptima tanda (20:27 UTC).** Carga de 32 bits en operación `&`/`|` → `uint *`. Corpus120 tipos 98→101/179, firmas 57→60; sin regresiones.
 - **Decimoctava tanda (20:30 UTC).** Operando `*(...)` tras `+ - *` cuenta como aritmética con signo. Corpus120 tipos 101→102, firmas 60→61; sin regresiones. Descartado: invalidar rax tras syscall (rompe c010: Ghidra no lo invalida).
 - **Decimonovena tanda (20:38 UTC).** Retorno x86 con un único `return` de valor se elimina si el mismo valor se usa en otra sentencia (lado derecho), excluyendo constantes, phi/call, `&x`. Corpus120 retorno 88→96/120; sin regresiones.
+- **Vigésima tanda (20:39 UTC).** Retorno de 64 bits con and/or/xor/lshr (recursivo) → `ulong`. Corpus120 retorno 96→99/120; holdout34 26→27/40; sin regresiones.

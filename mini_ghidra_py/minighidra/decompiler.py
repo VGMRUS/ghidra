@@ -339,6 +339,17 @@ def _return_register_write_bits(instructions, return_register: str) -> int:
     return 0
 
 
+def _contains_unsigned_bitop(expression: _Expr) -> bool:
+    """True si el arbol contiene and/or/xor/lshr (operacion de tipo unsigned)."""
+    stack = [expression]
+    while stack:
+        node = stack.pop()
+        if node.kind == "op" and node.value in {"and", "or", "xor", "lshr"}:
+            return True
+        stack.extend(arg for arg in node.args if isinstance(arg, _Expr))
+    return False
+
+
 def _strip_casts(expression: _Expr) -> _Expr:
     """Quita zext/sext/cast exteriores sin tocar la operacion interna."""
     node = expression
@@ -5701,6 +5712,15 @@ class SemanticDecompiler:
                             # Verdad Ghidra 12.2 (corpus libc, s33): `movzx eax,
                             # word [..]; and eax,0x800; ret` -> `ushort fn(...)`.
                             self._return_type = "ushort"
+                        elif (
+                            ret_bits == 64
+                            and not getattr(self, "_x86_process_entry", False)
+                            and _contains_unsigned_bitop(return_tree)
+                        ):
+                            # Verdad Ghidra 12.2 (corpus libc, s33, c043/c089):
+                            # un retorno de 64 bits con and/or/xor/desplazamiento
+                            # logico es `ulong`, no `long`.
+                            self._return_type = "ulong"
                         elif (
                             (
                                 return_tree.kind == "op"

@@ -244,3 +244,10 @@ solo el lado derecho de las asignaciones (el destino de un store no es uso del v
 - Versión sin exclusiones: retorno 88 → 76 (constantes y phi falsos positivos). Corregido.
 - Versión sin `&` ni lado derecho: rompía `test_sleigh` `call-kills-escaped-stack-local` (live
   confirma `return local_8;`) y `s30_reg_entry` (processEntry sí cuenta el lado izquierdo).
+
+## Vigésima tanda (20:39 UTC): retorno de 64 bits con and/or/xor/lshr → `ulong`
+
+Verdad Ghidra (c043, c089): `0x7ff0... - (x & 0x7fff...) >> 0x3f` devuelve `ulong`.
+Misma regla que la de 32 bits (`uint`), con búsqueda recursiva de la operación.
+- Corpus120: retorno 96 → **99/120**. Holdout34: retorno 26 → **27/40**.
+- Idénticos, tipos y specs sin cambio; suite 24F sin fallos nuevos.
