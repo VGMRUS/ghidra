@@ -10732,6 +10732,15 @@ class SemanticDecompiler:
                 assignment = re.match(r"^[^=]*?\S\s=\s(?!=)(?P<rhs>.*)$", stripped)
                 if assignment:
                     value_text = assignment.group("rhs")
+            if (
+                self._x86_process_entry
+                and re.fullmatch(r"[A-Za-z_]\w*", rendered)
+                and re.match(r"^" + re.escape(rendered) + r"\s*=(?!=)", stripped)
+            ):
+                # Verdad Ghidra 12.2 (CALL_SAMPLE vivo, processEntry): la propia
+                # definicion del valor (`phi_rax = phi(...)`, `uVar1 = ...`) no es
+                # un uso; Ghidra conserva el `return uVar1;`.
+                continue
             if rendered in value_text:
                 return self._replace_entry_return_with_void(body)
         return body

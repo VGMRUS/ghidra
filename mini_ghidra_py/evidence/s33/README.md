@@ -275,3 +275,25 @@ sin signo y sin comparación con signo se tipa `ulong` aunque aparezca en una su
 ### Vigesimosegunda (20:54 UTC): `nombre >>` (desplazamiento lógico) → `ulong`
 Verdad Ghidra (c045): `param_1 >> lVar1` tipa `ulong param_1`. Regla acotada a funciones normales.
 Corpus120 tipos 104→105/179 (firmas 63 sin cambio). Holdout34 sin cambio. Specs sin regresión; suite 24F sin nuevos.
+
+### Vigesimotercera (20:57 UTC): processEntry CALL_SAMPLE — `return` ya no se pierde por su propia definición
+
+Captura viva (`live_run.py x86_64` del blob CALL_SAMPLE de test_clangdoc.py):
+`undefined8 processEntry entry(undefined8 param_1,undefined8 param_2,int param_3);`
+con `uVar1 = FUN_00001020(param_3 + 10); if ((int)uVar1 != 0) uVar1 = 0x2a; return uVar1;`.
+Mini daba `void processEntry` porque la línea `phi_rax_loc_101A = phi(...)` (la propia
+definición del valor devuelto) contaba como uso. Ahora, en processEntry, una asignación cuyo
+LHS es un identificador simple igual al valor devuelto no cuenta como uso (un store a memoria
+`*p = *p` sí cuenta, como antes: Ghidra da `void` en `*param_1 = *param_1; return;`).
+- Mini CALL_SAMPLE: `void` → `undefined8`. s30_sig 68/69 y s30_reg_entry 63/97 sin cambio
+  (un intento sin la restricción a identificadores bajó s30_sig a 67/69; revertido).
+- Corpus120 y holdout34 sin cambio. Suite 24F sin nuevos.
+
+#### Diferencias restantes de CALL_SAMPLE como processEntry (no tocadas)
+1. `int unaff_retaddr` aparece como 2.º argumento de `FUN_1020(...)`. Ghidra pasa solo `param_3 + 10`:
+   el argumento de rsi nunca se escribe. `_call_argument_values` (ssa.py:1419) toma los 6 registros ABI
+   y el valor de rsi resuelve al mismo nombre que el registro de retorno falso.
+   Ver `_input_register_name` (decompiler.py ~1700) y el consumidor de argumentos de llamada.
+2. `long param_3` frente a `int param_3`: `param_3 + 10` debe tipar `int` (suma con operando 32 bits).
+3. Nombre de la llamada `FUN_1020` frente a `FUN_00001020` (formato de dirección de la llamada).
+4. `call_result_100C`/`phi_rax_loc_101A` en lugar de `uVar1` (nombrado de locales de retorno).
