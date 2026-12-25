@@ -2111,9 +2111,11 @@ class SemanticDecompiler:
                             for off, size in temps)
                         for v in operation.inputs)
                     out = operation.output
-                    if operation.opcode in ("STORE", "CALL", "CALLIND"):
+                    if operation.opcode in ("CALL", "CALLIND"):
                         if reads:
                             used = True
+                        continue
+                    if operation.opcode == "STORE":
                         continue
                     if out is None:
                         continue

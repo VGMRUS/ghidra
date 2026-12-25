@@ -2052,3 +2052,15 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   s32_stack3 5/5, s32_truths 7/10, s32_holdout 6/7, s30_foo 17/24, s30_sig 67/69,
   s31_ret 24/25; pytest 27 failed / 625 passed (igual). Sin regresiones.
   Límite: sigue siendo una aproximación lineal (orden de direcciones, sin CFG).
+
+- **Segundo control (`evidence/s32/s32_holdout2.json`, 17:51): 3/6 → 4/6 tras quitar STORE.**
+  `mov [esp],edx` no es uso de EDX para el slot 2 (escribe el propio slot 0 y Ghidra
+  deja `in_stack_00000008`). Quitar STORE del criterio de uso (CALL/CALLIND sí cuentan).
+  Fallos residuales, NO de la regla de pila: `h2_slot2_xor_edx_ret` (mini imprime `+`
+  donde Ghidra `-` tras `sar`/`add`: signo de expresión); `h2_x64_slot2_slot1` (x64
+  slot 1 tipado distinto: Ghidra `uint param_4`, mini `in_stack_00000010`).
+  Honestidad: `s32_holdout` ya no es control puro (se usó para quitar la exclusión de
+  flags); sólo `s32_holdout2` es control de la versión actual.
+  Medidas tras STORE: s32_stack 10/12, s32_stack2 10/10, s32_stack3 5/5,
+  s32_truths 7/10, s32_holdout 6/7, s32_holdout2 4/6, s30_reg_entry 63/97,
+  s30_foo 17/24, s30_sig 67/69, s31_ret 24/25.
