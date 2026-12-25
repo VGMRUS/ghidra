@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
 try:
-    from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs, CsError
+    from capstone import CS_ARCH_X86, CS_MODE_16, CS_MODE_32, CS_MODE_64, Cs, CsError
     from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 except ImportError as exc:  # pragma: no cover - declared package dependency
     raise RuntimeError(
@@ -270,6 +270,107 @@ class DecompileArtifacts:
     structure: object | None
     structured_body: tuple[str, ...]
     is_thunk: bool = False
+
+
+# Ops del arbol _Expr con booloutput (comparaciones): su resultado es bool en
+# Ghidra (DataTypeAnalysis; la misma lista que boolean_return() en arm_infer).
+_BOOL_OUTPUT_OPS = {"eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"}
+
+
+# Aliases de registros enteros x86-64: nombre -> (registro, ancho, offset).
+# Se rellena desde SemanticDecompiler._ALIASES_64 mas los alias de escritura
+# habituales (eax/ax/al...).
+_RETURN_REGISTER_WRITE_BITS = {
+    "rax": 64, "eax": 32, "ax": 16, "al": 8,
+    "rbx": 64, "ebx": 32, "bx": 16, "bl": 8,
+    "rcx": 64, "ecx": 32, "cx": 16, "cl": 8,
+    "rdx": 64, "edx": 32, "dx": 16, "dl": 8,
+    "rsi": 64, "esi": 32, "si": 16, "sil": 8,
+    "rdi": 64, "edi": 32, "di": 16, "dil": 8,
+    "r8": 64, "r8d": 32, "r8w": 16, "r8b": 8,
+    "r9": 64, "r9d": 32, "r9w": 16, "r9b": 8,
+}
+
+
+def _return_register_write_bits(instructions, return_register: str) -> int:
+    """Ancho del registro escrito por la ultima escritura al registro de
+    retorno antes del ret.
+
+    Ghidra's DataTypeAnalysis: un resultado escrito en la mitad de 32 bits de
+    rax tipa el retorno como `int`, no como `long` (verdad Ghidra 12.2 x86-64:
+    `int fsub16(int param_1) { return param_1 + -0x10; }` sobre
+    `lea eax, [rdi - 0x10]; ret`).  Se recorre el bloque del ret hacia atras
+    buscando la primera instruccion cuyo operando destino es un alias del
+    registro de retorno; se devuelve su ancho (eax -> 32, rax -> 64) o 0 si
+    no se encuentra.
+    """
+    import re as _re
+    register = (return_register or "").lower()
+    if not register:
+        return 0
+    aliases = {
+        register,
+        register.replace("r", "e", 1) if register.startswith("r") else register,
+    }
+    for instruction in reversed(list(instructions or ())):
+        op_str = (getattr(instruction, "op_str", "") or "").strip()
+        if not op_str:
+            continue
+        destination = op_str.split(",")[0].strip().lower()
+        destination = destination.split()[0] if destination else ""
+        destination = destination.lstrip("%")
+        if destination in aliases or destination in _RETURN_REGISTER_WRITE_BITS:
+            # Solo cuenta si el destino es un alias del registro de retorno.
+            if destination in _RETURN_REGISTER_WRITE_BITS:
+                family = destination
+                # eax/rax comparten familia; comparar por familia del registro
+                # de retorno pedido.
+                requested = register
+                if requested.startswith("r") and len(requested) == 3:
+                    requested32 = "e" + requested[1:]
+                else:
+                    requested32 = requested
+                if destination in (requested, requested32):
+                    return _RETURN_REGISTER_WRITE_BITS[destination]
+                if requested.startswith("r") and destination.startswith("e") and destination[1:] == requested[1:]:
+                    return _RETURN_REGISTER_WRITE_BITS[destination]
+                if requested.startswith("r") and destination == requested:
+                    return _RETURN_REGISTER_WRITE_BITS[destination]
+    return 0
+
+
+def _strip_return_widening(expression: _Expr) -> _Expr:
+    """Elide el ensanchado del registro de retorno en el arbol de retorno.
+
+    El IR modela una operacion de N bits (N in {8,16,32}) en un registro de
+    retorno mas ancho como zext(sext)(trunc(N, X)) hacia rax/eax: es modelado
+    del registro, no semantica, y Ghidra nunca lo imprime (cast.cc: el valor
+    de retorno se imprime con su tipo; verdad Ghidra 12.2 x86-64: `int
+    fsub16(int param_1) { return param_1 + -0x10; }`).  Solo se elide cuando
+    el trunc intermedio es al ancho de un registro de retorno parcial (8, 16
+    o 32 bits) -- un truncacion a un ancho mayor sigue siendo semantica."""
+    node = expression
+    # Quitar zext/sext exteriores (ensanchado al registro de retorno).
+    while node.kind in ("zext", "sext") and node.args:
+        node = node.args[0]
+    # Quitar el trunc al ancho de un registro de retorno parcial: el
+    # modelado eax/ax/al -> rax del IR.
+    if node.kind == "trunc" and node.bits in (8, 16, 32) and node.args:
+        return node.args[0]
+    # Quitar tambien los nodos cast de ensanchado puros (zext/sext ya
+    # quitados arriba; un cast al propio ancho es identidad).
+    if node.kind == "cast" and node.args:
+        inner = node.args[0]
+        target_bits = 0
+        for prefix, bits in (("int8_t", 8), ("uint8_t", 8), ("int16_t", 16),
+                             ("uint16_t", 16), ("int32_t", 32), ("uint32_t", 32),
+                             ("int64_t", 64), ("uint64_t", 64)):
+            if str(node.value) == prefix:
+                target_bits = bits
+                break
+        if target_bits and inner.bits and target_bits >= inner.bits:
+            return inner
+    return node
 
 
 class SemanticDecompiler:
@@ -551,7 +652,13 @@ class SemanticDecompiler:
         self._sleigh_instructions: tuple[SleighInstruction, ...] = ()
         self._sleigh_instruction_by_address: dict[int, SleighInstruction] = {}
         self._ssa_function: SSAFunction | None = None
-        mode = CS_MODE_32 if self.bits == 32 else CS_MODE_64
+        mode = (
+            CS_MODE_16
+            if self.bits == 16
+            else CS_MODE_32
+            if self.bits == 32
+            else CS_MODE_64
+        )
         self._md = Cs(CS_ARCH_X86, mode)
         self._md.detail = True
         self._decoded_cache: dict[int, _Decoded] = {}
@@ -3743,6 +3850,7 @@ class SemanticDecompiler:
 
         scratch: dict[tuple[str, int, int], _Expr] = {}
         flag_updates: dict[str, _Expr] = {}
+        load_temps: dict[tuple[_Expr, int], _Expr] = {}
         previous_flags = state.flags
         for operation in operations:
             opcode = operation.opcode
@@ -3766,6 +3874,7 @@ class SemanticDecompiler:
                 if value is None:
                     return False
             elif opcode == "STORE":
+                load_temps.clear()
                 address = self._read_sleigh_varnode(
                     state, operation.inputs[1], scratch, instruction
                 )
@@ -3796,13 +3905,21 @@ class SemanticDecompiler:
                 stack_offset = self._sleigh_stack_offset(address)
                 if collect and stack_offset is None:
                     size_bits = operation.output.size_bits
-                    source = self._render(value)
-                    name = (
-                        f"pcode_load_{size_bits}_{instruction.address:X}_"
-                        f"{operation.sequence}"
-                    )
-                    emitted.append(f"{name} = {source};")
-                    value = _var(name, size_bits)
+                    cached = load_temps.get((address, size_bits))
+                    if cached is not None:
+                        # Same address and size already materialized in this
+                        # instruction with no intervening store: the p-code
+                        # reads the same memory value.
+                        value = cached
+                    else:
+                        source = self._render(value)
+                        name = (
+                            f"pcode_load_{size_bits}_{instruction.address:X}_"
+                            f"{operation.sequence}"
+                        )
+                        emitted.append(f"{name} = {source};")
+                        value = _var(name, size_bits)
+                        load_temps[(address, size_bits)] = value
             else:
                 values = tuple(
                     self._read_sleigh_varnode(state, varnode, scratch, instruction)
@@ -5411,10 +5528,41 @@ class SemanticDecompiler:
                     instruction=instruction,
                     use_kind="return",
                 )
-                emit(f"return {self._render(result)};")
+                return_tree = _strip_return_widening(result)
+                emit(f"return {self._render(return_tree)};")
                 if collect:
                     self._saw_value_return = True
-                    self._return_type = f"uint{self.bits}_t"
+                    # Ghidra's DataTypeAnalysis: un valor devuelto producido
+                    # por un op booloutput (comparaciones) tipa el registro de
+                    # retorno como bool (verdad Ghidra 12.2: `bool processEntry
+                    # entry(void) { ... return in_RDI == 0; }`, el mismo
+                    # boolean_return() ya portado para ARM).
+                    if (
+                        return_tree.kind == "op"
+                        and str(return_tree.value) in _BOOL_OUTPUT_OPS
+                    ):
+                        self._return_type = "bool"
+                    else:
+                        # Width of the returned value, not the register bank
+                        # (Ghidra's DataTypeAnalysis returns int for a 4-byte
+                        # eax result on x86-64).  El ancho real de la escritura
+                        # al registro de retorno manda: `lea eax, [rdi - 0x10];
+                        # ret` tipa el retorno como `int` (verdad Ghidra 12.2:
+                        # `int fsub16(int param_1) { return param_1 + -0x10;
+                        # }`).  El tipo entero por defecto de Ghidra es CON
+                        # SIGNO (`int`/`long`); `uint`/`ulong` solo cuando el
+                        # uso es unsigned.
+                        write_bits = _return_register_write_bits(
+                            getattr(self._function, "instructions", None),
+                            return_family,
+                        )
+                        ret_bits = write_bits or result.bits or self.bits
+                        if ret_bits in (8, 16, 32) and ret_bits < self.bits:
+                            self._return_type = "int" if ret_bits == 32 else f"int{ret_bits}_t"
+                        elif write_bits == 64:
+                            self._return_type = "long"
+                        else:
+                            self._return_type = f"uint{self.bits}_t"
             elif self.bits == 32 and state.x87_stack:
                 self._record_pcode_register_read(
                     "st0", state.x87_stack[0], state.x87_stack[0].bits, instruction
@@ -6288,6 +6436,108 @@ class SemanticDecompiler:
         safe = _c_identifier(location)
         return f"phi_{safe}_loc_{block_start:X}"
 
+    def _block_start_for(self, address: int) -> int | None:
+        """Bloque plano que contiene ``address`` (``flow.target`` →
+        ``getParent`` de Ghidra)."""
+        for raw in self._blocks:
+            instructions = getattr(raw, "instructions", None)
+            if not instructions:
+                continue
+            lo = instructions[0].address
+            hi = instructions[-1].next_address
+            if lo <= address < hi:
+                return raw.start
+        return None
+
+    def _install_switch_defaults(self, graph: Any) -> None:
+        """``Funcdata::installSwitchDefaults`` (funcdata_block.cc:706).
+
+        Por cada tabla de saltos, la arista ``default`` del bloque que
+        contiene el ``BRANCHIND`` es la que la tabla referencia más veces
+        (``JumpTable::switchOver``, jumptable.cc:2572: máximo estricto con al
+        menos dos entradas). Se marca sobre el grafo copiado, justo antes del
+        colapso, para que ``ruleBlockSwitch``/``checkSwitchSkips`` y la
+        impresión de casos vean el caso por omisión como en Ghidra.
+        """
+        from .block import switch_default_position
+
+        by_source: dict[int, list[int]] = {}
+        for table in getattr(self.analyzer, "address_tables", ()):
+            for src in table.jump_sources:
+                by_source.setdefault(src, []).extend(table.targets)
+        if not by_source:
+            return
+        for raw, fb in zip(self._blocks, graph.blocks):
+            instructions = getattr(raw, "instructions", None)
+            last = instructions[-1] if instructions else None
+            if last is None:
+                continue
+            targets = by_source.get(last.address)
+            if not targets:
+                continue
+            edge_targets = [getattr(out, "start_addr", None) for out in fb.out_edges]
+            pos = switch_default_position(targets, edge_targets)
+            if pos != -1:
+                fb.set_default_switch(pos)
+            # Etiquetas de caso (JumpBasic::buildLabels): valores originales
+            # de la variable del switch (backup2Switch) si el modelo de
+            # normalización los recuperó; si no, posiciones de la tabla
+            # (normalización identidad).  Se asocian al bloque que CONTIENE
+            # el destino (Ghidra mapea por ``flow.target(addr)->getParent()``
+            # en JumpTable::switchOver).
+            label_by_target: dict[Any, list[int]] = {}
+            model_labels = getattr(
+                self.analyzer, "_switch_label_by_target", {}
+            ).get(last.address)
+            if model_labels:
+                for target, labels in model_labels.items():
+                    block_start = self._block_start_for(target)
+                    key = target if block_start is None else block_start
+                    label_by_target.setdefault(key, []).extend(labels)
+            else:
+                for index, target in enumerate(targets):
+                    block_start = self._block_start_for(target)
+                    key = target if block_start is None else block_start
+                    label_by_target.setdefault(key, []).append(index)
+            fb.switch_label_by_target = label_by_target
+
+    def _attach_complexity(self, graph: Any) -> None:
+        """``BlockBasic::isComplex`` (block.cc:2417) sobre la capa SSA.
+
+        El análisis de sentencias se hace con los ops p-code (``SSAOperation``)
+        que caen en el rango de instrucciones del bloque y un índice de usos
+        por valor; ver ``block.statement_complexity``.  Antes se podan los ops
+        muertos como ``ActionDeadCode`` (coreaction.cc:3753).
+        """
+        from .block import prune_dead_ops, statement_complexity
+
+        ssa = getattr(self, "_ssa_function", None)
+        if ssa is None or not getattr(ssa, "operations", None):
+            return
+        live_ops, uses_by_value = prune_dead_ops(ssa.operations)
+        for raw, fb in zip(self._blocks, graph.blocks):
+            instructions = getattr(raw, "instructions", None)
+            if not instructions:
+                continue
+            addr_lo = instructions[0].address
+            addr_hi = instructions[-1].next_address
+            block_ops = [
+                op
+                for op in live_ops
+                if addr_lo <= (op.instruction_address or -1) < addr_hi
+            ]
+            out_count = len(getattr(raw, "successors", ()))
+
+            def check(
+                ops: Any = block_ops,
+                lo: int = addr_lo,
+                hi: int = addr_hi,
+                out: int = out_count,
+            ) -> bool:
+                return statement_complexity(ops, uses_by_value, lo, hi, out)
+
+            fb.complexity_check = check
+
     def _structure_control_flow(self, body: list[str]) -> list[str]:
         from .block import (
             BlockGraph,
@@ -6306,6 +6556,8 @@ class SemanticDecompiler:
             BlockIfGoto,
             BlockMultiGoto,
             StructureError,
+            F_BREAK_GOTO,
+            F_CONTINUE_GOTO,
         )
         from .collapse import CollapseStructure
         import re
@@ -6330,15 +6582,30 @@ class SemanticDecompiler:
             for start, lines in block_lines.items()
         }
 
-        if not hasattr(self, "_ssa_function") or self._ssa_function is None:
+        # Precondiciones reales del estructurador: el grafo de bloques, el
+        # texto por bloque y los registros de terminador.  El backend x86 y
+        # el constructor de artefactos ARM (arm_print) los pueblan ambos;
+        # el antiguo guard sobre _ssa_function desactivaba la estructuracion
+        # para ARM, cuando ActionStructure de Ghidra corre para toda
+        # arquitectura.
+        if not getattr(self, "_blocks", None):
             return body
 
         # Build graph
         graph = BlockGraph()
         try:
             graph.build_copy(self._blocks)
+            self._install_switch_defaults(graph)
+            self._attach_complexity(graph)
             collapse = CollapseStructure(graph)
             collapse.collapse_all()
+            # ActionFinalStructure::apply (blockaction.cc:2195): orden
+            # final, marcas de break y gotos.
+            graph.order_blocks()
+            graph.finalize_printing()
+            graph.scope_break(-1, -1)
+            graph.mark_unstructured()
+            graph.mark_label_bump_up(False)
         except (StructureError, RecursionError):
             # Ghidra lanza LowlevelError cuando no puede terminar de colapsar la
             # estructura; aquí se vuelve a la impresion plana con etiquetas/goto
@@ -6392,6 +6659,19 @@ class SemanticDecompiler:
         def front_addr(bl: FlowBlock | None) -> int | None:
             leaves = leaves_of(bl)
             return leaves[0].start_addr if leaves else None
+
+        def goto_statement(block: FlowBlock, target: FlowBlock | None) -> str:
+            """``emitGotoStatement`` (printc.cc:2393): según ``gototype``
+            imprime ``break;``/``continue;``/``goto``."""
+            gototype = getattr(block, "gototype", 0)
+            if gototype == F_BREAK_GOTO:
+                return "break;"
+            if gototype == F_CONTINUE_GOTO:
+                return "continue;"
+            addr = front_addr(target if isinstance(target, FlowBlock) else None)
+            if addr is None:
+                return ""
+            return f"goto {label_for(addr)};"
 
         def deciding_leaf(bl: FlowBlock | None) -> FlowBlock | None:
             """Hoja cuyo salto condicional decide la salida de ``bl``.
@@ -6485,7 +6765,23 @@ class SemanticDecompiler:
         ) -> tuple[str, list[str]]:
             """Condicion orientada a la rama estructurada + sentencias previas."""
             cond, statements = extract_condition(render_block(cond_block))
-            if needs_negation(cond_block, entry):
+            negated = needs_negation(cond_block, entry)
+            # Ghidra niega y canonicaliza la condicion a nivel de p-code
+            # (get_booleanflip con reordenacion de operandos + las reglas
+            # RuleIntLessEqual/replaceLessequal): la condicion impresa es ya
+            # la de la rama estructurada.  El registro de terminador conserva
+            # la expresion original; se rehace el texto desde ella.
+            expression = None
+            leaf = deciding_leaf(cond_block)
+            if leaf is not None:
+                term = self._terminators.get(leaf.start_addr)
+                if term is not None:
+                    expression = getattr(term, "condition", None)
+            if expression is not None:
+                if negated:
+                    expression = _negate_condition(expression)
+                cond = self._render(_canonicalize_condition(expression))
+            elif negated:
                 cond = negate_text(cond)
             return cond, statements
 
@@ -6520,10 +6816,13 @@ class SemanticDecompiler:
                 res = []
                 for child in b.blocks:
                     res.extend(render_block(child))
-                target = getattr(b, "gototarget", None)
-                addr = front_addr(target if isinstance(target, FlowBlock) else None)
-                if addr is not None:
-                    res.append(f"goto {label_for(addr)};")
+                # emitBlockGoto (printc.cc:2909): no se imprime el goto si es
+                # el siguiente bloque que se emitirá (gotoPrints).
+                if b.goto_prints():
+                    target = getattr(b, "gototarget", None)
+                    line = goto_statement(b, target)
+                    if line:
+                        res.append(line)
                 return res
             elif isinstance(b, BlockIfGoto):
                 # Debe comprobarse antes que BlockIf (BlockIfGoto lo hereda).
@@ -6531,7 +6830,12 @@ class SemanticDecompiler:
                 addr = front_addr(target if isinstance(target, FlowBlock) else None)
                 cond, body_stmts = branch_condition(b.cond_block, addr)
                 res = body_stmts
-                res.append(f"if ({cond}) goto {label_for(addr)};")
+                if getattr(b, "gototype", 0) == F_BREAK_GOTO:
+                    res.append(f"if ({cond}) break;")
+                elif getattr(b, "gototype", 0) == F_CONTINUE_GOTO:
+                    res.append(f"if ({cond}) continue;")
+                else:
+                    res.append(f"if ({cond}) goto {label_for(addr)};")
                 return res
             elif isinstance(b, BlockIfElse):
                 # Debe comprobarse antes que BlockIf (BlockIfElse lo hereda).
@@ -6559,10 +6863,21 @@ class SemanticDecompiler:
                     b.cond_block, front_addr(b.body_block)
                 )
                 res = []
-                res.append(f"while ({cond}) {{")
-                res.extend(indent(body_stmts))
-                res.extend(indent(render_block(b.body_block)))
-                res.append("}")
+                if b.has_overflow_syntax():
+                    # emitBlockWhileDo con sintaxis de desbordamiento
+                    # (printc.cc:3169): el bloque de condicion es demasiado
+                    # grande para ``while (cond)``; se imprime como cuerpo de
+                    # un ``while (true)`` con su rama como ``break``.
+                    res.append("while (true) {")
+                    res.extend(indent(body_stmts))
+                    res.extend(indent([f"if ({negate_text(cond)}) break;"]))
+                    res.extend(indent(render_block(b.body_block)))
+                    res.append("}")
+                else:
+                    res.append(f"while ({cond}) {{")
+                    res.extend(indent(body_stmts))
+                    res.extend(indent(render_block(b.body_block)))
+                    res.append("}")
                 return res
             elif isinstance(b, BlockDoWhile):
                 # La condicion esta al final del cuerpo y repite el bucle cuando
@@ -6620,11 +6935,30 @@ class SemanticDecompiler:
                 res = []
                 head = render_block(b.cases[0]) if b.cases else []
                 res.extend(head[:1] if head else ["switch (?) {"])
-                for case in b.cases[1:]:
-                    addr = front_addr(case)
-                    res.append(
-                        f"case {addr:#x}:" if addr is not None else "default:"
+                for index, case in enumerate(b.cases[1:]):
+                    # addCase (block.cc:3638): el caso cuya arista tiene la
+                    # bandera ``f_defaultswitch_edge`` se imprime como
+                    # ``default:`` (installSwitchDefaults).
+                    is_default = (
+                        index < len(getattr(b, "case_isdefault", ()))
+                        and b.case_isdefault[index]
                     )
+                    addr = front_addr(case)
+                    if is_default or addr is None:
+                        res.append("default:")
+                    else:
+                        # emitSwitchCase (printc.cc:3281): una línea por
+                        # etiqueta del caso (valores del switch).
+                        labels = (
+                            getattr(b, "case_labels", ())[index]
+                            if index < len(getattr(b, "case_labels", ()))
+                            else ()
+                        )
+                        if labels:
+                            for label in labels:
+                                res.append(f"case {label}:")
+                        else:
+                            res.append(f"case {addr:#x}:")
                     body = render_block(case)
                     res.extend(indent(body))
                     if not body or not body[-1].strip().startswith("goto "):
@@ -7741,6 +8075,87 @@ class SemanticDecompiler:
             return CRawExpression(self._render_legacy(expression))
         return node
 
+    def _operand_is_unsigned(self, expression: _Expr, width: int) -> bool:
+        """¿El operando se imprime ya como ``uintN_t`` exacto (promoción C
+        idéntica a la del pcode)?"""
+        if expression.bits != width:
+            return False
+        if expression.kind in {"var", "load", "const"}:
+            return True
+        if expression.kind in {"zext", "trunc", "extract", "concat"}:
+            return True
+        if expression.kind == "op" and width >= 32:
+            return expression.value in _UNSIGNED_SAFE_BINARY_OPS
+        return (
+            expression.kind == "unary"
+            and expression.value in {"neg", "not", "bitnot"}
+            and width >= 32
+        )
+
+    def _comparison_operand_ast(
+        self,
+        type_name: str,
+        width: int,
+        expression: _Expr,
+        ast: Any,
+        *,
+        signed: bool = False,
+    ) -> Any:
+        """``CastStrategyC::castStandard`` (cast.cc:300) para los operandos
+        de comparación (``TypeOp*::getInputCast``, typeop.cc:944-1128:
+        ``care_uint_int=true``).  El tipo efectivo de un operando en esta
+        ruta es ``uintN_t`` (las variables y cargas se imprimen sin signo);
+        mismo tipo y tamaño → sin cast (la promoción C es la del pcode)."""
+        kind = expression.kind
+        if expression.bits != width:
+            return CCast(type_name, ast)
+        if signed:
+            # El cast a firmado cambia la semántica: sólo sobra en literales
+            # no negativos (el entero C natural ya es firmado).
+            if kind == "const":
+                value = int(expression.value or 0) & ((1 << width) - 1)
+                if value < (1 << (width - 1)) and value < (1 << 31):
+                    return ast
+            return CCast(type_name, ast)
+        if kind in {"var", "load", "const"}:
+            return ast
+        if kind in {"zext", "trunc", "extract", "concat"}:
+            # Se imprimen con cast/árbol sin signo ya.
+            return ast
+        if kind == "sext":
+            # El valor impreso es firmado pero la conversión C a unsigned es
+            # la del pcode bit a bit (misma anchura).
+            return ast
+        if width >= 32:
+            if kind == "op" and expression.value in _UNSIGNED_SAFE_BINARY_OPS:
+                # uintN (N>=32) no promociona a int: el tipo C ya es el pedido.
+                return ast
+            if kind == "unary" and expression.value in {"neg", "not", "bitnot"}:
+                return ast
+        return CCast(type_name, ast)
+
+    @staticmethod
+    def _signed_add_operand(expression: _Expr, ast):
+        """Un operando constante de INT_ADD con el bit de signo puesto se
+        imprime negativo con signo (pushConstant de Ghidra: la herencia de
+        signo de INT_ADD tipa la constante como INT)."""
+        if expression.kind != "const":
+            return ast
+        value = int(expression.value)
+        if value < 0:
+            return ast
+        width = expression.bits or 32
+        if width <= 0 or not (value >> (width - 1)) & 1:
+            return ast
+        magnitude = (1 << width) - value
+        if magnitude <= 10:
+            base = 10
+        else:
+            from .printlanguage import PrintLanguage
+
+            base = 16 if PrintLanguage.most_natural_base(magnitude) == 16 else 10
+        return CInteger(-magnitude, base)
+
     @staticmethod
     def _or_ast_chain(terms: list[CExpression]) -> CExpression:
         if not terms:
@@ -7770,8 +8185,36 @@ class SemanticDecompiler:
         """Lower the core symbolic expression operators into C expression AST."""
         kind = expression.kind
         if kind == "const":
+            # Ghidra's push_integer (printc.cc): the sign is transformed to a
+            # magnitude FIRST, then the base rule applies to the magnitude
+            # (val <= 10 prints decimal, else mostNaturalBase(val)); the
+            # minus sign is emitted as its own token.  So -16 prints as -0x10.
             value = int(expression.value)
-            return CInteger(value, 16 if value > 9 else 10)
+            magnitude = -value if value < 0 else value
+            if magnitude <= 10:
+                base = 10
+            else:
+                from .printlanguage import PrintLanguage
+
+                base = (
+                    16 if PrintLanguage.most_natural_base(magnitude) == 16 else 10
+                )
+            return CInteger(value, base)
+        if kind == "const_unsigned":
+            # Constante marcada por markExplicitUnsigned (cast.cc): se
+            # imprime con el sufijo U (verdad Ghidra 12.2: `return param_1 +
+            # 2U;` en a64_compare_hi).
+            value = int(expression.value)
+            magnitude = -value if value < 0 else value
+            if magnitude <= 10:
+                base = 10
+            else:
+                from .printlanguage import PrintLanguage
+
+                base = (
+                    16 if PrintLanguage.most_natural_base(magnitude) == 16 else 10
+                )
+            return CInteger(value, base, "U")
         if kind == "aggregate_value":
             return self._aggregate_value_ast(expression)
         if kind == "var":
@@ -7956,6 +8399,14 @@ class SemanticDecompiler:
             if right_ast is None:
                 right_ast = CRawExpression(self._render_legacy(right))
             operation = str(expression.value)
+            if kind == "op" and operation == "add":
+                # Ghidra: INT_ADD inherits sign from its operands, so a
+                # constant input with the sign bit set is typed INT and
+                # pushConstant prints it as a signed negative (`param_1 +
+                # -0x10`, verified with Ghidra 12.2).  AND/OR/CMP contexts
+                # keep the same constant unsigned.
+                left_ast = self._signed_add_operand(left, left_ast)
+                right_ast = self._signed_add_operand(right, right_ast)
             if kind == "fp_compare":
                 operator = {"eq": "==", "ne": "!=", "lt": "<", "le": "<="}.get(
                     operation, "=="
@@ -8026,6 +8477,11 @@ class SemanticDecompiler:
             if value is None:
                 value = CRawExpression(self._render_legacy(expression.args[0]))
             return CCall(CIdentifier("isnan"), (value,))
+        if kind == "flag_call" and len(expression.args) == 2:
+            arguments = tuple(
+                self._expression_child_ast(argument) for argument in expression.args
+            )
+            return CCall(CIdentifier(str(expression.value)), arguments)
         if kind == "fp_func" and len(expression.args) == 2:
             left, right = (
                 self._expression_child_ast(argument)
@@ -8419,6 +8875,8 @@ class SemanticDecompiler:
         kind = expression.kind
         if kind == "const":
             return _format_integer(int(expression.value))
+        if kind == "const_unsigned":
+            return f"{_format_integer(int(expression.value))}U"
         if kind == "var":
             return str(expression.value)
         if kind == "fp_const":
@@ -10573,15 +11031,159 @@ def _unary(op: str, value: _Expr, bits: int) -> _Expr:
         and value.kind == "op"
         and value.value in {"eq", "ne"}
         and len(value.args) == 2
-        and value.args[1].kind == "const"
-        and int(value.args[1].value) == 0
     ):
+        # RuleBoolNegate: negar una igualdad la vuelve desigualdad (y al
+        # reves) con los mismos operandos.
         inverse = "ne" if value.value == "eq" else "eq"
         return _binary(inverse, value.args[0], value.args[1], 1)
+    if (
+        op == "boolnot"
+        and value.kind == "op"
+        and value.value in {"ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"}
+        and len(value.args) == 2
+    ):
+        # Ghidra's RuleBoolNegate (ruleaction.cc) sobre una comparacion:
+        # negar una comparacion la invierte con los MISMOS operandos
+        # (!(a <= b) => a > b); la forma canonica menor con los operandos
+        # intercambiados la aplica despues la regla de normalizacion.
+        flipped = {
+            "ult": "uge",
+            "ule": "ugt",
+            "ugt": "ule",
+            "uge": "ult",
+            "slt": "sge",
+            "sle": "sgt",
+            "sgt": "sle",
+            "sge": "slt",
+        }[value.value]
+        return _binary(flipped, value.args[0], value.args[1], value.bits or 1)
     return _Expr("unary", op, args=(value,), bits=bits)
 
 
+def _fold_neqv_to_signed_compare(op: str, left: _Expr, right: _Expr):
+    """Ghidra's ``RuleSborrow`` (ruleaction.cc), segunda mitad: el patron
+    ``N != V`` / ``N == V`` de los flags con signo de ARM se pliega a la
+    comparacion firmada equivalente: ``NOTEQUAL(SLESS(a-b, 0), SBORROW(a, b))``
+    -> ``a < b`` y ``EQUAL(...)`` -> ``a <= b``."""
+    def peel(node: _Expr) -> _Expr:
+        while node.kind in {"zext", "sext", "trunc", "extract", "cast"} and node.args:
+            node = node.args[0]
+        return node
+
+    def same(x: _Expr, y: _Expr) -> bool:
+        x, y = peel(x), peel(y)
+        if x.kind != y.kind or x.value != y.value:
+            return False
+        xa, ya = x.args or (), y.args or ()
+        if len(xa) != len(ya):
+            return False
+        return all(same(a, b) for a, b in zip(xa, ya))
+
+    for flag_side, sign_side in ((right, left), (left, right)):
+        flag = peel(flag_side)
+        if flag.kind != "flag_call" or not str(flag.value).startswith("SBORROW"):
+            continue
+        if len(flag.args or ()) != 2:
+            continue
+        sign = peel(sign_side)
+        if sign.kind != "op" or sign.value not in {"slt", "sge"} or len(sign.args or ()) != 2:
+            continue
+        zero_side = sign.args[1]
+        if zero_side.kind == "const" and int(zero_side.value or 0) == 0:
+            # INT_SLESS(xvn, 0): zside = 1
+            zside = 1
+            diff = peel(sign.args[0])
+        elif sign.args[0].kind == "const" and int(sign.args[0].value or 0) == 0:
+            # INT_SLESS(0, xvn): zside = 0
+            zside = 0
+            diff = peel(sign.args[1])
+        else:
+            continue
+        if diff.kind != "op" or diff.value != "sub" or len(diff.args or ()) != 2:
+            continue
+        # gatherTwoTermsSubtract/Root: la resta de los dos lados debe coincidir
+        # con los operandos del sborrow (tras desenvolver casts).
+        a, b = flag.args
+        if same(diff.args[0], a) and same(diff.args[1], b):
+            # Ghidra coloca los operandos segun zside:
+            #   NOTEQUAL -> INT_SLESS(avn en 1-zside, bvn en zside)
+            #   EQUAL    -> INT_SLESSEQUAL(avn en zside, bvn en 1-zside)
+            if op == "ne":
+                first, second = (a, b) if zside == 1 else (b, a)
+                return _binary("slt", first, second, sign.bits or 1)
+            first, second = (b, a) if zside == 1 else (a, b)
+            return _binary("sle", first, second, sign.bits or 1)
+    return None
+
+
+def _fold_ne_and_le_to_less(left: _Expr, right: _Expr):
+    """``a != b && b <= a`` (o ``a == b && a < b``) se pliega a la
+    comparacion estricta equivalente; Ghidra imprime ``cset gt`` tras
+    ``cmp x0,x1`` como ``param_2 < param_1``."""
+    def peel(node: _Expr) -> _Expr:
+        while node.kind in {"zext", "sext", "trunc", "extract", "cast"} and node.args:
+            node = node.args[0]
+        return node
+
+    def same(x: _Expr, y: _Expr) -> bool:
+        x, y = peel(x), peel(y)
+        if x.kind != y.kind or x.value != y.value:
+            return False
+        xa, ya = x.args or (), y.args or ()
+        return len(xa) == len(ya) and all(same(a, b) for a, b in zip(xa, ya))
+
+    for ne_side, le_side in ((left, right), (right, left)):
+        ne_node = peel(ne_side)
+        le_node = peel(le_side)
+        if ne_node.kind != "op" or ne_node.value != "ne" or len(ne_node.args or ()) != 2:
+            continue
+        if le_node.kind != "op" or le_node.value not in {"ule", "sle"} or len(le_node.args or ()) != 2:
+            continue
+        a, b = ne_node.args
+        la, lb = le_node.args
+        # Ghidra's RuleLessNotEqual conserva los operandos del (s)lessequal al
+        # cambiar el opcode a (s)less: se reutilizan sus nodos tal cual (con
+        # sus bits).  La desigualdad es simetrica (a != b), asi que el orden
+        # de la comparacion estricta es SIEMPRE el del (s)lessequal:
+        #   a != b && X <= Y  <=>  X < Y   (con {X, Y} = {a, b}).
+        if (same(a, la) and same(b, lb)) or (same(a, lb) and same(b, la)):
+            strict = "ult" if le_node.value == "ule" else "slt"
+            return _binary(strict, la, lb, le_node.bits or 1)
+    return None
+
+
+def _shift_to_mult_operand(expression: _Expr) -> _Expr:
+    """RuleShift2Mult (ruleaction.cc): `x << c` con c constante, 0 < c < 32,
+    como operando de ADD/SUB/MULT se convierte en `x * (1 << c)`."""
+    if (
+        expression.kind == "op"
+        and expression.value == "shl"
+        and len(expression.args) == 2
+        and expression.args[1].kind == "const"
+    ):
+        try:
+            amount = int(expression.args[1].value)
+        except (TypeError, ValueError):
+            return expression
+        if 0 < amount < 32:
+            return _binary(
+                "mul",
+                expression.args[0],
+                _const(1 << amount, expression.bits or 0),
+                expression.bits or 0,
+            )
+    return expression
+
+
 def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
+    if op in {"ugt", "uge", "sgt", "sge"}:
+        # Ghidra impre SIEMPRE las relaciones mayores como formas menores con
+        # los operandos intercambiados (verdad Ghidra 12.2: `cset gt` tras
+        # `cmp x0,x1` imprime `param_2 < param_1`; la misma regla vale para
+        # ramas y para valores).  Solo aplica a comparaciones enteras: las
+        # flotantes (fgt/fge) no pasan por aqui.
+        flipped = {"ugt": "ult", "uge": "ule", "sgt": "slt", "sge": "sle"}[op]
+        return _binary(flipped, right, left, bits)
     if op in {"eq", "ne"}:
         if right.kind == "const" and int(right.value) in {0, 1}:
             unwrapped = _unwrap_sleigh_boolean(left)
@@ -10604,8 +11206,41 @@ def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
         or (right.kind == "const" and int(right.value) == 0)
     ):
         return _const(0, bits)
+    if op == "land":
+        # a != b && b <= a  <=>  b < a (identidad entera; Ghidra imprime
+        # 'cset gt' como `param_2 < param_1`, verdad Ghidra 12.2).
+        folded = _fold_ne_and_le_to_less(left, right)
+        if folded is not None:
+            return folded
     if op in {"eq", "ne"} and left == right:
         return _const(int(op == "eq"), 1)
+    if op in {"eq", "ne"}:
+        folded = _fold_neqv_to_signed_compare(op, left, right)
+        if folded is not None:
+            return folded
+    if op in {"eq", "ne"} and right.kind == "const" and int(right.value or 0) == 0:
+        # Ghidra's RuleEqual2Zero (ruleaction.cc), tambien en el path de
+        # valores: (A - B) ==/!= 0 -> A ==/!= B.
+        if left.kind == "op" and left.value == "sub" and len(left.args) == 2:
+            return _binary(op, left.args[0], left.args[1], left.bits or bits)
+    if op in {"eq", "ne"} and left.kind == "const" and int(left.value or 0) == 0:
+        if right.kind == "op" and right.value == "sub" and len(right.args) == 2:
+            return _binary(op, right.args[0], right.args[1], right.bits or bits)
+    if op in {"add", "sub", "mul"}:
+        # RuleShift2Mult de Ghidra (ruleaction.cc, "shift2mult"): un
+        # INT_LEFT(x, c) con desplazamiento constante < 32 cuyo resultado lo
+        # consume un INT_ADD/INT_SUB/INT_MULT se reescribe como INT_MULT(x,
+        # 1<<c) (verdad Ghidra 12.2: `lsl x0,x0,#3; add x0,x0,#-24` imprime
+        # `param_1 * 8 + -0x18`, mientras un desplazamiento suelto sigue
+        # siendo `param_1 << 4`).  Caso del usuario del shift.
+        left = _shift_to_mult_operand(left)
+        right = _shift_to_mult_operand(right)
+    if op == "shl" and left.kind == "op" and left.value in {"add", "sub", "mul"}:
+        # Misma regla, caso del productor del valor desplazado: si x lo
+        # produce un ADD/SUB/MULT, `x << c` tambien se reescribe a `x * 2^c`.
+        mult = _shift_to_mult_operand(_Expr("op", "shl", (left, right), bits))
+        if mult.kind == "op" and mult.value == "mul":
+            return mult
     if op in {"add", "or", "xor"} and right.kind == "const" and int(right.value) == 0:
         return _resize(left, bits)
     if op in {"add", "or", "xor"} and left.kind == "const" and int(left.value) == 0:
@@ -10728,6 +11363,97 @@ def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
         ),
         bits=result_bits,
     )
+
+
+def _negate_condition(expression: _Expr) -> _Expr:
+    """Negacion de condicion a nivel de p-code (opcodes.cc:94, get_booleanflip).
+
+    El conjunto de ops de comparacion de p-code no tiene ``>`` ni ``>=``:
+    una relacion mayor ES una relacion menor con los operandos intercambiados.
+    Negar una comparacion voltea el opcode Y reordena las entradas
+    (``!(A < B) => B <= A``); la igualdad voltea sin reordenar.  Es la
+    transformacion detras del estado final del CBRANCH de Ghidra para un
+    ``if`` cuyo cuerpo es la caida: la condicion impresa ya es la de la
+    rama estructurada.
+    """
+    if expression.kind != "op" or len(expression.args) != 2:
+        return _unary("not", expression, 1)
+    op = str(expression.value)
+    left, right = expression.args
+    # Normaliza las formas mayor al conjunto de ops del p-code de Ghidra.
+    greater = {"ugt": "ult", "uge": "ule", "sgt": "slt", "sge": "sle"}
+    if op in greater:
+        op = greater[op]
+        left, right = right, left
+    flip = {
+        "ult": ("ule", True),
+        "ule": ("ult", True),
+        "slt": ("sle", True),
+        "sle": ("slt", True),
+        "eq": ("ne", False),
+        "ne": ("eq", False),
+    }
+    if op not in flip:
+        return _unary("not", expression, 1)
+    new_op, reorder = flip[op]
+    if reorder:
+        left, right = right, left
+    return _binary(new_op, left, right, 1)
+
+
+def _canonicalize_condition(expression: _Expr) -> _Expr:
+    """RuleIntLessEqual + ``Funcdata::replaceLessequal`` (funcdata_op.cc).
+
+    ``V <= c  =>  V < (c+1)`` y ``c <= V  =>  (c-1) < V`` (y las variantes
+    signed), con los guards de overflow de Ghidra.  La regla se aplica a
+    toda comparacion con constante, antes de imprimir.  Primero normaliza
+    las formas mayor (el p-code de Ghidra no puede representarlas).
+    """
+    if expression.kind != "op" or len(expression.args) != 2:
+        return expression
+    op = str(expression.value)
+    if op in {"land", "lor"}:
+        return _binary(
+            op,
+            _canonicalize_condition(expression.args[0]),
+            _canonicalize_condition(expression.args[1]),
+            1,
+        )
+    greater = {"ugt": "ult", "uge": "ule", "sgt": "slt", "sge": "sle"}
+    left, right = expression.args
+    if op in greater:
+        op = greater[op]
+        left, right = right, left
+    if op not in {"ule", "sle"}:
+        return _binary(op, left, right, 1) if op in {"ult", "slt", "eq", "ne"} else expression
+    signed = op == "sle"
+    less_op = "slt" if signed else "ult"
+    bits = max(left.bits, right.bits, 1)
+    if left.kind == "const":
+        # c <= V  =>  (c-1) < V, con guard de desbordamiento.
+        value = int(left.value) & _mask(bits)
+        if signed:
+            minimum = -(1 << (bits - 1))
+            value = _signed_value(int(left.value), bits)
+            if value == minimum:
+                return _binary(op, left, right, 1)
+        elif value == 0:
+            return _binary(op, left, right, 1)
+        return _binary(less_op, _const(value - 1, bits), right, 1)
+    if right.kind == "const":
+        # V <= c  =>  V < (c+1), con guard de desbordamiento.
+        if signed:
+            maximum = (1 << (bits - 1)) - 1
+            value = _signed_value(int(right.value), bits)
+            if value == maximum:
+                return _binary(op, left, right, 1)
+        else:
+            maximum = _mask(bits)
+            value = int(right.value) & maximum
+            if value == maximum:
+                return _binary(op, left, right, 1)
+        return _binary(less_op, left, _const(value + 1, bits), 1)
+    return _binary(op, left, right, 1)
 
 
 def _select(condition: _Expr, yes: _Expr, no: _Expr, bits: int) -> _Expr:
@@ -10858,6 +11584,18 @@ def _ghidra_unsigned_type(bits: int, machine_bits: int) -> str:
     if bits <= 32:
         return "uint"
     return "ulong" if machine_bits >= 64 else "ulonglong"
+
+
+_UNSIGNED_SAFE_BINARY_OPS = frozenset(
+    {
+        # Ops cuyo resultado C sobre operandos ``uintN`` (N>=32) ya es el
+        # valor del pcode: la promoción C no cambia los bits.
+        "add", "sub", "mul", "imul",
+        "udiv", "sdiv", "urem", "srem",
+        "and", "or", "xor",
+        "shl", "lshr", "ashr",
+    }
+)
 
 
 def _unsigned_type(bits: int) -> str:
