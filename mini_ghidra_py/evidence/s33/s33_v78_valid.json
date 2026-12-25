@@ -41,6 +41,13 @@
   "stub": true,
   "ghidra": "undefined8 fn(long param_1,undefined8 *param_2) { long lVar1; undefined8 uVar2; lVar1 = *(long *)(param_1 + 0x28); if ((lVar1 == 0) || (*(char *)(lVar1 + 0x90) == '\\0')) { *param_2 = 0; return 0xffffffff; } uVar2 = *(undefined8 *)(lVar1 + 0x18); *param_2 = *(undefined8 *)(lVar1 + 0x10); param_2[1] = uVar2; uVar2 = *(undefined8 *)(lVar1 + 0x28); param_2[2] = *(undefined8 *)(lVar1 + 0x20); param_2[3] = uVar2; uVar2 = *(undefined8 *)(lVar1 + 0x38); param_2[4] = *(undefined8 *)(lVar1 + 0x30); param_2[5] = uVar2; uVar2 = *(undefined8 *)(lVar1 + 0x48); param_2[6] = *(undefined8 *)(lVar1 + 0x40); param_2[7] = uVar2; uVar2 = *(undefined8 *)(lVar1 + 0x58); param_2[8] = *(undefined8 *)(lVar1 + 0x50); param_2[9] = uVar2; uVar2 = *(undefined8 *)(lVar1 + 0x68); param_2[10] = *(undefined8 *)(lVar1 + 0x60); param_2[0xb] = uVar2; uVar2 = *(undefined8 *)(lVar1 + 0x78); param_2[0xc] = *(undefined8 *)(lVar1 + 0x70); param_2[0xd] = uVar2; uVar2 = *(undefined8 *)(lVar1 + 0x88); param_2[0xe] = *(undefined8 *)(lVar1 + 0x80); param_2[0xf] = uVar2; return 0; }"
  },
+ "v06": {
+  "arch": "x86_64",
+  "hex": "89fa83fa7f7661488b068b88c000000083c107488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500800000c3",
+  "origin": "wcfuncs_l.o:__iswgraph_l",
+  "stub": true,
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x8000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 7) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
+ },
  "v07": {
   "arch": "x86_64",
   "hex": "f30f6f878800000031c00f1106f30f6f8f980000000f114e10f30f6f97a80000000f115620f30f6f9fb80000000f115e30f30f6fa7c80000000f116640f30f6fafd80000000f116e50f30f6fb7e80000000f117660f30f6fbff80000000f117e70c3",
@@ -76,12 +83,26 @@
   "stub": true,
   "ghidra": "undefined8 fn(long *param_1,long param_2) { ushort uVar1; int *piVar2; uVar1 = *(ushort *)(param_1 + 0x5a); if (uVar1 != 0) { piVar2 = (int *)(param_1[0x58] + -0x38 + (ulong)uVar1 * 0x38); do { if ((*piVar2 == 1) && ((ulong)((param_2 - *param_1) - *(long *)(piVar2 + 4)) < *(ulong *)(piVar2 + 10))) { return 1; } piVar2 = piVar2 + -0xe; } while (piVar2 != (int *)(param_1[0x58] + -0x70 + (ulong)uVar1 * 0x38 + (ulong)(uVar1 - 1) * -0x38)); } return 0; }"
  },
+ "v12": {
+  "arch": "x86_64",
+  "hex": "89fa83fa7f7661488b068b88c000000083c107488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500800000c3",
+  "origin": "wcfuncs_l.o:iswgraph_l",
+  "stub": true,
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x8000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 7) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
+ },
  "v13": {
   "arch": "x86_64",
   "hex": "89fa83ff7f7661488b068b88c000000083c103488b74c83889f88b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f44000083ea3031c083fa090f96c0c3",
   "origin": "wcfuncs_l.o:iswdigit_l",
   "stub": true,
   "ghidra": "uint fn(uint param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; if (param_1 < 0x80) { return (uint)(param_1 - 0x30 < 10); } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 3) * 8); uVar2 = param_1 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar2 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(param_1 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar2 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar2 + (ulong)(param_1 >> 5 & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
+ },
+ "v14": {
+  "arch": "x86_64",
+  "hex": "89fa83fa7f7661488b068b88c000000083c106488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500400000c3",
+  "origin": "wcfuncs_l.o:__iswprint_l",
+  "stub": true,
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x4000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 6) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v15": {
   "arch": "x86_64",
@@ -97,12 +118,26 @@
   "stub": true,
   "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 4; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 10) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
+ "v17": {
+  "arch": "x86_64",
+  "hex": "89fa83fa7f7661488b068b88c000000083c101488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500020000c3",
+  "origin": "wcfuncs_l.o:__iswlower_l",
+  "stub": true,
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x200; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 1) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
+ },
  "v18": {
   "arch": "x86_64",
   "hex": "89fa83fa7f7661488b068b88c000000083c108488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb7045083e001c3",
   "origin": "wcfuncs_l.o:__iswblank_l",
   "stub": true,
   "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 1; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 8) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
+ },
+ "v19": {
+  "arch": "x86_64",
+  "hex": "89fa83fa7f7661488b068b88c000000083c105488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500200000c3",
+  "origin": "wcfuncs_l.o:iswspace_l",
+  "stub": true,
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x2000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 5) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v20": {
   "arch": "x86_64",
@@ -139,12 +174,26 @@
   "stub": true,
   "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x100; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)*(uint *)(*param_2 + 0xc0) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
+ "v25": {
+  "arch": "x86_64",
+  "hex": "89fa83fa7f7661488b068b88c000000083c104488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500100000c3",
+  "origin": "wcfuncs_l.o:iswxdigit_l",
+  "stub": true,
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x1000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 4) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
+ },
  "v26": {
   "arch": "x86_64",
   "hex": "4863f64863c94989f94889d74829f1488d04324883f90a7e77b900290000c60000ba02000000668948014181f8ff0100007f4566c7400500004883c00b668950f8498b11488b520848c1ea17c1e20f66c1c208668950fc31d2668950fe0fb7570a29f866c1c20883c20166c1c2086689570ac30f1f4400004489c2b904b0ffff66c1c2084181f8b10400000f4dd1eba3b8ffffffffc3",
   "origin": "res_mkquery.o:__res_nopt",
   "stub": true,
   "ghidra": "int fn(long *param_1,int param_2,long param_3,int param_4,int param_5) { undefined1 *puVar1; ushort uVar2; puVar1 = (undefined1 *)(param_3 + param_2); if ((long)param_4 - (long)param_2 < 0xb) { return -1; } *puVar1 = 0; uVar2 = 2; *(undefined2 *)(puVar1 + 1) = 0x2900; if (0x1ff < param_5) { uVar2 = (ushort)param_5 << 8 | (ushort)param_5 >> 8; if (0x4b0 < param_5) { uVar2 = 0xb004; } } *(undefined2 *)(puVar1 + 5) = 0; *(ushort *)(puVar1 + 3) = uVar2; *(ushort *)(puVar1 + 7) = (ushort)((int)(*(ulong *)(*param_1 + 8) >> 0x17) << 0xf) >> 8; *(undefined2 *)(puVar1 + 9) = 0; uVar2 = (*(ushort *)(param_3 + 10) << 8 | *(ushort *)(param_3 + 10) >> 8) + 1; *(ushort *)(param_3 + 10) = uVar2 * 0x100 | uVar2 >> 8; return ((int)puVar1 + 0xb) - (int)param_3; }"
+ },
+ "v27": {
+  "arch": "x86_64",
+  "hex": "89fa83fa7f7661488b068b88c000000083c101488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500020000c3",
+  "origin": "wcfuncs_l.o:iswlower_l",
+  "stub": true,
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x200; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 1) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v28": {
   "arch": "x86_64",
@@ -173,6 +222,20 @@
   "origin": "vfscanf-internal.o:read_int",
   "stub": true,
   "ghidra": "int fn(long *param_1) { byte bVar1; byte *pbVar2; int iVar3; uint uVar4; int iVar5; byte *pbVar6; pbVar2 = (byte *)*param_1; pbVar6 = pbVar2 + 1; bVar1 = *pbVar2; *param_1 = (long)pbVar6; iVar5 = bVar1 - 0x30; bVar1 = pbVar2[1]; while (uVar4 = bVar1 - 0x30, uVar4 < 10) { if (-1 < iVar5) { if (iVar5 < 0xccccccd) { iVar3 = iVar5 * 10; iVar5 = uVar4 + iVar3; if ((int)(0x7fffffff - uVar4) < iVar3) { iVar5 = -1; } } else { iVar5 = -1; } } pbVar6 = pbVar6 + 1; *param_1 = (long)pbVar6; bVar1 = *pbVar6; } return iVar5; }"
+ },
+ "v32": {
+  "arch": "x86_64",
+  "hex": "89fa83fa7f7661488b068b88c000000083c102488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500040000c3",
+  "origin": "wcfuncs_l.o:__iswalpha_l",
+  "stub": true,
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x400; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 2) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
+ },
+ "v33": {
+  "arch": "x86_64",
+  "hex": "89fa83fa7f7661488b068b88c000000083c104488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500100000c3",
+  "origin": "wcfuncs_l.o:__iswxdigit_l",
+  "stub": true,
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x1000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 4) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v34": {
   "arch": "x86_64",

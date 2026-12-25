@@ -488,3 +488,16 @@ Quedan 9 excluidos por `AttributeError: Java slot is null` (error del oráculo, 
   - nº de parámetros 30/31 → 30/31
 - Esta es la medida fuera de muestra más sólida de la hora. Los tipos de parámetro NO mejoran en ella: las
   mejoras de tipos de corpus120/holdout/fresh40 de esta hora son en parte sobreajuste a conjuntos ya mirados.
+
+### CIERRE hora 5 (22:06 UTC): muestra limpia v78 COMPLETA, 40/40 válidos (supera la cifra de 31)
+Los 9 «Java slot is null» de la ronda anterior eran TRANSITORIOS: al reejecutarlos con Ghidra vivo
+todos resultaron válidos (no era un sesgo de familia `wcfuncs_l.o`; esa hipótesis queda descartada).
+Los 13 «File name too long» se resolvieron con el nombre por hash en `live_fn.py`.
+Resultado sobre los 40 casos (`s33_v78_valid.json`, `s33_v78_excluded.json` vacío):
+- Inicio de hora (`005b9ccb`) → HEAD (`46e03f0b`):
+  - retorno **16 → 18/40**
+  - tipos de parámetro 36/88 → 36/88 (sin cambio)
+  - firmas 5/40 → 5/40 (sin cambio)
+  - nº de parámetros 39/40 → 39/40
+- Medida fuera de muestra: sin regresión en nada; mejora solo en retorno.
+- Las cifras de «31 válidos» de 22:04 quedan superadas por esta.

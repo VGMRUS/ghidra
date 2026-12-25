@@ -1,13 +1,3 @@
 {
- "excluded_oracle_errors": {
-  "v06": "AttributeError: Java slot is null",
-  "v12": "AttributeError: Java slot is null",
-  "v14": "AttributeError: Java slot is null",
-  "v17": "AttributeError: Java slot is null",
-  "v19": "AttributeError: Java slot is null",
-  "v25": "AttributeError: Java slot is null",
-  "v27": "AttributeError: Java slot is null",
-  "v32": "AttributeError: Java slot is null",
-  "v33": "AttributeError: Java slot is null"
- }
+ "excluded_oracle_errors": {}
 }

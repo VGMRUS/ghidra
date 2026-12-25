@@ -4,28 +4,28 @@
   "hex": "8b0e4889f885c9741b4883e804eb059039d174144889c78b50044883c00485d275ee31c0c30f1f00448b46044585c074f38b50044c8d56084883c70885d274e24139d075228b5608395008743985d274608b500485d274ca39d174248b5008488d780885d274bb4889f839ca75e38b5004488d780485d275c731c0eba70f1f004883c004ebe84c8d48084c89d7eb1d908b57044139510475b485d274874983c1084883c7088b1741391175a185d275e0c3c3",
   "origin": "wcsstr.o:wcsstr",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_8b0e4889f885c9741b4883e804eb059039d174144889c78b50044883c00485d275ee31c0c30f1f00448b46044585c074f38b50044c8d56084883c70885d274e24139d075228b5608395008743985d274608b500485d274ca39d174248b5008488d780885d274bb4889f839ca75e38b5004488d780485d275c731c0eba70f1f004883c004ebe84c8d48084c89d7eb1d908b57044139510475b485d274874983c1084883c7088b1741391175a185d275e0c3c3.elf'"
+  "ghidra": "long fn(long param_1,int *param_2) { int iVar1; int iVar2; long lVar3; int *piVar4; int *piVar5; iVar1 = *param_2; if (iVar1 != 0) { param_1 = param_1 + -4; do { lVar3 = param_1; param_1 = lVar3 + 4; if (*(int *)(lVar3 + 4) == 0) goto LAB_00001032; } while (iVar1 != *(int *)(lVar3 + 4)); if (param_2[1] != 0) { iVar2 = *(int *)(lVar3 + 8); lVar3 = lVar3 + 8; if (iVar2 == 0) { LAB_00001032: param_1 = 0; } else { do { if (param_2[1] != iVar2) goto LAB_00001077; iVar2 = param_2[2]; if (*(int *)(param_1 + 8) == iVar2) { piVar5 = (int *)(param_1 + 8); piVar4 = param_2 + 2; do { if (iVar2 == 0) { return param_1; } iVar2 = piVar4[1]; if (piVar5[1] != iVar2) break; if (iVar2 == 0) { return param_1; } piVar5 = piVar5 + 2; piVar4 = piVar4 + 2; iVar2 = *piVar4; } while (*piVar5 == iVar2); } if (iVar2 == 0) { return param_1; } do { if (*(int *)(param_1 + 4) == 0) goto LAB_00001032; if (iVar1 == *(int *)(param_1 + 4)) { param_1 = param_1 + 4; break; } iVar2 = *(int *)(param_1 + 8); lVar3 = param_1 + 8; if (iVar2 == 0) goto LAB_00001032; LAB_00001077: param_1 = lVar3; } while (iVar2 != iVar1); iVar2 = *(int *)(param_1 + 4); lVar3 = param_1 + 4; } while (iVar2 != 0); param_1 = 0; } } } return param_1; }"
  },
  "v01": {
   "arch": "x86_64",
   "hex": "4889f848397e080f8593000000486356108b3789f781e70001000085d27841488b481885ff742781e6fffeffff488b78588930488b70104889781048897058488b704848894848488970184889f14801d14889480831c0c30f1f840000000000488b481085ff75e681ce000100008930488b705848894858488b481866480f6ec60f164048488948484889f14801d10f1140104889480831c0c3660f1f440000b8ffffffffc3",
   "origin": "genops.o:_IO_seekmark",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_4889f848397e080f8593000000486356108b3789f781e70001000085d27841488b481885ff742781e6fffeffff488b78588930488b70104889781048897058488b704848894848488970184889f14801d14889480831c0c30f1f840000000000488b481085ff75e681ce000100008930488b705848894858488b481866480f6ec60f164048488948484889f14801d10f1140104889480831c0c3660f1f440000b8ffffffffc3.elf'"
+  "ghidra": "undefined8 fn(uint *param_1,long param_2) { int iVar1; uint uVar2; undefined8 uVar3; long lVar4; long lVar5; if (*(uint **)(param_2 + 8) != param_1) { return 0xffffffff; } iVar1 = *(int *)(param_2 + 0x10); uVar2 = *param_1; if (iVar1 < 0) { lVar5 = *(long *)(param_1 + 4); if ((uVar2 & 0x100) == 0) { *param_1 = uVar2 | 0x100; lVar4 = *(long *)(param_1 + 0x16); *(long *)(param_1 + 0x16) = lVar5; uVar3 = *(undefined8 *)(param_1 + 0x12); *(undefined8 *)(param_1 + 0x12) = *(undefined8 *)(param_1 + 6); *(long *)(param_1 + 4) = lVar4; *(undefined8 *)(param_1 + 6) = uVar3; *(long *)(param_1 + 2) = lVar4 + iVar1; return 0; } } else { lVar5 = *(long *)(param_1 + 6); if ((uVar2 & 0x100) != 0) { *param_1 = uVar2 & 0xfffffeff; uVar3 = *(undefined8 *)(param_1 + 4); *(undefined8 *)(param_1 + 4) = *(undefined8 *)(param_1 + 0x16); *(undefined8 *)(param_1 + 0x16) = uVar3; lVar5 = *(long *)(param_1 + 0x12); *(long *)(param_1 + 0x12) = *(long *)(param_1 + 6); *(long *)(param_1 + 6) = lVar5; } } *(long *)(param_1 + 2) = lVar5 + iVar1; return 0; }"
  },
  "v02": {
   "arch": "x86_64",
   "hex": "837f08290f85960000008b470c83f836740983f83b0f8585000000488b074883f811767c0fb65711488d14d508000000488d4a104839c87267488b06488d5417104883c7124885c0742a4839f872514839d0734c803800488d78017417488d48024839ca723a0fb64801488d7c08024839fa722c48893e4839d7732431c0803f007417488d47024839c272140fb64701488d4407024839c219c0c30f1f440000b8ffffffffc3",
   "origin": "inet6_option.o:inet6_option_next",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_837f08290f85960000008b470c83f836740983f83b0f8585000000488b074883f811767c0fb65711488d14d508000000488d4a104839c87267488b06488d5417104883c7124885c0742a4839f872514839d0734c803800488d78017417488d48024839ca723a0fb64801488d7c08024839fa722c48893e4839d7732431c0803f007417488d47024839c272140fb64701488d4407024839c219c0c30f1f440000b8ffffffffc3.elf'"
+  "ghidra": "int fn(ulong *param_1,undefined8 *param_2) { ulong *puVar1; ulong *puVar2; int iVar3; if (((int)param_1[1] == 0x29) && ((((*(int *)((long)param_1 + 0xc) == 0x36 || (*(int *)((long)param_1 + 0xc) == 0x3b)) && (0x11 < *param_1)) && ((ulong)*(byte *)((long)param_1 + 0x11) * 8 + 0x18 <= *param_1)))) { puVar2 = (ulong *)*param_2; puVar1 = param_1 + (ulong)*(byte *)((long)param_1 + 0x11) + 3; param_1 = (ulong *)((long)param_1 + 0x12); if (((puVar2 == (ulong *)0x0) || (((param_1 <= puVar2 && (puVar2 < puVar1)) && ((param_1 = (ulong *)((long)puVar2 + 1), (char)*puVar2 == '\\0' || (((ulong *)((long)puVar2 + 2U) <= puVar1 && (param_1 = (ulong *)((long)puVar2 + (ulong)*(byte *)((long)puVar2 + 1) + 2), param_1 <= puVar1)))))))) && (*param_2 = param_1, param_1 < puVar1)) { iVar3 = 0; if ((char)*param_1 != '\\0') { if (puVar1 < (ulong *)((long)param_1 + 2U)) { return -1; } iVar3 = -(uint)(puVar1 < (ulong *)((long)param_1 + (ulong)*(byte *)((long)param_1 + 1) + 2)) ; } return iVar3; } } return -1; }"
  },
  "v03": {
   "arch": "x86_64",
   "hex": "0fb61784d27453c1ee0631c083f60189f183e101eb1f662e0f1f84000000000080fa2c753b4885c0745e4883c7010fb61784d2742580fa5c750484c9753a80fa7d75dd488d50ff4885c0743c4883c7014889d00fb61784d275db31c0c30f1f004883c70180fa7b0f94c20fb6d24801d0ebbc660f1f440000807f010074dc4883c702ebaa0f1f40000fb60784c0b800000000480f45c7c3",
   "origin": "glob-lstat-compat.o:next_brace_sub",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_0fb61784d27453c1ee0631c083f60189f183e101eb1f662e0f1f84000000000080fa2c753b4885c0745e4883c7010fb61784d2742580fa5c750484c9753a80fa7d75dd488d50ff4885c0743c4883c7014889d00fb61784d275db31c0c30f1f004883c70180fa7b0f94c20fb6d24801d0ebbc660f1f440000807f010074dc4883c702ebaa0f1f40000fb60784c0b800000000480f45c7c3.elf'"
+  "ghidra": "char * fn(char *param_1,uint param_2) { long lVar1; char *pcVar2; char cVar3; cVar3 = *param_1; if (cVar3 != '\\0') { lVar1 = 0; do { while ((cVar3 != '\\\\' || ((((byte)(param_2 >> 6) ^ 1) & 1) == 0))) { if (cVar3 != '}') { if (cVar3 == ',') { if (lVar1 == 0) goto LAB_00001098; param_1 = param_1 + 1; } else { param_1 = param_1 + 1; lVar1 = lVar1 + (ulong)(cVar3 == '{'); } goto LAB_0000103e; } if (lVar1 == 0) { LAB_00001098: pcVar2 = (char *)0x0; if (*param_1 != '\\0') { pcVar2 = param_1; } return pcVar2; } param_1 = param_1 + 1; cVar3 = *param_1; lVar1 = lVar1 + -1; if (cVar3 == '\\0') { return (char *)0x0; } } if (param_1[1] == '\\0') { return (char *)0x0; } param_1 = param_1 + 2; LAB_0000103e: cVar3 = *param_1; } while (cVar3 != '\\0'); } return (char *)0x0; }"
  },
  "v04": {
   "arch": "x86_64",
@@ -46,7 +46,7 @@
   "hex": "89fa83fa7f7661488b068b88c000000083c107488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500800000c3",
   "origin": "wcfuncs_l.o:__iswgraph_l",
   "stub": true,
-  "ghidra": "AttributeError: Java slot is null"
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x8000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 7) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v07": {
   "arch": "x86_64",
@@ -67,28 +67,28 @@
   "hex": "488b078b30488d50048b400448891783e8308d4ed083f809775c41b9ffffffff41b8ffffff7feb2b0f1f8400000000008d0c894489c601c929c601c839f1410f4fc189c18b42044883c20483e83083f809772085c978ed81f9cccccc0c7ed18b42044883c204b9ffffffff83e83083f80976e048891789c8c3",
   "origin": "vfwprintf-internal.o:read_int",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_488b078b30488d50048b400448891783e8308d4ed083f809775c41b9ffffffff41b8ffffff7feb2b0f1f8400000000008d0c894489c601c929c601c839f1410f4fc189c18b42044883c20483e83083f809772085c978ed81f9cccccc0c7ed18b42044883c204b9ffffffff83e83083f80976e048891789c8c3.elf'"
+  "ghidra": "int fn(long *param_1) { int iVar1; int *piVar2; uint uVar3; int iVar4; int *piVar5; piVar2 = (int *)*param_1; iVar4 = *piVar2; iVar1 = piVar2[1]; *param_1 = (long)(piVar2 + 1); uVar3 = iVar1 - 0x30; iVar4 = iVar4 + -0x30; piVar2 = piVar2 + 1; if (uVar3 < 10) { LAB_00001063: do { piVar5 = piVar2; if (-1 < iVar4) { if (0xccccccc < iVar4) { iVar4 = -1; uVar3 = piVar5[1] - 0x30; piVar2 = piVar5 + 1; if (9 < uVar3) break; goto LAB_00001063; } iVar1 = iVar4 * 10; iVar4 = uVar3 + iVar1; if ((int)(0x7fffffff - uVar3) < iVar1) { iVar4 = -1; } } uVar3 = piVar5[1] - 0x30; piVar2 = piVar5 + 1; } while (uVar3 < 10); *param_1 = (long)(piVar5 + 1); } return iVar4; }"
  },
  "v10": {
   "arch": "x86_64",
   "hex": "837f08294989f089d675668b470c83f836740583f83b7559488b074883f81176500fb65711488d14d508000000488d4a104839c8723b498b00488d5417104883c7124885c0743c4839f872254839d07320803800488d78017429488d48024839ca720e0fb64801488d7c08024839fa7312b8ffffffffc3660f1f8400000000004889cf4839d773e90fb607488d4f0184c07417488d4f024839ca72d50fb64f01488d4c0f024839ca72c739f075d249893831c0c3",
   "origin": "inet6_option.o:inet6_option_find",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_837f08294989f089d675668b470c83f836740583f83b7559488b074883f81176500fb65711488d14d508000000488d4a104839c8723b498b00488d5417104883c7124885c0743c4839f872254839d07320803800488d78017429488d48024839ca720e0fb64801488d7c08024839fa7312b8ffffffffc3660f1f8400000000004889cf4839d773e90fb607488d4f0184c07417488d4f024839ca72d50fb64f01488d4c0f024839ca72c739f075d249893831c0c3.elf'"
+  "ghidra": "undefined8 fn(ulong *param_1,undefined8 *param_2,uint param_3) { ulong *puVar1; ulong *puVar2; ulong *puVar3; if (((int)param_1[1] == 0x29) && ((((*(int *)((long)param_1 + 0xc) == 0x36 || (*(int *)((long)param_1 + 0xc) == 0x3b)) && (0x11 < *param_1)) && ((ulong)*(byte *)((long)param_1 + 0x11) * 8 + 0x18 <= *param_1)))) { puVar2 = (ulong *)*param_2; puVar1 = param_1 + (ulong)*(byte *)((long)param_1 + 0x11) + 3; puVar3 = (ulong *)((long)param_1 + 0x12); if ((puVar2 == (ulong *)0x0) || ((((ulong *)((long)param_1 + 0x12) <= puVar2 && (puVar2 < puVar1)) && ((puVar3 = (ulong *)((long)puVar2 + 1), (byte)*puVar2 == 0 || (((ulong *)((long)puVar2 + 2U) <= puVar1 && (puVar3 = (ulong *)((long)puVar2 + (ulong)*(byte *)((long)puVar2 + 1) + 2), puVar3 <= puVar1)))))))) { while (puVar3 < puVar1) { puVar2 = (ulong *)((long)puVar3 + 1); if ((byte)*puVar3 != 0) { if (puVar1 < (ulong *)((long)puVar3 + 2U)) { return 0xffffffff; } puVar2 = (ulong *)((long)puVar3 + (ulong)*(byte *)((long)puVar3 + 1) + 2); if (puVar1 < puVar2) { return 0xffffffff; } } if ((byte)*puVar3 == param_3) { *param_2 = puVar3; return 0; } puVar3 = puVar2; } } } return 0xffffffff; }"
  },
  "v11": {
   "arch": "x86_64",
   "hex": "0fb78fd0020000482b376685c974690fb7c1488bbfc0020000488d14c5000000004829c248c1e203488d4417c8488d5417908d79ff488d0cfd000000004829f948c1e1034829caeb100f1f80000000004883e8384839d0741f83380175f24889f1482b4810483b482873e5b801000000c30f1f800000000031c0c3",
   "origin": "dl-addr-obj.o:_dl_addr_inside_object",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_0fb78fd0020000482b376685c974690fb7c1488bbfc0020000488d14c5000000004829c248c1e203488d4417c8488d5417908d79ff488d0cfd000000004829f948c1e1034829caeb100f1f80000000004883e8384839d0741f83380175f24889f1482b4810483b482873e5b801000000c30f1f800000000031c0c3.elf'"
+  "ghidra": "undefined8 fn(long *param_1,long param_2) { ushort uVar1; int *piVar2; uVar1 = *(ushort *)(param_1 + 0x5a); if (uVar1 != 0) { piVar2 = (int *)(param_1[0x58] + -0x38 + (ulong)uVar1 * 0x38); do { if ((*piVar2 == 1) && ((ulong)((param_2 - *param_1) - *(long *)(piVar2 + 4)) < *(ulong *)(piVar2 + 10))) { return 1; } piVar2 = piVar2 + -0xe; } while (piVar2 != (int *)(param_1[0x58] + -0x70 + (ulong)uVar1 * 0x38 + (ulong)(uVar1 - 1) * -0x38)); } return 0; }"
  },
  "v12": {
   "arch": "x86_64",
   "hex": "89fa83fa7f7661488b068b88c000000083c107488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500800000c3",
   "origin": "wcfuncs_l.o:iswgraph_l",
   "stub": true,
-  "ghidra": "AttributeError: Java slot is null"
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x8000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 7) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v13": {
   "arch": "x86_64",
@@ -102,14 +102,14 @@
   "hex": "89fa83fa7f7661488b068b88c000000083c106488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500400000c3",
   "origin": "wcfuncs_l.o:__iswprint_l",
   "stub": true,
-  "ghidra": "AttributeError: Java slot is null"
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x4000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 6) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v15": {
   "arch": "x86_64",
   "hex": "4989fb4189f285d2741689d683fa010f847f00000089d0eb110f1f8000000000b802000000be020000004439d0736553eb14660f1f44000083c60184c9744189f04439d073324863d64c01da0fb63a4084ff74e40fb65a018d44180289c64038cf75de4139c272104883c2024189185b498911c30f1f4000b8ffffffff5bc3904863c641c700000000005b4901c389f04d8919c3b8ffffffffc3",
   "origin": "inet6_opt.o:inet6_opt_find",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_4989fb4189f285d2741689d683fa010f847f00000089d0eb110f1f8000000000b802000000be020000004439d0736553eb14660f1f44000083c60184c9744189f04439d073324863d64c01da0fb63a4084ff74e40fb65a018d44180289c64038cf75de4139c272104883c2024189185b498911c30f1f4000b8ffffffff5bc3904863c641c700000000005b4901c389f04d8919c3b8ffffffffc3.elf'"
+  "ghidra": "uint fn(long param_1,uint param_2,uint param_3,char param_4,uint *param_5,long *param_6) { char *pcVar1; if (param_3 == 0) { param_3 = 2; } else if (param_3 == 1) { return 0xffffffff; } if (param_2 <= param_3) { return 0xffffffff; } do { pcVar1 = (char *)((int)param_3 + param_1); if (*pcVar1 == '\\0') { param_3 = param_3 + 1; if (param_4 == '\\0') { *param_5 = 0; *param_6 = param_1 + (int)param_3; return param_3; } } else { param_3 = param_3 + 2 + (uint)(byte)pcVar1[1]; if (*pcVar1 == param_4) { if (param_2 < param_3) { return 0xffffffff; } *param_5 = (uint)(byte)pcVar1[1]; *param_6 = (long)(pcVar1 + 2); return param_3; } } } while (param_3 < param_2); return 0xffffffff; }"
  },
  "v16": {
   "arch": "x86_64",
@@ -123,7 +123,7 @@
   "hex": "89fa83fa7f7661488b068b88c000000083c101488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500020000c3",
   "origin": "wcfuncs_l.o:__iswlower_l",
   "stub": true,
-  "ghidra": "AttributeError: Java slot is null"
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x200; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 1) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v18": {
   "arch": "x86_64",
@@ -137,7 +137,7 @@
   "hex": "89fa83fa7f7661488b068b88c000000083c105488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500200000c3",
   "origin": "wcfuncs_l.o:iswspace_l",
   "stub": true,
-  "ghidra": "AttributeError: Java slot is null"
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x2000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 5) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v20": {
   "arch": "x86_64",
@@ -165,7 +165,7 @@
   "hex": "0fb61784d27453c1ee0631c083f60189f183e101eb1f662e0f1f84000000000080fa2c753b4885c0745e4883c7010fb61784d2742580fa5c750484c9753a80fa7d75dd488d50ff4885c0743c4883c7014889d00fb61784d275db31c0c30f1f004883c70180fa7b0f94c20fb6d24801d0ebbc660f1f440000807f010074dc4883c702ebaa0f1f40000fb60784c0b800000000480f45c7c3",
   "origin": "glob.o:next_brace_sub",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_0fb61784d27453c1ee0631c083f60189f183e101eb1f662e0f1f84000000000080fa2c753b4885c0745e4883c7010fb61784d2742580fa5c750484c9753a80fa7d75dd488d50ff4885c0743c4883c7014889d00fb61784d275db31c0c30f1f004883c70180fa7b0f94c20fb6d24801d0ebbc660f1f440000807f010074dc4883c702ebaa0f1f40000fb60784c0b800000000480f45c7c3.elf'"
+  "ghidra": "char * fn(char *param_1,uint param_2) { long lVar1; char *pcVar2; char cVar3; cVar3 = *param_1; if (cVar3 != '\\0') { lVar1 = 0; do { while ((cVar3 != '\\\\' || ((((byte)(param_2 >> 6) ^ 1) & 1) == 0))) { if (cVar3 != '}') { if (cVar3 == ',') { if (lVar1 == 0) goto LAB_00001098; param_1 = param_1 + 1; } else { param_1 = param_1 + 1; lVar1 = lVar1 + (ulong)(cVar3 == '{'); } goto LAB_0000103e; } if (lVar1 == 0) { LAB_00001098: pcVar2 = (char *)0x0; if (*param_1 != '\\0') { pcVar2 = param_1; } return pcVar2; } param_1 = param_1 + 1; cVar3 = *param_1; lVar1 = lVar1 + -1; if (cVar3 == '\\0') { return (char *)0x0; } } if (param_1[1] == '\\0') { return (char *)0x0; } param_1 = param_1 + 2; LAB_0000103e: cVar3 = *param_1; } while (cVar3 != '\\0'); } return (char *)0x0; }"
  },
  "v24": {
   "arch": "x86_64",
@@ -179,35 +179,35 @@
   "hex": "89fa83fa7f7661488b068b88c000000083c104488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500100000c3",
   "origin": "wcfuncs_l.o:iswxdigit_l",
   "stub": true,
-  "ghidra": "AttributeError: Java slot is null"
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x1000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 4) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v26": {
   "arch": "x86_64",
   "hex": "4863f64863c94989f94889d74829f1488d04324883f90a7e77b900290000c60000ba02000000668948014181f8ff0100007f4566c7400500004883c00b668950f8498b11488b520848c1ea17c1e20f66c1c208668950fc31d2668950fe0fb7570a29f866c1c20883c20166c1c2086689570ac30f1f4400004489c2b904b0ffff66c1c2084181f8b10400000f4dd1eba3b8ffffffffc3",
   "origin": "res_mkquery.o:__res_nopt",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_4863f64863c94989f94889d74829f1488d04324883f90a7e77b900290000c60000ba02000000668948014181f8ff0100007f4566c7400500004883c00b668950f8498b11488b520848c1ea17c1e20f66c1c208668950fc31d2668950fe0fb7570a29f866c1c20883c20166c1c2086689570ac30f1f4400004489c2b904b0ffff66c1c2084181f8b10400000f4dd1eba3b8ffffffffc3.elf'"
+  "ghidra": "int fn(long *param_1,int param_2,long param_3,int param_4,int param_5) { undefined1 *puVar1; ushort uVar2; puVar1 = (undefined1 *)(param_3 + param_2); if ((long)param_4 - (long)param_2 < 0xb) { return -1; } *puVar1 = 0; uVar2 = 2; *(undefined2 *)(puVar1 + 1) = 0x2900; if (0x1ff < param_5) { uVar2 = (ushort)param_5 << 8 | (ushort)param_5 >> 8; if (0x4b0 < param_5) { uVar2 = 0xb004; } } *(undefined2 *)(puVar1 + 5) = 0; *(ushort *)(puVar1 + 3) = uVar2; *(ushort *)(puVar1 + 7) = (ushort)((int)(*(ulong *)(*param_1 + 8) >> 0x17) << 0xf) >> 8; *(undefined2 *)(puVar1 + 9) = 0; uVar2 = (*(ushort *)(param_3 + 10) << 8 | *(ushort *)(param_3 + 10) >> 8) + 1; *(ushort *)(param_3 + 10) = uVar2 * 0x100 | uVar2 >> 8; return ((int)puVar1 + 0xb) - (int)param_3; }"
  },
  "v27": {
   "arch": "x86_64",
   "hex": "89fa83fa7f7661488b068b88c000000083c101488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500020000c3",
   "origin": "wcfuncs_l.o:iswlower_l",
   "stub": true,
-  "ghidra": "AttributeError: Java slot is null"
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x200; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 1) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v28": {
   "arch": "x86_64",
   "hex": "66480f7ec04889fe4889d74889c248c1ea3f89114889c248c1ea3481e2ff07000081eaff030000891748baffffffffffff0f004821c248c1e830488916a9f07f000075144885d27527c70700000000b801000000c30f1f00480fbaea34b801000000488916c3662e0f1f840000000000480fbdcab802fcffff4883f13f83e90b29c848d3e24889168907b801000000c3",
   "origin": "dbl2mpn.o:__mpn_extract_double",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_66480f7ec04889fe4889d74889c248c1ea3f89114889c248c1ea3481e2ff07000081eaff030000891748baffffffffffff0f004821c248c1e830488916a9f07f000075144885d27527c70700000000b801000000c30f1f00480fbaea34b801000000488916c3662e0f1f840000000000480fbdcab802fcffff4883f13f83e90b29c848d3e24889168907b801000000c3.elf'"
+  "ghidra": "undefined8 fn(ulong param_1,ulong *param_2,undefined8 param_3,int *param_4,uint *param_5) { long lVar1; uint uVar2; int iVar3; ulong uVar4; uVar2 = (uint)(param_1 >> 0x20); *param_5 = uVar2 >> 0x1f; *param_4 = (uVar2 >> 0x14 & 0x7ff) - 0x3ff; uVar4 = param_1 & 0xfffffffffffff; *param_2 = uVar4; if ((param_1 >> 0x30 & 0x7ff0) != 0) { *param_2 = uVar4 | 0x10000000000000; return 1; } if (uVar4 == 0) { *param_4 = 0; return 1; } lVar1 = 0x3f; if (uVar4 != 0) { for (; uVar4 >> lVar1 == 0; lVar1 = lVar1 + -1) { } } iVar3 = ((uint)lVar1 ^ 0x3f) - 0xb; *param_2 = uVar4 << ((byte)iVar3 & 0x3f); *param_4 = -0x3fe - iVar3; return 1; }"
  },
  "v29": {
   "arch": "x86_64",
   "hex": "8b0e4889f885c9741b4883e804eb059039d174144889c78b50044883c00485d275ee31c0c30f1f00448b46044585c074f38b50044c8d56084883c70885d274e24139d075228b5608395008743985d274608b500485d274ca39d174248b5008488d780885d274bb4889f839ca75e38b5004488d780485d275c731c0eba70f1f004883c004ebe84c8d48084c89d7eb1d908b57044139510475b485d274874983c1084883c7088b1741391175a185d275e0c3c3",
   "origin": "wcsstr.o:wcswcs",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_8b0e4889f885c9741b4883e804eb059039d174144889c78b50044883c00485d275ee31c0c30f1f00448b46044585c074f38b50044c8d56084883c70885d274e24139d075228b5608395008743985d274608b500485d274ca39d174248b5008488d780885d274bb4889f839ca75e38b5004488d780485d275c731c0eba70f1f004883c004ebe84c8d48084c89d7eb1d908b57044139510475b485d274874983c1084883c7088b1741391175a185d275e0c3c3.elf'"
+  "ghidra": "long fn(long param_1,int *param_2) { int iVar1; int iVar2; long lVar3; int *piVar4; int *piVar5; iVar1 = *param_2; if (iVar1 != 0) { param_1 = param_1 + -4; do { lVar3 = param_1; param_1 = lVar3 + 4; if (*(int *)(lVar3 + 4) == 0) goto LAB_00001032; } while (iVar1 != *(int *)(lVar3 + 4)); if (param_2[1] != 0) { iVar2 = *(int *)(lVar3 + 8); lVar3 = lVar3 + 8; if (iVar2 == 0) { LAB_00001032: param_1 = 0; } else { do { if (param_2[1] != iVar2) goto LAB_00001077; iVar2 = param_2[2]; if (*(int *)(param_1 + 8) == iVar2) { piVar5 = (int *)(param_1 + 8); piVar4 = param_2 + 2; do { if (iVar2 == 0) { return param_1; } iVar2 = piVar4[1]; if (piVar5[1] != iVar2) break; if (iVar2 == 0) { return param_1; } piVar5 = piVar5 + 2; piVar4 = piVar4 + 2; iVar2 = *piVar4; } while (*piVar5 == iVar2); } if (iVar2 == 0) { return param_1; } do { if (*(int *)(param_1 + 4) == 0) goto LAB_00001032; if (iVar1 == *(int *)(param_1 + 4)) { param_1 = param_1 + 4; break; } iVar2 = *(int *)(param_1 + 8); lVar3 = param_1 + 8; if (iVar2 == 0) goto LAB_00001032; LAB_00001077: param_1 = lVar3; } while (iVar2 != iVar1); iVar2 = *(int *)(param_1 + 4); lVar3 = param_1 + 4; } while (iVar2 != 0); param_1 = 0; } } } return param_1; }"
  },
  "v30": {
   "arch": "x86_64",
@@ -228,14 +228,14 @@
   "hex": "89fa83fa7f7661488b068b88c000000083c102488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500040000c3",
   "origin": "wcfuncs_l.o:__iswalpha_l",
   "stub": true,
-  "ghidra": "AttributeError: Java slot is null"
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x400; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 2) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v33": {
   "arch": "x86_64",
   "hex": "89fa83fa7f7661488b068b88c000000083c104488b74c83889d08b0ed3e889c131c03b4e04733a83c1058b3c8e85ff74308b4e084189d041d3e84489c1234e0c488d0c8e8b0c3985c9741689d0c1e805234610488d04868b040889d1d3e883e001c3660f1f440000488b46680fb704502500100000c3",
   "origin": "wcfuncs_l.o:__iswxdigit_l",
   "stub": true,
-  "ghidra": "AttributeError: Java slot is null"
+  "ghidra": "uint fn(ulong param_1,long *param_2) { undefined4 *puVar1; uint uVar2; uint uVar3; uint uVar4; uVar4 = (uint)param_1; if (uVar4 < 0x80) { return *(ushort *)(param_2[0xd] + (param_1 & 0xffffffff) * 2) & 0x1000; } puVar1 = *(undefined4 **)(*param_2 + 0x38 + (ulong)(*(int *)(*param_2 + 0xc0) + 4) * 8); uVar2 = uVar4 >> ((byte)*puVar1 & 0x1f); uVar3 = 0; if (((uVar2 < (uint)puVar1[1]) && (puVar1[uVar2 + 5] != 0)) && (uVar4 = *(uint *)((long)puVar1 + (ulong)(uint)puVar1[uVar2 + 5] + (ulong)(uVar4 >> ((byte)puVar1[2] & 0x1f) & puVar1[3]) * 4), uVar4 != 0)) { uVar3 = *(uint *)((long)puVar1 + (ulong)uVar4 + (ulong)((uint)(param_1 >> 5) & 0x7ffffff & puVar1[4]) * 4) >> ((byte)param_1 & 0x1f) & 1; } return uVar3; }"
  },
  "v34": {
   "arch": "x86_64",
@@ -270,7 +270,7 @@
   "hex": "6681c6ff3fc1e20f48c74424f000000000488b4424f06681e6ff7f09d648baffffffffffff000048c1e6304821d0488b57084809f048be00000000ffffffff48894424f0488b0789d148894424e8488b4424f04821f04809c848b900000000ffff00004821ca48b9ffffffff0000ffff4821c84809d048894424f0660f6f4424e8c3",
   "origin": "mpn2float128.o:__mpn_construct_float128",
   "stub": true,
-  "ghidra": "OSError: [Errno 36] File name too long: '/home/user/ghidra_diff/fixtures/fn_x86_64_6681c6ff3fc1e20f48c74424f000000000488b4424f06681e6ff7f09d648baffffffffffff000048c1e6304821d0488b57084809f048be00000000ffffffff48894424f0488b0789d148894424e8488b4424f04821f04809c848b900000000ffff00004821ca48b9ffffffff0000ffff4821c84809d048894424f0660f6f4424e8c3.elf'"
+  "ghidra": "undefined8 fn(undefined8 *param_1) { return *param_1; }"
  },
  "v39": {
   "arch": "x86_64",
