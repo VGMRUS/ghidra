@@ -509,3 +509,11 @@ Cambio: alternativa exacta `*(T *)name` (sin paréntesis ni desplazamiento), sol
 - corpus120 tipos 109 → **110/179**, firmas 63 → **64/120**; holdout34 tipos 32 → **33/63**; pool37 tipos 33 → **34/54**;
   v78 (40 limpios) sin cambio 36/88 (el parámetro pasa a `undefined8 *`; Ghidra usa `long *`, problema de nombre
   ya documentado); fresh40 sin cambio. Specs s30–s33 sin regresión. Suite 24F = línea base.
+
+### Pendiente abierto (22:10 UTC): lecturas internas sin ancho registran 64 bits en ambos sentidos
+- `_initial_register(family)` sin ancho (llamadas internas) ensancha `param_N` a 64 bits.
+  - Si se quita (2e7c486c): v78 16 → 10 (v16, v18, v22, v24, v30, v35 pasan a `uint` y Ghidra dice `ulong`).
+  - Si se mantiene: v78 `uint param_2` con `param_2 >> 6` (v03, v13, v15, v23) sale `ulong` y Ghidra dice `uint`.
+- La evidencia limpia cuenta en ambos sentidos: no hay una regla simple que separe los casos. NO cambiado.
+  Pendiente: distinguir lecturas internas que son de 64 bits reales (ver sus consumidores) de las que no.
+- Pendiente (nombre): `long *` (Ghidra) vs `undefined8 *` (mini) en 26 casos de v78. Ya documentado como bloqueado.
