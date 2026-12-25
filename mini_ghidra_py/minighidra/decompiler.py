@@ -10509,7 +10509,9 @@ class SemanticDecompiler:
             # puntero comparado con 0 tambien (`long in_RDI;` para `in_RDI ==
             # 0;`).
             if re.search(
-                r"(?:[=!<>]=|[<>])\s*" + escaped + r"\b|\b" + escaped + r"\s*(?:[=!<>]=|[<>])",
+                # `>>`/`<<` son desplazamientos, no comparaciones.
+                r"(?:[=!<>]=|(?<![<>])[<>](?![<>]))\s*" + escaped + r"\b|\b" + escaped
+                + r"\s*(?:[=!<>]=|(?<![<>])[<>](?![<>]))",
                 text,
             ):
                 width = self._input_variable_bits(name)

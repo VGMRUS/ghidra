@@ -165,3 +165,13 @@ operadores bit a bit (excluye `&&`/`||`).
 - Corpus120: tipos de parámetro 80 → **89/179**. Idénticos 11/120 y nº params
   110/120 sin cambio.
 - Holdout34: tipos 27/63 sin cambio. Specs sin cambio. Suite 24F sin fallos nuevos.
+
+## Decimoquinta tanda (19:45 UTC): `>>`/`<<` no son comparaciones
+
+Causa (c008): la regla de comparación `name\s*[<>]` casaba `param_1 >> 0xc` y
+tipaba el parámetro como `long` con signo; Ghidra no infiere signo de un
+desplazamiento (c008 `undefined8 param_1`). Corregido en la regla de comparación.
+- Corpus120: tipos de parámetro 89 → **90/179**. Idénticos 11/120; nº params 110.
+- Holdout34, specs y suite (24F) sin cambios ni fallos nuevos.
+- Limitación: el parámetro sin uso tipado sigue como `uint64_t` (no `undefined8`),
+  por el par de tests `CALL_SAMPLE`; ver tanda intentada revertida (19:33).
