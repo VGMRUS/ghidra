@@ -96,3 +96,15 @@ Verdad Ghidra (c003): `*param_2 = *param_1 >> 0x1f;` tipa `param_2` como `uint *
 Misma regla que la de carga, aplicada al destino de la asignación.
 - Tipos de parámetro corpus120: 74 → **80/179**. Holdout34 sin cambio (28/63).
 - Specs sin cambio; suite 24F sin fallos nuevos.
+
+## Intento revertido (19:33 UTC): tipo por defecto `undefinedN` para parámetros sin uso
+
+Verdad Ghidra (c058 vivo): un parámetro de registro sin tipo inferido es
+`undefined8 param_2`, no `uint64_t`. Cambiar el tipo por defecto a `undefinedN`
+sube tipos de parámetro corpus120 80 → 86/179 y holdout34 28 → 32/63, pero rompe
+2 tests que fijan `uint64_t param_1` para `CALL_SAMPLE` (test_clangdoc.py:305,
+test_printc.py:634). No se re-fixturean porque no hay salida VIVA de Ghidra para
+ese blob con su convención (el oráculo `live_fn.py` carga la función con
+convención de pila: `fn(void)` con `in_stack_00000008`). **Revertido**; suite
+vuelve a 24 fallidos (los mismos). Pendiente: capturar el blob con convención
+SysV de 7 parámetros (processEntry de registros) y entonces re-fixturear.
