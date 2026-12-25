@@ -1,0 +1,207 @@
+x86_64_488d4701c3	IDENTICO	x86_64	488d4701c3
+  ghidra: long processEntry entry(void){long in_RDI;return in_RDI + 1;}
+  mini  : long processEntry entry(void){long in_RDI;return in_RDI + 1;}
+x86_64_01f7c3	IDENTICO	x86_64	01f7c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_64_21f7c3	IDENTICO	x86_64	21f7c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_64_09f7c3	IDENTICO	x86_64	09f7c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_64_29f7c3	IDENTICO	x86_64	29f7c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_64_d1e7c3	IDENTICO	x86_64	d1e7c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_64_0faff7c3	IDENTICO	x86_64	0faff7c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_64_4501c8c3	IDENTICO	x86_64	4501c8c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_64_89d1c3	IDENTICO	x86_64	89d1c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_64_89d3c3	IDENTICO	x86_64	89d3c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_64_39f70f9cc0	IDENTICO	x86_64	39f70f9cc0c3
+  ghidra: bool processEntry entry(void){int in_ESI;int in_EDI;return in_EDI < in_ESI;}
+  mini  : bool processEntry entry(void){int in_ESI;int in_EDI;return in_EDI < in_ESI;}
+x86_64_39f70f92c0	DIFIERE	x86_64	39f70f92c0c3
+  ghidra: bool processEntry entry(void){uint in_ESI;uint in_EDI;return in_EDI < in_ESI;}
+  mini  : bool processEntry entry(void){int in_ESI;int in_EDI;return in_EDI < in_ESI;}
+x86_64_f7d8c3	IDENTICO	x86_64	f7d8c3
+  ghidra: int processEntry entry(void){int in_EAX;return -in_EAX;}
+  mini  : int processEntry entry(void){int in_EAX;return -in_EAX;}
+x86_64_48c7c02a00	IDENTICO	x86_64	48c7c02a000000c3
+  ghidra: undefined8 processEntry entry(void){return 0x2a;}
+  mini  : undefined8 processEntry entry(void){return 0x2a;}
+x86_64_b8ffffff7f	IDENTICO	x86_64	b8ffffff7fc3
+  ghidra: undefined8 processEntry entry(void){return 0x7fffffff;}
+  mini  : undefined8 processEntry entry(void){return 0x7fffffff;}
+x86_64_b8ffffffff	IDENTICO	x86_64	b8ffffffffc3
+  ghidra: undefined8 processEntry entry(void){return 0xffffffff;}
+  mini  : undefined8 processEntry entry(void){return 0xffffffff;}
+x86_64_b02ac3	IDENTICO	x86_64	b02ac3
+  ghidra: undefined1 processEntry entry(void){return 0x2a;}
+  mini  : undefined1 processEntry entry(void){return 0x2a;}
+x86_64_8807c3	IDENTICO	x86_64	8807c3
+  ghidra: void processEntry entry(void){undefined1 in_AL;undefined1 *in_RDI;*in_RDI = in_AL;return;}
+  mini  : void processEntry entry(void){undefined1 in_AL;undefined1 *in_RDI;*in_RDI = in_AL;return;}
+x86_64_668907c3	IDENTICO	x86_64	668907c3
+  ghidra: void processEntry entry(void){undefined2 in_AX;undefined2 *in_RDI;*in_RDI = in_AX;return;}
+  mini  : void processEntry entry(void){undefined2 in_AX;undefined2 *in_RDI;*in_RDI = in_AX;return;}
+x86_64_488907c3	IDENTICO	x86_64	488907c3
+  ghidra: void processEntry entry(void){undefined8 in_RAX;undefined8 *in_RDI;*in_RDI = in_RAX;return;}
+  mini  : void processEntry entry(void){undefined8 in_RAX;undefined8 *in_RDI;*in_RDI = in_RAX;return;}
+x86_64_8a07c3	IDENTICO	x86_64	8a07c3
+  ghidra: undefined1 processEntry entry(void){undefined1 *in_RDI;return *in_RDI;}
+  mini  : undefined1 processEntry entry(void){undefined1 *in_RDI;return *in_RDI;}
+x86_64_0fb607c3	IDENTICO	x86_64	0fb607c3
+  ghidra: undefined1 processEntry entry(void){undefined1 *in_RDI;return *in_RDI;}
+  mini  : undefined1 processEntry entry(void){undefined1 *in_RDI;return *in_RDI;}
+x86_64_0fbe07c3	DIFIERE	x86_64	0fbe07c3
+  ghidra: int processEntry entry(void){char *in_RDI;return(int)*in_RDI;}
+  mini  : undefined1 processEntry entry(void){undefined1 *in_RDI;return *in_RDI;}
+x86_64_0fb707c3	IDENTICO	x86_64	0fb707c3
+  ghidra: undefined2 processEntry entry(void){undefined2 *in_RDI;return *in_RDI;}
+  mini  : undefined2 processEntry entry(void){undefined2 *in_RDI;return *in_RDI;}
+x86_64_488b4708c3	DIFIERE	x86_64	488b4708c3
+  ghidra: undefined8 processEntry entry(void){long in_RDI;return *(undefined8 *)(in_RDI + 8);}
+  mini  : undefined8 processEntry entry(void){undefined8 *in_RDI;return *(undefined8 *)(in_RDI + 8);}
+x86_64_8937c3	IDENTICO	x86_64	8937c3
+  ghidra: void processEntry entry(void){undefined4 in_ESI;undefined4 *in_RDI;*in_RDI = in_ESI;return;}
+  mini  : void processEntry entry(void){undefined4 in_ESI;undefined4 *in_RDI;*in_RDI = in_ESI;return;}
+x86_64_c6072ac3	IDENTICO	x86_64	c6072ac3
+  ghidra: void processEntry entry(void){undefined1 *in_RDI;*in_RDI = 0x2a;return;}
+  mini  : void processEntry entry(void){undefined1 *in_RDI;*in_RDI = 0x2a;return;}
+x86_64_66c7072a00	IDENTICO	x86_64	66c7072a00c3
+  ghidra: void processEntry entry(void){undefined2 *in_RDI;*in_RDI = 0x2a;return;}
+  mini  : void processEntry entry(void){undefined2 *in_RDI;*in_RDI = 0x2a;return;}
+x86_64_89d001f0c3	IDENTICO	x86_64	89d001f0c3
+  ghidra: int processEntry entry(int param_1){int in_ESI;return param_1 + in_ESI;}
+  mini  : int processEntry entry(int param_1){int in_ESI;return param_1 + in_ESI;}
+x86_64_8932c3	IDENTICO	x86_64	8932c3
+  ghidra: void processEntry entry(undefined4 *param_1){undefined4 in_ESI;*param_1 = in_ESI;return;}
+  mini  : void processEntry entry(undefined4 *param_1){undefined4 in_ESI;*param_1 = in_ESI;return;}
+x86_64_8b078902c3	IDENTICO	x86_64	8b078902c3
+  ghidra: void processEntry entry(undefined4 *param_1){undefined4 *in_RDI;*param_1 = *in_RDI;return;}
+  mini  : void processEntry entry(undefined4 *param_1){undefined4 *in_RDI;*param_1 = *in_RDI;return;}
+x86_64_01d0c3	IDENTICO	x86_64	01d0c3
+  ghidra: int processEntry entry(int param_1){int in_EAX;return in_EAX + param_1;}
+  mini  : int processEntry entry(int param_1){int in_EAX;return in_EAX + param_1;}
+x86_64_4801d0c3	IDENTICO	x86_64	4801d0c3
+  ghidra: long processEntry entry(long param_1){long in_RAX;return in_RAX + param_1;}
+  mini  : long processEntry entry(long param_1){long in_RAX;return in_RAX + param_1;}
+x86_64_4889d0c3	IDENTICO	x86_64	4889d0c3
+  ghidra: undefined8 processEntry entry(undefined8 param_1){return param_1;}
+  mini  : undefined8 processEntry entry(undefined8 param_1){return param_1;}
+x86_64_50c3	IDENTICO	x86_64	50c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_64_4883ec08c3	IDENTICO	x86_64	4883ec08c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_64_31ff89f8c3	IDENTICO	x86_64	31ff89f8c3
+  ghidra: undefined8 processEntry entry(void){return 0;}
+  mini  : undefined8 processEntry entry(void){return 0;}
+x86_64_0fafc2c3	IDENTICO	x86_64	0fafc2c3
+  ghidra: int processEntry entry(int param_1){int in_EAX;return in_EAX * param_1;}
+  mini  : int processEntry entry(int param_1){int in_EAX;return in_EAX * param_1;}
+x86_89d8c3	IDENTICO	x86	89d8c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_97c3	IDENTICO	x86	97c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_01fa89f8c3	IDENTICO	x86	01fa89f8c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_037d08c3	IDENTICO	x86	037d08c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_09f8c3	IDENTICO	x86	09f8c3
+  ghidra: uint processEntry entry(void){uint in_EAX;uint in_EDI;return in_EAX | in_EDI;}
+  mini  : uint processEntry entry(void){uint in_EAX;uint in_EDI;return in_EAX | in_EDI;}
+x86_39f80f9cc0	IDENTICO	x86	39f80f9cc0c3
+  ghidra: bool processEntry entry(void){int in_EAX;int in_EDI;return in_EAX < in_EDI;}
+  mini  : bool processEntry entry(void){int in_EAX;int in_EDI;return in_EAX < in_EDI;}
+x86_b8ffffff7f	IDENTICO	x86	b8ffffff7fc3
+  ghidra: undefined4 processEntry entry(void){return 0x7fffffff;}
+  mini  : undefined4 processEntry entry(void){return 0x7fffffff;}
+x86_b8ffffffff	IDENTICO	x86	b8ffffffffc3
+  ghidra: undefined4 processEntry entry(void){return 0xffffffff;}
+  mini  : undefined4 processEntry entry(void){return 0xffffffff;}
+x86_b02ac3	IDENTICO	x86	b02ac3
+  ghidra: undefined1 processEntry entry(void){return 0x2a;}
+  mini  : undefined1 processEntry entry(void){return 0x2a;}
+x86_0fb6c0c3	IDENTICO	x86	0fb6c0c3
+  ghidra: undefined1 processEntry entry(void){undefined1 in_AL;return in_AL;}
+  mini  : undefined1 processEntry entry(void){undefined1 in_AL;return in_AL;}
+x86_c74424082a	IDENTICO	x86	c74424082a000000c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_50c3	IDENTICO	x86	50c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_83ec08c3	IDENTICO	x86	83ec08c3
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_c20400	IDENTICO	x86	c20400
+  ghidra: void processEntry entry(void){return;}
+  mini  : void processEntry entry(void){return;}
+x86_8b44240cc3	IDENTICO	x86	8b44240cc3
+  ghidra: undefined4 processEntry entry(void){undefined4 in_stack_0000000c;return in_stack_0000000c;}
+  mini  : undefined4 processEntry entry(void){undefined4 in_stack_0000000c;return in_stack_0000000c;}
+x86_8b042401d0	IDENTICO	x86	8b042401d0c3
+  ghidra: int processEntry entry(int param_1,int param_2){return param_2 + param_1;}
+  mini  : int processEntry entry(int param_1,int param_2){return param_2 + param_1;}
+x86_8d442404c3	DIFIERE	x86	8d442404c3
+  ghidra: undefined1 * processEntry entry(undefined4 param_1,undefined4 param_2,undefined1 param_3){return &param_3;}
+  mini  : undefined4 processEntry entry(void){return &param_3;}
+x86_8b4504c3	IDENTICO	x86	8b4504c3
+  ghidra: undefined4 processEntry entry(void){int unaff_retaddr;return *(undefined4 *)(unaff_retaddr + 4);}
+  mini  : undefined4 processEntry entry(void){int unaff_retaddr;return *(undefined4 *)(unaff_retaddr + 4);}
+x86_8b4508c3	IDENTICO	x86	8b4508c3
+  ghidra: undefined4 processEntry entry(void){int unaff_retaddr;return *(undefined4 *)(unaff_retaddr + 8);}
+  mini  : undefined4 processEntry entry(void){int unaff_retaddr;return *(undefined4 *)(unaff_retaddr + 8);}
+x86_897dfcc3	DIFIERE	x86	897dfcc3
+  ghidra: void processEntry entry(void){int unaff_retaddr;undefined4 in_EDI;*(undefined4 *)(unaff_retaddr + -4) = in_EDI;return;}
+  mini  : void processEntry entry(void){undefined4 in_EDI;int unaff_retaddr;*(undefined4 *)(unaff_retaddr + -4) = in_EDI;return;}
+x86_894508c3	IDENTICO	x86	894508c3
+  ghidra: void processEntry entry(void){undefined4 in_EAX;int unaff_retaddr;*(undefined4 *)(unaff_retaddr + 8) = in_EAX;return;}
+  mini  : void processEntry entry(void){undefined4 in_EAX;int unaff_retaddr;*(undefined4 *)(unaff_retaddr + 8) = in_EAX;return;}
+x86_8906c3	IDENTICO	x86	8906c3
+  ghidra: void processEntry entry(void){undefined4 in_EAX;undefined4 *in_ESI;*in_ESI = in_EAX;return;}
+  mini  : void processEntry entry(void){undefined4 in_EAX;undefined4 *in_ESI;*in_ESI = in_EAX;return;}
+x86_bd2a000000	IDENTICO	x86	bd2a00000089e8c3
+  ghidra: undefined4 processEntry entry(void){return 0x2a;}
+  mini  : undefined4 processEntry entry(void){return 0x2a;}
+x86_8b028902c3	IDENTICO	x86	8b028902c3
+  ghidra: void processEntry entry(undefined4 *param_1){*param_1 = *param_1;return;}
+  mini  : void processEntry entry(undefined4 *param_1){*param_1 = *param_1;return;}
+x86_8d4201c3	IDENTICO	x86	8d4201c3
+  ghidra: int processEntry entry(int param_1){return param_1 + 1;}
+  mini  : int processEntry entry(int param_1){return param_1 + 1;}
+x86_01f0c3	IDENTICO	x86	01f0c3
+  ghidra: int processEntry entry(void){int in_EAX;int in_ESI;return in_EAX + in_ESI;}
+  mini  : int processEntry entry(void){int in_EAX;int in_ESI;return in_EAX + in_ESI;}
+x86_8b00c3	IDENTICO	x86	8b00c3
+  ghidra: undefined4 processEntry entry(void){undefined4 *in_EAX;return *in_EAX;}
+  mini  : undefined4 processEntry entry(void){undefined4 *in_EAX;return *in_EAX;}
+x86_8b01c3	IDENTICO	x86	8b01c3
+  ghidra: undefined4 processEntry entry(void){undefined4 *in_ECX;return *in_ECX;}
+  mini  : undefined4 processEntry entry(void){undefined4 *in_ECX;return *in_ECX;}
+x86_8908c3	IDENTICO	x86	8908c3
+  ghidra: void processEntry entry(void){undefined4 *in_EAX;undefined4 in_ECX;*in_EAX = in_ECX;return;}
+  mini  : void processEntry entry(void){undefined4 *in_EAX;undefined4 in_ECX;*in_EAX = in_ECX;return;}
+x86_8938c3	IDENTICO	x86	8938c3
+  ghidra: void processEntry entry(void){undefined4 *in_EAX;undefined4 in_EDI;*in_EAX = in_EDI;return;}
+  mini  : void processEntry entry(void){undefined4 *in_EAX;undefined4 in_EDI;*in_EAX = in_EDI;return;}
+x86_8930c3	IDENTICO	x86	8930c3
+  ghidra: void processEntry entry(void){undefined4 *in_EAX;undefined4 in_ESI;*in_EAX = in_ESI;return;}
+  mini  : void processEntry entry(void){undefined4 *in_EAX;undefined4 in_ESI;*in_EAX = in_ESI;return;}

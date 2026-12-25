@@ -2361,7 +2361,7 @@ class RuleLessNotEqual(Rule):
         super().__init__(group, "lessnotequal")
 
     def get_op_list(self) -> list[str]:
-        return ["INT_AND"]
+        return ["BOOL_AND"]
 
     def apply_op(self, op: PcodeOp, data: PcodeLikeGraph) -> int:
         if len(op.inputs) != 2: return 0
@@ -6380,39 +6380,55 @@ class RuleTrivialBool(Rule):
 
 
 class RuleLessEqual(Rule):
+    """Convert (a < b) || (a == b) to a <= b; (a < b) || (a != b) to a != b.
+
+    Ghidra ``RuleLessEqual`` (ruleaction.cc) operates on ``CPUI_BOOL_OR``:
+    one input defines INT_LESS/INT_SLESS and the other INT_EQUAL or
+    INT_NOTEQUAL with the same operands.  With NOTEQUAL the less clause is
+    redundant and the OR collapses to the NOTEQUAL; with EQUAL the OR
+    becomes the (s)lessequal comparison.
+    """
+
     def __init__(self, group: str) -> None:
         super().__init__(group, "lessequal")
 
     def get_op_list(self) -> list[str]:
-        return ["INT_LESSEQUAL", "INT_SLESSEQUAL"]
+        return ["BOOL_OR"]
 
     def apply_op(self, op: PcodeOp, data: PcodeLikeGraph) -> int:
         if len(op.inputs) != 2:
             return 0
-        node = data.nodes[op.inputs[1]]
-        if node.kind != "const":
+        vn1, vn2 = op.inputs[0], op.inputs[1]
+        op_less = data.get_def(vn1)
+        op_equal = data.get_def(vn2)
+        if not op_less or not op_equal:
             return 0
-            
-        val = int(node.name, 16)
-        # Check max size (we can't easily increment 0xFFFFFFFF)
-        size = node.size_bits
-        mask = (1 << size) - 1
-        
-        # Don't translate if it wraps around
-        if op.opcode == "INT_LESSEQUAL" and val == mask:
+        opc = op_less.opcode
+        if opc not in ("INT_LESS", "INT_SLESS"):
+            op_less, op_equal = op_equal, op_less
+            opc = op_less.opcode
+            if opc not in ("INT_LESS", "INT_SLESS"):
+                return 0
+        equalopc = op_equal.opcode
+        if equalopc not in ("INT_EQUAL", "INT_NOTEQUAL"):
             return 0
-        if op.opcode == "INT_SLESSEQUAL" and val == (1 << (size - 1)) - 1:
+        if len(op_less.inputs) != 2 or len(op_equal.inputs) != 2:
             return 0
-            
-        new_val = val + 1
-        new_opc = "INT_LESS" if op.opcode == "INT_LESSEQUAL" else "INT_SLESS"
-        
-        const_node = len(data.nodes)
-        data.nodes.append(PcodeVarnode(const_node, hex(new_val), size, "const"))
-        
-        data.op_set_opcode(op, new_opc)
-        data.op_remove_input(op, 1)
-        data.op_set_input(op, const_node, 1)
+        a, b = op_less.inputs[0], op_less.inputs[1]
+        c, d = op_equal.inputs[0], op_equal.inputs[1]
+        if (a != c or b != d) and (a != d or b != c):
+            return 0
+        if equalopc == "INT_NOTEQUAL":
+            # op_less is redundant; the OR collapses to the NOTEQUAL.
+            data.op_set_opcode(op, "COPY")
+            data.op_remove_input(op, 1)
+            data.op_set_input(op, op_equal.output, 0)
+        else:
+            data.op_set_input(op, a, 0)
+            data.op_set_input(op, b, 1)
+            data.op_set_opcode(
+                op, "INT_SLESSEQUAL" if opc == "INT_SLESS" else "INT_LESSEQUAL"
+            )
         return 1
 
 

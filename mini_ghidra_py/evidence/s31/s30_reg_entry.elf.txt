@@ -1,0 +1,97 @@
+x86_64_c3	x86_64	c3	void processEntry entry(void){return;}
+x86_64_4889c7c3	x86_64	4889c7c3	void processEntry entry(void){return;}
+x86_64_4889f8c3	x86_64	4889f8c3	void processEntry entry(void){return;}
+x86_64_89c7c3	x86_64	89c7c3	void processEntry entry(void){return;}
+x86_64_55c3	x86_64	55c3	void processEntry entry(void){return;}
+x86_64_b82a000000	x86_64	b82a000000c3	undefined8 processEntry entry(void){return 0x2a;}
+x86_64_b801000000	x86_64	b801000000c3	undefined8 processEntry entry(void){return 1;}
+x86_64_31c0c3	x86_64	31c0c3	undefined8 processEntry entry(void){return 0;}
+x86_64_89f8c3	x86_64	89f8c3	undefined4 processEntry entry(void){undefined4 in_EDI;return in_EDI;}
+x86_64_89f0c3	x86_64	89f0c3	undefined4 processEntry entry(void){undefined4 in_ESI;return in_ESI;}
+x86_64_89d0c3	x86_64	89d0c3	undefined4 processEntry entry(undefined4 param_1){return param_1;}
+x86_64_89c1c3	x86_64	89c1c3	void processEntry entry(void){return;}
+x86_64_4489c0c3	x86_64	4489c0c3	undefined4 processEntry entry(void){undefined4 in_R8D;return in_R8D;}
+x86_64_488b07c3	x86_64	488b07c3	undefined8 processEntry entry(void){undefined8 *in_RDI;return *in_RDI;}
+x86_64_8b07c3	x86_64	8b07c3	undefined4 processEntry entry(void){undefined4 *in_RDI;return *in_RDI;}
+x86_64_488b02c3	x86_64	488b02c3	undefined8 processEntry entry(undefined8 *param_1){return *param_1;}
+x86_64_c7072a0000	x86_64	c7072a000000c3	void processEntry entry(void){undefined4 *in_RDI;*in_RDI = 0x2a;return;}
+x86_64_01f8c3	x86_64	01f8c3	int processEntry entry(void){int in_EAX;int in_EDI;return in_EAX + in_EDI;}
+x86_64_4801f8c3	x86_64	4801f8c3	long processEntry entry(void){long in_RAX;long in_RDI;return in_RAX + in_RDI;}
+x86_64_4801d0c3	x86_64	4801d0c3	long processEntry entry(long param_1){long in_RAX;return in_RAX + param_1;}
+x86_64_4829c8c3	x86_64	4829c8c3	long processEntry entry(void){long in_RAX;long in_RCX;return in_RAX - in_RCX;}
+x86_64_89f8c7072a	x86_64	89f8c7072a000000c3	undefined4 processEntry entry(void){undefined4 in_EDI;undefined4 in_register_0000003c;*(undefined4 *)CONCAT44(in_register_0000003c,in_EDI) = 0x2a;return in_EDI;}
+x86_64_8917c3	x86_64	8917c3	void processEntry entry(undefined4 param_1){undefined4 *in_RDI;*in_RDI = param_1;return;}
+x86_64_4885ff0f94	x86_64	4885ff0f94c0c3	bool processEntry entry(void){long in_RDI;return in_RDI == 0;}
+x86_64_48f7d8c3	x86_64	48f7d8c3	long processEntry entry(void){long in_RAX;return -in_RAX;}
+x86_64_8937c3	x86_64	8937c3	void processEntry entry(void){undefined4 in_ESI;undefined4 *in_RDI;*in_RDI = in_ESI;return;}
+x86_64_8807c3	x86_64	8807c3	void processEntry entry(void){undefined1 in_AL;undefined1 *in_RDI;*in_RDI = in_AL;return;}
+x86_64_488907c3	x86_64	488907c3	void processEntry entry(void){undefined8 in_RAX;undefined8 *in_RDI;*in_RDI = in_RAX;return;}
+x86_64_8a07c3	x86_64	8a07c3	undefined1 processEntry entry(void){undefined1 *in_RDI;return *in_RDI;}
+x86_c3	x86	c3	void processEntry entry(void){return;}
+x86_89f8c3	x86	89f8c3	void processEntry entry(void){return;}
+x86_89c8c3	x86	89c8c3	void processEntry entry(void){return;}
+x86_89f0c3	x86	89f0c3	void processEntry entry(void){return;}
+x86_89d8c3	x86	89d8c3	void processEntry entry(void){return;}
+x86_89c0c3	x86	89c0c3	void processEntry entry(void){return;}
+x86_c74424042a	x86	c74424042a000000c3	void processEntry entry(void){return;}
+x86_c704242a00	x86	c704242a000000c3	void processEntry entry(void){return;}
+x86_53c3	x86	53c3	void processEntry entry(void){return;}
+x86_55c3	x86	55c3	void processEntry entry(void){return;}
+x86_c9c3	x86	c9c3	void processEntry entry(void){return;}
+x86_b82a000000	x86	b82a000000c3	undefined4 processEntry entry(void){return 0x2a;}
+x86_31c0c3	x86	31c0c3	undefined4 processEntry entry(void){return 0;}
+x86_83c002c3	x86	83c002c3	int processEntry entry(void){int in_EAX;return in_EAX + 2;}
+x86_01c8c3	x86	01c8c3	int processEntry entry(void){int in_EAX;int in_ECX;return in_EAX + in_ECX;}
+x86_0fafc1c3	x86	0fafc1c3	int processEntry entry(void){int in_EAX;int in_ECX;return in_EAX * in_ECX;}
+x86_21f8c3	x86	21f8c3	uint processEntry entry(void){uint in_EAX;uint in_EDI;return in_EAX & in_EDI;}
+x86_29d0c3	x86	29d0c3	int processEntry entry(int param_1){int in_EAX;return in_EAX - param_1;}
+x86_89d0c3	x86	89d0c3	undefined4 processEntry entry(undefined4 param_1){return param_1;}
+x86_8b00c3	x86	8b00c3	undefined4 processEntry entry(void){undefined4 *in_EAX;return *in_EAX;}
+x86_8b01c3	x86	8b01c3	undefined4 processEntry entry(void){undefined4 *in_ECX;return *in_ECX;}
+x86_8908c3	x86	8908c3	void processEntry entry(void){undefined4 *in_EAX;undefined4 in_ECX;*in_EAX = in_ECX;return;}
+x86_8938c3	x86	8938c3	void processEntry entry(void){undefined4 *in_EAX;undefined4 in_EDI;*in_EAX = in_EDI;return;}
+x86_8930c3	x86	8930c3	void processEntry entry(void){undefined4 *in_EAX;undefined4 in_ESI;*in_EAX = in_ESI;return;}
+x86_8b0424c3	x86	8b0424c3	undefined4 processEntry entry(undefined4 param_1,undefined4 param_2){return param_2;}
+x86_8b442404c3	x86	8b442404c3	undefined4 processEntry entry(undefined4 param_1,undefined4 param_2,undefined4 param_3){return param_3;}
+x86_8b442408c3	x86	8b442408c3	undefined4 processEntry entry(void){undefined4 in_stack_00000008;return in_stack_00000008;}
+x86_8b4424048b	x86	8b4424048b54240801d0c3	int processEntry entry(undefined4 param_1,undefined4 param_2,int param_3,int param_4){return param_3 + param_4;}
+x86_8b4508c3	x86	8b4508c3	undefined4 processEntry entry(void){int unaff_retaddr;return *(undefined4 *)(unaff_retaddr + 8);}
+x86_c745fc2a00	x86	c745fc2a000000c3	void processEntry entry(void){int unaff_retaddr;*(undefined4 *)(unaff_retaddr + -4) = 0x2a;return;}
+x86_5589e58b45	x86	5589e58b45085dc3	undefined4 processEntry entry(undefined4 param_1,undefined4 param_2,undefined4 param_3){return param_3;}
+x86_8b442404c7	x86	8b442404c70001000000c3	void processEntry entry(undefined4 param_1,undefined4 param_2,undefined4 *param_3){*param_3 = 1;return;}
+x86_8b44240401	x86	8b44240401c8c3	int processEntry entry(undefined4 param_1,undefined4 param_2,int param_3){int in_ECX;return param_3 + in_ECX;}
+x86_8906c3	x86	8906c3	void processEntry entry(void){undefined4 in_EAX;undefined4 *in_ESI;*in_ESI = in_EAX;return;}
+x86_01f0c3	x86	01f0c3	int processEntry entry(void){int in_EAX;int in_ESI;return in_EAX + in_ESI;}
+arm_1eff2fe1	arm	1eff2fe1	void processEntry entry(void){return;}
+arm_0100a0e11e	arm	0100a0e11eff2fe1	void processEntry entry(void){return;}
+arm_002091e51e	arm	002091e51eff2fe1	void processEntry entry(void){return;}
+arm_0100a0e31e	arm	0100a0e31eff2fe1	undefined4 processEntry entry(void){return 1;}
+arm_0000a0e31e	arm	0000a0e31eff2fe1	undefined4 processEntry entry(void){return 0;}
+arm_010080e01e	arm	010080e01eff2fe1	int processEntry entry(int param_1){int in_r1;return param_1 + in_r1;}
+arm_010040e01e	arm	010040e01eff2fe1	int processEntry entry(int param_1){int in_r1;return param_1 - in_r1;}
+arm_020080e01e	arm	020080e01eff2fe1	int processEntry entry(int param_1){int in_r2;return param_1 + in_r2;}
+arm_040080e01e	arm	040080e01eff2fe1	int processEntry entry(int param_1){int in_r4;return param_1 + in_r4;}
+arm_050080e01e	arm	050080e01eff2fe1	int processEntry entry(int param_1){int in_r5;return param_1 + in_r5;}
+arm_910000e01e	arm	910000e01eff2fe1	int processEntry entry(int param_1){int in_r1;return in_r1 * param_1;}
+arm_002081e51e	arm	002081e51eff2fe1	void processEntry entry(void){undefined4 *in_r1;undefined4 in_r2;*in_r1 = in_r2;return;}
+arm_04d04de200	arm	04d04de2000090e504d08de21eff2fe1	undefined4 processEntry entry(undefined4 *param_1){return *param_1;}
+thumb_7047	thumb	7047	void processEntry entry(void){return;}
+thumb_08467047	thumb	08467047	void processEntry entry(void){return;}
+thumb_11687047	thumb	11687047	void processEntry entry(void){return;}
+thumb_01207047	thumb	01207047	undefined4 processEntry entry(void){return 1;}
+thumb_00207047	thumb	00207047	undefined4 processEntry entry(void){return 0;}
+thumb_08407047	thumb	08407047	uint processEntry entry(uint param_1){uint in_r1;return param_1 & in_r1;}
+thumb_10407047	thumb	10407047	uint processEntry entry(uint param_1){uint in_r2;return param_1 & in_r2;}
+thumb_20447047	thumb	20447047	int processEntry entry(int param_1){int in_r4;return param_1 + in_r4;}
+thumb_0a607047	thumb	0a607047	void processEntry entry(void){undefined4 *in_r1;undefined4 in_r2;*in_r1 = in_r2;return;}
+thumb_10b500f000	thumb	10b500f000f810bd	void processEntry entry(void){FUN_00001006();return;}
+aarch64_c0035fd6	aarch64	c0035fd6	void entry(void){return;}
+aarch64_ff8300d1ff	aarch64	ff8300d1ff830091c0035fd6	void entry(void){return;}
+aarch64_fd7bbfa9fd	aarch64	fd7bbfa9fd7bc1a8c0035fd6	void entry(void){return;}
+aarch64_200080d2c0	aarch64	200080d2c0035fd6	undefined8 entry(void){return 1;}
+aarch64_00008052c0	aarch64	00008052c0035fd6	undefined8 entry(void){return 0;}
+aarch64_e00301aac0	aarch64	e00301aac0035fd6	undefined8 entry(undefined8 param_1,undefined8 param_2){return param_2;}
+aarch64_200000f9c0	aarch64	200000f9c0035fd6	void entry(undefined8 param_1,undefined8 *param_2){*param_2 = param_1;return;}
+aarch64_200000b9c0	aarch64	200000b9c0035fd6	void entry(undefined4 param_1,undefined4 *param_2){*param_2 = param_1;return;}
+aarch64_200040f9c0	aarch64	200040f9c0035fd6	undefined8 entry(undefined8 param_1,undefined8 *param_2){return *param_2;}
+aarch64_200040b9c0	aarch64	200040b9c0035fd6	undefined4 entry(undefined8 param_1,undefined4 *param_2){return *param_2;}

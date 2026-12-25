@@ -58,6 +58,7 @@ from .c_ast import (
 from .abi import (
     CallingConvention,
     abi_argument_registers,
+    uses_process_entry_model,
     calling_convention_for,
     callsite_register_writes,
     callsite_stack_writes,
@@ -75,7 +76,7 @@ from .printlanguage_rpn import PcodeSymbolResolver
 from .prototype import PrototypeResolver
 from .sleigh import SleighInstruction, SleighTranslator, SleighVarnode
 from .ssa import SSAFunction, SSAHeritage, SSAOperand, SSAOperation, SSALocation
-from .typesys import StorageLocation, TypeDatabase, TypeKind
+from .typesys import StorageLocation, TypeDatabase, TypeKind, type_size_bits
 
 # Patrones de phi precompilados: `_prune_dead_phis` los aplica a cada línea del
 # cuerpo y construirlos a mano por cada nombre de phi hacía que el decompilador
@@ -542,7 +543,9 @@ class SemanticDecompiler:
     def __init__(self, analyzer) -> None:
         self.analyzer = analyzer
         self._c_emitter = CEmitter(expression_mode="rpn")
-        self.bits = analyzer.image.bits
+        self.bits = getattr(getattr(analyzer, "image", None), "bits", None) or getattr(
+            analyzer, "bits", 64
+        )
         self.pointer_size = self.bits // 8
         self._sleigh_translator = SleighTranslator(self.bits)
         self._sleigh_instructions: tuple[SleighInstruction, ...] = ()
@@ -575,6 +578,19 @@ class SemanticDecompiler:
         self._current_pcode_register_versions: dict[str, int] = {}
         self._current_pcode_read_nodes: list[int] = []
         self._declared_signature: FunctionSignature | None = None
+        self._pending_declared_signature: FunctionSignature | None = None
+        self._variable_type_names: dict[str, str] = {}
+        # Ghidra ``processEntry`` prototype state (ElfProgramBuilder
+        # processEntryPoints): the entry function of an ELF has a locked
+        # prototype whose inputs are one register plus two stack slots.
+        self._x86_process_entry = False
+        self._entry_return_address_register: str | None = None
+        self._return_types: list[str] = []
+        self._input_register_names: dict[tuple[str, int], str] = {}
+        self._input_register_widths: dict[str, int] = {}
+        self._variable_uses: dict[str, set[str]] = defaultdict(set)
+        self._pointer_widths: dict[str, int] = {}
+        self._declared_return_dropped = False
         self._input_parameter_names_by_register: dict[str, str] = {}
         self._input_parameter_names_by_stack: dict[int, str] = {}
         # Structural capture consumed by the Ghidra-style printer
@@ -806,6 +822,7 @@ class SemanticDecompiler:
         self._configure_calling_convention(self._calling_convention)
         self._return_value_used_by_callers = self._callers_use_return_value(function)
         self._parameter_types = {}
+        self._variable_type_names = {}
         self._used_parameter_names = set()
         self._parameter_evidence = defaultdict(set)
         self._parameter_read_widths = defaultdict(set)
@@ -843,6 +860,17 @@ class SemanticDecompiler:
         self._current_pcode_register_versions = {}
         self._current_pcode_read_nodes = []
         self._declared_signature = None
+        self._pending_declared_signature = None
+        self._pending_entry_return = None
+        self._return_types = []
+        self._entry_return_address_register = (
+            ("rbp" if self.bits == 64 else "ebp") if self._x86_process_entry else None
+        )
+        self._input_register_names = {}
+        self._input_register_widths = {}
+        self._variable_uses = defaultdict(set)
+        self._pointer_widths = {}
+        self._declared_return_dropped = False
         self._input_parameter_names_by_register = {}
         self._input_parameter_names_by_stack = {}
         self._render_catalog = {}
@@ -919,6 +947,7 @@ class SemanticDecompiler:
         body = self._prune_dead_phis(body)
         body = self._drop_unused_call_results(body)
         body = self._structure_control_flow(body)
+        body = self._drop_entry_return_used_elsewhere(body)
         if self._declared_signature is not None:
             parameters = list(self._declared_signature.parameters)
             return_type = self._declared_signature.return_type
@@ -979,7 +1008,7 @@ class SemanticDecompiler:
                 function, resolved_signature
             )
         function.signature = resolved_signature
-
+        self._variable_type_names = {}
         self._artifact_return_type = return_type
         self._artifact_parameters = tuple(parameters)
         self._artifact_parameter_declarations = tuple(parameter_declarations)
@@ -1091,7 +1120,20 @@ class SemanticDecompiler:
         return CTranslationUnit(functions=(c_function,))
 
     def _configure_calling_convention(self, convention: CallingConvention) -> None:
-        self._argument_registers = convention.argument_registers
+        self._x86_process_entry = bool(
+            uses_process_entry_model(convention)
+            and str(getattr(self.analyzer.image, "architecture", "")) in {"x86", "x86_64"}
+        )
+        self._entry_return_address_register = (
+            ("rbp" if self.bits == 64 else "ebp") if self._x86_process_entry else None
+        )
+        argument_registers = (
+            convention.process_entry_argument_registers
+            if self._x86_process_entry
+            and convention.process_entry_argument_registers is not None
+            else convention.argument_registers
+        )
+        self._argument_registers = tuple(argument_registers)
         self._argument_index = {
             name: index for index, name in enumerate(self._argument_registers)
         }
@@ -1507,16 +1549,87 @@ class SemanticDecompiler:
                 registers.append(alias[0])
         return tuple(registers)
 
-    def _initial_register(self, family: str) -> _Expr:
+    def _initial_register(
+        self, family: str, width: int | None = None, register_name: str | None = None
+    ) -> _Expr:
+        """Live-in value of a register family, named the way Ghidra names it.
+
+        Ghidra names an unparameterised live-in register after the register that
+        was actually read, in upper case and at the width of that read (verdad
+        Ghidra 12.2: `undefined4 in_EDI`, `undefined8 *in_RDI`, `undefined1
+        in_AL`, `undefined4 in_R8D`); a formal parameter keeps `param_N` with
+        the width of the read too (`undefined4 param_1` for `mov eax, edx`,
+        `long param_1` for `add rax, rdx`).
+        """
+        width = width or self.bits
         if self._declared_signature is not None:
             parameter_name = self._input_parameter_names_by_register.get(family)
             if parameter_name is not None:
-                return _var(parameter_name, self.bits)
-            return _var(f"in_{family}", self.bits)
+                return _var(parameter_name, width)
+            return _var(f"in_{family}", width)
+        if (
+            self._x86_process_entry
+            and self._entry_return_address_register is not None
+            and family == self._entry_return_address_register
+            and family not in self._argument_index
+        ):
+            # Ghidra's processEntry cspec sets a fake return address in EBP/RBP
+            # (`<returnaddress><register name="EBP"/>`), which PrintC renders as
+            # `int unaff_retaddr` and never as a frame pointer (verdad Ghidra
+            # 12.2: `undefined4 processEntry entry(void){int unaff_retaddr;
+            # return *(undefined4 *)(unaff_retaddr + 8);}`).
+            self._input_register_widths["unaff_retaddr"] = width
+            return _var("unaff_retaddr", width)
+        if self._declared_signature is not None:
+            parameter_name = self._input_parameter_names_by_register.get(family)
+            if parameter_name is not None:
+                return _var(parameter_name, width)
+            return _var(f"in_{family}", width)
         if family in self._argument_index:
             index = self._argument_index[family] + 1
-            return _var(f"param_{index}", self.bits)
-        return _var(f"in_{family}", self.bits)
+            name = f"param_{index}"
+            self._input_register_widths[name] = max(
+                self._input_register_widths.get(name, 0), width
+            )
+            return _var(name, width)
+        return _var(self._input_register_name(family, width, register_name), width)
+
+    def _input_register_name(
+        self, family: str, width: int, register_name: str | None = None
+    ) -> str:
+        """``in_<REG>`` for a live-in register, as Ghidra's PrintC spells it."""
+        key = (family, width)
+        cached = self._input_register_names.get(key)
+        if cached is not None:
+            return cached
+        canonical = self._canonical_register_name(family, width, register_name)
+        name = f"in_{canonical.upper()}" if canonical else f"in_{_c_identifier(family)}"
+        self._input_register_names[key] = name
+        self._input_register_widths[name] = width
+        return name
+
+    def _canonical_register_name(
+        self, family: str, width: int, register_name: str | None = None
+    ) -> str | None:
+        """Register name of ``family`` at ``width`` bits (`edi`, `dil`, `r8d`)."""
+        if register_name:
+            alias = self._register_alias(register_name)
+            if alias is not None and alias[0] == family and alias[1] == width and alias[2] == 0:
+                return register_name.lower()
+        aliases = self._ALIASES_64 if self.bits == 64 else self._ALIASES_32
+        best: str | None = None
+        for alias_name, (target, alias_width, alias_offset) in aliases.items():
+            if target != family or alias_width != width or alias_offset != 0:
+                continue
+            if best is None or (len(alias_name), alias_name) < (len(best), best):
+                best = alias_name
+        if best is None and self.bits == 64:
+            match = re.fullmatch(r"r(8|9|1[0-5])", family)
+            if match:
+                suffix = {64: "", 32: "d", 16: "w", 8: "b"}.get(width)
+                if suffix is not None:
+                    best = f"r{match.group(1)}{suffix}"
+        return best
 
     def _initial_xmm_register(self, register: str) -> _Expr:
         if self._declared_signature is not None:
@@ -1817,6 +1930,8 @@ class SemanticDecompiler:
                 return parameter_name
             if offset > 0:
                 return f"in_stack_{offset:X}"
+        if self._x86_process_entry:
+            return self._process_entry_stack_name(offset)
         if offset > 0 and offset % self.pointer_size == 0:
             convention = self._calling_convention
             if (
@@ -1835,6 +1950,29 @@ class SemanticDecompiler:
         if offset == 0:
             return "stack_return_address"
         return f"stack_{offset:X}"
+
+    def _process_entry_stack_name(self, offset: int) -> str:
+        """Ghidra's stack naming inside a ``processEntry`` function.
+
+        The prototype's input is one register plus a stack pentry, so the first
+        two stack slots become ``param_2`` and ``param_3`` (register parameters
+        come first) and everything further out is a live-in stack variable
+        (verdad Ghidra 12.2: `mov eax, [esp]` -> `(undefined4 param_1,
+        undefined4 param_2){return param_2;}`, `mov eax, [esp+4]` -> `(undefined4
+        param_1, undefined4 param_2, undefined4 param_3){return param_3;}`,
+        `mov eax, [esp+8]` -> `(void){undefined4 in_stack_00000008; return
+        in_stack_00000008;}`).  Offsets keep Ghidra's 8-digit lower-case hex.
+        """
+        argument_registers = len(self._argument_registers)
+        if offset >= 0 and offset % self.pointer_size == 0:
+            slot = offset // self.pointer_size
+            if slot < 2:
+                return f"param_{argument_registers + slot + 1}"
+        if offset > 0:
+            return f"in_stack_{offset & 0xFFFFFFFF:08x}"
+        if offset < 0:
+            return f"local_{abs(offset):X}"
+        return "stack_return_address"
 
     def _stack_offset(self, operand: _Operand, state: _State) -> int | None:
         if operand.kind != "mem" or operand.index:
@@ -1867,7 +2005,10 @@ class SemanticDecompiler:
         if family == stack_family and state.stack_delta is not None:
             value = _Expr("stack_pointer", state.stack_delta, bits=self.bits)
         else:
-            value = state.registers.get(family, self._initial_register(family))
+            if family in state.registers:
+                value = state.registers[family]
+            else:
+                value = self._initial_register(family, width, name)
             if family in self._argument_index:
                 state.dirty_arguments.add(family)
         self._record_pcode_register_read(family, value, width, instruction)
@@ -2062,9 +2203,7 @@ class SemanticDecompiler:
                     width,
                 )
             if collect:
-                emitted.append(
-                    f"*({_memory_type(width)} *)({self._render(address)}) = {self._render(value)};"
-                )
+                emitted.append(self._render_store(address, width, value))
 
     def _carry_flag(self, flags: _Flags | None) -> _Expr:
         if flags is None:
@@ -4154,10 +4293,7 @@ class SemanticDecompiler:
                     condition.kind == "const" and int(condition.value) == 0
                 ):
                     continue
-                store = (
-                    f"*({_memory_type(size_bits)} *)({self._render(address)}) = "
-                    f"{self._render(value)};"
-                )
+                store = self._render_store(address, size_bits, value)
                 if condition.kind != "const":
                     store = f"if ({self._render(condition)}) {store}"
                 emitted.append(store)
@@ -5109,10 +5245,7 @@ class SemanticDecompiler:
             value, address, location, (), instruction, size_bits
         )
         if collect:
-            emitted.append(
-                f"*({_memory_type(size_bits)} *)({self._render(address)}) = "
-                f"{self._render(value)};"
-            )
+            emitted.append(self._render_store(address, size_bits, value))
 
     def _sleigh_flag_value(self, flags: _Flags | None, name: str) -> _Expr:
         name = name.lower()
@@ -5173,8 +5306,12 @@ class SemanticDecompiler:
 
         if instruction.is_return or mnemonic.startswith("ret"):
             return_family = self._calling_convention.integer_return_registers[0]
-            initial_result = self._initial_register(return_family)
+            initial_result = self._initial_register(return_family, self.bits)
             result = state.registers.get(return_family, initial_result)
+            if self._x86_process_entry:
+                return self._emit_entry_return(
+                    state, return_family, result, initial_result, instruction, emitted, collect
+                )
             call_result = (
                 result.kind == "var"
                 and re.fullmatch(r"call_result_[0-9A-F]+", str(result.value))
@@ -7582,11 +7719,17 @@ class SemanticDecompiler:
         Rendering itself follows the typed C AST path, with the previous
         textual renderer kept as ``_render_legacy`` fallback.
         """
-        node = self._expression_ast(expression)
-        if node is not None:
-            text = self._c_emitter.emit_expression(node)
+        if expression.kind == "load" and expression.args:
+            # Untyped memory access: Ghidra's PrintC never builds a cast node
+            # for the load itself; the result is printed by the typed-load
+            # rules (`*p` for an `undefinedN *` pointer, `*(undefinedN *)(p)`).
+            text = self._render_load(expression)
         else:
-            text = self._render_legacy(expression)
+            node = self._expression_ast(expression)
+            if node is not None:
+                text = self._c_emitter.emit_expression(node)
+            else:
+                text = self._render_legacy(expression)
         catalog = self._render_catalog
         if catalog is not None:
             catalog.setdefault(text, expression)
@@ -7688,38 +7831,62 @@ class SemanticDecompiler:
             )
         if kind in {"zext", "sext", "trunc"}:
             source = expression.args[0]
+            # CastStrategyC::castStandard (cast.cc): the extension cast is printed
+            # in the integer spelling of Ghidra's BuiltInDataTypeManager --
+            # int/long and uint/ulong, never int32_t/uint32_t (verdad Ghidra
+            # 12.2: `return (int)*in_RDI;`).
             type_name = (
-                _signed_type(expression.bits)
+                _ghidra_signed_type(expression.bits, self.bits)
                 if kind == "sext"
-                else _unsigned_type(expression.bits)
+                else _ghidra_unsigned_type(expression.bits, self.bits)
             )
             value = self._expression_child_ast(source)
+            source_bits = source.bits or expression.bits
+            if source_bits == expression.bits:
+                # Extension al mismo ancho: no hay conversion que imprimir
+                # (verdad Ghidra 12.2: `return in_AL;`, sin cast).
+                return value
             if kind in {"zext", "sext"}:
-                source_bits = source.bits or expression.bits
                 source_type = (
-                    _signed_type(source_bits)
+                    _ghidra_signed_type(source_bits, self.bits)
                     if kind == "sext"
-                    else _unsigned_type(source_bits)
+                    else _ghidra_unsigned_type(source_bits, self.bits)
                 )
-                value = CCast(source_type, value)
+                if source.kind != "load":
+                    # Verdad Ghidra 12.2: `0fbe07c3` -> `int processEntry
+                    # entry(void){char *in_RDI; return (int)*in_RDI;}` -- un
+                    # solo cast exterior sobre la carga, nunca un cast interno
+                    # adicional.
+                    value = CCast(source_type, value)
             return CCast(type_name, value)
         if kind == "concat":
             high, low = expression.args
             low_bits = int(expression.value)
             shifted_high = CBinary(
                 "<<",
-                CCast(_unsigned_type(expression.bits), self._expression_child_ast(high)),
+                CCast(
+                    _ghidra_unsigned_type(expression.bits, self.bits),
+                    self._expression_child_ast(high),
+                ),
                 CInteger(low_bits),
             )
-            low_value = CCast(
-                _unsigned_type(low_bits), self._expression_child_ast(low)
-            )
+            low_child = self._expression_child_ast(low)
+            if (low.bits or 0) == low_bits:
+                # Verdad Ghidra 12.2: `CONCAT44(in_register_0000003c,in_EDI)`
+                # se imprime sin cast cuando la parte baja ya tiene ese ancho.
+                low_value = low_child
+            else:
+                low_value = CCast(
+                    _ghidra_unsigned_type(low_bits, self.bits), low_child
+                )
             return CBinary("|", shifted_high, low_value)
         if kind == "extract":
             value, offset = expression.args
             value_ast = self._expression_child_ast(value)
             if offset.kind == "const" and int(offset.value) == 0:
-                return CCast(_unsigned_type(expression.bits), value_ast)
+                return CCast(
+                    _ghidra_unsigned_type(expression.bits, self.bits), value_ast
+                )
             mask = (1 << expression.bits) - 1
             shifted = CBinary(
                 ">>", value_ast, self._expression_child_ast(offset)
@@ -7797,14 +7964,44 @@ class SemanticDecompiler:
                 operator = self._BINARY_OPERATORS.get(operation)
             if operator is None:
                 return None
+            if kind == "op" and operation in {"eq", "ne"}:
+                # TypeOpEqual (typeop.cc): el operando mas estrecho se castea
+                # al ancho de la comparacion; los del mismo ancho no llevan
+                # cast (verdad Ghidra 12.2: `return in_RDI == 0;`, sin cast).
+                widest = max(left.bits or 0, right.bits or 0)
+                type_name = _ghidra_unsigned_type(widest, self.bits)
+                if (left.bits or 0) < widest:
+                    left_ast = CCast(type_name, left_ast)
+                if (right.bits or 0) < widest:
+                    right_ast = CCast(type_name, right_ast)
+                return CBinary(operator, left_ast, right_ast)
             if kind == "op" and operation in {"ult", "ule", "ugt", "uge"}:
-                type_name = _unsigned_type(max(left.bits, right.bits))
-                left_ast = CCast(type_name, left_ast)
-                right_ast = CCast(type_name, right_ast)
+                # Verdad Ghidra 12.2: el cast de operando de una comparacion
+                # sin signo se deletrea `uint`/`ulong`, nunca `uint32_t`
+                # (`bool processEntry entry(void){uint in_ESI; uint in_EDI;
+                # return in_EDI < in_ESI;}`), y el operando que ya tiene el
+                # ancho de la comparacion no lleva cast.
+                type_name = _ghidra_unsigned_type(
+                    max(left.bits, right.bits), self.bits
+                )
+                if (left.bits or 0) < max(left.bits or 0, right.bits or 0):
+                    left_ast = CCast(type_name, left_ast)
+                if (right.bits or 0) < max(left.bits or 0, right.bits or 0):
+                    right_ast = CCast(type_name, right_ast)
             elif kind == "op" and operation in {"slt", "sle", "sgt", "sge"}:
-                type_name = _signed_type(max(left.bits, right.bits))
-                left_ast = CCast(type_name, left_ast)
-                right_ast = CCast(type_name, right_ast)
+                type_name = _ghidra_signed_type(max(left.bits, right.bits), self.bits)
+                if (left.bits or 0) < max(left.bits or 0, right.bits or 0):
+                    left_ast = CCast(type_name, left_ast)
+                # Un literal positivo ya es un entero con signo en C: Ghidra no
+                # lo castea (verdad Ghidra 12.2: `return in_EDI < in_ESI;`).
+                if (right.bits or 0) < max(left.bits or 0, right.bits or 0) or (
+                    right.kind == "const"
+                    and (
+                        int(right.value) < 0
+                        or int(right.value) >= (1 << ((right.bits or 32) - 1))
+                    )
+                ):
+                    right_ast = CCast(type_name, right_ast)
             return CBinary(operator, left_ast, right_ast)
         if kind == "fp_cast":
             value = self._expression_ast(expression.args[0])
@@ -8163,6 +8360,61 @@ class SemanticDecompiler:
         """Alias of the legacy textual renderer kept for the printer."""
         return self._render_legacy(expression)
 
+    def _render_store(self, address: _Expr, width: int, value: _Expr) -> str:
+        """``*ptr = value`` or ``*(type *)(ptr) = value``, as Ghidra prints it."""
+        if (
+            self._x86_process_entry
+            and address.kind == "var"
+            and self._variable_type_name(str(address.value)) is None
+        ):
+            # Misma regla que en loads: Ghidra tipa el puntero live-in sin tipo
+            # por el acceso y escribe el store sin cast (verdad Ghidra 12.2:
+            # `*in_RDI = 0x2a;`, `*param_1 = in_ESI;`).
+            self._pointer_widths[str(address.value)] = width
+            return f"*{self._render(address)} = {self._render(value)};"
+        return f"*({_memory_type(width)} *)({self._render(address)}) = {self._render(value)};"
+
+    def _render_load(self, expression: _Expr) -> str:
+        """``*(type *)(ptr)`` with the cast rules of Ghidra's typed load.
+
+        Un puntero cuyo tipo de dato es ya ``undefinedN *`` imprime el
+        desreferencio sin cast (verdad Ghidra 12.2: `undefined8 processEntry
+        entry(undefined8 *param_1){return *param_1;}`); cualquier otra
+        direccion imprime el cast al tipo ``undefinedN`` del ancho del load
+        (`return *(undefined8 *)(in_RDI + 8);`, `return *(undefined4
+        *)(unaff_retaddr + 8);`).
+        """
+        pointer_expression = expression.args[0]
+        pointer = self._render(pointer_expression)
+        if pointer_expression.kind == "var":
+            name = str(pointer_expression.value)
+            if self._x86_process_entry and self._variable_type_name(name) is None:
+                # Ghidra types an untyped live-in value as `undefinedN *` from
+                # the access itself and prints the dereference without a cast
+                # (verdad Ghidra 12.2: `return *in_RDI;`, `return *param_1;`).
+                self._pointer_widths[name] = expression.bits
+                return f"*{pointer}"
+            if self._pointer_type_width(name) == (expression.bits + 7) // 8:
+                return f"*{pointer}"
+        return f"*({_memory_type(expression.bits)} *)({pointer})"
+
+    def _pointer_type_width(self, name: str) -> int:
+        """Ancho en bytes del tipo ``undefinedN *`` de una variable (0 si no)."""
+        type_name = self._variable_type_name(name)
+        if not type_name or not type_name.endswith(" *"):
+            return 0
+        base = type_name[:-2].strip()
+        match = re.fullmatch(r"undefined(\d+)", base)
+        return int(match.group(1)) if match else 0
+
+    def _variable_type_name(self, name: str) -> str | None:
+        declared = self._declared_signature
+        if declared is not None:
+            for parameter in declared.parameters:
+                if parameter.name == name:
+                    return parameter.type_name
+        return self._variable_type_names.get(name)
+
     def _render_legacy(self, expression: _Expr) -> str:
         kind = expression.kind
         if kind == "const":
@@ -8503,18 +8755,28 @@ class SemanticDecompiler:
         if kind == "aggregate_value":
             return self._render_aggregate_value(expression)
         if kind == "load":
-            pointer = self._render(expression.args[0])
-            return f"*({_memory_type(expression.bits)} *)({pointer})"
+            return self._render_load(expression)
         if kind == "segment_address":
             return f"{expression.value}_base + ({self._render(expression.args[0])})"
         if kind == "zext":
             source_bits = expression.args[0].bits or expression.bits
-            return f"(({_unsigned_type(expression.bits)})({_unsigned_type(source_bits)})({self._render(expression.args[0])}))"
+            return (
+                f"(({_ghidra_unsigned_type(expression.bits, self.bits)})"
+                f"({_ghidra_unsigned_type(source_bits, self.bits)})"
+                f"({self._render(expression.args[0])}))"
+            )
         if kind == "sext":
             source_bits = expression.args[0].bits or expression.bits
-            return f"(({_signed_type(expression.bits)})({_signed_type(source_bits)})({self._render(expression.args[0])}))"
+            return (
+                f"(({_ghidra_signed_type(expression.bits, self.bits)})"
+                f"({_ghidra_signed_type(source_bits, self.bits)})"
+                f"({self._render(expression.args[0])}))"
+            )
         if kind == "trunc":
-            return f"(({_unsigned_type(expression.bits)})({self._render(expression.args[0])}))"
+            return (
+                f"(({_ghidra_unsigned_type(expression.bits, self.bits)})"
+                f"({self._render(expression.args[0])}))"
+            )
         if kind == "extract":
             value, offset = expression.args
             if int(offset.value) == 0:
@@ -8826,9 +9088,33 @@ class SemanticDecompiler:
                     bind(hidden_location.register, "__hidden_return")
                 widths["__hidden_return"] = self.bits
         else:
-            for name, register in abi_argument_registers(self._calling_convention):
+            for name, register in self._incoming_argument_registers():
                 bind(register, name)
         return locations, widths
+
+    def _incoming_argument_registers(self) -> tuple[tuple[str, str], ...]:
+        """``(param_name, register)`` pairs of the *active* input model.
+
+        Ghidra's ``processEntry`` prototype replaces the input register list of
+        the default model (`<input><pentry><register name="RDX"/>` in
+        x86-64-gcc.cspec, `EDX` in x86gcc.cspec), so the ParamID pass must see
+        `RDX` as `param_1` and every other live-in register as unparameterised
+        (verdad Ghidra 12.2: `undefined4 processEntry entry(undefined4 param_1){
+        return param_1;}` para `mov eax, edx`, `undefined4 processEntry entry(void)
+        { undefined4 in_EDI; return in_EDI; }` para `mov eax, edi`).
+        """
+        convention = self._calling_convention
+        if (
+            self._x86_process_entry
+            and convention.process_entry_argument_registers is not None
+        ):
+            return tuple(
+                (f"param_{index}", register)
+                for index, register in enumerate(
+                    convention.process_entry_argument_registers, start=1
+                )
+            )
+        return abi_argument_registers(convention)
 
     def _ssa_paramid_return_registers(self) -> tuple[str, ...]:
         """Limit return sinks to the class/width selected by the inferred C type."""
@@ -8931,7 +9217,8 @@ class SemanticDecompiler:
             pass
 
     def _parameter_specs(self, body: list[str]) -> list[FunctionParameter]:
-        del body  # Candidate inputs come from the lifted value graph, not C text.
+        # Candidate inputs come from the lifted value graph, not C text; the
+        # rendered body is still what Ghidra's use-based typing looks at.
         self._run_paramid_analysis()
         active_names = {
             trial.name for trial in self._paramid_active.active_trials
@@ -8945,6 +9232,7 @@ class SemanticDecompiler:
         else:
             self._used_parameter_names.update(active_names)
 
+        usage_types = self._ghidra_usage_types(body)
         used = {
             int(match.group(1))
             for name in self._used_parameter_names
@@ -8994,8 +9282,21 @@ class SemanticDecompiler:
                     confidence = 0.2
                 type_name = self._parameter_types.get(name)
                 if type_name is None:
-                    type_name = default_type
-                    evidence.add(f"type-fallback:{default_type}")
+                    if self._x86_process_entry:
+                        usage_type = usage_types.get(name)
+                        if usage_type is not None:
+                            type_name = usage_type
+                        else:
+                            recorded_widths = sorted(
+                                self._parameter_read_widths.get(name, ())
+                            )
+                            width = self._input_register_widths.get(name) or (
+                                recorded_widths[0] if recorded_widths else self.bits
+                            )
+                            type_name = _ghidra_undefined_type(width)
+                    else:
+                        type_name = default_type
+                        evidence.add(f"type-fallback:{default_type}")
                 parameters.append(
                     FunctionParameter(
                         name,
@@ -9004,6 +9305,28 @@ class SemanticDecompiler:
                         evidence=tuple(sorted(evidence)),
                     )
                 )
+        if self._x86_process_entry:
+            parameters = self._drop_trailing_unused_parameters(parameters, body)
+        return parameters
+
+    def _drop_trailing_unused_parameters(
+        self, parameters: list[FunctionParameter], body: list[str]
+    ) -> list[FunctionParameter]:
+        """Ghidra drops trailing unused inputs but keeps interior positional gaps.
+
+        Verdad Ghidra 12.2, ELF `processEntry entry`: `mov ecx, edx; ret` en
+        x64 -> `void processEntry entry(void){return;}` (param_1 sin usar y sin
+        parametros posteriores: desaparece) mientras `mov eax, [esp]; ret` en
+        x86 -> `undefined4 processEntry entry(undefined4 param_1,undefined4
+        param_2){return param_2;}` (param_1 sin usar pero hay un param_2
+        posterior: se conserva como hueco posicional).
+        """
+        text = " ".join(body)
+        while parameters:
+            last = parameters[-1].name
+            if re.search(r"\b" + re.escape(last) + r"\b", text):
+                break
+            parameters.pop()
         return parameters
 
     def _annotate_paramid_signature(
@@ -9226,6 +9549,7 @@ class SemanticDecompiler:
             r"\b(stack_return_address)\b",
             r"\b(__hidden_return)\b",
             r"\b(in_[A-Za-z0-9_]+)\b",
+            r"\b(unaff_retaddr)\b",
             r"\b(after_call_[0-9A-F]+_[A-Za-z0-9_]+)\b",
             r"\b(condition_[A-Za-z0-9_]+)\b",
             r"\b(unknown_[A-Za-z0-9_]+)\b",
@@ -9239,8 +9563,15 @@ class SemanticDecompiler:
             for pattern in patterns:
                 names.update(re.findall(pattern, line))
         names = {name for name in names if not re.fullmatch(r"param_\d+", name)}
+        usage_types = self._ghidra_usage_types(body)
         declarations: list[tuple[str, str]] = []
-        for name in sorted(names):
+        # Ghidra ordena las declaraciones de live-in por el desplazamiento del
+        # registro en el espacio de registros, no alfabeticamente (verdad Ghidra
+        # 12.2 x64: `long in_RSI; long in_RDI;` y `undefined4 in_ESI; undefined4
+        # *in_RDI;`, porque RSI/ESI esta en 0x30/0x18 y RDI/EDI en 0x38/0x1c;
+        # `undefined4 in_EDI; undefined4 in_register_0000003c;` porque 0x3c >
+        # 0x38).
+        for name in sorted(names, key=self._live_in_declaration_order):
             if name == "__hidden_return" and self._declared_signature is not None:
                 type_name = f"{self._declared_signature.return_type} *"
             elif name.startswith(("unknown_x87", "phi_x87")):
@@ -9255,6 +9586,19 @@ class SemanticDecompiler:
                 type_name = "uint16_t"
             elif name.startswith("pcode_load_"):
                 type_name = _unsigned_type(int(name.split("_")[2]))
+            elif self._x86_process_entry and (
+                usage_types.get(name) is not None
+            ):
+                type_name = usage_types[name]
+            elif self._x86_process_entry and (
+                name.startswith("in_") or name.startswith("unaff_")
+            ):
+                width = self._input_register_widths.get(name) or self._input_variable_bits(
+                    name
+                )
+                type_name = _ghidra_undefined_type(width)
+            elif self._x86_process_entry and name.startswith("in_stack_"):
+                type_name = _ghidra_undefined_type(self._input_variable_bits(name))
             elif name.startswith("flag_"):
                 type_name = "uint8_t"
             else:
@@ -9262,11 +9606,361 @@ class SemanticDecompiler:
             declarations.append((name, type_name))
         return declarations
 
+    _REGISTER_RANK = {
+        "rax": 0, "eax": 0, "ax": 0, "al": 0, "ah": 0,
+        "rcx": 1, "ecx": 1, "cx": 1, "cl": 1, "ch": 1,
+        "rdx": 2, "edx": 2, "dx": 2, "dl": 2, "dh": 2,
+        "rbx": 3, "ebx": 3, "bx": 3, "bl": 3, "bh": 3,
+        "rsp": 4, "esp": 4, "sp": 4, "spl": 4,
+        "rbp": 5, "ebp": 5, "bp": 5, "bpl": 5,
+        "rsi": 6, "esi": 6, "si": 6, "sil": 6,
+        "rdi": 7, "edi": 7, "di": 7, "dil": 7,
+    }
+
+    def _live_in_declaration_order(self, name: str):
+        """Orden de declaracion de Ghidra: desplazamiento del registro."""
+        body = name
+        for prefix in ("in_stack_", "unaff_", "in_"):
+            if body.startswith(prefix):
+                body = body[len(prefix):]
+                break
+        else:
+            return (2, 0, name)
+        register = body.lower()
+        if register in self._REGISTER_RANK:
+            return (0, self._REGISTER_RANK[register] * (self.bits // 8), name)
+        match = re.fullmatch(r"register_([0-9a-f]{8})", register)
+        if match is not None:
+            return (0, int(match.group(1), 16), name)
+        match = re.fullmatch(r"r(\d+)(?:d|b|w)?", register)
+        if match is not None:
+            number = int(match.group(1))
+            return (0, 0x80 + number * (self.bits // 8), name)
+        if body.startswith("stack_"):
+            return (1, 0, name)
+        return (3, 0, name)
+
+    def _input_variable_bits(self, name: str) -> int:
+        """Width in bits Ghidra gives a live-in variable (`in_EDI` -> 32)."""
+        stored = self._input_register_widths.get(name)
+        if stored:
+            return stored
+        match = re.fullmatch(r"in_stack_([0-9a-f]{8})", name)
+        if match is not None:
+            return self._pointer_access_width(name) or 32
+        bare = name[3:] if name.startswith("in_") else name
+        aliases = self._ALIASES_64 if self.bits == 64 else self._ALIASES_32
+        for alias_name, (_target, alias_width, _offset) in aliases.items():
+            if alias_name == bare.lower():
+                return alias_width
+        if re.fullmatch(r"r(8|9|1[0-5])[dwb]?", bare.lower()):
+            return {"d": 32, "w": 16, "b": 8}.get(bare.lower()[-1:], 64) if bare.lower()[-1] in "dwb" else 64
+        return self.bits
+
+    def _pointer_access_width(self, name: str) -> int:
+        """Width of the memory access through ``name`` (0 if it is not a pointer)."""
+        return self._pointer_widths.get(name, 0)
+
+    def _ghidra_usage_types(self, body: list[str]) -> dict[str, str]:
+        """Ghidra's C type for a live-in variable, inferred from its uses.
+
+        Ghidra types a live-in value from how the function uses it (verdad Ghidra
+        12.2): a register used only as the address of a 4-byte access is
+        `undefined4 *in_RDI` (`*in_RDI = 0x2a`), the same register used with a
+        displacement in 64-bit code is `long in_RDI` (`*(undefined8 *)(in_RDI +
+        8)`), an operand of `+`/`-`/`*`/`<` is `int`/`long`, an operand of `&`/
+        `|` is `uint`/`ulong`, and anything else is `undefinedN` for the width of
+        the access (`undefined4 in_EDI`, `undefined1 in_AL`).
+        """
+        if not self._x86_process_entry:
+            return {}
+        # `return`/`if` no son operandos: sin limpiarlos, el `*` de un
+        # deref suelto (`return *in_RDI;`) pareceria una multiplicacion.
+        text = re.sub(r"\b(return|if|while|switch|else)\b", " ", " ".join(body))
+        types: dict[str, str] = {}
+        machine_bits = self.bits
+        for name in self._usage_candidates(body):
+            escaped = re.escape(name)
+            access = re.search(
+                r"\*\(" + r"([A-Za-z_][A-Za-z0-9_ ]*?)" + r"\s*\*\s*\)\s*\(\s*" + escaped + r"\b",
+                text,
+            )
+            if name == "unaff_retaddr":
+                types[name] = "int"
+                continue
+            if access is not None:
+                base = access.group(1).strip()
+                width = type_size_bits(base) or 0
+                if width:
+                    self._pointer_widths[name] = width
+                    types[name] = f"{base} *"
+                    continue
+            if re.search(
+                r"(?:[A-Za-z0-9_)]\s*[+\-*]\s*" + escaped + r"\b|\b"
+                + escaped
+                + r"\s*[+\-*]\s*[A-Za-z0-9_(]|(?<![A-Za-z0-9_)])-\s*"
+                + escaped
+                + r"\b)",
+                text,
+            ):
+                width = self._input_variable_bits(name)
+                types[name] = _ghidra_signed_type(width, machine_bits)
+                continue
+            # Verdad Ghidra 12.2: los operandos de una comparacion son con
+            # signo (`int in_ESI; int in_EDI;` para `in_EDI < in_ESI;`) y un
+            # puntero comparado con 0 tambien (`long in_RDI;` para `in_RDI ==
+            # 0;`).
+            if re.search(
+                r"(?:[=!<>]=|[<>])\s*" + escaped + r"\b|\b" + escaped + r"\s*(?:[=!<>]=|[<>])",
+                text,
+            ):
+                width = self._input_variable_bits(name)
+                types[name] = _ghidra_signed_type(width, machine_bits)
+                continue
+            direct = re.search(r"(?<![A-Za-z0-9_)])\*\s*" + escaped + r"\b", text)
+            if direct is not None:
+                width = self._pointer_widths.get(name) or 32
+                types[name] = f"undefined{max(1, width // 8)} *"
+                continue
+            if re.search(
+                r"(?:[&|]\s*" + escaped + r"\b|\b" + escaped + r"\s*[&|])",
+                text,
+            ):
+                width = self._input_variable_bits(name)
+                types[name] = _ghidra_unsigned_type(width, machine_bits)
+                continue
+        return types
+
+    def _usage_candidates(self, body: list[str]) -> list[str]:
+        """Live-in and formal variable names mentioned by the rendered body."""
+        names: list[str] = []
+        patterns = (
+            r"\bin_[A-Za-z0-9_]+",
+            r"\bunaff_retaddr\b",
+            r"\bin_stack_[0-9a-f]{8}",
+            r"\b(?:float_)?param_\d+",
+        )
+        text = " ".join(body)
+        for pattern in patterns:
+            for name in re.findall(pattern, text):
+                if name not in names:
+                    names.append(name)
+        return names
+
     def _local_declarations(self, body: list[str]) -> list[str]:
         return [
             f"{type_name} {name};"
             for name, type_name in self._local_declaration_specs(body)
         ]
+
+    def _emit_entry_return(
+        self,
+        state: _State,
+        return_family: str,
+        result: _Expr,
+        initial_result: _Expr,
+        instruction: Instruction,
+        emitted: list[str],
+        collect: bool,
+    ) -> list[str]:
+        """``ret`` inside Ghidra's ``processEntry`` prototype.
+
+        Verdad Ghidra 12.2 (ELF, simbolo en 0x1000):
+        `void processEntry entry(void){return;}` when nothing meaningful was
+        written into the return register, `undefined8 processEntry entry(void){
+        return 0x2a;}` for a constant, `undefined4 processEntry entry(void){
+        undefined4 in_EDI; return in_EDI;}` for `mov eax, edi`, and again `void
+        processEntry entry(void){return;}` for `mov rax, rdi`: a return value
+        that is only a copy of a live-in register is not a return value.
+        """
+        effective = self._effective_return_value(result, initial_result)
+        if effective is None:
+            emit = f"/* {instruction.address:#x} */ return;" if collect else None
+            if emit is not None:
+                emitted.append(emit)
+            return emitted
+        type_name = self._entry_return_type(effective, state)
+        if collect:
+            self._saw_value_return = True
+            self._return_types.append(type_name)
+            self._return_type = self._merged_return_type()
+        rendered = self._render_entry_return_value(effective)
+        self._pending_entry_return = rendered
+        text = f"return {rendered};"
+        emitted.append(
+            f"/* {instruction.address:#x} */ {text}" if collect else text
+        )
+        return emitted
+
+    def _render_entry_return_value(self, value: _Expr) -> str:
+        """Ghidra prints the returned value without implicit-conversion casts.
+
+        Verdad Ghidra 12.2: `undefined4 processEntry entry(void){undefined4
+        in_EDI; return in_EDI;}` (el `mov eax, edi` de 64 bits no imprime
+        `(ulong)(uint)in_EDI`) y `undefined8 processEntry entry(undefined8
+        *param_1){return *param_1;}` (el load tampoco lleva cast).
+        """
+        return self._render(self._unwrap_extension(value))
+
+    def _drop_entry_return_used_elsewhere(self, body: list[str]) -> list[str]:
+        """Drop a ``processEntry`` return value that another statement also uses.
+
+        Verdad Ghidra 12.2: `mov eax, edx; mov [edi], eax; ret` -> `void
+        processEntry entry(undefined4 param_1){undefined4 *in_EDI; *in_EDI =
+        param_1; return;}` y `mov eax, [rdi]; mov [rdx], eax; ret` -> `void
+        processEntry entry(undefined4 *param_1){undefined4 *in_RDI; *param_1 =
+        *in_RDI; return;}`, mientras que el mismo valor sin el store si se
+        retorna.
+        """
+        rendered = getattr(self, "_pending_entry_return", None)
+        if not self._x86_process_entry or not rendered:
+            return body
+        for line in body:
+            stripped = line.strip()
+            is_return = stripped.startswith("return ") or (
+                stripped.startswith("/*") and "return " in stripped
+            )
+            if is_return:
+                continue
+            if rendered in stripped:
+                return self._replace_entry_return_with_void(body)
+        return body
+
+    def _replace_entry_return_with_void(self, body: list[str]) -> list[str]:
+        result: list[str] = []
+        for line in body:
+            stripped = line.strip()
+            if stripped.startswith("/*") and "return " in stripped:
+                prefix = line[: line.index("return ")]
+                result.append(prefix + "return;")
+            elif stripped.startswith("return "):
+                result.append("return;")
+            else:
+                result.append(line)
+        self._saw_value_return = False
+        self._return_types = []
+        self._return_type = None
+        return result
+
+    def _effective_return_value(
+        self, result: _Expr, initial_result: _Expr
+    ) -> _Expr | None:
+        """Value Ghidra returns, or ``None`` when the entry returns void.
+
+        Ghidra's decompiler drops the return value of a ``processEntry`` function
+        when the value in the return register is only a copy of a live-in
+        register that is not a formal parameter: `mov rax, rdi` and `mov eax,
+        edi; ret` in 32 bits return nothing at all, while `mov eax, edi` in 64
+        bits returns `in_EDI` (the 32-bit write zero-extends into RAX, so the
+        returned value is not a bare register copy) and `mov rax, rdx` returns
+        `param_1`.
+        """
+        if result.kind == "stack_pointer":
+            return None
+        value = result
+        if value.kind == "insert" and len(value.args) == 3:
+            old, new, _offset = value.args
+            if old == initial_result:
+                value = new
+        if value.kind != "var":
+            # Devolver `value` y no `result`: si el pliegue de arriba sustituyo
+            # el insert por la parte nueva, hay que devolver la parte nueva
+            # (verdad Ghidra 12.2 x64: `mov al,0x2a; ret` -> `undefined1
+            # processEntry entry(void){return 0x2a;}`, `mov al,[rdi]; ret` ->
+            # `undefined1 …{undefined1 *in_RDI; return *in_RDI;}`, `test rdi,
+            # rdi; sete al; ret` -> `bool …{long in_RDI; return in_RDI == 0;}`).
+            return value
+        name = str(value.value)
+        if name == str(initial_result.value):
+            # Return register never written: only a live-in register value.
+            return None
+        if name.startswith("in_stack_"):
+            return result
+        if name.startswith("unaff_"):
+            # En una funcion `processEntry` el retorno de un live-in `unaff_*`
+            # tambien se elimina (verdad Ghidra 12.2: x86 `mov eax, ebp; ret`
+            # -> `void processEntry entry(void){return;}`, y `mov rax, rsp; ret`
+            # en x64 igual).  Fuera del modelo de entrada el `unaff_*` si se
+            # imprime (verdad Ghidra 12.2 RAW: `89f8c3` -> `undefined4 entry(void)
+            # {undefined4 unaff_EDI; return unaff_EDI;}`).
+            return None if self._x86_process_entry else result
+        if name.startswith("in_") and not self._is_parameter_name(name):
+            return None
+        return result
+
+    def _is_parameter_name(self, name: str) -> bool:
+        return bool(re.fullmatch(r"(?:float_)?param_\d+", name)) or name in (
+            self._input_parameter_names_by_register.values()
+        )
+
+    _COMPARISON_OPERATIONS = frozenset(
+        {"eq", "ne", "lt", "le", "gt", "ge", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"}
+    )
+
+    def _unwrap_extension(self, value: _Expr) -> _Expr:
+        """Quita `zext`/`sext`/`trunc` que no cambian el valor impreso."""
+        inner = value
+        while (
+            inner.kind in {"zext", "sext", "trunc"}
+            and inner.args
+            and inner.args[0].bits
+            and inner.args[0].bits <= inner.bits
+        ):
+            inner = inner.args[0]
+        return inner
+
+    def _entry_return_type(self, value: _Expr, state: _State) -> str:
+        """Ghidra's spelling of the return type of a ``processEntry`` function."""
+        # Verdad Ghidra 12.2 x64: `test rdi,rdi; sete al; ret` -> `bool
+        # processEntry entry(void){long in_RDI; return in_RDI == 0;}` -- el
+        # zext del `setcc` desaparece y el tipo de retorno es `bool`.
+        unwrapped = self._unwrap_extension(value)
+        if (
+            unwrapped.kind in {"op", "unary", "binary"}
+            and str(unwrapped.value) in self._COMPARISON_OPERATIONS
+        ):
+            return "bool"
+        value = unwrapped
+        bits = value.bits or self.bits
+        if value.kind == "const":
+            return _ghidra_undefined_type(bits)
+        if value.kind in {"op", "unary", "binary"}:
+            operation = str(value.value)
+            if operation in {"eq", "ne", "lt", "le", "gt", "ge", "slt", "sle", "sgt", "sge"}:
+                return "bool"
+            if operation in {"and", "or", "xor", "bitand", "bitor"}:
+                return _ghidra_unsigned_type(bits, self.bits)
+            return _ghidra_signed_type(bits, self.bits)
+        if value.kind == "unary":
+            operation = str(value.value)
+            if operation == "neg":
+                return _ghidra_signed_type(bits, self.bits)
+            if operation == "boolnot":
+                return "bool"
+        if value.kind in {"load", "zext", "sext", "trunc"}:
+            if value.kind in {"zext", "sext", "trunc"} and value.args:
+                inner = self._entry_return_type(value.args[0], state)
+                if inner not in {"bool"}:
+                    return inner if value.kind != "sext" else _ghidra_signed_type(bits, self.bits)
+            return _ghidra_undefined_type(bits)
+        if value.kind == "select" and len(value.args) == 3:
+            return "bool" if value.bits == 1 else _ghidra_undefined_type(bits)
+        if value.kind == "var":
+            if str(value.value).startswith("in_stack_"):
+                return _ghidra_undefined_type(bits)
+            return self._variable_return_type(str(value.value), bits)
+        return _ghidra_undefined_type(bits)
+
+    def _variable_return_type(self, name: str, bits: int) -> str:
+        declared = self._variable_type_names.get(name)
+        if declared:
+            return declared
+        return _ghidra_undefined_type(bits)
+
+    def _merged_return_type(self) -> str:
+        if not self._return_types:
+            return "void"
+        return self._return_types[0]
 
     def _call_is_noreturn(self, instruction: Instruction) -> bool:
         try:
@@ -10126,7 +10820,44 @@ def _float_type(bits: int) -> str:
 
 
 def _memory_type(bits: int) -> str:
-    return _unsigned_type(bits)
+    """Ghidra prints an untyped access as ``*(undefinedN *)``."""
+    return _ghidra_undefined_type(bits)
+
+
+def _ghidra_undefined_type(bits: int) -> str:
+    """``TYPE_UNKNOWN_DEFAULT_SIZE`` of Ghidra's type.cc: undefined1..undefined8."""
+    if bits <= 0:
+        return "undefined1"
+    width = (bits + 7) // 8
+    return f"undefined{min(8, width)}"
+
+
+def _ghidra_signed_type(bits: int, machine_bits: int) -> str:
+    """Spelling of Ghidra's freshly inferred signed integers.
+
+    BuiltInDataTypeManager: `char`/`short`/`int`/`long` -- never
+    `int8_t`/`int16_t` (verdad Ghidra 12.2: `int processEntry entry(void){
+    int in_EAX; int in_EDI; return in_EAX + in_EDI; }`, `long processEntry
+    entry(long param_1){ long in_RAX; return in_RAX + param_1; }`).
+    """
+    if bits <= 8:
+        return "char"
+    if bits <= 16:
+        return "short"
+    if bits <= 32:
+        return "int"
+    return "long" if machine_bits >= 64 else "long long"
+
+
+def _ghidra_unsigned_type(bits: int, machine_bits: int) -> str:
+    """Spelling of Ghidra's freshly inferred unsigned integers."""
+    if bits <= 8:
+        return "uchar"
+    if bits <= 16:
+        return "ushort"
+    if bits <= 32:
+        return "uint"
+    return "ulong" if machine_bits >= 64 else "ulonglong"
 
 
 def _unsigned_type(bits: int) -> str:

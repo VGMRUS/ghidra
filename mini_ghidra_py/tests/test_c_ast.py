@@ -249,8 +249,13 @@ class CEmitterTests(unittest.TestCase):
         )
         loaded = renderer._expression_ast(load)
         self.assertIsInstance(loaded, CUnary)
+        # Verdad Ghidra 12.2: los loads de tipo desconocido se imprimen
+        # `*(undefinedN *)(...)`, nunca `*(uint64_t *)(...)` (sonda viva x64:
+        # `488b07c3` -> `undefined8 processEntry entry(void){undefined8
+        # *in_RDI; return *in_RDI;}` y `488b4708c3` -> `... return
+        # *(undefined8 *)(in_RDI + 8);`).
         self.assertEqual(
-            renderer._c_emitter.emit_expression(loaded), "*(uint64_t *)(0x1000)"
+            renderer._c_emitter.emit_expression(loaded), "*(undefined8 *)(0x1000)"
         )
 
         extract = _Expr(

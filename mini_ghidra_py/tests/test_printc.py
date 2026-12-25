@@ -30,11 +30,16 @@ from minighidra.printc import (
     _split_phi_inputs,
 )
 from minighidra.printdoc import (
+    METATYPE_ARRAY,
+    METATYPE_PTR,
+    METATYPE_STRUCT,
     ExpressionConverter,
     PrintExpr,
+    PrintField,
     PrintOp,
     PrintStatement,
     PrintSymbol,
+    PrintType,
     SymbolTable,
 )
 from minighidra.printlanguage import Modifier, OpTokenType, TagType
@@ -262,12 +267,15 @@ class ExpressionPrintingTests(unittest.TestCase):
     def test_signed_and_unsigned_comparisons_keep_explicit_casts(self) -> None:
         a = _var(self.symbols, "a")
         b = _var(self.symbols, "b")
+        # slt exige operandos firmados: el cast int32 sí se imprime
+        # (castStandard con care_uint_int=true: uint→int cambia signedness).
         self.assertEqual(
             self._print(_op("slt", a, b)), "(int32_t)a < (int32_t)b;"
         )
-        self.assertEqual(
-            self._print(_op("uge", a, b)), "(uint32_t)a >= (uint32_t)b;"
-        )
+        # uge pide operandos uint32 y las variables ya lo son: tipos iguales
+        # → sin cast (castStandard: curtype == reqtype devuelve NULL).
+        self.assertEqual(self._print(_op("uge", a, b)), "a >= b;")
+        # eq no cuida el signedness (TypeOpEqual: (false,false)).
         self.assertEqual(self._print(_op("eq", a, b)), "a == b;")
 
     def test_negate_token_flips_the_operator(self) -> None:
@@ -340,6 +348,108 @@ class ExpressionPrintingTests(unittest.TestCase):
             ctype=self.printer.resolver.integer(32, False),
         )
         self.assertEqual(self._print(nested), "*(uint32_t *)(ptr + 8);")
+
+    def test_ptradd_addresses_use_array_notation(self) -> None:
+        # Ghidra PrintC::opLoad/opStore with checkArrayDeref + opPtradd: a
+        # PTRADD address prints as base[index], with no dereference and no
+        # pointer cast.  The index operand is in element units.
+        base = _var(self.symbols, "param_1", 64)
+        index = _const(self.printer, 1, 32)
+        address = PrintExpr(kind="ptradd", args=(base, index), bits=64)
+        load = PrintExpr(
+            kind="load",
+            args=(address,),
+            bits=64,
+            ctype=self.printer.resolver.integer(64, False),
+        )
+        self.assertEqual(self._print(load), "param_1[1];")
+        value = _var(self.symbols, "v", 64)
+        store = PrintExpr(
+            kind="store",
+            args=(address, value),
+            bits=64,
+            ctype=self.printer.resolver.integer(64, False),
+        )
+        self.assertEqual(self._print(store), "param_1[1] = v;")
+        # Without the load/store value flag the PTRADD is plain pointer
+        # arithmetic (PrintC::opPtradd pushes binary_plus).
+        self.assertEqual(self._print(address), "param_1 + 1;")
+        # force_pointer overrides the array notation (opLoad's guard).
+        saved_mods = self.printer.mods
+        self.printer.mods = Modifier.force_pointer
+        try:
+            self.assertEqual(
+                self._print(load), "*(uint64_t *)(param_1 + 1);"
+            )
+        finally:
+            self.printer.mods = saved_mods
+
+    def test_ptrsub_offsets_fall_back_to_plus(self) -> None:
+        base = _var(self.symbols, "p", 64)
+        address = PrintExpr(
+            kind="ptrsub", args=(base, _const(self.printer, 8, 32)), bits=64
+        )
+        load = PrintExpr(
+            kind="load",
+            args=(address,),
+            bits=32,
+            ctype=self.printer.resolver.integer(32, False),
+        )
+        self.assertEqual(self._print(load), "*(uint32_t *)(p + 8);")
+
+    def _struct_ptr_var(self, name: str, field, struct_size: int) -> PrintExpr:
+        struct = PrintType(
+            ctype=None,
+            name="S",
+            metatype=METATYPE_STRUCT,
+            size=struct_size,
+            fields=(field,),
+        )
+        ptr = PrintType(
+            ctype=None, name="S *", metatype=METATYPE_PTR, size=8, pointer_to=struct
+        )
+        symbol = self.symbols.anonymous(name, 64)
+        return PrintExpr(kind="var", symbol=symbol, ctype=ptr, name=name, bits=64)
+
+    def test_ptrsub_renders_struct_members(self) -> None:
+        # Ghidra PrintC::opPtrsub member table: a resolved field prints as
+        # p->f for a value and &p->f for an address (the '&' lives inside the
+        # PTRSUB itself when the value flag is off).
+        int32 = self.printer.resolver.integer(32, False)
+        base = self._struct_ptr_var("p", PrintField("f", int32, 4, 4, 1), 8)
+        address = PrintExpr(
+            kind="ptrsub", args=(base, _const(self.printer, 4, 32)), bits=64
+        )
+        load = PrintExpr(
+            kind="load",
+            args=(address,),
+            bits=32,
+            ctype=self.printer.resolver.integer(32, False),
+        )
+        self.assertEqual(self._print(load), "p->f;")
+        self.assertEqual(self._print(address), "&p->f;")
+
+    def test_ptrsub_array_fields_append_subscript_zero(self) -> None:
+        int32 = self.printer.resolver.integer(32, False)
+        array = PrintType(
+            ctype=None,
+            name="int [2]",
+            metatype=METATYPE_ARRAY,
+            size=8,
+            base=int32,
+            count=2,
+        )
+        base = self._struct_ptr_var("p", PrintField("arr", array, 0, 8, 1), 8)
+        address = PrintExpr(
+            kind="ptrsub", args=(base, _const(self.printer, 0, 32)), bits=64
+        )
+        load = PrintExpr(
+            kind="load",
+            args=(address,),
+            bits=32,
+            ctype=self.printer.resolver.integer(32, False),
+        )
+        self.assertEqual(self._print(load), "p->arr[0];")
 
     def test_address_of_and_select(self) -> None:
         local = _var(self.symbols, "local_10", 64)
@@ -517,7 +627,10 @@ class FunctionPrintingTests(unittest.TestCase):
     def test_complete_function_is_emitted(self) -> None:
         analyzer, function = self._analyze(CALL_SAMPLE)
         text = analyzer.print_function(function)
-        self.assertIn("uint64_t entry(", text)
+        # Ghidra tipa el retorno escrito en eax (32 bits) como `int`, no como
+        # `uint64_t` (verdad Ghidra 12.2: `int fsub16(int param_1) { return
+        # param_1 + -0x10; }`; este blob cierra con `mov eax, 0x2a; ret`).
+        self.assertIn("int entry(", text)
         self.assertIn("uint64_t param_1,", text)
         self.assertIn("{", text)
         self.assertIn("uint64_t call_result_40100C;", text)
@@ -571,7 +684,10 @@ class FunctionPrintingTests(unittest.TestCase):
         analyzer, function = self._analyze(LOOP_SAMPLE)
         text = analyzer.print_function(function, max_line_size=400)
         # jge exits the loop, so the printed condition must be the negation.
-        self.assertIn("< (int32_t)10", text)
+        # La constante 10 cabe sin perdida en int32_t, asi que Ghidra no
+        # imprime el cast (cast.cc; la misma regla verificada en los fixtures
+        # ARM flag_lt0/tb_lt0, exactos byte a byte contra Ghidra 12.2).
+        self.assertIn("< 10", text)
         self.assertNotIn(">= (int32_t)10", text)
 
     def test_loop_variable_is_recovered_as_a_for_loop(self) -> None:
@@ -680,7 +796,9 @@ class FunctionPrintingTests(unittest.TestCase):
         document = build_printable_function(artifacts)
         self.assertEqual(document.name, "entry")
         self.assertEqual(len(document.prototype.parameters), 7)
-        self.assertEqual(document.prototype.output_type.name, "uint64_t")
+        # El retorno de este blob se escribe en eax (32 bits): Ghidra lo
+        # tipa `int` (verdad Ghidra 12.2 x86-64).
+        self.assertEqual(document.prototype.output_type.name, "int")
         identifiers = [symbol.symbol_id for symbol in document.symbols.values()]
         self.assertEqual(len(identifiers), len(set(identifiers)))
 

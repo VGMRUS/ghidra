@@ -450,13 +450,23 @@ class PseudocodePolarityTests(unittest.TestCase):
             for position, line in enumerate(lines)
             if line.startswith("if (")
         )
-        self.assertIn("> (int32_t)0xa", lines[index])
+        # El literal positivo no lleva cast (castStandard: entero C natural;
+        # TypeOpIntSless::getInputCast sólo castea lo que cambia de signo).
+        # Ghidra imprime la relacion mayor como forma menor con los operandos
+        # intercambiados (`if (10 < in_EDI)` verificado con Ghidra 12.2 real
+        # sobre estos bytes): su p-code no tiene ops mayor.  El literal 10 se
+        # imprime decimal (push_integer de Ghidra: val <= 10 -> dec).
+        self.assertIn("10 < ", lines[index])
         self.assertIn("= 0x2a;", lines[index + 1])
 
     def test_loop_condition_is_negated_when_body_is_the_fallthrough(self) -> None:
         # cmp edi,0 ; jle +4 ; dec edi ; jmp -9
         text = self._pseudocode("while.bin", "83 ff 00 7e 04 ff cf eb f7 c3", 0xB100)
-        self.assertIn("while ((int32_t)(uint32_t)phi_rdi_loc_B100 > (int32_t)0) {", text)
+        # El literal 0 sin cast (castStandard: literales no negativos).
+        # Ghidra imprime la condicion negada del bucle como forma menor con
+        # operandos intercambiados (`for (; 0 < in_EDI; ...)` verificado con
+        # Ghidra 12.2 real sobre estos bytes; opNormalizeFlip + swap).
+        self.assertIn("while (0 < (int32_t)(uint32_t)phi_rdi_loc_B100) {", text)
         self.assertNotIn("goto loc_", text)
 
     def test_irreducible_loop_terminates(self) -> None:

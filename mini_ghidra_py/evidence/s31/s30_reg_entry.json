@@ -1,0 +1,584 @@
+{
+ "x86_64_c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_4889c7c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4889c7c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_4889f8c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4889f8c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_89c7c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "89c7c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_55c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "55c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_b82a000000": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "b82a000000c3",
+  "ghidra": "undefined8 processEntry entry(void){return 0x2a;}"
+ },
+ "x86_64_b801000000": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "b801000000c3",
+  "ghidra": "undefined8 processEntry entry(void){return 1;}"
+ },
+ "x86_64_31c0c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "31c0c3",
+  "ghidra": "undefined8 processEntry entry(void){return 0;}"
+ },
+ "x86_64_89f8c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "89f8c3",
+  "ghidra": "undefined4 processEntry entry(void){undefined4 in_EDI; return in_EDI;}"
+ },
+ "x86_64_89f0c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "89f0c3",
+  "ghidra": "undefined4 processEntry entry(void){undefined4 in_ESI; return in_ESI;}"
+ },
+ "x86_64_89d0c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "89d0c3",
+  "ghidra": "undefined4 processEntry entry(undefined4 param_1){return param_1;}"
+ },
+ "x86_64_89c1c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "89c1c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_4489c0c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4489c0c3",
+  "ghidra": "undefined4 processEntry entry(void){undefined4 in_R8D; return in_R8D;}"
+ },
+ "x86_64_488b07c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "488b07c3",
+  "ghidra": "undefined8 processEntry entry(void){undefined8 *in_RDI; return *in_RDI;}"
+ },
+ "x86_64_8b07c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "8b07c3",
+  "ghidra": "undefined4 processEntry entry(void){undefined4 *in_RDI; return *in_RDI;}"
+ },
+ "x86_64_488b02c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "488b02c3",
+  "ghidra": "undefined8 processEntry entry(undefined8 *param_1){return *param_1;}"
+ },
+ "x86_64_c7072a0000": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "c7072a000000c3",
+  "ghidra": "void processEntry entry(void){undefined4 *in_RDI; *in_RDI = 0x2a; return;}"
+ },
+ "x86_64_01f8c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "01f8c3",
+  "ghidra": "int processEntry entry(void){int in_EAX; int in_EDI; return in_EAX + in_EDI;}"
+ },
+ "x86_64_4801f8c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4801f8c3",
+  "ghidra": "long processEntry entry(void){long in_RAX; long in_RDI; return in_RAX + in_RDI;}"
+ },
+ "x86_64_4801d0c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4801d0c3",
+  "ghidra": "long processEntry entry(long param_1){long in_RAX; return in_RAX + param_1;}"
+ },
+ "x86_64_4829c8c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4829c8c3",
+  "ghidra": "long processEntry entry(void){long in_RAX; long in_RCX; return in_RAX - in_RCX;}"
+ },
+ "x86_64_89f8c7072a": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "89f8c7072a000000c3",
+  "ghidra": "undefined4 processEntry entry(void){undefined4 in_EDI; undefined4 in_register_0000003c; *(undefined4 *)CONCAT44(in_register_0000003c,in_EDI) = 0x2a; return in_EDI;}"
+ },
+ "x86_64_8917c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "8917c3",
+  "ghidra": "void processEntry entry(undefined4 param_1){undefined4 *in_RDI; *in_RDI = param_1; return;}"
+ },
+ "x86_64_4885ff0f94": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4885ff0f94c0c3",
+  "ghidra": "bool processEntry entry(void){long in_RDI; return in_RDI == 0;}"
+ },
+ "x86_64_48f7d8c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "48f7d8c3",
+  "ghidra": "long processEntry entry(void){long in_RAX; return -in_RAX;}"
+ },
+ "x86_64_8937c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "8937c3",
+  "ghidra": "void processEntry entry(void){undefined4 in_ESI; undefined4 *in_RDI; *in_RDI = in_ESI; return;}"
+ },
+ "x86_64_8807c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "8807c3",
+  "ghidra": "void processEntry entry(void){undefined1 in_AL; undefined1 *in_RDI; *in_RDI = in_AL; return;}"
+ },
+ "x86_64_488907c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "488907c3",
+  "ghidra": "void processEntry entry(void){undefined8 in_RAX; undefined8 *in_RDI; *in_RDI = in_RAX; return;}"
+ },
+ "x86_64_8a07c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "8a07c3",
+  "ghidra": "undefined1 processEntry entry(void){undefined1 *in_RDI; return *in_RDI;}"
+ },
+ "x86_c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_89f8c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "89f8c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_89c8c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "89c8c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_89f0c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "89f0c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_89d8c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "89d8c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_89c0c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "89c0c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_c74424042a": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "c74424042a000000c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_c704242a00": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "c704242a000000c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_53c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "53c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_55c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "55c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_c9c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "c9c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_b82a000000": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "b82a000000c3",
+  "ghidra": "undefined4 processEntry entry(void){return 0x2a;}"
+ },
+ "x86_31c0c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "31c0c3",
+  "ghidra": "undefined4 processEntry entry(void){return 0;}"
+ },
+ "x86_83c002c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "83c002c3",
+  "ghidra": "int processEntry entry(void){int in_EAX; return in_EAX + 2;}"
+ },
+ "x86_01c8c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "01c8c3",
+  "ghidra": "int processEntry entry(void){int in_EAX; int in_ECX; return in_EAX + in_ECX;}"
+ },
+ "x86_0fafc1c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "0fafc1c3",
+  "ghidra": "int processEntry entry(void){int in_EAX; int in_ECX; return in_EAX * in_ECX;}"
+ },
+ "x86_21f8c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "21f8c3",
+  "ghidra": "uint processEntry entry(void){uint in_EAX; uint in_EDI; return in_EAX & in_EDI;}"
+ },
+ "x86_29d0c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "29d0c3",
+  "ghidra": "int processEntry entry(int param_1){int in_EAX; return in_EAX - param_1;}"
+ },
+ "x86_89d0c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "89d0c3",
+  "ghidra": "undefined4 processEntry entry(undefined4 param_1){return param_1;}"
+ },
+ "x86_8b00c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b00c3",
+  "ghidra": "undefined4 processEntry entry(void){undefined4 *in_EAX; return *in_EAX;}"
+ },
+ "x86_8b01c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b01c3",
+  "ghidra": "undefined4 processEntry entry(void){undefined4 *in_ECX; return *in_ECX;}"
+ },
+ "x86_8908c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8908c3",
+  "ghidra": "void processEntry entry(void){undefined4 *in_EAX; undefined4 in_ECX; *in_EAX = in_ECX; return;}"
+ },
+ "x86_8938c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8938c3",
+  "ghidra": "void processEntry entry(void){undefined4 *in_EAX; undefined4 in_EDI; *in_EAX = in_EDI; return;}"
+ },
+ "x86_8930c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8930c3",
+  "ghidra": "void processEntry entry(void){undefined4 *in_EAX; undefined4 in_ESI; *in_EAX = in_ESI; return;}"
+ },
+ "x86_8b0424c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b0424c3",
+  "ghidra": "undefined4 processEntry entry(undefined4 param_1,undefined4 param_2){return param_2;}"
+ },
+ "x86_8b442404c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b442404c3",
+  "ghidra": "undefined4 processEntry entry(undefined4 param_1,undefined4 param_2,undefined4 param_3){return param_3;}"
+ },
+ "x86_8b442408c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b442408c3",
+  "ghidra": "undefined4 processEntry entry(void){undefined4 in_stack_00000008; return in_stack_00000008;}"
+ },
+ "x86_8b4424048b": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b4424048b54240801d0c3",
+  "ghidra": "int processEntry entry(undefined4 param_1,undefined4 param_2,int param_3,int param_4){return param_3 + param_4;}"
+ },
+ "x86_8b4508c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b4508c3",
+  "ghidra": "undefined4 processEntry entry(void){int unaff_retaddr; return *(undefined4 *)(unaff_retaddr + 8);}"
+ },
+ "x86_c745fc2a00": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "c745fc2a000000c3",
+  "ghidra": "void processEntry entry(void){int unaff_retaddr; *(undefined4 *)(unaff_retaddr + -4) = 0x2a; return;}"
+ },
+ "x86_5589e58b45": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "5589e58b45085dc3",
+  "ghidra": "undefined4 processEntry entry(undefined4 param_1,undefined4 param_2,undefined4 param_3){return param_3;}"
+ },
+ "x86_8b442404c7": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b442404c70001000000c3",
+  "ghidra": "void processEntry entry(undefined4 param_1,undefined4 param_2,undefined4 *param_3){*param_3 = 1; return;}"
+ },
+ "x86_8b44240401": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b44240401c8c3",
+  "ghidra": "int processEntry entry(undefined4 param_1,undefined4 param_2,int param_3){int in_ECX; return param_3 + in_ECX;}"
+ },
+ "x86_8906c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8906c3",
+  "ghidra": "void processEntry entry(void){undefined4 in_EAX; undefined4 *in_ESI; *in_ESI = in_EAX; return;}"
+ },
+ "x86_01f0c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "01f0c3",
+  "ghidra": "int processEntry entry(void){int in_EAX; int in_ESI; return in_EAX + in_ESI;}"
+ },
+ "arm_1eff2fe1": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "1eff2fe1",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "arm_0100a0e11e": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "0100a0e11eff2fe1",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "arm_002091e51e": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "002091e51eff2fe1",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "arm_0100a0e31e": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "0100a0e31eff2fe1",
+  "ghidra": "undefined4 processEntry entry(void){return 1;}"
+ },
+ "arm_0000a0e31e": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "0000a0e31eff2fe1",
+  "ghidra": "undefined4 processEntry entry(void){return 0;}"
+ },
+ "arm_010080e01e": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "010080e01eff2fe1",
+  "ghidra": "int processEntry entry(int param_1){int in_r1; return param_1 + in_r1;}"
+ },
+ "arm_010040e01e": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "010040e01eff2fe1",
+  "ghidra": "int processEntry entry(int param_1){int in_r1; return param_1 - in_r1;}"
+ },
+ "arm_020080e01e": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "020080e01eff2fe1",
+  "ghidra": "int processEntry entry(int param_1){int in_r2; return param_1 + in_r2;}"
+ },
+ "arm_040080e01e": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "040080e01eff2fe1",
+  "ghidra": "int processEntry entry(int param_1){int in_r4; return param_1 + in_r4;}"
+ },
+ "arm_050080e01e": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "050080e01eff2fe1",
+  "ghidra": "int processEntry entry(int param_1){int in_r5; return param_1 + in_r5;}"
+ },
+ "arm_910000e01e": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "910000e01eff2fe1",
+  "ghidra": "int processEntry entry(int param_1){int in_r1; return in_r1 * param_1;}"
+ },
+ "arm_002081e51e": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "002081e51eff2fe1",
+  "ghidra": "void processEntry entry(void){undefined4 *in_r1; undefined4 in_r2; *in_r1 = in_r2; return;}"
+ },
+ "arm_04d04de200": {
+  "arch": "arm",
+  "symbol": "entry",
+  "hex": "04d04de2000090e504d08de21eff2fe1",
+  "ghidra": "undefined4 processEntry entry(undefined4 *param_1){return *param_1;}"
+ },
+ "thumb_7047": {
+  "arch": "thumb",
+  "symbol": "entry",
+  "hex": "7047",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "thumb_08467047": {
+  "arch": "thumb",
+  "symbol": "entry",
+  "hex": "08467047",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "thumb_11687047": {
+  "arch": "thumb",
+  "symbol": "entry",
+  "hex": "11687047",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "thumb_01207047": {
+  "arch": "thumb",
+  "symbol": "entry",
+  "hex": "01207047",
+  "ghidra": "undefined4 processEntry entry(void){return 1;}"
+ },
+ "thumb_00207047": {
+  "arch": "thumb",
+  "symbol": "entry",
+  "hex": "00207047",
+  "ghidra": "undefined4 processEntry entry(void){return 0;}"
+ },
+ "thumb_08407047": {
+  "arch": "thumb",
+  "symbol": "entry",
+  "hex": "08407047",
+  "ghidra": "uint processEntry entry(uint param_1){uint in_r1; return param_1 & in_r1;}"
+ },
+ "thumb_10407047": {
+  "arch": "thumb",
+  "symbol": "entry",
+  "hex": "10407047",
+  "ghidra": "uint processEntry entry(uint param_1){uint in_r2; return param_1 & in_r2;}"
+ },
+ "thumb_20447047": {
+  "arch": "thumb",
+  "symbol": "entry",
+  "hex": "20447047",
+  "ghidra": "int processEntry entry(int param_1){int in_r4; return param_1 + in_r4;}"
+ },
+ "thumb_0a607047": {
+  "arch": "thumb",
+  "symbol": "entry",
+  "hex": "0a607047",
+  "ghidra": "void processEntry entry(void){undefined4 *in_r1; undefined4 in_r2; *in_r1 = in_r2; return;}"
+ },
+ "thumb_10b500f000": {
+  "arch": "thumb",
+  "symbol": "entry",
+  "hex": "10b500f000f810bd",
+  "ghidra": "void processEntry entry(void){FUN_00001006(); return;}"
+ },
+ "aarch64_c0035fd6": {
+  "arch": "aarch64",
+  "symbol": "entry",
+  "hex": "c0035fd6",
+  "ghidra": "void entry(void){return;}"
+ },
+ "aarch64_ff8300d1ff": {
+  "arch": "aarch64",
+  "symbol": "entry",
+  "hex": "ff8300d1ff830091c0035fd6",
+  "ghidra": "void entry(void){return;}"
+ },
+ "aarch64_fd7bbfa9fd": {
+  "arch": "aarch64",
+  "symbol": "entry",
+  "hex": "fd7bbfa9fd7bc1a8c0035fd6",
+  "ghidra": "void entry(void){return;}"
+ },
+ "aarch64_200080d2c0": {
+  "arch": "aarch64",
+  "symbol": "entry",
+  "hex": "200080d2c0035fd6",
+  "ghidra": "undefined8 entry(void){return 1;}"
+ },
+ "aarch64_00008052c0": {
+  "arch": "aarch64",
+  "symbol": "entry",
+  "hex": "00008052c0035fd6",
+  "ghidra": "undefined8 entry(void){return 0;}"
+ },
+ "aarch64_e00301aac0": {
+  "arch": "aarch64",
+  "symbol": "entry",
+  "hex": "e00301aac0035fd6",
+  "ghidra": "undefined8 entry(undefined8 param_1,undefined8 param_2){return param_2;}"
+ },
+ "aarch64_200000f9c0": {
+  "arch": "aarch64",
+  "symbol": "entry",
+  "hex": "200000f9c0035fd6",
+  "ghidra": "void entry(undefined8 param_1,undefined8 *param_2){*param_2 = param_1; return;}"
+ },
+ "aarch64_200000b9c0": {
+  "arch": "aarch64",
+  "symbol": "entry",
+  "hex": "200000b9c0035fd6",
+  "ghidra": "void entry(undefined4 param_1,undefined4 *param_2){*param_2 = param_1; return;}"
+ },
+ "aarch64_200040f9c0": {
+  "arch": "aarch64",
+  "symbol": "entry",
+  "hex": "200040f9c0035fd6",
+  "ghidra": "undefined8 entry(undefined8 param_1,undefined8 *param_2){return *param_2;}"
+ },
+ "aarch64_200040b9c0": {
+  "arch": "aarch64",
+  "symbol": "entry",
+  "hex": "200040b9c0035fd6",
+  "ghidra": "undefined4 entry(undefined8 param_1,undefined4 *param_2){return *param_2;}"
+ }
+}

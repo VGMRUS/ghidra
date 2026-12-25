@@ -325,7 +325,7 @@ El resultado son dos módulos nuevos y cambios acotados en los existentes:
 - No hay `AddrSpaceManager`: los espacios se marshalean por nombre con la tabla fija `SPACE_INDEX` (`const`, `unique`, `ram`, `register`) y los códigos especiales de Ghidra para `stack`/`join`/`fspec`/`iop`. Los `Decoder` devuelven el *nombre* del espacio, no un puntero `AddrSpace`.
 - `PackedDecode` mantiene el flujo en un único búfer en lugar de la lista enlazada de trozos de 1024 bytes de Ghidra; la semántica de `Position` (inicio del elemento abierto, siguiente atributo, fin de atributos) se conserva, igual que `rewind_attributes`.
 - `clangdoc.py` no tiene `PcodeFactory` ni `DataTypeManager`: las referencias (`varref`/`opref`/`symref`/`blockref`) se resuelven con un `ClangReferenceResolver` opcional y, si no se aporta, se conservan como enteros en el token. `ClangVariableDecl` tolera un `symref` ausente (Java fallaría), `ClangBlock` guarda `blockref` (Java usa un grupo simple), `<function>` puede aparecer como hijo directo de `<clang_document>` y no se resuelven tipos en `ClangBitFieldToken`. `NameTransformer` se reduce a un callable.
-- No hay pase de heritage, así que `MULTIEQUAL` sigue imprimiéndose como `phi(...)`. La detección de bucles `for` trabaja sobre las sentencias `phi` del AST en vez de sobre los `PcodeOp` `loopDef`/`iterateOp` de `BlockWhileDo`: se exige cabecera con terminador `cbranch`, bloque final cuyo único sucesor sea la cabecera, un `phi` de dos entradas cuyo destino lea la condición y una entrada de iteración que mencione la variable (`testIterateForm`). Sólo ese `phi` se reparte entre inicialización e incremento; los demás `phi` de la cabecera se aplazan y se imprimen como primeras sentencias del cuerpo. No se portan `f_whiledo_overflow`, `break`/`continue` ni la normalización de variables de iteración.
+- No hay pase de heritage, así que `MULTIEQUAL` sigue imprimiéndose como `phi(...)`. La detección de bucles `for` trabaja sobre las sentencias `phi` del AST en vez de sobre los `PcodeOp` `loopDef`/`iterateOp` de `BlockWhileDo`: se exige cabecera con terminador `cbranch`, bloque final cuyo único sucesor sea la cabecera, un `phi` de dos entradas cuyo destino lea la condición y una entrada de iteración que mencione la variable (`testIterateForm`). Sólo ese `phi` se reparte entre inicialización e incremento; los demás `phi` de la cabecera se aplazan y se imprimen como primeras sentencias del cuerpo. No se portan `f_whiledo_overflow`, `break`/`continue` ni la normalización de variables de iteración. *(Superado después: `f_whiledo_overflow` sí está portado vía `statement_complexity`/`prune_dead_ops`, y `break` vía `scope_break`.)*
 - Las operaciones x87 se imprimen con nombres libm (`sqrtl`, `nearbyintl`, `atan2l`, `fmodl`, `remainderl`, `fabsl`) y las condiciones con `isnan`/`isunordered`, no con los nombres p-code que usaría `opFunc` de Ghidra.
 - Siguen siendo texto opaco (ahora segmentado en átomos `<syntax>` unidos por un `OpToken` asociativo, con color y puntos de ajuste, y texto idéntico byte a byte): las expansiones SIMD/MMX por lanes, el bit-punning con uniones (`simd_float`, `fp_to_bits`), `simd_convert_fp`, `parity` y los agregados. `insert`/`pcode_builtin` y demás kinds no escalares no modelados conservan el mismo camino.
 - En las muestras de prueba el censo de nodos opacos baja de 22 a 14 y el de kinds distintos de 8 a 2; los nodos restantes aparecen más veces porque antes quedaban ocultos dentro del blob de su padre.
@@ -388,7 +388,7 @@ Resultado: `minighidra/block.py`, `minighidra/tracedag.py` y `minighidra/collaps
 - **Los bloques estructurados no heredan de `BlockGraph`.** `printc.emit_block` prueba `isinstance(bl, BlockGraph)` antes que las clases estructuradas, así que `_BlockContainer` hereda de `FlowBlock` y concentra `force_output_num`, `force_false_edge`, `add_block`, `self_identify`, `get_size`, `get_block` y `get_front_leaf`. Los nombres de `block_type` se conservan (`basic`, `list`, `if`, `ifelse`, `ifgoto`, `ifnoexit`, `condition`, `whiledo`, `dowhile`, `infloop`, `switch`, `goto`, `multigoto`, `graph`, `plain`).
 - **Renderer del pseudocódigo.** Se eliminaron el detector `_has_unstructured()` y la caída plana `"unstructured-edges"`: ahora se renderizan de verdad `BlockDoWhile`, `BlockSwitch`, `BlockCondition` y la familia `goto`. `render_block` prueba `BlockIfElse` antes que `BlockIf`; `extract_condition` conserva las sentencias no decisivas y sólo elimina la **última** línea `if (…) goto …;`; `negate_text` emite `!( … )` cuando hay un `||`/`&&`/`?` a profundidad 0 (negación **no mínima**, desviación documentada) y elimina un `!( … )` exterior equivalente para que nunca aparezca `!!x`.
 - **`printc.emit_block` propaga `boolean_flip` a todos los emisores** (antes sólo a `emit_block_basic`, de modo que la polaridad calculada se descartaba); `_sub_blocks` cubre la familia `goto`, `emit_block_multi_goto` delega en `emit_block_graph` y las etiquetas se calculan con `front_leaf(target)`.
-- Siguen sin portarse `ruleBlockOr` (comentado también en Ghidra), `f_whiledo_overflow` con `break`/`continue` estructurados y `installSwitchDefaults()` completo. `ActionFinalStructure` mantiene `order_blocks`/`scope_break`/`mark_unstructured` comentados (limitación preexistente, no introducida aquí).
+- **`ActionFinalStructure` está portado** (blockaction.cc:2195): `order_blocks` (sort por `compareFinalOrder`, block.cc:718: entrada primero, `return` al final, el resto por índice de rpostorder — `last_op` adjunta la última instrucción del bloque plano), `scope_break` (familia completa: `BlockGraph` pasa el índice del hermano siguiente como `curexit`; `BlockGoto`/`BlockIfGoto` convierten en `break` el goto al `curloopexit`, block.cc:2928/3236; los bucles abren ámbito nuevo — `WhileDo`/`DoWhile`/`InfLoop` pasan su `curexit` como `curloopexit` de los hijos; `BlockSwitch` trata los casos con `curexit,curexit`), `mark_unstructured` (recursivo + `markCopyBlock` sólo para gotos reales con `gotoPrints`, block.cc:2918/3251/3726) y `mark_label_bump_up(false)`. El printer emite `break;`/`continue;`/`goto` según `gototype` (`emitGotoStatement`, printc.cc:2393). Falta `finalizePrinting` (block.cc:3680: etiquetas numéricas de casos y orden por `label` — requiere un `JumpTable` por caso; los casos conservan el orden de aristas). `gotoPrints`/`nextFlowAfter` SÍ están portados (block.cc:2943/1343-3762: la familia completa — `BlockGraph` sigue al hermano siguiente, `BlockGoto` al destino, `BlockWhileDo` vuelve a la condición, `BlockSwitch` avanza al caso siguiente en fallthru) y `emitBlockGoto` (printc.cc:2909) omite el goto cuando es el siguiente bloque en flujo. Verificado end-to-end: 28 funciones de GXSCC con `break;` (p.ej. `FUN_401910`). `installSwitchDefaults()` también está portado (`switch_default_position` + `_install_switch_defaults` + `addCase` con `isdefault`; ver tests/test_install_switch_defaults.py). **`f_whiledo_overflow` está portado** (`block.cc:2417`/`blockaction.cc:1553`/`printc.cc:3169`): `statement_complexity` transcribe `BlockBasic::isComplex` (cuenta de sentencias con `maxref=2`, marcadores `MULTIEQUAL`/`INDIRECT`; desviación documentada: sin el bit `addr-tied` se aplica el análisis de descendientes), `prune_dead_ops` emula la etapa `ActionDeadCode` (coreaction.cc:3753) que la capa SSA de mini no ejecuta — sin ella los helpers crudos del SLEIGH (`POPCOUNT`, `INT_SBORROW`, `IMARK`) disparan la cuenta — y el printer emite la forma `while (true) { condbody; if (¬cond) break; body; }` (verificado: 18 funciones de GXSCC). Sigue sin portarse `ruleBlockOr` (comentado también en Ghidra); `f_continue_goto` no se marca en Ghidra (sólo `f_break_goto`).
 
 ### Optimizaciones aplicadas (P1, P3 y `function_at` del informe verificado)
 
@@ -757,3 +757,1082 @@ No se ejecutaron los programas ni se copiaron binarios al repositorio. Las entra
 - En dos ventanas ICM de 256 KiB, 32 funciones por ventana produjeron SSA válido; 31/32 y 32/32 fueron completos (una rama indirecta ARM no resuelta en `0x226e8`). Quedaron 555 `bx` indirectos en la ventana de 8 MiB y 375 `br xN` en `libappmodules.so` sin destino recuperado. El siguiente frente ARM prioritario es ampliar la resolución de flujo indirecto y la inferencia automática de argumentos/tipos, y luego integrar SSA en un pseudodecompilador semántico.
 
 Hashes SHA-256 para identificar las muestras sin almacenarlas aquí: ICM `eebc289f6350940a5772bbc1071946589abd3f9ee5186a156e2217996332785d`; XAPK `6631d8e5eeea3a1f7efef44e80f387f77969e2ed8a9ddf9044eebd4ba3392776`; `libappmodules.so` `edf10da8d304fd072515f7081668a67c3212d584b0bb9e12ff7595bd56bd1c15`.
+
+## Flujo indirecto ARM por ventana de flujo acotada (2026-12-20)
+
+`_recover_arm_register_branches` (`minighidra/arm_backend.py`) se generaliza de
+la pareja def-uso inmediata a una **ventana de flujo recto** de hasta 8
+instrucciones (`_CONSTANT_FLOW_WINDOW`), el mismo espíritu que el
+`getSimpleFlow` acotado de `CreateThunkFunctionCmd`. El recorrido hacia atrás
+se detiene en cualquier barrera de control (salto, llamada, retorno, trampa) o
+en la definición más reciente del registro, con lo que una redefinición intermedia
+veta la resolución. Se resuelven ahora:
+
+- ARM32: `ldr reg,[pc,#imm]` con hueco, parejas `movw`/`movt` (el `movt` busca
+  su `movw` con el mismo recorrido), `mov reg,#imm` y `mov pc,reg`; llamaas
+  indirectas `blx reg` con destino constante.
+- AArch64: literales `ldr xN/wN, =addr` con hueco, `adr`, `adrp`+`add` (ya no
+  adyacentes), `mov reg,#imm`, y llamadas `blr xN`.
+
+Los saltos resueltos conservan la contabilidad histórica (`branch_target` +
+`computed_targets` + xref `computed jump`, tabla de un literal con xref
+`table`). Las **llamadas** resueltas reciben `branch_target` y una xref `call`
+normal (para que la corroboración de callsites y el grafo de llamadas las vean)
+y siembran la función destino con origen `indirect call`; deliberadamente **no**
+se marca `computed_targets`, porque en `_recover_functions` ese campo sobre una
+llamada significa *dispatch* (callfixup de tablas Thumb-1: los destinos se
+fusionan en el cuerpo del caller y el walk termina) y usarlo aquí truncaría el
+cuerpo tras la llamada. La validación mantiene ambas semánticas separadas.
+
+`_classify_arm_thunk` y `_promote_arm_tail_branch_targets` amplían sus prefijos
+de dirección (`_THUNK_PREFIX_MNEMONICS`) con `mov`/`movs`/`movw`/`movt`/`movz`,
+de modo que `movw/movt; bx` clasifica como thunk de cola y su destino se
+promueve a función igual que el caso `ldr; bx` preexistente. Los bits Thumb de
+puntero (bit 0) y las alineaciones (`%2` Thumb, `%4` ARM/AArch64) se validan
+como en el resto del backend; `wN` mata a `xN` en AArch64 y los alias
+(`ip`/`lr`/`fp`) se normalizan.
+
+No se porta el seguimiento general de registros de Ghidra: una secuencia
+productora de constantes no contemplada, un valor cargado desde memoria no
+literal o un registro vivo a través de un `phi` siguen sin resolverse. Las
+regresiones (`test_windowed_constant_register_branches_and_calls_resolve`,
+`test_constant_flow_windows_stop_at_barriers_and_redefinitions`) fijan el
+comportamiento de hueco, veto por redefinición, veto por barrera, `wN`→`xN`,
+llamadas `blx`/`blr` con seed y continuación del fall-through del caller.
+
+## Inferencia automática de argumentos/retorno AAPCS (2026-12-20)
+
+`minighidra/arm_infer.py` implementa `infer_arm_signature`, enganchado a
+`Analyzer.infer_prototype` para ARM32/Thumb/AArch64 (little y big endian).
+`pseudocode` y `print_function` siguen fuera de alcance y lo declaran. El
+contrato es el mismo que la inferencia x86: un `FunctionSignature`
+**desbloqueado** con `confidence`/`evidence` por parámetro y
+`inference_confidence`/`inference_evidence` global; `set_prototype` sigue siendo
+la vía para fijar una firma autoritativa (una firma `locked` se devuelve sin
+tocar). La colocación de piezas la resuelve `ArmPrototypeResolver` (AAPCS32
+hard/softfp y AAPCS64), de modo que las firmas candidatas llevan `locations`
+ABI reales.
+
+Fuentes de evidencia, todas medibles en la SSA p-code de `Analyzer.ssa()`:
+
+- **Registros de argumento leídos**: los valores `input` (bytes leídos antes de
+  escritos) que llegan a operaciones reales o a snapshots de argumentos de
+  llamada cuentan como lectura del slot AAPCS correspondiente (`r0`-`r3`,
+  `x0`-`x7`, y el banco vectorial `s0`-`s15`/`d0`-`d7` o `v0`-`v7`). Los
+  snapshots de retorno (`implicit_return_uses`) se excluyen explícitamente: no
+  prueban una lectura fuente (sin ese filtro, funciones que no tocan VFP
+  inventaban parámetros `d0`).
+- **Argumentos en pila**: operaciones `LOAD` cuya dirección se rastrea hasta
+  `sp_de_entrada + K` con `K >= 0` mediante `COPY`/`INT_ADD`/`INT_SUB` de
+  constantes (trazador `_StackTracer`, profundidad 8). `K < 0` es local. Las
+  cargas solapadas se fusionan por intervalos; el offset y el ancho quedan en
+  la evidencia (`ssa-stack-load:sp+0xK`, `stack-slot-width:N`). Si existen
+  argumentos de pila, los slots de registro no leídos se conservan como huecos
+  posicionales (los argumentos de pila AAPCS vienen tras agotar el banco de
+  registro), salvo en softfp donde los floats apilan desde el primer parámetro
+  (evidencia `softfp-stack-slot-order-approximated`).
+- **Retorno**: los `RETURN` de la SSA muestran las familias de registros de
+  retorno con valores definidos por la función (no `input`). El registro primario
+  (`r0`/`x0`) definido da retorno entero (`uint32_t`/`uint64_t`); `r1`/`x1`
+  también definido da `uint64_t` en AAPCS32 (pareja r0:r1 de `long long`) o
+  evidencia `wide-return-approximated` en AAPCS64; si solo el banco vectorial
+  está definido, `float`/`double` según los bytes semánticos escritos (los
+  `COPY` de constante que extienden lanes altos en AArch64 no cuentan para el
+  ancho). Sin escritura observada: `void`.
+- **Callsites**: las llamadas recuperadas que escriben el registro candidato
+  antes de la llamada lo corroboran (`callsite-register-write:N/M`, sube la
+  confianza) o suplen un hueco posicional sin lectura
+  (`callsite-supplies-unread-positional-slot`). Se comparan rangos de registro
+  (alias `wN`/`sN`/`dN`/`qN` incluidos), no nombres exactos.
+
+Diferencias y límites verificables: no se infieren agregados por valor, sret
+oculto (un sret se verá como parámetro de puntero + retorno entero), ni
+variádicos; el orden relativo de los bancos entero y vectorial no se deduce de
+las lecturas (evidencia `aapcs-bank-order-ambiguous` con confianza capada a
+0.55, como el caso SysV GP/SSE de x86); los accesos relativos a frame pointer
+(`x29`/`r11`) no se resuelven; los huecos posicionales nunca prueban que no
+existan formales adicionales. Esto **no** porta `ParamActive` ni
+`FuncProto::resolveModel`; es el mismo contrato heurístico desbloqueado que la
+inferencia x86, con evidencia auditable por slot.
+
+### Validación
+
+Suite completa **487/487** (482 previas + 5 nuevas en `tests/test_arm.py`:
+flujos indirectos por ventana, vetos por barrera/redefinición, inferencia
+ARM32 con pila y retorno ancho, AArch64 con huecos/bancos/float/double y
+corroboración de callsites más firma `locked` intacta). `pyflakes` limpio en
+`arm_infer.py`, `arm_backend.py`, `analysis.py` y `tests/test_arm.py`;
+`compileall` y `git diff --check` pasan. Como en el resto del proyecto: solo
+análisis estático y **no se afirma paridad total con Ghidra**.
+
+## Pseudocódigo experimental ARM desde la SSA p-code (2026-12-20)
+
+`minighidra/arm_decompiler.py` implementa `decompile_arm`, enrutado desde
+`Analyzer.pseudocode` para ARM32/Thumb/AArch64. Es la **primera pasada**
+semántica, deliberadamente distinta del motor x86: en lugar del
+levantamiento simbólico de `SemanticDecompiler`, proyecta la SSA p-code real
+de `Analyzer.ssa` como pseudocódigo C-like: una sentencia por operación
+(`vN = a + b`, `vN = *(uint32_t *)addr`, `*(T *)addr = v`), phis explícitos en
+la cabecera de cada bloque, terminadores `if (...) goto`, `goto`, `goto *reg`
+y `return`, cabecera de función con el prototipo candidato de
+`infer_arm_signature` (o el `locked` fijado vía `set_prototype`), etiquetas
+`code_bN` en orden RPO y comentarios `// 0xADDR: mnemónico` por instrucción.
+
+Los nombres siguen la evidencia ABI: los valores de entrada que caen en
+spans de parámetros se llaman `param_N`/`float_param_N`, el stack de entrada
+`entry_sp`, el resto de registros leídos `<reg>_in` (p. ej. `lr_in`, `cy_in`)
+y los temporales `vN`. Los operandos byte a byte de una misma fuente se
+colapsan en el nombre completo (`param_1`, `v27`, `x0`) o en segmentos
+`v27[2:4]`; las llamadas se renderizan con sus snapshots de argumento
+(`call FUN_x@addr(param_1=v0, ...)`) y sus registros de retorno
+(`(x0, x1) = call ...`). Los opcodes sin puerta C propia quedan explícitos
+como `pcode_<op>(...)` en lugar de inventar semántica.
+
+Límites de esta primera pasada (no es `PrintC` ni `HighFunction`): no hay
+propagación de tipos más allá de las firmas, ni CSE ni plegado de
+expresiones triviales (el ruido de flags de `cmp`/`add` de SLEIGH se ve tal
+cual), ni recuperación de lazos estructurados (el grafo plano se emite con
+etiquetas y `goto`), ni `struct`/agregados/variádicos; los phi se emiten por
+byte cuando el heritage de registros es por byte; `print_function` sigue
+declarando `NotImplementedError` para ARM. El objetivo es que el flujo
+semántico del grafo p-code sea auditable por humano, con la misma
+advertencia del proyecto: **no se afirma paridad con Ghidra**.
+
+### Validación
+
+Suite completa **489/489** (2 regresiones nuevas: renderizado de
+`ldr/add/bx` con pila y parámetros, diamante `if` con phi, llamadas
+`bl`/`ret` AArch64 con argumentos y retornos). `pyflakes` limpio en
+`arm_decompiler.py`, `arm_infer.py`, `analysis.py` y `tests/test_arm.py`;
+`compileall` y `git diff --check` pasan.
+
+## Callfixup switch8_r3 / __ARM_common_switch8 (2026-12-20)
+
+Se completa `ARM_switch_patterns.xml` y el callfixup `switch8_r3` de
+`ARM.cspec`/`ARM_v45.cspec`:
+
+- `arm_backend._discover_arm_switch8_helpers` nombra por firma de bytes los
+  cuerpos de helper: los tres formas armcc de `__ARM_common_switch8`
+  (Thumb-1 que salva `r4,r5`, Thumb-1 que salva `r0-r3`, y Thumb-2 con
+  `ite lo`) y las cuatro variantes ARM de `switch8_r3` del XML (dos
+  ordenamientos de las cargas condicionales por dos colas `add ip/bx ip` y
+  `add lr/bx lr`). Un byte comodín absorbe el desplazamiento de la rama
+  local `bhs/bcs`. El gate de identidad es el nombre o el cuerpo: los
+  helpers se descubren aunque el binario esté strippado.
+- `arm_backend._recover_switch8_callfixups` porta la semántica del callfixup
+  (contrastada con la documentación real de armcc y con el p-code de Ghidra):
+  el conteo `N` está en el byte previo a la tabla en línea, las `N+1`
+  entradas son bytes sin signo (la última es el caso por defecto con
+  `r3` acotado a `N`) y el destino es `lr + 2 * entrada`. Para llamadas
+  Thumb `lr` lleva el bit de modo: el byte de conteo cae en la dirección de
+  retorno y las entradas detrás; la lectura literal del p-code
+  (`lr-1`, entradas en `lr`) cubre llamadas ARM. A diferencia de los
+  helpers `__gnu_thumb1_case_*`, la comprobación de límites vive dentro del
+  helper, así que no se exige `cmp` en el caller: la puerta es la identidad
+  del helper más la validación completa de la tabla (entradas dentro de la
+  misma sección ejecutable y todos los destinos decodificados), lo que
+  rechaza tablas que apuntan dentro de sí mismas. Los destinos se registran
+  como `computed_targets` del call + xrefs `computed jump`/`table`
+  fusionando los casos en el CFG del caller, igual que los callfixups
+  existentes. Quedan fuera los hermanos `__ARM_common_switch16/32` (medias
+  palabras/palabras, documentados por ARM) y el resto de nombres de
+  `ARM_win.cspec`/`ARM_apcs.cspec` sin cuerpo equivalente.
+
+### Validación
+
+Suite completa **493/493** (3 regresiones nuevas: nombrado de los 7 cuerpos,
+recuperación de tabla armcc Thumb extremo a extremo con rechazo de tablas
+inválidas, y la disposición literal p-code para callers ARM). `pyflakes`
+limpio; `compileall` y `git diff --check` pasan. Sin afirmar paridad con
+Ghidra.
+
+## Patrones de inicio de función restantes: sub sp hoja y punteros (2026-12-20)
+
+Dos mecanismos más de los XML de patrones de Ghidra:
+
+- **Prólogo hoja AArch64**: `AARCH64_LE_patterns.xml` admite `sub sp, sp, #imm`
+  como postpattern sin guardado de `x30` (las funciones hoja no escriben el
+  link register). `_discover_arm_prologues` lo siembra con confianza `medium`
+  y run mínimo de 3 instrucciones, manteniendo el filtro de predecesor
+  terminal como sustituto de los prepatterns del XML.
+- **`funcstart after="ptr"`**: `arm_backend._discover_pointer_function_starts`
+  recorre palabras alineadas en memoria no escribible (`.rodata` y pools de
+  literales dentro del código, como exige el XML) y siembra el destino cuando
+  empieza un prólogo reconocido, con el bit Thumb del puntero verificado
+  contra el modo decodificado y una xref `data pointer`. El gate de prólogo es
+  deliberadamente más estrecho que el `validcode` de Ghidra (aproximación
+  documentada); el escaneo es de palabras de 32 bits (un puntero AArch64 se
+  ve por su mitad baja) con prefiltro de rangos ejecutables para no penalizar
+  imágenes grandes.
+
+### Validación
+
+Suite completa **495/495** (2 regresiones nuevas: prólogo hoja `sub sp` y
+arranque por puntero con rechazo de destinos sin prólogo). `pyflakes`
+limpio; `compileall` pasan. Sin afirmar paridad con Ghidra.
+
+## Convención arm_win32 desde ARM_win.cspec (2026-12-20)
+
+Perfil de la convención por defecto de Windows sobre ARM32 (PE/ARMNT):
+
+- `ARM_WIN32` en `arm_abi.py`: enteros r0-r3, banco VFP s0-s15 como banco de
+  flotantes independiente (enteros y flotantes avanzan por bancos separados,
+  igual que AAPCS32), retorno entero r0 (r1 para 64 bits) y de flotantes s0/s1,
+  callee-saved r4-r11 + d8-d15, cleanup `caller`.
+- `default_calling_convention` selecciona `arm_win32` para imágenes PE de 32
+  bits (los ELF siguen AAPCS con el float ABI del loader); `arm_calling_convention`
+  acepta los alias `arm_win32`/`win32`/`windows_arm`. `__stdcall` sigue
+  mapeando a aapcs como hasta ahora (retrocompatibilidad de `set_prototype`).
+- `ArmPrototypeResolver` acepta la convención y detecta hard-float por la
+  presencia del banco vectorial (ya no por el nombre exacto `aapcs`).
+- No portado: la regla de variádicos de Windows (los flotantes pasan a la
+  pila/enteros y el resolvedor sigue rechazando variádicos) y el perfil
+  Windows ARM64 (`AARCH64_win.cspec`).
+
+### Validación
+
+Suite completa **496/496** (regresión nueva: alias de convención, selección
+PE, resolución float→s0 / entero→r0 / retorno s0). `pyflakes` limpio;
+`compileall` pasan. Sin afirmar paridad con Ghidra.
+
+## Convención arm64_win desde AARCH64_win.cspec (2026-12-20)
+
+Perfil de Windows sobre ARM64, complemento del `arm_win32` anterior:
+
+- `ARM64_WIN` en `arm_abi.py`: igual que aapcs64 pero con el espacio
+  *home/shadow* de 32 bytes — `stack_argument_offset=0x20`, de modo que el
+  primer argumento en pila vive en `sp+0x20`. Los ocho primeros argumentos
+  enteros siguen en x0-x7 y los flotantes/HFA en v0-v7.
+- `arm_calling_convention` acepta los alias `arm64_win`/`win64_arm`/
+  `aarch64_win`/`windows_arm64`; `default_calling_convention` lo usa en
+  imágenes PE de 64 bits (los ELF mantienen aapcs64).
+- `ArmPrototypeResolver` respeta `stack_argument_offset` en los layout
+  arm32/aarch64 (0 para AAPCS, 0x20 para arm64_win).
+- No portado: la semántica completa de variádicos ni el output modeling
+  laxo del cspec (x0-x7 como salidas; se usa x0/x1 como hace el ABI real).
+
+### Validación
+
+Suite completa **497/497** (regresión nueva: alias, selección PE y layout con
+shadow space x8=0x20/x9=0x28 conservando AAPCS64 en 0). `pyflakes` limpio;
+`compileall` pasan. Sin afirmar paridad con Ghidra.
+
+## Combos de prólogo ARM32 de ARM_LE_patterns.xml (2026-12-20)
+
+Ampliación de `_discover_arm_prologues` y `_starts_stack_prologue` con las
+formas compuestas del `patternpairs` de 32 bits de `ARM_LE_patterns.xml`:
+
+- `push/stmdb ... lr; <instr>?; sub sp,sp,#imm` — la reserva de pila puede
+  ir después del guardado de lr, con hasta una instrucción intermedia
+  (postpatterns L62-63); siembra con confianza alta.
+- `push/stmdb sp!,{r4...}` **sin** lr seguido de `str lr,[sp,#..]` — el link
+  register se salva en dos instrucciones (L67); siembra con confianza alta y
+  también cuenta como prólogo para `funcstart after="ptr"`.
+- El gate de predecesor terminal y el run mínimo de 4 instrucciones se
+  mantienen; el caso `push {r4,r5}` suelto sigue sin siembrar.
+
+### Validación
+
+Suite completa **498/498** (regresión nueva que cubre las tres formas, el
+caso negativo y el arranque por puntero). `pyflakes` limpio; `compileall`
+pasan. Sin afirmar paridad con Ghidra.
+
+- **`cpy ip,sp; stmdb sp!,{...,lr}`** (L71/L159): el preludio de marco que
+  mueve `sp` a `ip` antes del `stmdb` también cuenta como prólogo (confianza
+  alta) y como destino válido de `funcstart after="ptr"`.
+- **Combos Thumb invertidos** (`sub sp,#imm ; push {r4,lr}`, postpatterns
+  L31-34): los operandos `sub sp, #imm` de un solo operando (Thumb) ya
+  cuentan como reserva de pila en los pares y en el companion, vía
+  `_ARM_STACK_SUB_OPERANDS`.
+- **Formas wide Thumb-2**: los mnemónicos `push.w`/`sub.w`/`str.w` se
+  normalizan con `_arm_mnemonic` en los checks de combos (un `push.w {r4,r5}`
+  + `push.w lr` ahora siembra como companion). Los prepatterns terminales del
+  XML (`ldmia sp!,{pc}`, `ldr pc,[sp],#8`, `mov pc,lr`, `pop {pc}`) ya se
+  reconocían con la clasificación de instrucciones existente (verificado).
+- **Fillers tras el terminal** (prepatterns `pop, filler` / `bxlr, filler` /
+  `cpy r0,r0`): el filtro de predecesor terminal ahora acepta hasta dos
+  instrucciones filler (`nop`, `mov r0,r0`, `movs r0,r0`, `mov r8,r8`)
+  después del terminal antes del prólogo.
+
+Los mismos combos están verificados en big-endian (`arm_be`, gemela
+`ARM_BE_patterns.xml`) y las formas wide Thumb-2 (`push.w`).
+
+## Arranque de funciones desde .ARM.exidx (ELF unwind, 2026-12-20)
+
+`arm_backend._discover_arm_exidx_functions` porta la siembra de funciones
+que Ghidra hace desde el índice de unwind ARM (EHABI):
+
+- Cada entrada de 8 bytes de `.ARM.exidx` es un puntero PREL31 (offset
+  signed de 31 bits relativo a la propia entrada) al inicio de la función,
+  más una palabra de tabla de excepciones (modelo compacto inline con bit 31,
+  `EXIDX_CANTUNWIND` == 1, o puntero PREL31 a `.ARM.extab`).
+- El destino se siembra como `FUN_XXXX` con origen `ARM.exidx unwind` cuando
+  cae en código ejecutable ya decodificado (`_add_seed`), con xref `unwind`
+  desde la entrada del índice. Las entradas que apuntan a memoria no
+  ejecutable o sin decodificar quedan inertes. El orden de bytes sigue
+  `_arm_big_endian` (verificado LE y BE).
+- No portado: el descifrado de los opcodes de unwind compactos
+  (asignación de pila, callee-saved) ni `.ARM.extab` — pendiente junto con
+  el modelado de metadata de unwind comparable a `pe_unwind_info`.
+
+### Validación
+
+Suite completa **499/499** (regresión nueva: dos entradas válidas LE+BE,
+dos inválidas rechazadas, xrefs `unwind`). `pyflakes` limpio. Sin afirmar
+paridad con Ghidra.
+
+## Corrección de la regla de tabla de __gnu_thumb1_case_si (2026-12-20)
+
+Discrepancia detectada entre el cuerpo de libgcc y el p-code de `ARM.cspec`:
+
+- El runtime de `__gnu_thumb1_case_si` (libgcc `lib1funcs.S`) hace
+  `target = tabla + palabra`, con `tabla = (LR+2) & ~3`: las entradas de
+  4 bytes son offsets **relativos a la propia tabla** ("compact PIC switch
+  tables", confirmado en el comentario del fuente de GCC).
+- El callfixup `switch32_si_r0` del cspec modela `target = LR + 4·palabra`
+  (entradas relativas a la dirección de retorno).
+- `_recover_thumb_switch_callfixups` ahora prueba **primero la regla del
+  cuerpo** (dominante en binarios GCC reales) y acepta la del cspec como
+  fallback cuando la otra no valida para toda la tabla; las entradas de
+  1/2 bytes (uqi/sqi/shi/uhi) no cambian porque ambas reglas coinciden.
+
+### Validación
+
+Suite completa **500/500** (regresión nueva con ambos formatos de tabla y
+un caso de rechazo). `pyflakes` limpio. Sin afirmar paridad con Ghidra.
+
+## callotherfixup setISAMode → NOP (2026-12-20)
+
+`ARM.cspec` define `<callotherfixup targetop="setISAMode">` con cuerpo
+`r0 = r0` (NOP, copia incidental): el CALLOTHER que las instrucciones
+`blx`/`bx`/`pop {pc}` de ARM32 emiten para cambiar el modo ISA no tiene
+efecto de datos. En el port:
+
+- El userop `setISAMode` (id 62 en el sla ARM de pypcode) se elimina de los
+  bloques p-code en `SSAHeritage` (`nop_userops`), por lo que no contamina
+  el pseudocódigo (`callother();` desaparece) ni marca clobber de memoria.
+- `SleighTranslator.nop_userops` expone el conjunto por arquitectura
+  (solo ARM32; AArch64 no emite setISAMode y el sla usa los ids para otras
+  cosas). El conjunto `_KNOWN_PURE_USEROPS` de x86 queda intacto.
+- El filtrado se hace al construir los `_PcodeBlock` conservando los índices
+  crudos del p-code (los offsets de rama relativos siguen cuadrando).
+
+### Validación
+
+Suite completa **501/501** (regresión nueva: pseudocódigo de `blx r3` y
+`pop {r4,pc}` sin `callother`, con la llamada indirecta intacta). `pyflakes`
+limpio. Sin afirmar paridad con Ghidra.
+
+## Decodificación del modelo compacto de unwind (2026-12-20)
+
+Continuación del arranque por `.ARM.exidx`: la segunda palabra de cada
+entrada puede llevar el modelo compacto inline (bit 31 = 1, opcode bytes en
+los bits 23-0). `arm_backend._decode_arm_compact_unwind` porta la semántica
+del intérprete de libgcc (`pr-support.c`, `__gnu_unwind_execute`):
+
+- `0x00-0x3f`/`0x40-0x7f`: ajustes `vsp ± (imm6<<2)+4` (asignación de pila);
+  `0x80 xx`: pop r4-r15 bajo máscara (o `0x8000` = refuse to unwind);
+  `0x90-0x9f`: `vsp = r[n]`; `0xa0-0xaf`: pop r4-r[4+n] (+lr);
+  `0xb1`: pop r0-r3 bajo máscara; `0xb2`: `vsp += 0x204 + uleb128<<2`;
+  `0xb0`/fin implícito; pops VFP de un byte (d8-d8+n). Cualquier otra forma
+  marca la decodificación como incompleta (conservador).
+- El resultado (`ARMUnwindInfo`: bytes de asignación, registros salvados,
+  opcodes compactos, complete) se adjunta a `Function.arm_unwind_info` como
+  metadata, análoga a `pe_unwind_info`. No portado: `.ARM.extab` (punteros
+  PREL31 de la segunda palabra) ni el uso de la metadata en la inferencia.
+
+### Validación
+
+Suite completa **502/502** (regresión nueva: decodificador puro + integración
+en la función; `EXIDX_CANTUNWIND` → None). `pyflakes` limpio. Sin afirmar
+paridad con Ghidra.
+
+## Prototipos fijos de helpers de runtime ARM (2026-12-20)
+
+`arm_infer._known_arm_helper_signature` reconoce por nombre (ignorando
+guiones bajos iniciales) los helpers de runtime más habituales y devuelve un
+prototipo fijo con `source="known-helper"` (confianza 0.9), evitando la
+inferencia fantasma sobre cuerpos mínimos:
+
+- `__chkstk` / `__alloca_probe*` (sondas de pila MSVC): `(size_t) -> size_t`.
+- `__aeabi_memcpy`/`memmove`/`memset` (3 args) y `__aeabi_memclr*` (2 args):
+  los punteros se aproximan como enteros del ancho de puntero (documentado).
+- `__aeabi_uidiv` / `__aeabi_idiv`.
+
+Los nombres no reconocidos siguen el camino de inferencia por evidencia.
+
+### Validación
+
+Suite completa **503/503** (regresión nueva: ARM32 + AArch64, con las
+localizaciones r0/x0 resueltas y el fallback a `inferred`). `pyflakes`
+limpio. Sin afirmar paridad con Ghidra.
+
+## Prototipos variádicos ARM (2026-12-20)
+
+`ArmPrototypeResolver` ya no rechaza `variadic=True`:
+
+- **AAPCS32 / aapcs_softfp / aapcs64**: los argumentos nombrados de una
+  función variádica se asignan exactamente igual que en una no variádica
+  (AAPCS32 §5.4 / AAPCS64 §6.4: la convención es uniforme).
+- **arm_win32**: `ARM_win.cspec` — las llamadas variádicas descartan el
+  banco de flotantes por completo; flotantes y HFA viajan en el banco
+  entero/pila (equivale al perfil softfp para la llamada).
+- **arm64_win**: sigue sin implementar a propósito (la regla de variádicos
+  de Windows ARM64 queda pendiente de confirmación) y lanza
+  `NotImplementedError` explícito.
+
+### Validación
+
+Suite completa **504/504** (regresión nueva con los cuatro casos; el test
+antiguo que esperaba el rechazo global se actualiza al nuevo contrato).
+`pyflakes` limpio. Sin afirmar paridad con Ghidra.
+
+- **Familias soft-float EABI** añadidas a la tabla de helpers: conversiones
+  (`aeabi_f2d/d2f/f2iz/f2uiz/d2iz/d2uiz/i2f/ui2f/i2d/ui2d`) y
+  aritmética/comparaciones (`aeabi_fadd..fdiv`, `dadd..ddiv`, `frsub/drsub`,
+  `fcmpeq..fcmple`, `dcmpeq..dcmple`) con sus formas fijas.
+
+- **Límite de tabla por registro** (`cmp rX, rN` + `movs rN, #imm`/`mov`):
+  `_arm_switch_entry_count` acepta límites movidos a registro cuando el
+  inmediato no cabe en el campo de `cmp` (505/505 OK).
+
+- **Helpers aritméticos de libgcc/compiler-rt** añadidos:
+  `__divsi3/__modsi3/__udivsi3/__umodsi3/__mulsi3/__ashlsi3/__ashrsi3/
+  __lshrsi3/__negsi2` (32-bit) y `__divdi3/__moddi3/__udivdi3/__umoddi3/
+  __muldi3` (64-bit), frecuentes en Thumb-1 sin división por hardware.
+
+- **`add ip,sp` (prólogo)**: DESCARTADO tras verificar `ARM_LE_patterns.xml`
+  L71/L159 — Ghidra solo usa `cpy ip,sp` = `0x0dc0a0e1`, ya soportado.
+
+## Estado porting ARM (sesión 3, 2026-12-20)
+
+Cobertura actual (todo con pruebas): descubrimiento de funciones (semillas
+exidx/case_si, pointers, thunks), prologos ARM/Thumb, tablas de salto
+`ldr pc`/`tbb`/`tbh` (con límites por inmediato o por registro) y
+`switch8/case_*`, SSA AAPCS32/softfp/AAPCS64, inferencia de firmas
+(variadic, helpers de runtime EABI + libgcc), unwind EHABI (`.ARM.exidx`
++ modelo compacto, CLI `unwind`, marcadores `EHABI_*`), ABI arm_win32/
+arm64_win (variadic), PE ARMNT/ARM64, Mach-O ARM.
+Pendientes mayores: motor de bitfields completo (tracing de
+`bitfield.cc`), más profundidad PE/Mach-O (personality/LSDA),
+prólogues raros y formas compuestas de switch según aparezcan.
+
+- **Familias restantes del unwind compacto** (fuente: libgcc
+  `pr-support.c` vía api.github.com): `0xb3` fldmx D[b>>4]..,
+  `0xb4/0xb5` PAC (`pac`/`pac-sp`), `0xb6-0xb7` FPA obsoleto →
+  incompleto, `0xc0-0xc5` iWMMXt wR10.., `0xc6` wD, `0xc7` wCGR
+  (máscara), `0xc8` VFPv3 D16.. vldm, `0xc9` fldmd D[..]; spares
+  `0xca-0xcf/0xd8-0xff` → incompletos. Campo de conteo = `(byte&0xf)+1`.
+
+- **`.ARM.extab` (tablas extendidas)**: `_decode_arm_extab_unwind` portado
+  de `__gnu_unwind_pr_common` (`libgcc/unwind-arm-common.inc`) — header
+  `_Unwind_EHT_Header`: bit31=1 → personalidad estándar en bits 27-24;
+  índice 0 = 3 bytes de opcodes inline; índices 1/2 = 2 bytes + N
+  (bits 23-16) palabras de continuación × 3 bytes (bits 31-8). bit31=0
+  → PREL31 a personalidad custom (layout opaco, sin decodificar).
+  Wiring: exidx content word2 bit31=0 y ≠1 → `_arm_prel31(entry+4, w)`;
+  xref kind `"extab"`; stash compartido (`_arm_unwind_by_address`).
+  El intérprete se refactorizó a `_decode_arm_unwind_bytes` (reutilizado
+  por compacto y extab).
+
+- **arm64_win variadic (CONFIRMADO e implementado)**: fuente LLVM
+  `llvm/lib/Target/AArch64/AArch64CallingConvention.td`
+  `CC_AArch64_Win64_VarArg` — "Vararg functions on windows pass floats in
+  integer registers": floats bit-convertidos (f16→i16, f32→i32, f64→i64);
+  TODAS las args (nombradas incluidas) en slots de 8 bytes x0-x7/stack
+  (stack desde `stack_argument_offset=0x20`); composite con estraddle
+  (primeros 8 bytes en x7, resto en stack) y >16 bytes por referencia.
+  `ArmPrototypeResolver._layout_aarch64_win_variadic` lo implementa; el
+  `NotImplementedError` anterior se eliminó.
+
+- **Descriptores de excepción `.ARM.extab` (EHT16/EHT32)**: portados del
+  bucle `while (*data)` de `__gnu_unwind_pr_common` — registros EHT16
+  (personality 1: word = length|offset halves, orden según endian) y
+  EHT32 (personality 2: dos words length/offset); tipos por bits 0 de
+  los campos: 0=cleanup (+lp PREL31), 1=catch (+lp con flag bit31
+  `is_reference` + 1 word RTTI), 2=spec (word conteo bit31 = lp opcional
+  + N words RTTI), 3=inválido; terminador word 0. Modelo
+  `ARMLandingPad(kind, start, end, landing_pad, is_reference, typeinfo)`
+  en `ARMUnwindInfo.landing_pads` (rangos absolutos = fnstart+offset).
+
+- **Helpers de seguridad MSVC** (`AARCH64_win.cspec` callfixups):
+  `__security_check_cookie(cookie)` (word)->void,
+  `__security_push_cookie`/`__security_pop_cookie` (sp ±16, sin args,
+  0 parámetros) y `__report_gsfailure`/`__report_rangecheckfailure`/
+  `__report_securityfailure` (void, noreturn).
+
+- Notas de fuentes (para futuro trabajo): `_Unwind_decode_typeinfo_ptr`
+  (`unwind-arm.h`) decodifica words RTTI según el SO — Linux/NetBSD/
+  FreeBSD/fuchsia: PC-relativo **indirecto** (word + dirección de la
+  word → slot GOT → RTTI); Symbian/uClinux: puntero absoluto; resto:
+  PC-relativo directo. `__gnu_unwind_24bit` (personalidades ≥3) es un
+  stub que siempre falla — el `None` actual es fiel. El word de conteo
+  de "spec" lleva bit31 = landing pad opcional tras la lista RTTI.
+
+- **Soft-float libgcc (nombres base `__xxxF3/F2`)** añadidos a helpers:
+  `__addsf3/__subsf3/__mulsf3/__divsf3` y df, `__extendsfdf2/
+  __truncdfsf2`, `__fixsfsi/__fixdfsi/__fixuns{s,d}fsi`,
+  `__float{si,unssi}{sf,idf}`, y comparadores `__{eq,lt,le,gt,ge,ne,
+  unord}{sf,df}2` -> int32_t (Linux ARM softfp, además de la familia
+  `__aeabi_*`).
+
+- **Límite de tabla AArch64 por registro** (`cmp xN, xM` + `mov/movz xM,
+  #imm`) en `_aarch64_switch_entry_count`, espejo del cambio ARM32;
+  semántica de guardas conservada (b.hi/b.gt -> max+1, b.hs/b.ge -> max).
+
+- **Límite de tabla ARM32 desde literal pool** (`ldr rN, [pc, #X]`):
+  `_arm_switch_entry_count` acepta el límite cargado desde un literal
+  (vía `memory_references` + `read_word`), común en tablas shi/uhi
+  con más casos del que cabe en el inmediato de `cmp`.
+
+- **Límites `movw`/`movt` (ARM32) y `movz`/`movk` (AArch64)**: las
+  cadenas de dos instrucciones se acumulan (mitad alta) al buscar el
+  límite en registro; `movw` aceptado como base (inmediatos de 16 bits
+  en una instrucción, útil para bounds 256-511).
+
+## Estado porting ARM (sesión 4, 2026-12-20)
+
+Nueva cobertura hoy: **unwind EHABI completo** — familias iWMMXt/VFPv3/
+PAC del modelo compacto (0xb3-0xb5, 0xc0-0xc9), tablas extendidas
+`.ARM.extab` (personalidades 0/1/2 con stream de opcodes multi-palabra),
+descriptores de excepción EHT16/EHT32 (cleanup/catch/spec con landing
+pads, is_reference y RTTI) en modelo `ARMLandingPad`, CLI `unwind` con
+landing pads y marcador `EHABI_LP`; **arm64_win variadic confirmado e
+implementado** (CC_AArch64_Win64_VarArg); helpers MSVC de seguridad y
+familia soft-float libgcc base; límites de tabla por registro/literal
+pool/movw-movt/movz-movk en ARM32 y AArch64.
+Pendientes: `_Unwind_decode_typeinfo_ptr` (RTTI por SO, ver notas),
+bitfields/`after="defined"`, calidad de pseudocódigo.
+
+- **Operadores de bits libgcc** añadidos: `__clzsi2/__ctzsi2/__ffssi2/
+  __paritysi2/__popcountsi2` (u32->i32), variantes di2 (u64->i32),
+  `__bswapsi2/__bswapdi2`, `__absvsi2/__negvsi2`.
+
+- **Runtime C++ (`__cxa_*`) y `__assert_fail`**: `__cxa_throw` (3 punteros,
+  noreturn), `__cxa_rethrow`, `__cxa_pure_virtual`, `__cxa_begin_catch`
+  -> puntero, `__cxa_end_catch`, `__cxa_allocate_exception(size)`,
+  `__cxa_free_exception` y refcount, `__assert_fail` (4 args).
+
+- **FIX orden `__aeabi_memset`** (RTABI IHI0043): `(dest, n, c)` — n
+  antes que c, al revés que el memset ISO. `__aeabi_memcpy/memmove`
+  mantienen `(dest, src, n)`.
+
+- **Builtins atómicos `__sync_*`** (ARM sin LDXR/STXR):
+  `__sync_fetch_and_{add,sub,or,and,xor}_4/_8`,
+  `__sync_lock_test_and_set_4/_8`, `__sync_{val,bool}_compare_and_swap_4/_8`
+  y `__sync_synchronize`; más `__cxa_atexit`/`__cxa_finalize`.
+
+- **HVA/agregados vectoriales AAPCS32 IMPLEMENTADOS** (fuente:
+  `ARM-software/abi-aa/aapcs32/aapcs32.rst`): los CPRC de VFP incluyen
+  vectores de 64/128 bits y agregados homogéneos de vectores de 1-4
+  elementos; los agregados de vectores son homogéneos por **tamaño**
+  (aunque el formato interno difiera); 64-bit → registro D, 128-bit →
+  registro Q (alineación a par D = múltiplo de 4 de cursor); vector
+  solitario = HVA de un miembro; softfp/variadic → estándar base
+  (r0-r3,64-bit en 2 regs, 128-bit en 4); returns VFP desde d0/q0.
+
+- **Sesión 5 (2026-12-20)**: HVA/agregados vectoriales AAPCS32 (D/Q,
+  homogeneidad por tamaño, softfp core, returns d0/q0); RTTI del extab
+  (`_Unwind_decode_typeinfo_ptr`: indirecto pc-rel con fallback directo,
+  `typeinfo_addresses`); PE ARMNT `.xdata` (header, epilogs, opcodes,
+  handler) + rangos desde xdata; PE ARM64 `.xdata` (opcodes A64, epilogs
+  10b, handler) + entradas de 12B; el parser x64 UNWIND_INFO quedó
+  restringido a x86_64; Mach-O `__TEXT,__unwind_info` compact-unwind
+  (dos niveles, comprimido/regular, LSDA, modos ARM64); patrones de
+  función `after="defined"` + `validcode` (firmas ARM/Thumb/A64 desde
+  ARM_LE_patterns.xml y AARCH64_LE_patterns.xml, gating por familia de
+  arquitectura, tokens con máscara de bit/nibble).
+
+## Estado porting ARM (sesión 5, 2026-12-20)
+
+Duración real 19:57:05→21:2x UTC (>1 h). Commits: `95aa243f` (HVA
+AAPCS32), `0666573b` (RTTI extab), `d948fc98` (PE ARMNT .xdata),
+`f27ebe59` (PE ARM64 .xdata), `241bb556` (Mach-O compact unwind),
+`b03d067d` (patrones after="defined"), `b483a350` (agregados
+base->field en pseudo) + esta nota. Suite 522/522.
+
+Cobertura de la tabla de faltantes: (1) HVA/agregados vectoriales
+AAPCS32 COMPLETO; (2) `_Unwind_decode_typeinfo_ptr` COMPLETO; (3) PE
+ARMNT/ARM64 + Mach-O con profundidad nueva (xdata completo ambos,
+compact unwind); (4) bitfields SIN motor de tracing (pendiente mayor),
+agregados con jerarquía `->`/`.` en LOAD/STORE; (5) `after="defined"`
+COMPLETO para patrones + overlays s/d/q verificados y fijados en test;
+(6) prólogues raros/helpers exóticos/switch compuestos: sin apariciones
+nuevas esta sesión.
+
+Rutas de fuentes: aapcs32.rst (abi-aa), wine-mirror `ntdll/unwind.c`
+(formatos xdata ARM32/ARM64), libunwind `UnwindCursor.hpp` +
+`compact_unwind_encoding.h` (compact unwind), `ARM_LE_patterns.xml` y
+`AARCH64_LE_patterns.xml` de este repo (patrones), `bitfield.cc` de
+este repo (pendiente).
+
+## Sesión 5 (continuación): acotados extra hasta la hora
+
+- `_arm_switch_entry_count`/`_aarch64_switch_entry_count`: resolución
+  transitive del registro límite del `cmp rX, rN` siguiendo cadenas de
+  copia `mov rN, rM` (hasta 3 saltos) además de `movs/mov/movw(+movt)`,
+  `movz/movk` y `ldr` de literal pool.
+- `typesys`: `CField.bit_size`/`bit_offset` + `CType.has_bitfields()` +
+  `structure(..., bit_size=)` — huellas del pipeline de bitfields de
+  `bitfield.cc` (el motor de reglas continúa como stub acotado).
+- Helpers `__aeabi_uidivmod`/`idivmod` (par r0:r1 como entero de dos
+  words, convención de `clzdi2`) y `__aeabi_ldivmod`/`uldivmod` (r0-r3
+  como entero de 128 bits).
+
+## Sesión 6: patrones de función (gates completos) y thunks
+
+- **Engine `function_starts.py`**: gates de `FunctionStartAnalyzer.checkAfterName`
+  portados: `after="defined"` (instrucción o dato definido), `after="data"`
+  (solo dato definido — `_DataIndex` = `getDefinedDataContaining`, con items
+  derivados de literal-pool vía `ldr` refs + `known_data` explícito),
+  `after="ptr"` (`pureDataReferencesOnly`: puntero puro `pointer_targets`
+  sin refs de flujo/lectura) y `after="function"` (prepatterns del par:
+  forma de fin de función = return o salto incondicional). Bypass de inicio
+  de bloque tal cual el Java (`block.getStart().equals(addr) → true`).
+- **Firmas nuevas (12+5+18 = 35)**: 3 `after="data"` (str lr;sub etc.),
+  7 Thumb raros (push;movs/mov/ldr×2/ldr;sub, push r7;add r7,sp,
+  push.w {rlist,lr !pc !sp} validcode=20), 2 A64 sólidos
+  (stp x29,x30;mov x29,sp / pacibsp;sub sp), 5 thunks (ARM adr/ldr pc,
+  Thumb ×2 pop {pc}, A64 adrp/br ±bti), 2 ARM `<any>[;x2];stmdb` after="ptr",
+  16 Thumb "loosened" after="function" (incluidas formas invertidas y
+  push.w lr). Total tabla ARM: 42 firmas.
+- **Thunks**: flag `thunk` en firma/candidato; `_classify_arm_veneer`
+  resuelve el destino de los veneers con literal (Thumb pop {pc} directo y
+  vía GOT con `import_slots`; ARM adr r12/ldr pc con slot calculado de los
+  inmediatos). Divergencia documentada: el thunk A64 del XML exige
+  `validcode="function"` (solo re-marcar funciones existentes); el port
+  dispara también en inicios nuevos.
+- **Helpers RTABI**: `__aeabi_lmul`, `__aeabi_llsl/llsr/lasr`.
+- **Pendientes**: patrones BE (`ARM_BE_patterns.xml`, requiere variantes de
+  orden de bytes por palabra); thunks `cpy ip,sp; stmdb` del XML no llevan
+  `funcstart` (solo `codeboundary`, no crea funciones); port completo de
+  `bitfield.cc` sigue fuera de alcance.
+
+## Sesión 6 (continuación): switch compuesto, thunks y rellenos
+
+- `_arm_switch_entry_count`/`_aarch64_switch_entry_count`: formas compuestas
+  `add/sub rN, rM, #imm` (sesgo acumulado en la cadena transitiva) y, en
+  A64, límite por literal pool (`ldr wN, =imm` vía `read_word`).
+- `_recover_functions` (arm_backend): promueve `thunk_target` a semilla
+  ("thunk target", ronda extra acotada); `_classify_arm_veneer` limpia el
+  bit Thumb de los destinos. Test end-to-end patrón→semilla→veneer→destino.
+- Gate `after="function"`: tolera hasta 2 rellenos/nops entre la forma de
+  fin y el candidato (prepatterns `bxlr,nop` / `pop,filler` del par).
+- Helpers `__aeabi_uread/uwrite 8/16/32` (acceso desalineado RTABI).
+
+## Sesión 6 (cierre): patrones A64 tras fn, solid, Itanium
+
+- 7 postpatterns A64 del par ("tras fn"): stp x29,x30 / x30 / x,x / d,d,
+  sub sp, pacibsp, bti — gate `after="function"` acepta también `brk`
+  (`is_trap`) como forma de fin (prepatterns ret/retab/b/brk).
+- Flag `solid` (los `<funcstart>` del XML: thunks y after="ptr") →
+  `confidence="alta"` aunque lleven validcode.
+- Helpers Itanium: `__gxx_personality_v0`, `_Unwind_Resume`,
+  `_Unwind_Resume_or_Rethrow`, `cxa_deleted_virtual/get_globals(_fast)`,
+  soft-float unarios `fneg/fabs/dneg/dabs`.
+- Docstring de `function_starts.py`: tabla semántica de los cuatro gates
+  `after=` y divergencias (tipado de refs approx, par sin function
+  manager, BE sin portar).
+
+### Validación smoke (pipeline de thunks, verificado en CLI)
+
+    python3 -m minighidra.cli veneer.bin --raw-arch arm_thumb --base 0x1000 -c "functions"
+    # 0x1000  entry [THUNK -> 0x100c]   (entry point)
+    # 0x100c  FUN_100C                   (thunk target)
+
+`raw_arch` del CLI: {arm, arm_be, arm_thumb, arm_thumb_be, aarch64,
+aarch64_be, x86, x86_64} ("thumb" no es valor válido del CLI aunque
+`BinaryImage.load` lo acepte).
+
+## Sesión 7: patrones BE, marca '*' y capa por compilador
+
+- Infra `endian` en firmas + filtro por `image.architecture.endswith("_be")`;
+  19 firmas de `ARM_BE_patterns.xml` (batch 1) + 28 de los pares BE
+  (ARM32 `funcstart validcode=3` solid + Thumb validcode=4). Los tokens
+  hex de 8 chars del XML son 4 BYTES (no 1): `0xe.......` = instrucción.
+- Gap LE cerrado: 11 postpatterns del par ARM32 ("arm (tras fn)").
+- `AARCH64_win_patterns.xml`: `__security_push/pop_cookie` (label fijo).
+- Capa por compilador x86: `x86win_patterns.xml` (23: `__alloca_probe*`,
+  `__EH_epilog3`, `__SEH_epilog4`, `__break`, `__security_check_cookie`),
+  `x86gcc` (11), `x86delphi` (10), `x86-64gcc` (29). Sin filtro de
+  compilador (divergencia documentada).
+- Flag `function_only` (validcode="function"): solo etiqueta en arranques
+  conocidos; corrigió sembrado sobre padding INT3 (test Mach-O).
+- `mark_offset` (marcador `*` del XML = markOffset de Ghidra): prefijo
+  nop/int3/ret como contexto, candidato en la marca. Alineación laxa
+  para x86 (los XML terminan a mitad de instrucción sin `<align>`).
+
+## Notas de fidelidad (validadas)
+
+- Las descripciones de patrones son shorthand: SIEMPRE verificar el
+  nombre exacto en `_SIGNATURES` antes de escribir un test (un test
+  apuntó a un patrón inexistente y hubo que reconstruirlo contra la
+  spec real `b5 .0 1c 00......` con gate `after="defined"`).
+- `_SIGNATURES` = 250 firmas; `_ARM_SIGNATURES`/`_ARM_BE_SIGNATURES`
+  completos según tablas; suite 536/536 (pyflakes + git diff --check OK).
+- Gates A64 LE `possiblefuncstart` (sin solid) verificados fieles contra
+  AARCH64_LE_patterns.xml (L21).
+- Call-sites ARM32 del switch pasan `read_word` endian-aware (los tres).
+
+## Inventario final de patterns (sesión 7)
+
+- ARM: LE (28 bloques) + BE (26) + switch (8) portados según tablas;
+  A64: LE (9) + win (2) portados.
+- x86: todos los XML de patterns portados (win/win64/gcc/delphi/prepatterns),
+  incluido `x86-16_default_patterns.xml` desde la sesión 8 (con soporte de
+  cargador CS_MODE_16 y --raw-arch x86_16).
+- Sin cubrir por diseño (documentado arriba): scope de compilador
+  (`patternconstraints.xml`), scope de sección (".plt"), noreturn,
+  validcode=20/8/7/5 tails, pairs BE strong, `codeboundary after=ptr`.
+
+## Sesión 8: x86-16, noreturn, pares BE strong, scopes
+
+- `x86-16_default_patterns.xml` portado (5 firmas, after="function") +
+  soporte de cargador: CS_MODE_16, --raw-arch x86_16, TypeDatabase 16b.
+- `noreturn` del XML: campo en firma/candidato + marcado al sembrar
+  (__CxxThrowException@8) + catálogo de nombres para labels de patrón.
+- Pares BE strong: `thumb (BE, tras fn)` fiel a `<funcstart validcode="3">`
+  (solid=True, validcode=3); dedupe prefiere funcstart sólido sobre
+  possiblefuncstart (como Ghidra).
+- Fidelidad validcode=10: gemelo sólido `arm: stmdb (solido)` (LE L120-124),
+  stmdb BE marcado sólido (es <funcstart>), 2 standalone sub-rsp
+  after="defined" validcode=10 (x86-64gcc).
+- Grupo 2 x86-64gcc: 9 variantes after="defined" (validcode=5 en los
+  pares push).
+- **Scope de compilador (patternconstraints.xml)**: campo `compiler`
+  con los ids de Ghidra (windows/borlanddelphi/gcc), 117 firmas
+  etiquetadas; motor filtra por `compiler_hint`; analyzer detecta el
+  scope por símbolos/imports fuertes (inconcluso = sin filtro).
+- **Scope de sección**: campo `section_pattern` (PLT → .plt).
+- Pendiente: entradas legacy tempranas ("x86-64: frame pointer", etc.)
+  sin scope de compilador (elegibles siempre) — atribución por archivo
+  de origen no registrada en el porte inicial.
+- Cerrado: las 35 entradas legacy ("x86: ...", "x86-64: ...") quedan
+  con scope gcc (su archivo de origen); x86-16 = default (elegible
+  siempre). Cero firmas x86 sin scope.
+- Inventario 8: los XML de patterns de x86/ARM/AARCH64 quedan portados
+  por completo (157 x86 + 63 ARM + 47 ARM-BE = 267 firmas). Ghidra
+  trae además patterns de otros procesadores (68000, AVR8, Hexagon,
+  MIPS, PPC, RISC-V, SPARC, SuperH, V850, xtensa, tricore, ...):
+  fuera del alcance — el cargador solo admite x86/ARM/AARCH64.
+
+Ver tambien: DIFFERENTIAL.md (primera pasada vs Ghidra Java 12.2, 2026-12-20).
+
+### Etiquetas numéricas de switch (`case N:`) + maquinaria de recuperación — DONE (sesión 16, `case_labels`+`recover_input_*`)
+
+**Decisión de alcance**: las etiquetas de caso son las POSICIONES en la
+tabla de saltos — la normalización de mini (JumpBasic) es identidad (el
+traceo del slice sigue sólo el cálculo de dirección), que es el caso que
+Ghidra resuelve con `backup2Switch` sobre un camino trivial. El wiring
+completo de `backup2Switch` para normalización NO identidad queda pendiente
+documentado; su maquinaria (`recover_input_unary/binary` +
+`backup2_switch`) está portada y testeada como gancho (opbehavior.cc:152-
+488 + jumptable.cc:472).
+
+Componentes (block.cc:3680, block.hh:973, printc.cc:3281):
+
+- `BlockSwitch.case_labels` (metadato `CaseOrder.label` por caso, tuplas
+  multi-etiqueta) rellenado por `new_block_switch` desde el mapa
+  `switch_label_by_target` que `_install_switch_defaults` adjunta
+  (posición en la tabla → bloque CONTIENDE del destino, como
+  `flow.target()->getParent()` de JumpTable::switchOver); el mapa se busca
+  en el subárbol del bloque de switch (puede quedar envuelto en el colapso).
+- `finalize_printing` (FlowBlock no-op, recursivo en contenedores;
+  BlockSwitch ordena casos estable por (primera etiqueta, depth=0) = la
+  mitad `CaseOrder::compare` de block.hh:973 — `depth` es 0 sin cadenas de
+  fallthru; el sort se llama en ActionFinalStructure después de
+  `order_blocks`).
+- Printer: una línea `case N:` por etiqueta + `default:` para el caso
+  default (emitSwitchCase, printc.cc:3281); sin etiquetas → fallback
+  `case 0xADDR:` (grafo manual sin tabla).
+- Maquinaria jumptable.py: `EvaluationError`, `calc_mask`, `uintb_negate`,
+  `recover_input_unary` (COPY/INT_ZEXT/INT_SEXT/INT_2COMP/INT_NEGATE),
+  `recover_input_binary` (INT_ADD/INT_SUB/INT_LEFT/INT_RIGHT/INT_SRIGHT con
+  la validación de bits de IntSright `count==sa+1`), `NormInput`/`NormStep`
+  y `backup2_switch` (camina la cadena al revés invirtiendo cada op).
+
+Tests: `TestRecoverMachinery` (3: inversiones unarias/binarias + errores,
+backup2_switch) y `TestFinalizePrintingSort` (orden por etiqueta) en
+test_install_switch_defaults.py (14 en el fichero). 588 OK.
+
+Notas: el flag de default (`is_default_branch` → `default:`) es de la
+versión previa (installSwitchDefaults, `04d642f1`). `BlockMultiGoto` ahora
+inicializa `gototype` (marcado de gotos lo requería).
+
+### castStandard: casts redundantes eliminados (tipeado uniforme, parte 1) — DONE
+
+`CastStrategyC::castStandard` (cast.cc:300-388) portado a
+`printc.CastStrategyC.cast_standard` y conectado en `op_type_cast`/
+`push_type_cast` (PrintC::opTypecast): entre enteros del MISMO tamaño,
+int↔uint no lleva cast salvo `care_uint_int`. La bandera por contexto sale
+de `TypeOp*::getInputCast` (typeop.cc:944-1128): Less/Sless family →
+`(true, ...)`, Equal/NotEqual → `(false,false)`, resto → `(false,true)`
+— en mini `_care_uint_int` mira si el padre es una comparación
+(`ult/ule/ugt/uge/slt/sle/sgt/sge`).
+
+Excepciones con `force_cast`/`force=True` (semántica de extensión, no
+pasan por castStandard): los casts internos de zext/sext (`(int64_t)
+(int32_t)a`) y los del árbol de concat en printdoc (el `(uint32_t)low`
+fuerza la extensión de ceros antes del OR). Re-fixtura (verdad Ghidra:
+`curtype == reqtype` → NULL): `uge` con operandos ya uint32 imprime
+`a >= b` sin casts (test_signed_and_unsigned_comparisons...).
+
+RESTO de ruido: el renderer f-string opaco de decompiler.py (expresiones
+no normalizadas, mmx, etc.) escribe sus casts con `{_unsigned_type(...)}`
+a mano — no pasa por la estrategia. 1640 `(uint32_t)` en 300 funciones
+GXSCC vienen de ahí (FUN_401910: 480). Barrido pendiente.
+
+### castStandard en la ruta C AST (comparaciones/zext/concat) — DONE
+
+La ruta `SemanticDecompiler.decompile` (CEmitter + c_ast) aplica ahora la
+misma regla `castStandard` (cast.cc:300) que la ruta PrintC del incremento
+anterior, con el tipo efectivo del IR (variables/cargas imprimen `uintN_t`
+— verificado: 2434 declaraciones, todas sin signo):
+
+- `_comparison_operand_ast` en los 8 ops de comparación
+  (TypeOp*::getInputCast, typeop.cc:944-1128, care_uint_int=true): unsigned
+  + mismo ancho → sin cast (var/load/const/ops uintN>=32); firmado → cast
+  salvo literales no negativos (< 2^(n-1) y < 2^31).
+- zext: cast interno redundante eliminado cuando el operando ya imprime
+  uintM (`_operand_is_unsigned`); se mantiene para ops estrechas (la
+  truncación antes de ensanchar es semántica: `(uint32_t)(uint8_t)(a-b)`).
+  zext/trunc al mismo ancho = identidad → sin cast.
+- concat: el cast de la parte baja pasa por `_comparison_operand_ast`
+  (misma regla de extensión cero; sext queda con cast: la conversión C a
+  64 bits sign-extiende).
+- `_UNSIGNED_SAFE_BINARY_OPS` (add/sub/mul/imul/udiv/sdiv/urem/srem/and/
+  or/xor/shl/lshr/ashr) con width>=32: uintN no promociona a int.
+
+Medida GXSCC (300 funciones): `(uint32_t)` 1640 → 737; los restantes son
+casts de extensión legítimos (isZextCast de Ghidra los imprime igual:
+`(uint32_t)*(uint8_t *)p`). Tests: test_expression_casts.py (11);
+test_collapse re-fixturado 2 asserts (literales sin cast — verdad Ghidra).
+
+### JumpBasic: normalización no identidad + buildLabels — DONE (wiring de case_labels pendiente)
+
+`JumpBasic` (jumptable.py) ahora porta la semántica de Ghidra para
+normalización no identidad (jumptable.cc:1477/1504/1549):
+
+- `build_addresses`: la emulación SIEMBRA `norm_vn` y ejecuta sólo el
+  cálculo de dirección — la op que define `norm_vn` (la normalización) se
+  excluye del camino (antes se re-ejecutaba y pisaba la semilla).
+- `normalization_steps` (= findUnnormalized): camina hacia abajo desde
+  `norm_vn` recolectando pasos invertibles (`_RECOVERABLE` = la tabla de
+  recover) como `NormStep` en orden switchvn→normalvn; un paso no
+  invertible corta la cadena (switchvn = punto de corte).
+- `labels()` (= buildLabels): `backup2_switch` por posición de tabla;
+  `None` = `NO_LABEL` de Ghidra (EvaluationError o cadena no invertible).
+
+Tests: test_jumptable_model.py (6: semilla no pisada, identidad, SUB
+simple, cadena de dos pasos, corte no invertible, fallo → None).
+
+PENDIENTE (wiring): `case_labels` sigue usando posiciones de tabla en
+`_install_switch_defaults`; conectar `JumpBasic.labels()` cuando el modelo
+de normalización esté disponible para la fuente de salto (el gancho
+`backup2_switch` de la sesión anterior es el mecanismo).
+
+### Wiring de case_labels al modelo JumpBasic — DONE
+
+- `JumpTable.build_addresses` rellena `label` emparejado por
+  `JumpBasic.built_indices` (la emulación puede saltar casos).
+- `ActionSwitchNorm` (blockaction.py) registra
+  `analyzer._switch_label_by_target[branchind_addr] = {destino: [labels]}`
+  cuando el modelo recupera la tabla (None = NO_LABEL se descarta).
+- `_install_switch_defaults` prefiere esas etiquetas (mapeadas al bloque
+  contenedor del destino) y cae a posiciones de tabla si no hay modelo
+  (normalización identidad — verificado en GXSCC: `case 0:`/`case 1:`).
+
+Tests: test_jumptable_model.py 8 (2 de wiring: alineación dirección↔etiqueta
+y consumidor con etiquetas del modelo). 607 OK.
+
+### eq/ne: cast por cambio de tamaño — DONE
+
+`TypeOpEqual/NotEqual::getInputCast` (typeop.cc:944/1008,
+`castStandard(...,false,false)`): en la ruta C AST, eq/ne ahora castea el
+operando más estrecho cuando los anchos difieren (mismo tamaño int↔uint
+sigue sin cast — `care_uint_int=false`). Tests: 2 en test_expression_casts
+(13 en el fichero). 609 OK.
+
+### Nota para el siguiente incremento: findGuard vs. normalización INT_ADD
+
+`JumpBasic._trace_path` trata INT_ADD/INT_MULT como cálculo de dirección y
+camina a través, así que para `switch(x+5)` con guardia sobre `x+5` el
+`norm_vn` queda en `x` y `_find_guard` (comparaciones sobre `norm_vn`) no
+encuentra la guarda → el modelo falla y las etiquetas caen a posiciones
+(incorrectas para esa forma). El arreglo fiel es el orden de Ghidra
+(findUnnormalized parte del varnode de la GUARDA y camina hacia abajo por
+ADD/SUB/ZEXT/SEXT hasta switchvn): primero localizar la comparación de
+límites entre los usos de la cadena, luego separar normalización de
+cálculo de dirección desde ahí. No inventar heurísticas.
+
+Regresión verificada tras los cambios de jumptable/blockaction:
+GXSCC 1912 funciones, ICM 25,759 (557.4s) — recuentos exactos.
+
+# Puerto de PrintC a ARM32/AArch64 (sesión 19, 2026-12-22)
+
+`minighidra/arm_print.py` + `analysis.py::print_function` (session 19).
+Ghidra's printing engine (`printdoc.py` / `printc.py`, ported earlier in this
+series) is architecture-neutral: it consumes `DecompileArtifacts` — statement
+lines with `/* 0xADDR */` prefixes, terminator records, call records and an
+`_Expr`/render-catalog bridge.  The x86 front-end produced those artifacts
+inside `decompiler.py::_render`.  This port adds the ARM32/AArch64 front-end
+(`ArmArtifactsBuilder`) that builds the same artifacts from the SLEIGH p-code
+SSA (`arm_decompiler._ArmRenderer` naming, `arm_infer` AAPCS prototypes), so
+`Analyzer.print_function` now dispatches:
+
+- `arm`, `arm_be`, `arm_thumb`, `arm_thumb_be`, `aarch64`, `aarch64_be` →
+  `ArmArtifactsBuilder` → PrintC.
+- other arches → original `_render` pipeline.
+- no SSA (unsupported decode) → `NotImplementedError` (unchanged).
+
+## Design decisions (all Ghidra-faithful)
+
+1. **Flat one-deep expression model.**  The heritage is byte-granular, so
+   recursive expression trees blow up exponentially in the RPN emitter.
+   Statements are one p-code op each; operands are `var` references
+   (`_value_ref`), with `extract`/`concat` only for slice/piece operands.
+   Ghidra's `-no-decompile` printer (`PrintC::push`) has the same flat shape.
+
+2. **`COPY` aliasing.**  A `COPY` whose source is a plain variable is not
+   printed; its output name resolves to the source (`_alias`).  Multi-byte
+   copies whose byte run folds to a single var (register moves, `mov x1, x0`)
+   alias the same way — the statements disappear entirely.
+
+3. **Byte-run folding (`_folded_pieces`).**  The heritage splits register and
+   memory values into byte values.  When the pieces of a `PIECE`/composite
+   are:
+   - slices of one source covering its full width → the source var;
+   - a contiguous low-byte run of one source → `extract(source, 0, n*8)`
+     (prints as a narrowing cast, `(uint32_t)v234`);
+   - the input bytes of one register (`x29_in` runs, `param_1` runs) → the
+     register/parameter var;
+   the reassembly is algebraically the identity and folds away.
+
+4. **Branch-condition condensation.**  A boolean value defined by a compare
+   (`INT_EQUAL` …), possibly through a single-use `COPY` chain (the `cmp`
+   flag lowering inserts `COPY NZCV`), consumed only by one `CBRANCH`, is
+   merged into the branch condition (`if (v27 == 0) goto …`) exactly like
+   Ghidra's `merge.CompareIntoBranch`; the defining statements are dropped.
+
+5. **Dead-code elimination.**  Pure ops (`COPY`/`INT_*`/`SUBPIECE`/`PIECE`/
+   `MULTIEQUAL`/…) whose outputs no surviving statement, phi, terminator or
+   condensed condition needs are dropped — the `cmp` fan-out (carry, borrow,
+   sign flags) disappears from the print like Ghidra's dead-code pass.
+
+6. **Machine-block grouping.**  The p-code CFG splits machine blocks at
+   internal ops (`ret` = `COPY`+`RETURN`; `b.eq` = `CBRANCH`+`BRANCH`
+   siblings).  Blocks are grouped by `machine_block_start`; the terminator is
+   the first real terminator in the group; fallthrough walks internal
+   siblings; a branch to its own group start prints as fallthrough (no
+   self-goto).  Labels stay `loc_<HEX>` inside the function, `code_<fmt>` for
+   external/fixed addresses — the canonical PrintC naming (`code_r0x00401000`
+   is asserted by the x86 tests; it is not a defect).
+
+7. **Returns.**  `RETURN` prints `return <val>;` from the first return-site
+   register value (or bare `return;`), plus a terminator record with empty
+   text so the structurer follows the x86 `_RETURN_RE` convention.
+
+## Verified against the AArch64 APK corpus
+
+`libappmodules.so` 0x8f298 (`_ZdlPv` dtor loop): 260 lines; the body maps
+1:1 onto Ghidra's C (frame spills of `x29_in`…`x19_in`, `param_1[1]` byte
+load condensed into `if ((uint32_t)v234 == 0)`, `*param_1` / `**param_1`
+loads, the tail `return;`).  0x581a0 (tagged-pointer loops): 383 lines with
+the same correspondence.  From the first unfiltered attempt (1390 lines of
+concat towers) to the current print the reduction is ~4–5x, and the surviving
+statements track Ghidra's C statement-for-statement in the linear regions.
+
+## Known gaps (documented, not invented away)
+
+1. **Whole-register phi grouping.**  The heritage merges register writes at
+   byte granularity, so a join of `x0` prints as an 8-entry byte-phi run
+   (`v26 = phi(v251,v289); …`) and the return reassembles the phi bytes as a
+   concat tower.  Semantically correct; Ghidra's full-varnode heritage prints
+   one `x0 = phi(a, b)`.  Fix = whole-register phi reconstruction in the
+   artifacts front-end (group aligned byte-phi runs by `SSALocation` span,
+   fold incoming runs).  Tests pin the current behavior explicitly.
+
+2. **Load+extend merging.**  `ldrb` + `zext` prints two statements
+   (`v233 = *(uint8_t *)v224; v234 = (uint64_t)(uint8_t)v233;`) where Ghidra
+   folds the cast into the load (`(char)param_1[1]`).
+
+3. **Constant propagation of `- 0` frame/compare chains** (`v8 = 0;
+   v27 = param_1 - v8;` instead of `param_1`) — engine-level rule, applies
+   to x86 too.
+
+4. **Store texts** fall to the DocumentBuilder raw kind; the raw path strips
+   the trailing `;` before PrintC appends its own (fixed here as a shared
+   cosmetic fix in `printdoc.py::_statement`).
+
+## Tests
+
+`tests/test_arm_print.py` (5 fixtures: mov/ret prototype + no self-goto,
+condensed compare branch + flag DCE + byte-phi gap pinned, stack store of
+`param_1`, ARM32 through the same engine, multi-byte copy aliasing).
+`tests/test_arm.py::test_arm_semantic_decompiler_boundaries_are_explicit`
+re-fixtured from the old `NotImplementedError` gate to the ported behavior.
+Full suite: 614 tests green.
+
+## Segunda pasada PrintC: ActionMarkImplied + phi de registro completo (sesión 20, 2026-12-22)
+
+Continuación del puerto de impresión C para ARM y x86. Cuatro piezas, todas
+trasladadas del source de Ghidra (sin heurísticas nuevas):
+
+1. **`ActionMarkImplied` (coreaction.cc:3544) para el modelo plano ARM.**
+   Los temporales cuya expresión definitoria puede propagarse a todos sus
+   puntos de lectura se imprimen inline (como `PrintLanguage::recurse` hace
+   con los varnodes `isImplied()`); el resto queda como local con nombre.
+   Calibrado contra la verdad de Ghidra del APK: los puros multi-uso SÍ se
+   propagan (`param_1 + 2U` aparece dos veces en el dump), los LOAD
+   multi-uso o que cruzan calls/stores se quedan como locales (`plVar2`,
+   `lVar3`), y los LOAD de un solo uso sin call/store intermedio se
+   inlinean. En SSA la prueba `inflateTest` es trivial (valores
+   inmutables); los LOAD replican `checkImpliedCover`. El recuento de usos
+   se normaliza a la raíz de cada valor (la heritage parte todo en bytes:
+   los usos llegan como slices). Tope de 16 nodos por expresión expandida
+   (punto fijo decreciente) para no alimentar árboles monstruo al emisor
+   RPN.
+
+2. **Phi de registro completo (`_collect_phi_groups`).** La heritage une
+   `x0` por bytes (ocho `MULTIEQUAL`); un run completo de phis de bytes que
+   cubre un registro se imprime como UN `name = phi(...);` y la
+   reensambladura de sus bytes pliega a esa variable (los bytes sueltos
+   renderizan como `extract` del grupo). Los runs entrantes se pliegan con
+   las mismas reglas (slices de una fuente / bytes de entrada / grupos).
+
+3. **Constructores plegadores compartidos.** `_operation_expr` usa ahora
+   `_binary`/`_unary`/`_extract`/`_concat`/`_zero_extend`/`_sign_extend` de
+   `decompiler.py` (las mismas reglas de plegado del ejecutor x86):
+   `x - 0` → `x`, `trunc(zext(x))` → resize, constantes plegadas. Y
+   `RulePropagateCopy` generalizado: cualquier definición cuyo resultado
+   renderice como var simple se convierte en alias (sin statement).
+
+4. **x86: temporales `pcode_load` duplicados.** El ejecutor recto
+   materializaba un temporal por cada op LOAD en modo collect; `bts`
+   (test + writeback) y afines cargan la misma dirección dos veces y
+   imprimían dos temporales idénticos. Clave de memo `(dirección, tamaño)`
+   por instrucción con invalidación en STORE — el mismo patrón de
+   `snapshot_key` que el ejecutor por caminos ya usaba (3 funciones de
+   GXSCC: `pcode_load_8_*_4`/`_7` colapsan en uno).
+
+Correcciones de fidelidad encontradas por el camino: `_UNARY_OPS` invertía
+`INT_NEGATE` (bitnot) con `INT_2COMP` (neg); el STORE ARM imprimía
+`*(T *)addr = v` sin paréntesis (precedencia rota con `addr - 8`; x86 usa
+`*(T *)(addr)`); la ruta truncante de `_folded_pieces` construía `extract`
+crudas sin plegar.
+
+Resultados: fixtures `mov x0,#1; ret` → `return 1;`; el condicional →
+`if (param_1 == 0) goto …; v0 = phi(param_1,1); return v0;` (sin torre de
+concat, sin filas de phi por byte); `libappmodules.so` 0x8f298 baja de 260
+a 136 líneas emparejando declaración por declaración con el C de Ghidra
+(spills inline, `v253 = *(uint64_t *)param_1; v280 = *(uint64_t *)v253;`
+como los `plVar2`/`lVar3` del dump). GXSCC x86 (1912 funciones) escaneado
+completo: sin `flag_of`, sin `pcode_builtin`, sin `;;`; único patrón
+degradado los `pcode_load` duplicados (ya corregido). Suite: 615 tests.
+
+Huecos restantes (para la siguiente pasada): indexado de símbolo parcial
+(Ghidra imprime `param_1[1]` donde nosotros `*(uint8_t *)(param_1 + 8)` =
+`pushPartialSymbol`), cast firmado de comparación de byte (`(char)… == '\0'`
+vía `getInputCast`), phi de registro en bucles con runs entrantes mixtos
+(solo se agrupan runs completos), y fusionar el cast del LOAD+extend en uno
+solo.
