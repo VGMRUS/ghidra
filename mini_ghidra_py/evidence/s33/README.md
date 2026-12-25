@@ -379,3 +379,17 @@ Verdad Ghidra (c185, c188): `return *(undefined4 *)(...)` sin operación es `und
 Solo funciones normales; carga de 8/16/32/64 bits.
 - corpus120 retorno 99 → **100/120**; holdout34 27 → **28/40**; pool37 (visto) 26 → **29/37**.
 - Tipos y firmas sin cambio; specs s30–s33 sin cambio; suite 24F sin nuevos.
+
+## Validación con muestra NUEVA de la hora (21:26 UTC): `s33_fresh40.json`
+Muestra seed 77 de `corpus_build.py` sobre `corpus/objs` (364 válidas), descartando cualquier hex ya usado
+en corpus120, holdout34, pool37 o el pool de 200. 40 casos nuevos, oráculo VIVO (`live_fn_batch.py`).
+Nunca se usaron para ajustar reglas ni para mirar errores.
+- Motor de inicio de hora (`ee967775`) → motor actual:
+  - exactos 2 → 2/40
+  - retorno 27 → **29/40**
+  - nº de parámetros 37 → 37/40
+  - tipos de parámetro 48 → 48/62 (sin cambio)
+  - firmas completas 31 → 31/40 (sin cambio)
+- Conclusión honesta: las mejoras de retorno se confirman fuera de muestra; las de tipos de parámetro
+  de esta hora (`ulong`/`long` por comparación y desplazamiento, `int` por suma) mejoran corpus120 pero
+  NO se confirman en esta muestra nueva. Sobreajuste parcial a corpus120 en tipos.
