@@ -15,7 +15,7 @@ c004	DIFIERE	x86_64	488b742408488b5424104889f00fbfd289d148c1e8200500000080f7d1c1
   mini  : int fn(uint64_t param_1, uint64_t param_2, uint64_t param_3, uint64_t param_4, uint64_t param_5, uint64_t param_6, long param_7, long param_8) { return ~((-(~(int)(short)(ushort)param_8 & 0x7fff | (uint)(param_7 >> 0x20) + -0x80000000 | (uint)param_7) | ~(int)(short)(ushort)param_8 & 0x7fff | (uint)(param_7 >> 0x20) + -0x80000000 | (uint)param_7) >> 0x1f) & 1 - ((int)(short)(ushort)param_8 >> 0xe & 2); }
 c005	DIFIERE	x86_64	8b4710a84074118b07c1e813890631c0c30f1f8000000000b816000000c3
   ghidra: undefined8 fn(uint *param_1,uint *param_2) { if ((param_1[4] & 0x40) == 0) { return 0x16; } *param_2 = *param_1 >> 0x13; return 0; }
-  mini  : undefined8 fn(undefined4 *param_1, undefined4 *param_2) { if ((uchar(ulong) * (undefined4 *)(param_1 + 0x10) & 0x40) != 0) { *(undefined4 *)param_2 = *(undefined4 *)param_1 >> 0x13; return 0; } else { return 0x16; } }
+  mini  : undefined8 fn(undefined4 *param_1, undefined4 *param_2) { if (((uchar)(ulong)*(undefined4 *)(param_1 + 0x10) & 0x40) != 0) { *(undefined4 *)param_2 = *(undefined4 *)param_1 >> 0x13; return 0; } else { return 0x16; } }
 c006	DIFIERE	x86_64	660f7ec0250000807f2d0000807fc1e81fc3
   ghidra: uint fn(uint param_1) { return (param_1 & 0x7f800000) + 0x80800000 >> 0x1f; }
   mini  : int fn(__m128 float_param_1) { return ((uint)float_param_1 & 0x7f800000) - 0x7f800000 >> 0x1f; }
@@ -42,7 +42,7 @@ c013	DIFIERE	x86_64	48b8000000000000f07f66480f7ec24889d148c1fa3e480fbaf13f4831c1
   mini  : int fn(__m128 float_param_1) { return ~(uint)((-((ulong)float_param_1 & 0x7fffffffffffffff ^ 0x7ff0000000000000) | (ulong)float_param_1 & 0x7fffffffffffffff ^ 0x7ff0000000000000) >> 0x3f) & (uint)((ulong)float_param_1 >> 0x3e); }
 c014	DIFIERE	x86_64	488b07890631c0c3
   ghidra: undefined8 fn(undefined8 *param_1,undefined4 *param_2) { *param_2 = (int)*param_1; return 0; }
-  mini  : undefined8 fn(uint64_t param_1, undefined4 *param_2) { *(undefined4 *)param_2 = uint * (undefined8 *)param_1; return 0; }
+  mini  : undefined8 fn(uint64_t param_1, undefined4 *param_2) { *(undefined4 *)param_2 = (uint)*(undefined8 *)param_1; return 0; }
 c015	DIFIERE	x86_64	4889f8400fb6d748c1e80c30c009d0c3
   ghidra: uint fn(undefined8 param_1) { return (int)((ulong)param_1 >> 0x14) << 8 | (uint)(byte)param_1; }
   mini  : int fn(long param_1) { return (uint)((param_1 >> 0xc) >> 8 & 0xffffff) << 8 | 0 | (uint)(uchar)param_1; }
@@ -60,7 +60,7 @@ c019	DIFIERE	x86_64	f7d74989f0b8e500000031f68d3cfd020000000f0589c285c07415f7da83
   mini  : undefined8 fn(int param_1, undefined4 *param_2) { syscall(); if (0) { return 0xffffff1b; } else { *(undefined4 *)param_2 = (uint)((ulong)(uint)~param_1 * 8 + 2); return 0xe5; } }
 c020	DIFIERE	x86_64	8b1731c085d278088b4708250f100000c3
   ghidra: uint fn(int *param_1) { uint uVar1; uVar1 = 0; if (-1 < *param_1) { uVar1 = param_1[2] & 0x100f; } return uVar1; }
-  mini  : int fn(undefined4 *param_1) { uint64_t phi_rax_loc_1020; if (-1 < *(undefined4 *)param_1) { } phi_rax_loc_1020 = phi(0,ulong(uint)(*(undefined4 *)(param_1 + 8) & 0x100f)); return phi_rax_loc_1020; }
+  mini  : int fn(undefined4 *param_1) { uint64_t phi_rax_loc_1020; if (-1 < *(undefined4 *)param_1) { } phi_rax_loc_1020 = phi(0,(ulong)(uint)(*(undefined4 *)(param_1 + 8) & 0x100f)); return phi_rax_loc_1020; }
 c021	DIFIERE	x86_64	488b97a0000000488b4208488b4a204839c8480f42c1482b421048c1f802c3
   ghidra: long fn(long param_1) { long lVar1; ulong uVar2; lVar1 = *(long *)(param_1 + 0xa0); uVar2 = *(ulong *)(lVar1 + 8); if (*(ulong *)(lVar1 + 8) < *(ulong *)(lVar1 + 0x20)) { uVar2 = *(ulong *)(lVar1 + 0x20); } return (long)(uVar2 - *(long *)(lVar1 + 0x10)) >> 2; }
   mini  : long fn(undefined8 *param_1) { return (*(undefined8 *)(*(undefined8 *)(param_1 + 0xa0) + 8) < *(undefined8 *)(*(undefined8 *)(param_1 + 0xa0) + 0x20) ? *(undefined8 *)(*(undefined8 *)(param_1 + 0xa0) + 0x20) : *(undefined8 *)(*(undefined8 *)(param_1 + 0xa0) + 8)) - *(undefined8 *)(*(undefined8 *)(param_1 + 0xa0) + 0x10) >> 2; }
@@ -90,7 +90,7 @@ c029	DIFIERE	x86_64	b81600000083fe01770d8b0701f683e0fd09f0890731c0c3
   mini  : int fn(undefined4 *param_1, long param_2) { uint64_t phi_rax_loc_1027; if (param_2 < 2) { *(undefined4 *)param_1 = *(undefined4 *)param_1 & 0xfffffffd | param_2 + param_2; } phi_rax_loc_1027 = phi(0x16,0); return phi_rax_loc_1027; }
 c030	DIFIERE	x86_64	8b4710a84074118b07c1e813890631c0c30f1f8000000000b816000000c3
   ghidra: undefined8 fn(uint *param_1,uint *param_2) { if ((param_1[4] & 0x40) == 0) { return 0x16; } *param_2 = *param_1 >> 0x13; return 0; }
-  mini  : undefined8 fn(undefined4 *param_1, undefined4 *param_2) { if ((uchar(ulong) * (undefined4 *)(param_1 + 0x10) & 0x40) != 0) { *(undefined4 *)param_2 = *(undefined4 *)param_1 >> 0x13; return 0; } else { return 0x16; } }
+  mini  : undefined8 fn(undefined4 *param_1, undefined4 *param_2) { if (((uchar)(ulong)*(undefined4 *)(param_1 + 0x10) & 0x40) != 0) { *(undefined4 *)param_2 = *(undefined4 *)param_1 >> 0x13; return 0; } else { return 0x16; } }
 c031	DIFIERE	x86_64	488b46684863ff0fb704782500040000c3
   ghidra: ushort fn(int param_1,long param_2) { return *(ushort *)(*(long *)(param_2 + 0x68) + (long)param_1 * 2) & 0x400; }
   mini  : int fn(int param_1, undefined8 *param_2) { return (uint)*(undefined2 *)(*(undefined8 *)(param_2 + 0x68) + (long)(int)param_1 * 2) & 0x400; }

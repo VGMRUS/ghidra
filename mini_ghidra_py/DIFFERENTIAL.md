@@ -2154,3 +2154,19 @@ variables locales (`uVar1`, `iVar1`) y tipos de punteros `*(undefined4 *)`
 frente a `*param_2`; `ulong`/`uint` frente a `uint64_t` en aritmética con
 signo. Desglose en el cuerpo: 0/40 exactos porque casi todos los cuerpos
 difieren en algo de esta lista.
+
+**Segunda tanda (18:34–18:38 UTC).**
+- **Bug de parser corregido (`minighidra/c_ast.py`, `_C_TYPE_KEYWORDS`).** Mini
+  emite `(uint)`, `(ulong)`, `(ushort)`, `(uchar)`, `(longlong)`, `(ulonglong)`
+  pero su propio parser no los reconocía como tipo: `(uint)*p` se leía como
+  multiplicación y salía `*(undefined4 *)param_2 = uint * (undefined8 *)param_1;`.
+  Ahora sale `(uint)*(undefined8 *)param_1` (C válido). Test de regresión
+  `BuiltinGhidraIntegerCastTests` en `tests/test_c_ast.py` (falla sin el arreglo).
+  Mismo resultado exacto en el corpus (4/40): el cuerpo aún difiere en tipos.
+- **Intento descartado (18:34):** no contar `movd/movq` como tipo vectorial. El
+  nombre sale de la lista de registros vectoriales vivos (`float_param_N`), no del
+  tipo; el arreglo real requiere tratar xmm0 como parámetro entero `param_1`
+  (cambia la numeración ABI). Revertido; pendiente.
+- **Estado de la suite (18:38):** 24 fallidos / 626 pasados / 288 subtests. Sin
+  fallos nuevos frente a la línea base de la sesión; el test de parser nuevo
+  pasa. Specs s30/s31/s32 sin cambio.

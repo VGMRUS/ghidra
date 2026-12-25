@@ -814,3 +814,18 @@ int add(int a, int b) { return a + b; }
 
 if __name__ == "__main__":
     unittest.main()
+
+class BuiltinGhidraIntegerCastTests(unittest.TestCase):
+    """Verdad Ghidra 12.2 (corpus libc, s33): `*param_2 = (uint)*param_1;`.
+
+    The parser must read `(uint)` as a cast, not as a parenthesized name times
+    a dereference.
+    """
+
+    def test_ghidra_builtin_integer_names_parse_as_casts(self) -> None:
+        for name in ("uint", "ulong", "ushort", "uchar", "longlong", "ulonglong"):
+            with self.subTest(name=name):
+                block = parse_c_statements([f"x = ({name})*p;"])
+                assignment = block.statements[0]
+                self.assertIsInstance(assignment.value, CCast)
+                self.assertEqual(assignment.value.type_name, name)
