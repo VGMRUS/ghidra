@@ -2217,3 +2217,4 @@ difieren en algo de esta lista.
 - **Hora 5, 21:48 UTC:** consultas internas de registro sin ancho no ensanchan `param_N` (generaliza la corrección anterior). corpus120 tipos 109/179, firmas 65/120; holdout34 tipos 32/63; pool37 tipos 35/54; sin regresiones.
 - **Hora 5, 21:50 UTC:** desplazamiento lógico (`param >> n`) sin `<`/`>` gana a la igualdad como señal de signo (c065). corpus120 tipos 110/179; sin regresiones.
 - **Hora 5, 21:51 UTC:** `lea` de destino de 32 bits lee la base de 32 bits (h015). holdout34 tipos 33/63, firmas 21/40; fresh40 tipos 49/62, firmas 32/40; sin regresiones.
+- **Hora 5, 21:54 UTC:** puntero usado como base de acceso de bytes (`(uint8_t *)(name...)`) → `undefined1 *` (memmove c072/c092). corpus120 tipos 112/179; sin regresiones. Evidencia pequeña (3 casos).

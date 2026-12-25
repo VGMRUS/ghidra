@@ -10616,6 +10616,16 @@ class SemanticDecompiler:
                     self._pointer_widths[name] = width
                     types[name] = f"{base} *"
                     continue
+            # Verdad Ghidra 12.2 (corpus libc, s33, c072/c092 memmove): un puntero
+            # usado como base de acceso de bytes (`rep movsb` renderizado como
+            # `((uint8_t *)(name + ...))[i]`) es `undefined1 *`, aunque tambien se
+            # compare sin signo.
+            if not self._x86_process_entry and re.search(
+                r"\(uint8_t \*\)\(\s*" + escaped + r"\b", text
+            ):
+                self._pointer_widths[name] = 8
+                types[name] = "undefined1 *"
+                continue
             if re.search(
                 r"(?:[A-Za-z0-9_)]\s*[+\-*]\s*" + escaped + r"\b|\b"
                 + escaped

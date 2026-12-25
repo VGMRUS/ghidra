@@ -445,3 +445,9 @@ Cambio acotado: destino de 32 bits, base r(a-d,si,di,r8-r15) sin índice, segmen
 - corpus120 sin cambio (110/179); holdout34 tipos 32 → **33/63**, firmas 20 → **21/40**;
   fresh40 tipos 48 → **49/62**, firmas 31 → **32/40** (nota: c225/h015 se miraron durante el diagnóstico);
   pool37 sin cambio. Specs y suite sin regresión (24F = línea base).
+
+### Hora 5, 21:54 UTC: puntero usado como base de acceso de bytes → `undefined1 *`
+Causa (c072/c092, memmove con `rep movsb`): el puntero se compara sin signo (`<=`) y mini lo hacía `ulong`;
+Ghidra lo tipa `undefined1 *` porque se accede como bytes. Regla antes de las de suma/comparación, solo funciones normales.
+Evidencia: 3 casos en todos los conjuntos (c072, c092, c268), los 3 `undefined1 *` en Ghidra; sin contraejemplos. Muestra pequeña.
+- corpus120 tipos 110 → **112/179**; fresh40 49 → **50/62** (ya mirada); resto sin cambio. Specs y suite sin regresión.
