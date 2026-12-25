@@ -2073,34 +2073,64 @@ class SemanticDecompiler:
     _ENTRY_FLAG_ONLY_OPS = frozenset({"INT_AND", "INT_SUB", "INT_EQUAL", "INT_NOTEQUAL", "INT_SLESS", "INT_LESS", "INT_SLESSEQUAL", "INT_LESSEQUAL", "INT_CARRY", "INT_SCARRY", "INT_SBORROW"})
 
     def _entry_arg_register_read_first(self) -> bool:
-        """True if the processEntry argument register (EDX/RDX) is read before
-        any write, scanning SLEIGH p-code in address order (straight-line
-        approximation, no CFG). Experimental s32 rule for stack slot 2."""
-        name = "rdx" if self.bits == 64 else "edx"
+        """True if the processEntry argument register (EDX/RDX) feeds a used
+        value: its taint reaches the return register, a store or a call, in
+        SLEIGH p-code address order (straight-line approximation, no CFG).
+        Flag-only consumers and dead copies do not count (Ghidra removes
+        them). Experimental s32 rule for stack slot 2."""
         cache = getattr(self, "_entry_arg_read_first_cache", None)
         if cache is not None and cache[0] is self._sleigh_instructions:
             return cache[1]
+        name = "rdx" if self.bits == 64 else "edx"
+        ret_name = "rax" if self.bits == 64 else "eax"
+        registers = self._sleigh_translator.registers
+        register = registers.get(name)
+        ret = registers.get(ret_name)
         result = False
-        register = self._sleigh_translator.registers.get(name)
-        if register is not None and register.is_register:
-            lo, hi = register.offset, register.offset + register.size
+        if register is not None and register.is_register and ret is not None:
+            tainted = {(register.offset, register.size)}
+            def hit(value, keys):
+                return value.space == "register" and any(
+                    value.offset < off + size and off < value.offset + value.size
+                    for off, size in keys
+                )
+            used = False
+            temps: set = set()
             for instruction in self._sleigh_instructions or ():
-                done = False
+                temps = set()
                 for operation in instruction.ops:
                     if operation.opcode in self._ENTRY_FLAG_ONLY_OPS:
                         continue
-                    for value in operation.inputs:
-                        if value.space == "register" and value.offset < hi and value.offset + value.size > lo:
-                            result, done = True, True
-                            break
-                    if done:
-                        break
+                    reads = any(hit(v, tainted) for v in operation.inputs) or any(
+                        v.space == "unique" and any(
+                            v.offset < off + size and off < v.offset + v.size
+                            for off, size in temps)
+                        for v in operation.inputs)
                     out = operation.output
-                    if out is not None and out.space == "register" and out.offset < hi and out.offset + out.size > lo:
-                        done = True
-                        break
-                if done:
+                    if operation.opcode in ("STORE", "CALL", "CALLIND"):
+                        if reads:
+                            used = True
+                        continue
+                    if out is None:
+                        continue
+                    if out.space == "unique":
+                        if reads:
+                            temps.add((out.offset, out.size))
+                        else:
+                            temps.discard((out.offset, out.size))
+                        continue
+                    if out.space != "register":
+                        continue
+                    if reads:
+                        tainted.add((out.offset, out.size))
+                    else:
+                        tainted = {k for k in tainted if not (
+                            out.offset <= k[0] and k[0] + k[1] <= out.offset + out.size)}
+                if used:
                     break
+            if not used:
+                used = any(hit(ret, tainted) for _ in (0,))
+            result = used
         self._entry_arg_read_first_cache = (self._sleigh_instructions, result)
         return result
 

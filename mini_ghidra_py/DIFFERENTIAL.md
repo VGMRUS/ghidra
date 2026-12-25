@@ -2014,8 +2014,13 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   s30_reg_entry 62/97, s30_foo 17/24, s30_sig 67/69, s31_ret 24/25 sin cambio;
   pytest 27 failed / 625 passed (igual). Sin la exclusión de flags, la regla
   rompía `x32_edx_then_slot2_ret` y `x32_slot2_test_edx` (`test edx` no es uso).
+  Versión final (17:45): EDX/RDX cuenta sólo si su valor (propagado por p-code,
+  incluidos temporales `unique`) llega al registro de retorno o a STORE/CALL;
+  las copias muertas no cuentan. s32_stack2 9/10 (sólo falla
+  `x32_slot2_slot1_no_edx`), s32_stack 10/12, s32_truths 7/10, s30/s31 sin
+  cambio; pytest 27 failed / 625 passed (igual).
   Límites: no modela slot 1 vivo como disparador (`x32_slot2_slot1_no_edx`),
-  ni CFG real.
+  ni CFG real (escaneo en orden de direcciones).
 - **Pendiente s32 (17:42): punto de integración de la regla slot 2.**
   `_process_entry_stack_name` (decompiler.py ~2073) nombra slot 0 y 1 como
   `param_N` y el resto como `in_stack_*`. Para portar la hipótesis A hay que
