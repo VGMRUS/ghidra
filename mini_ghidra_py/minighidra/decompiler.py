@@ -5770,6 +5770,19 @@ class SemanticDecompiler:
                                 )
                             )
                         ) and not getattr(self, "_x86_process_entry", False):
+                            if (
+                                ret_bits == 32
+                                and getattr(self, "_saw_value_return", False)
+                                and str(getattr(self, "_return_type", "") or "")
+                                in {"int", "uint", "short", "ushort", "int16_t", "uint16_t"}
+                            ):
+                                # Verdad Ghidra 12.2 (corpus libc, s33, c248/c251):
+                                # una constante de 32 bits no tiene tipo propio;
+                                # al unirse con otro `return` de 32 bits (`a - b`)
+                                # el tipo es el del otro: `int fn(...)`.
+                                keep_prior_return_type = True
+                            else:
+                                keep_prior_return_type = False
                             # Verdad Ghidra 12.2 (corpus libc, s33): un retorno
                             # constante, o un phi solo de constantes (`mov eax,
                             # 0x16` / `xor eax,eax` en ramas), no tiene tipo propio:
@@ -5778,7 +5791,8 @@ class SemanticDecompiler:
                             # constante (`xor eax,eax; ret`, `mov eax,0x16; ret`)
                             # no tiene tipo propio; el registro de retorno se
                             # imprime con su ancho completo: `undefined8 fn(...)`.
-                            self._return_type = f"undefined{self.pointer_size}"
+                            if not keep_prior_return_type:
+                                self._return_type = f"undefined{self.pointer_size}"
                         elif ret_bits in (8, 16, 32) and ret_bits < self.bits:
                             self._return_type = "int" if ret_bits == 32 else f"int{ret_bits}_t"
                         elif write_bits == 64:

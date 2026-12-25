@@ -409,3 +409,10 @@ Nunca se usaron para ajustar reglas ni para mirar errores.
   c090 (`uint`→`int`); c094 (`undefined1`→`int`); c248, c251 (`int`→`undefined8`); c263 (`long`→`undefined8`);
   c268 (`undefined1`→`long`); c285 (`ulong`→`int`).
 - Lección de método: tras medir otra versión, regenerar siempre los artefactos con HEAD antes de leer diagnósticos.
+
+### Hora 5 (inicio 21:40:58 UTC), primera regla (21:43 UTC)
+Constante de 32 bits en un `return` no tipa el retorno si otro `return` de 32 bits ya lo tipó (`int`/`uint`):
+Ghidra une los tipos de los retornos. Caso: c248 (`return -1` + `return a - b`) → `int fn(...)`.
+- corpus120 retorno 100 → **101/120**; holdout34 28 → **29/40**; pool37 29 (sin cambio); fresh40 29 → **31/40**.
+- Tipos y firmas sin cambio; specs s30–s33 sin regresión; suite 24F = línea base.
+- Medición regenerada con HEAD tras el cambio (ver lección de 21:28).
