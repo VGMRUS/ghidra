@@ -2213,3 +2213,4 @@ difieren en algo de esta lista.
 - **Muestra nueva (21:26 UTC), 40 casos seed 77, nunca usados:** retorno 27→29/40 (confirmado); tipos 48/62 y firmas 31/40 sin cambio (las mejoras de tipos de la hora no se confirman fuera de corpus120); exactos 2/40.
 - **Corrección 21:28 UTC:** el diagnóstico de c164 de 21:27 usaba un `.cmp` obsoleto; con HEAD c164 coincide. Muestra nueva con HEAD: retorno 29/40 (11 fallos documentados en evidence/s33/README.md).
 - **Hora 5, 21:43 UTC:** constante de 32 bits en retorno conserva el tipo `int`/`uint` de otro retorno de 32 bits (c248). corpus120 retorno 101/120; holdout34 29/40; fresh40 31/40 (muestra nueva); sin regresiones.
+- **Hora 5, 21:46 UTC:** la comprobación del registro alto de retorno (`rdx`) ya no registra una lectura de 64 bits de la entrada (`int param_3` en lugar de `long`). corpus120 tipos 106/179; holdout34 tipos 31/63, firmas 20/40; sin regresiones.

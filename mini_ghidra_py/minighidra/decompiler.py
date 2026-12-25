@@ -5600,10 +5600,13 @@ class SemanticDecompiler:
                     None,
                 )
                 if high_register is not None:
-                    initial_high = self._initial_register(high_register)
-                    high_value = state.registers.get(high_register, initial_high)
+                    # Verdad Ghidra 12.2 (corpus libc, s33, h006/C): comprobar si
+                    # el registro alto fue escrito NO debe registrar una lectura
+                    # de 64 bits de la entrada (`param_3` pasaba a `long`). Sin
+                    # escritura no hay entrada en `state.registers`.
+                    high_value = state.registers.get(high_register)
                     if (
-                        high_value != initial_high
+                        high_value is not None
                         and self._callers_use_register_pair_before_write(
                             self._function, return_family, high_register
                         )

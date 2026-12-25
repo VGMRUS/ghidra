@@ -416,3 +416,11 @@ Ghidra une los tipos de los retornos. Caso: c248 (`return -1` + `return a - b`) 
 - corpus120 retorno 100 → **101/120**; holdout34 28 → **29/40**; pool37 29 (sin cambio); fresh40 29 → **31/40**.
 - Tipos y firmas sin cambio; specs s30–s33 sin regresión; suite 24F = línea base.
 - Medición regenerada con HEAD tras el cambio (ver lección de 21:28).
+
+### Hora 5, 21:46 UTC: la comprobación del registro alto de retorno no ensancha la entrada
+Causa (verificada con trazas, no supuesta): al retornar, `decompile` comprueba si `rdx` (registro alto de retorno)
+fue escrito llamando a `_initial_register('rdx')` SIN ancho. Ese default (64) registra `in_RDX`/`param_3` a 64 bits
+aunque la función solo use `edx`, así que `int param_3` pasaba a `long param_3` (h006; mínimo `cmp edx,0x3b; ...; mov eax,-1; ret`).
+Corrección: comparar con `state.registers.get(rdx)` (sin escritura = sin entrada), sin efecto secundario.
+- corpus120 tipos 105 → **106/179**; holdout34 tipos 29 → **31/63**, firmas 19 → **20/40**; fresh40 sin cambio (48/62); pool37 sin cambio.
+- Retorno sin cambio. Specs s30–s33 sin regresión. Suite 24F = línea base.
