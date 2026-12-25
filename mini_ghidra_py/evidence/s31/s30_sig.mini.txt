@@ -20,7 +20,7 @@ x86_64_668907c3	x86_64	668907c3	void processEntry entry(void) { undefined2 in_AX
 x86_64_488907c3	x86_64	488907c3	void processEntry entry(void) { undefined8 in_RAX; undefined8 *in_RDI; *in_RDI = in_RAX; return; }
 x86_64_8a07c3	x86_64	8a07c3	undefined1 processEntry entry(void) { undefined1 *in_RDI; return *in_RDI; }
 x86_64_0fb607c3	x86_64	0fb607c3	undefined1 processEntry entry(void) { undefined1 *in_RDI; return *in_RDI; }
-x86_64_0fbe07c3	x86_64	0fbe07c3	int processEntry entry(void) { undefined8 in_RDI; return (int)*(undefined1 *)in_RDI; }
+x86_64_0fbe07c3	x86_64	0fbe07c3	int processEntry entry(void) { char *in_RDI; return (int)*in_RDI; }
 x86_64_0fb707c3	x86_64	0fb707c3	undefined2 processEntry entry(void) { undefined2 *in_RDI; return *in_RDI; }
 x86_64_488b4708c3	x86_64	488b4708c3	undefined8 processEntry entry(void) { undefined8 *in_RDI; return *(undefined8 *)(in_RDI + 8); }
 x86_64_8937c3	x86_64	8937c3	void processEntry entry(void) { undefined4 in_ESI; undefined4 *in_RDI; *in_RDI = in_ESI; return; }

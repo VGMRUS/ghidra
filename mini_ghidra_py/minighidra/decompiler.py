@@ -969,6 +969,7 @@ class SemanticDecompiler:
         self._declared_signature = None
         self._pending_declared_signature = None
         self._pending_entry_return = None
+        self._signed_pointee = {}
         self._return_types = []
         self._entry_return_address_register = (
             ("rbp" if self.bits == 64 else "ebp") if self._x86_process_entry else None
@@ -8231,6 +8232,19 @@ class SemanticDecompiler:
         if kind in {"load", "typed_load", "aggregate_load", "fp_load", "fp_int_load"}:
             pointer = self._expression_child_ast(expression.args[0])
             is_typed_load = kind in {"typed_load", "aggregate_load"}
+            pointer_source = expression.args[0] if expression.args else None
+            if (
+                kind == "load"
+                and getattr(self, "_x86_process_entry", False)
+                and pointer_source is not None
+                and pointer_source.kind == "var"
+                and getattr(self, "_signed_pointee", {}).get(str(pointer_source.value))
+                == expression.bits
+            ):
+                # Puntero tipado por una carga con extension con signo: el
+                # desreferencio se imprime sin cast (verdad Ghidra 12.2:
+                # `char *in_RDI; return (int)*in_RDI;`).
+                return CUnary("*", pointer)
             if is_typed_load:
                 ctype = expression.value
                 type_name = f"{getattr(ctype, 'name', ctype)} *"
@@ -8283,6 +8297,21 @@ class SemanticDecompiler:
                 if kind == "sext"
                 else _ghidra_unsigned_type(expression.bits, self.bits)
             )
+            if (
+                kind == "sext"
+                and getattr(self, "_x86_process_entry", False)
+                and source.kind == "load"
+                and source.args
+                and source.args[0].kind == "var"
+            ):
+                # Verdad Ghidra 12.2 (sondas vivas x86-64): una carga con
+                # extension con signo tipa su puntero como `char *` (8 bits),
+                # `short *` (16), `int *` (32): `0fbe07c3` -> `char *in_RDI;
+                # return (int)*in_RDI;`, `0fbf07c3` -> `short *in_RDI;`,
+                # `4863 07c3` -> `int *in_RDI; return (long)*in_RDI;`.
+                if not hasattr(self, "_signed_pointee"):
+                    self._signed_pointee = {}
+                self._signed_pointee[str(source.args[0].value)] = source.bits
             value = self._expression_child_ast(source)
             source_bits = source.bits or expression.bits
             if source_bits == expression.bits:
@@ -8861,6 +8890,11 @@ class SemanticDecompiler:
         pointer = self._render(pointer_expression)
         if pointer_expression.kind == "var":
             name = str(pointer_expression.value)
+            if (
+                getattr(self, "_x86_process_entry", False)
+                and getattr(self, "_signed_pointee", {}).get(name) == expression.bits
+            ):
+                return f"*{pointer}"
             if self._x86_process_entry and self._variable_type_name(name) is None:
                 # Ghidra types an untyped live-in value as `undefinedN *` from
                 # the access itself and prints the dereference without a cast
@@ -10218,6 +10252,10 @@ class SemanticDecompiler:
                 width = self._input_variable_bits(name)
                 types[name] = _ghidra_unsigned_type(width, machine_bits)
                 continue
+        for name, bits in getattr(self, "_signed_pointee", {}).items():
+            pointee = {8: "char", 16: "short", 32: "int", 64: "long"}.get(bits)
+            if pointee is not None:
+                types[name] = f"{pointee} *"
         return types
 
     def _usage_candidates(self, body: list[str]) -> list[str]:

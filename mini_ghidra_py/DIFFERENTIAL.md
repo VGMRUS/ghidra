@@ -1873,11 +1873,19 @@ salían como `void entry(void)`), decompila con `Analyzer.pseudocode` y escribe
 |---|---|---|---|
 | `s30_reg_entry` | 97 | 62/97 | **62/97** |
 | `s30_foo` | 24 | 17/24 | **17/24** |
-| `s30_sig` | 69 | 64/69 | **66/69** |
+| `s30_sig` | 69 | 64/69 | **67/69** |
 | `s31_ret` | 25 | 24/25 | **24/25** |
+| `s32_ptr` (nuevo, verdades vivas 17:24-17:26) | 6 | — | **5/6** |
 
 Suite: **27 failed, 625 passed, 279 subtests** (mismo conjunto de fallos que
 al empezar la sesión; ningún test nuevo en rojo).
+
+**Oráculo vivo reconstruido.** `tools/live_run.py <arch> <hex>` construye el
+ELF (`e_entry` par), lanza `support/pyghidraRun -H` de Ghidra 12.2 con
+`-cspec gcc` y ejecuta `tools/live_probe.py` (DecompInterface sobre 0x1000).
+Requiere `JAVA_HOME` = el `java-runtime` de jdk4py y permisos de ejecución en
+`GPL/DemanglerGnu/os/linux_x86_64` (si no, el decompilador falla al arrancar).
+Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_ptr.json`.
 
 **Cambios de la sesión (motor).**
 
@@ -1895,9 +1903,17 @@ al empezar la sesión; ningún test nuevo en rojo).
    `0fbe07c3` → `int processEntry entry(void){char *in_RDI;return (int)*in_RDI;}`.
    Se conserva el `(int)`, sólo se quitan `zext`/`trunc` al imprimir el retorno
    (un `zext` a 64 bits del `movsx eax` sigue sin cast), y el tipo de retorno de
-   un `sext` a 32 bits es `int`. Quedan `char *in_RDI` (Ghidra) vs `undefined8
-   in_RDI` (mini) y el cast `(undefined1 *)` en vez de `*in_RDI`: tipado de
-   punteros por ancho de carga, pendiente.
+   un `sext` a 32 bits es `int`.
+4. **Puntero tipado por carga con extensión con signo** (verdades vivas
+   medidas con `live_run.py`): `0fbe07c3` → `int …{char *in_RDI;return
+   (int)*in_RDI;}`; `0fbf07c3` → `int …{short *in_RDI;return (int)*in_RDI;}`;
+   `486307c3` (movsxd) → `long …{int *in_RDI;return (long)*in_RDI;}`. Con
+   extensión sin signo se mantiene `undefinedN *`: `0fb607c3` → `undefined1
+   …{undefined1 *in_RDI;return *in_RDI;}`, `0fb707c3` → `undefined2 *`.
+   Se registra el ancho del load firmado por puntero (`_signed_pointee`), el
+   puntero se declara `char *`/`short *`/`int *`/`long *` y el desreferencio
+   sale sin cast. Corrección de robustez: los stubs de tests sin
+   `_x86_process_entry` usan `getattr(..., False)`.
 
 **Lo que sigue pendiente (verificado en esta sesión).**
 
@@ -1913,9 +1929,12 @@ al empezar la sesión; ningún test nuevo en rojo).
   `int param_3` + `in_stack_00000008`. Causa NO verificada: el caso encaja con
   la regla de pila §s31-q (dos slots leídos, hueco más bajo = 1) pero mini
   aún no aplica la regla para ese par; no asumir la causa sin sonda.
+- `89f8c7072a000000c3` (`s32_ptr`): único caso no idéntico de la sesión.
 - `8d442404c3` (x32): `lea` a un slot de pila → Ghidra `undefined1 *…(undefined4
   param_1,undefined4 param_2,undefined1 param_3){return &param_3;}`.
-- `0fbe07c3` (ver punto 3): `char *in_RDI` y cast del load.
+- `0fbe07c3` y las variantes del punto 4 ya coinciden. Sigue pendiente
+  `0fbec7c3` (movsx de un subregistro: Ghidra `int …{char in_BH;return
+  (int)in_BH;}`), que no es un load y no se ha portado.
 - `arm_04d04de2…` y `thumb_10b500f0…` (push/pop) no se tocaron.
 - `test_arm_print.py::test_nested_deref_inlines_temporaries`,
   `test_collapse.py::…loop_condition…`, `test_install_switch_defaults.py` ×4,
