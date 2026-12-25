@@ -166,9 +166,9 @@ x86_8b442404c3	IDENTICO	x86	8b442404c3
 x86_8b442408c3	IDENTICO	x86	8b442408c3
   ghidra: undefined4 processEntry entry(void){undefined4 in_stack_00000008; return in_stack_00000008;}
   mini  : undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }
-x86_8b4424048b	DIFIERE	x86	8b4424048b54240801d0c3
+x86_8b4424048b	IDENTICO	x86	8b4424048b54240801d0c3
   ghidra: int processEntry entry(undefined4 param_1,undefined4 param_2,int param_3,int param_4){return param_3 + param_4;}
-  mini  : int processEntry entry(undefined4 param_1, undefined4 param_2, int param_3) { int in_stack_00000008; return param_3 + in_stack_00000008; }
+  mini  : int processEntry entry(undefined4 param_1, undefined4 param_2, int param_3, int param_4) { return param_3 + param_4; }
 x86_8b4508c3	IDENTICO	x86	8b4508c3
   ghidra: undefined4 processEntry entry(void){int unaff_retaddr; return *(undefined4 *)(unaff_retaddr + 8);}
   mini  : undefined4 processEntry entry(void) { int unaff_retaddr; return *(undefined4 *)(unaff_retaddr + 8); }

@@ -2087,3 +2087,14 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   (`int in_ECX` en Ghidra, mini `undefined4 *in_ECX`): backlog de punteros, no la regla.
   Estimación honesta de generalización de la regla slot 2 sobre controles no usados
   para diseñarla: holdout2 4/6 (fallos de signo y tipo x64) y holdout3 5/6 (fallo de tipo).
+
+- **Cierre sesión 32 (18:12:12 UTC, inicio 17:11:56; ≥1 h real verificada con `date`).**
+  Commits de la hora: 988ed7be, 6764c510, f7d4ddbc, 6a1388f7, a9ae611a, 0dd50565,
+  18f93adb, 0ad22ca8, f41d6e96, 283fbf71, 983ffa8f, c4493adb, 5468acd7, 7320b828,
+  a768435e, 84440dec + cierre. Estado final: s30_reg_entry 63/97, s30_foo 17/24,
+  s30_sig 67/69, s31_ret 24/25, s32_stack 12/12, s32_stack2 10/10, s32_stack3 5/5,
+  s32_truths 7/10; controles holdout2 4/6 y holdout3 5/6 (no usados para diseñar).
+  Pytest 27 failed / 625 passed / 279 subtests (igual que la base).
+  Pendiente: tipado de punteros/enteros (`in_ECX`, `long`/`uint` en x64), signo de
+  expresión (`-` vs `+`), CONCAT44, subregistros BH, y la regla de slot 2 sigue siendo
+  una aproximación lineal sin CFG.
