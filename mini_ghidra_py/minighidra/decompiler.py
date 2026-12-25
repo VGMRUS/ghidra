@@ -970,6 +970,7 @@ class SemanticDecompiler:
         self._pending_declared_signature = None
         self._pending_entry_return = None
         self._signed_pointee = {}
+        self._signed_value_inputs = {}
         self._return_types = []
         self._entry_return_address_register = (
             ("rbp" if self.bits == 64 else "ebp") if self._x86_process_entry else None
@@ -8300,6 +8301,20 @@ class SemanticDecompiler:
             if (
                 kind == "sext"
                 and getattr(self, "_x86_process_entry", False)
+                and source.kind == "var"
+                and str(source.value).startswith("in_")
+            ):
+                # Verdad Ghidra 12.2: una entrada leida solo por extension con
+                # signo se declara con el tipo firmado de la fuente y el cast
+                # es uno solo: `movsx eax, di` -> `int processEntry
+                # entry(void){short in_DI; return (int)in_DI;}`; `movsxd rax,
+                # edi` -> `long …{int in_EDI; return (long)in_EDI;}`.
+                if not hasattr(self, "_signed_value_inputs"):
+                    self._signed_value_inputs = {}
+                self._signed_value_inputs[str(source.value)] = source.bits
+            if (
+                kind == "sext"
+                and getattr(self, "_x86_process_entry", False)
                 and source.kind == "load"
                 and source.args
                 and source.args[0].kind == "var"
@@ -8324,7 +8339,11 @@ class SemanticDecompiler:
                     if kind == "sext"
                     else _ghidra_unsigned_type(source_bits, self.bits)
                 )
-                if source.kind != "load":
+                if source.kind != "load" and not (
+                    getattr(self, "_x86_process_entry", False)
+                    and source.kind == "var"
+                    and str(source.value) in getattr(self, "_signed_value_inputs", {})
+                ):
                     # Verdad Ghidra 12.2: `0fbe07c3` -> `int processEntry
                     # entry(void){char *in_RDI; return (int)*in_RDI;}` -- un
                     # solo cast exterior sobre la carga, nunca un cast interno
@@ -10256,6 +10275,8 @@ class SemanticDecompiler:
             pointee = {8: "char", 16: "short", 32: "int", 64: "long"}.get(bits)
             if pointee is not None:
                 types[name] = f"{pointee} *"
+        for name, bits in getattr(self, "_signed_value_inputs", {}).items():
+            types[name] = _ghidra_signed_type(bits, machine_bits)
         return types
 
     def _usage_candidates(self, body: list[str]) -> list[str]:

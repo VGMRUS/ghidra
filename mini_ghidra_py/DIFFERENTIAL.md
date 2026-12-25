@@ -1875,7 +1875,7 @@ salían como `void entry(void)`), decompila con `Analyzer.pseudocode` y escribe
 | `s30_foo` | 24 | 17/24 | **17/24** |
 | `s30_sig` | 69 | 64/69 | **67/69** |
 | `s31_ret` | 25 | 24/25 | **24/25** |
-| `s32_ptr` (nuevo, verdades vivas 17:24-17:26) | 6 | — | **5/6** |
+| `s32_truths` (nuevo, verdades vivas 17:24-17:30) | 10 | — | **7/10** |
 
 Suite: **27 failed, 625 passed, 279 subtests** (mismo conjunto de fallos que
 al empezar la sesión; ningún test nuevo en rojo).
@@ -1885,7 +1885,7 @@ ELF (`e_entry` par), lanza `support/pyghidraRun -H` de Ghidra 12.2 con
 `-cspec gcc` y ejecuta `tools/live_probe.py` (DecompInterface sobre 0x1000).
 Requiere `JAVA_HOME` = el `java-runtime` de jdk4py y permisos de ejecución en
 `GPL/DemanglerGnu/os/linux_x86_64` (si no, el decompilador falla al arrancar).
-Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_ptr.json`.
+Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.json`.
 
 **Cambios de la sesión (motor).**
 
@@ -1914,6 +1914,11 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_ptr.json`.
    puntero se declara `char *`/`short *`/`int *`/`long *` y el desreferencio
    sale sin cast. Corrección de robustez: los stubs de tests sin
    `_x86_process_entry` usan `getattr(..., False)`.
+5. **Entrada leída solo por extensión con signo** (verdades vivas): `0fbfc7c3`
+   → `int processEntry entry(void){short in_DI;return (int)in_DI;}`; `4863c7c3`
+   → `long …{int in_EDI;return (long)in_EDI;}`. Se declara la entrada con el
+   tipo firmado de la fuente y se imprime un solo cast (sin el cast interno
+   que antes añadía `sext` sobre una variable).
 
 **Lo que sigue pendiente (verificado en esta sesión).**
 
@@ -1929,12 +1934,17 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_ptr.json`.
   `int param_3` + `in_stack_00000008`. Causa NO verificada: el caso encaja con
   la regla de pila §s31-q (dos slots leídos, hueco más bajo = 1) pero mini
   aún no aplica la regla para ese par; no asumir la causa sin sonda.
-- `89f8c7072a000000c3` (`s32_ptr`): único caso no idéntico de la sesión.
+- `89f8c7072a000000c3` (`s32_truths`): `CONCAT44` con el registro alto
+  `in_register_0000003c` (desplazamiento RDI+4).
+- Los dos subregistros BH de arriba aparecen también en `s32_truths`.
 - `8d442404c3` (x32): `lea` a un slot de pila → Ghidra `undefined1 *…(undefined4
   param_1,undefined4 param_2,undefined1 param_3){return &param_3;}`.
-- `0fbe07c3` y las variantes del punto 4 ya coinciden. Sigue pendiente
-  `0fbec7c3` (movsx de un subregistro: Ghidra `int …{char in_BH;return
-  (int)in_BH;}`), que no es un load y no se ha portado.
+- `0fbe07c3` y las variantes del punto 4 ya coinciden. **Subregistros `AH..BH`
+  (sin REX, rm=4..7)**: Ghidra declara la entrada `in_BH` (`0fbec7c3` → `int
+  …{char in_BH;return (int)in_BH;}`; `0fb6c7c3` → `undefined1 …{undefined1
+  in_BH;return in_BH;}`), mientras mini modela BH como `in_BL >> 8 & 0xff` sobre
+  el registro completo de RBX. Requiere un modelo de subregistros de entrada
+  (varnode propio por byte alto), no un cambio de texto.
 - `arm_04d04de2…` y `thumb_10b500f0…` (push/pop) no se tocaron.
 - `test_arm_print.py::test_nested_deref_inlines_temporaries`,
   `test_collapse.py::…loop_condition…`, `test_install_switch_defaults.py` ×4,
