@@ -1,0 +1,18 @@
+h3_slot2_mov_eax_only	IDENTICO	x86	8b4424088b4c2404c3
+  ghidra: undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }
+  mini  : undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }
+h3_slot2_add_slot0	DIFIERE	x86	8b4424088b0401c3
+  ghidra: undefined4 processEntry entry(void) { int in_ECX; int in_stack_00000008; return *(undefined4 *)(in_ECX + in_stack_00000008); }
+  mini  : undefined4 processEntry entry(void) { undefined4 *in_ECX; int in_stack_00000008; return *(undefined4 *)(in_ECX + in_stack_00000008); }
+h3_slot2_plus_edx_shift	IDENTICO	x86	8b44240801d0c1e003c3
+  ghidra: int processEntry entry(int param_1,undefined4 param_2,undefined4 param_3,int param_4) { return (param_4 + param_1) * 8; }
+  mini  : int processEntry entry(int param_1, undefined4 param_2, undefined4 param_3, int param_4) { return (param_4 + param_1) * 8; }
+h3_slot2_neg	IDENTICO	x86	8b442408f7d8c3
+  ghidra: int processEntry entry(void) { int in_stack_00000008; return -in_stack_00000008; }
+  mini  : int processEntry entry(void) { int in_stack_00000008; return -in_stack_00000008; }
+h3_x64_slot2_add_rcx	IDENTICO	x86_64	488b4424104801c8c3
+  ghidra: long processEntry entry(void) { long in_RCX; long in_stack_00000010; return in_stack_00000010 + in_RCX; }
+  mini  : long processEntry entry(void) { long in_RCX; long in_stack_00000010; return in_stack_00000010 + in_RCX; }
+h3_slot2_or_edx	IDENTICO	x86	8b44240809d0c3
+  ghidra: uint processEntry entry(uint param_1,undefined4 param_2,undefined4 param_3,uint param_4) { return param_4 | param_1; }
+  mini  : uint processEntry entry(uint param_1, undefined4 param_2, undefined4 param_3, uint param_4) { return param_4 | param_1; }

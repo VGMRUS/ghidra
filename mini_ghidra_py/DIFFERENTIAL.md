@@ -2079,3 +2079,11 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   **Aviso de honestidad:** esta siembra la guió un caso que también está en
   `s32_stack`, así que ese 12/12 NO es evidencia independiente. El control puro
   (`s32_holdout2`) no se movió (4/6).
+
+- **Tercer control, NO usado para tocar la regla (`evidence/s32/s32_holdout3.json`, 17:55): 5/6.**
+  Todos los casos de slot 2 correctos: `mov eax,[esp+8]` solo → local; `add eax,[esp]`
+  → local (in_ECX/ slot 2 locales); `shl`/`add` con EDX → param; `neg` sin EDX → local;
+  x64 `add rax,rcx` → local; `or eax,edx` → param. Único fallo: tipo del puntero
+  (`int in_ECX` en Ghidra, mini `undefined4 *in_ECX`): backlog de punteros, no la regla.
+  Estimación honesta de generalización de la regla slot 2 sobre controles no usados
+  para diseñarla: holdout2 4/6 (fallos de signo y tipo x64) y holdout3 5/6 (fallo de tipo).
