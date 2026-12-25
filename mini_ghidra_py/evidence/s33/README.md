@@ -1,0 +1,36 @@
+# Corpus neutro s33: funciones hoja de libc.a frente a Ghidra 12.2 vivo
+
+- Corpus: `corpus_libc_leaf120.json` (120 funciones x86-64, semilla 33, generador
+  `tools/corpus_build.py` sobre los objetos de `libc.a`). `corpus_libc_leaf.json`
+  son las primeras 40 del mismo muestreo.
+- Oráculo: Ghidra 12.2 vivo con `tools/live_fn.py` / `live_probe_fn.py`
+  (stub `ret` como entry en 0x1000, función en 0x1010, nombre `fn`). Es modelo
+  de función normal, NO `processEntry`.
+- Espejo mini: `tools/mini_spec_run.py` con `"stub": true`.
+- Specs: `s33_corpus.json` (40) y `s33_corpus120.json` (120; las salidas vivas
+  están embebidas en el spec, no hace falta reejecutar el oráculo).
+- Métricas: `tools/corpus_metrics.py <spec>`.
+
+Regenerar la comparación:
+
+    .venv/bin/python tools/mini_spec_run.py evidence/s33/s33_corpus120.json
+    .venv/bin/python tools/corpus_metrics.py evidence/s33/s33_corpus120.json
+
+## Resultados (18:51 UTC, tras los cambios de s33)
+
+| Medida | 40 casos | 120 casos |
+|---|---|---|
+| idénticos exactos | 4/40 | **7/120** (5,8 %) |
+| tipo de retorno | 21/40 | **59/120** (49 %) |
+| número de parámetros | 36/40 | **105/120** (88 %) |
+| tipos de parámetro (por posición) | 16/51 | **45/179** (25 %) |
+| firma con todos los tipos | 9/40 | **17/120** (14 %) |
+| excepciones de mini | 0 | 0 |
+
+Base de la sesión (18:17, antes de tocar nada): 0/40 exactos, retorno 3/40,
+parámetros 36/40, tipos 0/51.
+
+Lectura honesta: el número exacto es bajo porque casi todos los cuerpos difieren
+en estructura (ramas volteadas, `goto`, `phi` sin fundir), nombres de locales
+(`uVar1`, `iVar1`) y tipos de puntero. El corpus sí es neutro en contenido
+(no se eligió por dificultad), pero sólo cubre funciones hoja.
