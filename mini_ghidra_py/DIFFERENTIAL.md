@@ -2191,3 +2191,4 @@ difieren en algo de esta lista.
 - **Décima tanda (19:28 UTC).** Acceso `*(T *)(name + k)` no marca `name` como `T *` (cae a `long`). Tipos de parámetro corpus120 50→74/179; holdout34 21→28/63; s30_sig 67→68; sin fallos nuevos.
 - **Undécima tanda (19:30 UTC).** Destino de store `*(T *)p = ...>>...` de 32 bits → `uint *`. Tipos de parámetro corpus120 74→80/179; sin regresiones.
 - **Intento revertido (19:33 UTC).** Parámetro sin tipo inferido → `undefinedN` (live c058) mejora ptypes 80→86, pero rompe 2 tests `uint64_t` (CALL_SAMPLE) sin salida viva de su convención. Revertido; pendiente captura viva.
+- **Diagnóstico nº de parámetros (19:34 UTC).** 15/120 diferencias; causa dominante: lecturas de entrada que alimentan registros muertos (Ghidra ActionDeadCode antes de ParamID). Pendiente liveness.

@@ -119,3 +119,14 @@ como `long param_7`, que Ghidra processEntry no trata como parámetro (regla de
 slot ≥3 local de s32). Los dos tests que fijan `uint64_t` codifican esta
 sobre-siembra; NO se cambian. Pendiente: corregir la sobre-siembra y luego
 re-fixturear con esta salida viva.
+
+### Diagnóstico de nº de parámetros (19:34 UTC, corpus120: 15 diferencias)
+
+Causa dominante: lecturas de registro de entrada que solo alimentan registros
+muertos. Ej. c010 `mov r10d, ecx; mov eax,0xdd; syscall; ...`: Ghidra elimina el
+código muerto (r10 no se consume: `syscall` no tiene entradas de registro) y
+emite `undefined8 fn(void)`; mini cuenta `rcx` como `param_4` porque registra la
+lectura en `mov r10d, ecx` (`_record_parameter_sources`, `use_kind`). Afecta a
+c010, c019, c067, c091, c108 y similares.
+Arreglo correcto: liveness (ActionDeadCode) antes de sembrar parámetros. No es un
+cambio local; pendiente. No intentado en s33 por riesgo de regresión.
