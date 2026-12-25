@@ -1691,6 +1691,7 @@ class SemanticDecompiler:
         the width of the read too (`undefined4 param_1` for `mov eax, edx`,
         `long param_1` for `add rax, rdx`).
         """
+        read_width = width
         width = width or self.bits
         if self._declared_signature is not None:
             parameter_name = self._input_parameter_names_by_register.get(family)
@@ -1718,9 +1719,12 @@ class SemanticDecompiler:
         if family in self._argument_index:
             index = self._argument_index[family] + 1
             name = f"param_{index}"
-            self._input_register_widths[name] = max(
-                self._input_register_widths.get(name, 0), width
-            )
+            if read_width is not None:
+                # Verdad Ghidra 12.2 (s33 hora 5): una consulta sin ancho
+                # (comprobacion interna) no es una lectura del parametro.
+                self._input_register_widths[name] = max(
+                    self._input_register_widths.get(name, 0), width
+                )
             return _var(name, width)
         return _var(self._input_register_name(family, width, register_name), width)
 

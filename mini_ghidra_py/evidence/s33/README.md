@@ -424,3 +424,10 @@ aunque la función solo use `edx`, así que `int param_3` pasaba a `long param_3
 Corrección: comparar con `state.registers.get(rdx)` (sin escritura = sin entrada), sin efecto secundario.
 - corpus120 tipos 105 → **106/179**; holdout34 tipos 29 → **31/63**, firmas 19 → **20/40**; fresh40 sin cambio (48/62); pool37 sin cambio.
 - Retorno sin cambio. Specs s30–s33 sin regresión. Suite 24F = línea base.
+
+### Hora 5, 21:48 UTC: consultas internas sin ancho no registran el parámetro
+Generaliza la corrección anterior: `_initial_register(family)` sin ancho (4 llamadas internas) registraba
+`param_N` a 64 bits. Ahora solo las lecturas con ancho explícito ensanchan `param_N`.
+- corpus120 tipos 106 → **109/179**, firmas 63 → **65/120**; holdout34 tipos 31 → **32/63**, firmas 20/40;
+  pool37 tipos 33 → **35/54**, firmas 17 → **18/37**; fresh40 sin cambio (48/62, 31/40).
+- Retorno sin cambio. Specs s30–s33 sin regresión. Suite 24F = línea base.
