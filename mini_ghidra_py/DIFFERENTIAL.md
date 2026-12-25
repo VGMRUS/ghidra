@@ -2187,3 +2187,4 @@ difieren en algo de esta lista.
   de 32 bits → `uint` (Ghidra). Corpus120: retorno 59→**76/120**; sin cambio en el
   resto de métricas; specs sin cambio; sin fallos nuevos (24F).
 - **Séptima tanda (19:04 UTC).** `and` de 16 bits con constante ≤0xFFFF → `ushort`. Corpus120 retorno 76→83/120; holdout34 retorno 20→23/40; sin regresiones.
+- **Octava/novena tanda (19:26 UTC).** Retorno `phi` de constantes → `undefined8`; retorno `phi` con `and/or/xor/lshr` de 32 bits → `uint`. Corpus120 retorno 83→88/120; holdout34 23→26/40; sin regresiones.

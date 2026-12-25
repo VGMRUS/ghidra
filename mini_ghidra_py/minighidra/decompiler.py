@@ -339,6 +339,14 @@ def _return_register_write_bits(instructions, return_register: str) -> int:
     return 0
 
 
+def _strip_casts(expression: _Expr) -> _Expr:
+    """Quita zext/sext/cast exteriores sin tocar la operacion interna."""
+    node = expression
+    while node.kind in ("zext", "sext", "cast", "trunc") and node.args:
+        node = node.args[0]
+    return node
+
+
 def _strip_return_widening(expression: _Expr) -> _Expr:
     """Elide el ensanchado del registro de retorno en el arbol de retorno.
 
@@ -5691,8 +5699,15 @@ class SemanticDecompiler:
                             # word [..]; and eax,0x800; ret` -> `ushort fn(...)`.
                             self._return_type = "ushort"
                         elif (
-                            return_tree.kind == "op"
-                            and return_tree.value in {"and", "or", "xor", "lshr"}
+                            (
+                                return_tree.kind == "op"
+                                and return_tree.value in {"and", "or", "xor", "lshr"}
+                                or any(
+                                    _strip_casts(a).kind == "op"
+                                    and _strip_casts(a).value in {"and", "or", "xor", "lshr"}
+                                    for a in (self._phi_values(return_tree) or ())
+                                )
+                            )
                             and ret_bits == 32
                             and not getattr(self, "_x86_process_entry", False)
                         ):
@@ -5700,9 +5715,14 @@ class SemanticDecompiler:
                             # bit a bit o de desplazamiento logico es `uint` (`and
                             # eax,0x100f; ret` -> `uint fn(...)`), no `int`.
                             self._return_type = "uint"
-                        elif return_tree.kind == "const" and not getattr(
-                            self, "_x86_process_entry", False
-                        ):
+                        elif (
+                            return_tree.kind == "const"
+                            or self._phi_all_const(return_tree)
+                        ) and not getattr(self, "_x86_process_entry", False):
+                            # Verdad Ghidra 12.2 (corpus libc, s33): un retorno
+                            # constante, o un phi solo de constantes (`mov eax,
+                            # 0x16` / `xor eax,eax` en ramas), no tiene tipo propio:
+                            # `undefined8 fn(...)` (c026).
                             # Verdad Ghidra 12.2 (corpus libc, s33): un retorno
                             # constante (`xor eax,eax; ret`, `mov eax,0x16; ret`)
                             # no tiene tipo propio; el registro de retorno se
@@ -10708,6 +10728,21 @@ class SemanticDecompiler:
         if declared:
             return declared
         return _ghidra_undefined_type(bits)
+
+    def _phi_values(self, return_tree):
+        """Entradas del phi al que apunta una variable de retorno, o None."""
+        if return_tree.kind != "var":
+            return None
+        for (phi_block, location), values in self._phi_inputs.items():
+            if str(self._phi_name(phi_block, location)) == str(return_tree.value):
+                return values
+        return None
+
+    def _phi_all_const(self, return_tree) -> bool:
+        """True si el valor de retorno es un phi cuyas entradas son todas
+        constantes (`phi_rax_loc_X` con valores `0x16` / `0`)."""
+        values = self._phi_values(return_tree)
+        return bool(values) and all(v.kind == "const" for v in values)
 
     def _merged_return_type(self) -> str:
         if not self._return_types:

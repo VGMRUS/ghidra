@@ -65,3 +65,12 @@ Diagnóstico pendiente (sin cambio de código): los 9 casos `void`→`long` (min
 `long`, Ghidra `void`), p. ej. c028, son bucles cuyo `rax` final es un phi de
 estados de bucle; Ghidra no lo trata como valor de retorno. No intentado: requiere
 la regla de "valor de retorno vivo en todas las salidas", no un ajuste de tipo.
+
+## Octava y novena tanda (19:26 UTC): phi de retorno
+
+- Retorno que es una variable `phi_*` cuyas entradas son todas constantes
+  (`mov eax,0x16` / `xor eax,eax` en ramas) → `undefined8` (c026, verdad Ghidra).
+- Retorno `phi_*` con alguna entrada `and/or/xor/lshr` de 32 bits (tras quitar
+  casts) → `uint` (c020, verdad Ghidra).
+- Corpus120: retorno 83 → **88/120**. Holdout34: retorno 23 → **26/40**.
+  Specs s30/s31/s32 sin cambio; suite 24F sin fallos nuevos.
