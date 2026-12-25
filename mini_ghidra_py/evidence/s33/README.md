@@ -373,3 +373,9 @@ Pendiente del pool37 (no tocado): `undefined4/undefined8` (Ghidra) vs `int` (min
 Verdad Ghidra (c193, c114): `return cond ? 0 : 0x10;` no tiene tipo propio (`undefined8`), igual que el
 phi de constantes. Se extiende la regla de retorno constante a `select` de dos brazos constantes (no bool).
 - pool37 (ya visto): retorno 24 → **26/37**. corpus120 y holdout34 sin cambio. Specs s30–s33 sin cambio; suite 24F.
+
+### Vigesimonovena (21:20 UTC): retorno que es una carga directa → `undefinedN`
+Verdad Ghidra (c185, c188): `return *(undefined4 *)(...)` sin operación es `undefined4 fn(...)`.
+Solo funciones normales; carga de 8/16/32/64 bits.
+- corpus120 retorno 99 → **100/120**; holdout34 27 → **28/40**; pool37 (visto) 26 → **29/37**.
+- Tipos y firmas sin cambio; specs s30–s33 sin cambio; suite 24F sin nuevos.

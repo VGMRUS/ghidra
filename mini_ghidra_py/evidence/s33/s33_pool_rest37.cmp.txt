@@ -36,13 +36,13 @@ c117	DIFIERE	x86_64	488b400864482b042500000000c3
   mini  : long fn(void) { uint64_t in_RAX; return *(undefined8 *)(in_RAX + 8) - *(undefined8 *)(fs_base + 0x0); }
 c118	DIFIERE	x86_64	488b47084885c0742d0f1f80000000004839f073054839307316488b40084885c075ed31c0c3662e0f1f840000000000b801000000c3c3
   ghidra: undefined8 fn(long param_1,ulong *param_2) { ulong *puVar1; puVar1 = *(ulong **)(param_1 + 8); if (puVar1 == (ulong *)0x0) { return 0; } while ((param_2 <= puVar1 || ((ulong *)*puVar1 < param_2))) { puVar1 = (ulong *)puVar1[1]; if (puVar1 == (ulong *)0x0) { return 0; } } return 1; }
-  mini  : int fn(long param_1, ulong param_2) { uint64_t phi_rax_loc_1020; if (*(undefined8 *)(param_1 + 8) == 0) { return *(undefined8 *)(param_1 + 8); } while (*(undefined8 *)phi_rax_loc_1020 < param_2) { phi_rax_loc_1020 = phi(*(undefined8 *)(param_1 + 8),*(undefined8 *)(phi_rax_loc_1020 + 8)); if (*(undefined8 *)(phi_rax_loc_1020 + 8) == 0) { return 0; } } return 1; }
+  mini  : undefined8 fn(long param_1, ulong param_2) { uint64_t phi_rax_loc_1020; if (*(undefined8 *)(param_1 + 8) == 0) { return *(undefined8 *)(param_1 + 8); } while (*(undefined8 *)phi_rax_loc_1020 < param_2) { phi_rax_loc_1020 = phi(*(undefined8 *)(param_1 + 8),*(undefined8 *)(phi_rax_loc_1020 + 8)); if (*(undefined8 *)(phi_rax_loc_1020 + 8) == 0) { return 0; } } return 1; }
 c126	DIFIERE	x86_64	488b4748644889042500030000c3
   ghidra: void fn(long param_1) { long in_FS_OFFSET; *(undefined8 *)(in_FS_OFFSET + 0x300) = *(undefined8 *)(param_1 + 0x48); return; }
   mini  : void fn(long param_1) { *(undefined8 *)(fs_base + 0x300) = *(undefined8 *)(param_1 + 0x48); return; }
 c129	DIFIERE	x86_64	6681c6ff3f488b07c1e20f6681e6ff7f09d648894424e866897424f0db6c24e8c3
   ghidra: void fn(void) { return; }
-  mini  : long fn(undefined8 *param_1) { return *(undefined8 *)(param_1); }
+  mini  : undefined8 fn(undefined8 *param_1) { return *(undefined8 *)(param_1); }
 c136	DIFIERE	x86_64	48b80000f0ffff0f00004889f289ff400fb6f648b90000000000f0ffff48c1e20c4821c24889f848c1e0084809f22500ff0f004809c24889f848c1e0204821c84809d0c3
   ghidra: ulong fn(uint param_1,ulong param_2) { return ((ulong)param_1 & 0xfffff000) << 0x20 | (param_2 & 0xffffff00) << 0xc | param_2 & 0xff | (ulong)((param_1 & 0xfff) << 8); }
   mini  : ulong fn(uint64_t param_1, ulong param_2) { return (ulong)(uint)param_1 << 0x20 & -0x100000000000 | param_2 << 0xc & 0xffffff00000 | (ulong)(uint)(uint)(uchar)param_2 | (ulong)(uint)((uint)((ulong)(uint)param_1 << 8) & 0xfff00); }
@@ -90,13 +90,13 @@ c183	DIFIERE	x86_64	488b46684863ff0fb704782500100000c3
   mini  : ushort fn(int param_1, long param_2) { return (uint)*(undefined2 *)(*(undefined8 *)(param_2 + 0x68) + (long)(int)param_1 * 2) & 0x1000; }
 c185	DIFIERE	x86_64	488b46784863ff8b04b8c3
   ghidra: undefined4 fn(int param_1,long param_2) { return *(undefined4 *)(*(long *)(param_2 + 0x78) + (long)param_1 * 4); }
-  mini  : int fn(int param_1, long param_2) { return *(undefined4 *)(*(undefined8 *)(param_2 + 0x78) + (long)(int)param_1 * 4); }
+  mini  : undefined4 fn(int param_1, long param_2) { return *(undefined4 *)(*(undefined8 *)(param_2 + 0x78) + (long)(int)param_1 * 4); }
 c187	DIFIERE	x86_64	31c085ff751189f2c1e20483c20881fe800000000f42c2c3
   ghidra: int fn(int param_1,uint param_2) { int iVar1; iVar1 = 0; if (param_1 == 0) { iVar1 = 0; if (param_2 < 0x80) { iVar1 = param_2 * 0x10 + 8; } } return iVar1; }
   mini  : int fn(uint64_t param_1, uint param_2) { uint64_t phi_rax_loc_1027; phi_rax_loc_1027 = phi(0,(ulong)(uint)(param_2 < 0x80 ? param_2 * 0x10 + 8 : 0)); return phi_rax_loc_1027; }
 c188	DIFIERE	x86_64	488b46784863ff8b04b8c3
   ghidra: undefined4 fn(int param_1,long param_2) { return *(undefined4 *)(*(long *)(param_2 + 0x78) + (long)param_1 * 4); }
-  mini  : int fn(int param_1, long param_2) { return *(undefined4 *)(*(undefined8 *)(param_2 + 0x78) + (long)(int)param_1 * 4); }
+  mini  : undefined4 fn(int param_1, long param_2) { return *(undefined4 *)(*(undefined8 *)(param_2 + 0x78) + (long)(int)param_1 * 4); }
 c190	DIFIERE	x86_64	48b8000000000000ff7f0f294424e8488b4c24f04889ca48c1f93e480fbaf23f4831c2488b4424e84809c24889d048f7d84809d048c1f83ff7d021c8c3
   ghidra: uint fn(ulong param_1) { ulong in_XMM0_Qb; param_1 = in_XMM0_Qb & 0x7fffffffffffffff ^ 0x7fff000000000000 | param_1; return ~((int)((uint)(-param_1 >> 0x20) | (uint)(param_1 >> 0x20)) >> 0x1f) & (uint)((long)in_XMM0_Qb >> 0x3e); }
   mini  : uint fn(__m128 float_param_1) { return ~(uint)((-(float_param_1 >> 0x40 & 0xffffffffffffffff & 0x7fffffffffffffff ^ 0x7fff000000000000 | (ulong)float_param_1) | float_param_1 >> 0x40 & 0xffffffffffffffff & 0x7fffffffffffffff ^ 0x7fff000000000000 | (ulong)float_param_1) >> 0x3f) & (uint)((float_param_1 >> 0x40 & 0xffffffffffffffff) >> 0x3e); }

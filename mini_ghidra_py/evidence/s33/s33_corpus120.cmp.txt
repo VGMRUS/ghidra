@@ -108,7 +108,7 @@ c035	DIFIERE	x86_64	4885ff741b8b87d002000085c07e11f7d08d04c506000000890631c0c30f
   mini  : undefined8 fn(long param_1, undefined4 *param_2) { if (*(undefined4 *)(param_1 + 0x2d0) == 0 || *(undefined4 *)(param_1 + 0x2d0) < 0) { *(undefined4 *)param_2 = (uint)((ulong)(uint)~*(undefined4 *)(param_1 + 0x2d0) * 8 + 6); return 0; } else { return 3; } }
 c036	DIFIERE	x86_64	64488b042510000000c3
   ghidra: undefined8 fn(void) { long in_FS_OFFSET; return *(undefined8 *)(in_FS_OFFSET + 0x10); }
-  mini  : long fn(void) { return *(undefined8 *)(fs_base + 0x10); }
+  mini  : undefined8 fn(void) { return *(undefined8 *)(fs_base + 0x10); }
 c037	DIFIERE	x86_64	8b0725ff0d000f890631c0c3
   ghidra: undefined8 fn(uint *param_1,uint *param_2) { *param_2 = *param_1 & 0xf000dff; return 0; }
   mini  : undefined8 fn(uint *param_1, uint *param_2) { *(undefined4 *)param_2 = *(undefined4 *)param_1 & 0xf000dff; return 0; }
@@ -258,7 +258,7 @@ c085	DIFIERE	x86_64	8b471085c07411488b5708488b074889d7ffe00f1f440000c3
   mini  : void fn(long param_1) { if (*(undefined4 *)(param_1 + 0x10) != 0) { } else { return; } }
 c086	DIFIERE	x86_64	488b07488b0a483948187404c30f1f0048894208c3
   ghidra: void fn(long *param_1,undefined8 param_2,long *param_3) { if (*(long *)(*param_1 + 0x18) == *param_3) { param_3[1] = *param_1; return; } return; }
-  mini  : long fn(undefined8 *param_1, uint64_t param_2, undefined8 *param_3) { if (*(undefined8 *)(*(undefined8 *)param_1 + 0x18) != *(undefined8 *)param_3) { return *(undefined8 *)(param_1); } else { *(undefined8 *)(param_3 + 8) = *(undefined8 *)param_1; return *(undefined8 *)(param_1); } }
+  mini  : undefined8 fn(undefined8 *param_1, uint64_t param_2, undefined8 *param_3) { if (*(undefined8 *)(*(undefined8 *)param_1 + 0x18) != *(undefined8 *)param_3) { return *(undefined8 *)(param_1); } else { *(undefined8 *)(param_3 + 8) = *(undefined8 *)param_1; return *(undefined8 *)(param_1); } }
 c087	DIFIERE	x86_64	8b87c000000085c07e16488b97a0000000488b4238482b423048c1f802c36690488b4740482b4738c3
   ghidra: long fn(long param_1) { if (*(int *)(param_1 + 0xc0) < 1) { return *(long *)(param_1 + 0x40) - *(long *)(param_1 + 0x38); } return *(long *)(*(long *)(param_1 + 0xa0) + 0x38) - *(long *)(*(long *)(param_1 + 0xa0) + 0x30) >> 2; }
   mini  : long fn(long param_1) { if (*(undefined4 *)(param_1 + 0xc0) == 0 || *(undefined4 *)(param_1 + 0xc0) < 0) { return *(undefined8 *)(*(undefined8 *)(param_1 + 0xa0) + 0x38) - *(undefined8 *)(*(undefined8 *)(param_1 + 0xa0) + 0x30) >> 2; } else { return *(undefined8 *)(param_1 + 0x40) - *(undefined8 *)(param_1 + 0x38); } }

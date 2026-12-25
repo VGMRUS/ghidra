@@ -5746,6 +5746,15 @@ class SemanticDecompiler:
                             # eax,0x100f; ret` -> `uint fn(...)`), no `int`.
                             self._return_type = "uint"
                         elif (
+                            return_tree.kind == "load"
+                            and return_tree.bits in (8, 16, 32, 64)
+                            and not getattr(self, "_x86_process_entry", False)
+                        ):
+                            # Verdad Ghidra 12.2 (corpus libc, s33, c185/c188):
+                            # `return *(undefined4 *)(...)` sin operacion sobre el
+                            # valor es `undefined4 fn(...)`, no `int`.
+                            self._return_type = _ghidra_undefined_type(return_tree.bits)
+                        elif (
                             return_tree.kind == "const"
                             or self._phi_all_const(return_tree)
                             # Verdad Ghidra 12.2 (corpus libc, s33, c193/c114):
