@@ -1878,6 +1878,7 @@ salían como `void entry(void)`), decompila con `Analyzer.pseudocode` y escribe
 | `s32_truths` (nuevo, verdades vivas 17:24-17:30) | 10 | — | **7/10** |
 | `s32_stack` (nuevo, 12 sondas vivas de pila 17:33) | 12 | — | **9/12** |
 | `s32_stack2` (nuevo, 10 sondas vivas de pila 17:38) | 10 | — | **7/10** |
+| `s32_stack3` (nuevo, 5 sondas vivas de pila 17:40) | 5 | — | **5/5** |
 
 Suite: **27 failed, 625 passed, 279 subtests** (mismo conjunto de fallos que
 al empezar la sesión; ningún test nuevo en rojo).
@@ -1964,6 +1965,11 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   in_stack_00000008;}`. En cambio `8b4424088b5c240401d8c3` (slots 1 y 2 ambos
   vivos, sin EDX) → `int processEntry entry(undefined4 param_1,undefined4
   param_2,int param_3,int param_4){return param_4 + param_3;}`.
+  Confirmado con `s32_stack3` (17:40, 5/5 idénticos): slot 3 es local aun con
+  EDX/RDX vivo (`8b44240c01d0c3` → `int in_stack_0000000c`; `x64 488b4424184801d0c3`
+  → `long in_stack_00000018`), y slot 1 con EDX vivo es parámetro (`8b44240401d0c3`
+  → `int processEntry entry(int param_1,undefined4 param_2,int param_3)`).
+  Hipótesis B (slot ≥ 3 nunca es parámetro) queda respaldada por 4 sondas.
   Slot 4 nunca es parámetro: `8b44241001d0c3` (con EDX vivo) → `int
   processEntry entry(int param_1){int in_stack_00000010; return in_stack_00000010
   + param_1;}`. Hipótesis de trabajo (A: slot 2 es parámetro si EDX/RDX está vivo
