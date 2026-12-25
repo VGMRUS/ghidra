@@ -5671,6 +5671,13 @@ class SemanticDecompiler:
                     if (
                         return_tree.kind == "op"
                         and str(return_tree.value) in _BOOL_OUTPUT_OPS
+                    ) or (
+                        # Verdad Ghidra 12.2 (corpus libc, s33, c096):
+                        # `bVar1 = true; if (p != 0) bVar1 = (*p == 0); return
+                        # bVar1;` es `bool`: un phi de constantes 0/1 con una
+                        # comparacion en una rama.
+                        not getattr(self, "_x86_process_entry", False)
+                        and self._bool_phi_return(return_tree)
                     ):
                         self._return_type = "bool"
                     else:
@@ -10671,6 +10678,22 @@ class SemanticDecompiler:
             f"/* {instruction.address:#x} */ {text}" if collect else text
         )
         return emitted
+
+    def _bool_phi_return(self, value: _Expr) -> bool:
+        """True si el retorno es un phi de constantes 0/1 con una comparacion."""
+        values = self._phi_values(value) or ()
+        if not values:
+            return False
+        has_compare = False
+        for item in values:
+            inner = _strip_casts(item)
+            if inner.kind == "const" and int(inner.value) in (0, 1):
+                continue
+            if inner.kind == "op" and str(inner.value) in _BOOL_OUTPUT_OPS:
+                has_compare = True
+                continue
+            return False
+        return has_compare
 
     def _render_entry_return_value(self, value: _Expr) -> str:
         """Ghidra prints the returned value without implicit-conversion casts.

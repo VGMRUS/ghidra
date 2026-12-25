@@ -358,3 +358,13 @@ comparaciones con constante (propagación de tipo de Ghidra), no por el nombre d
 - c129 (`mpn2ldbl.o:__mpn_construct_long_double`, resultado en st(0) con `fld tbyte`): Ghidra imprime
   `void fn(void) { return; }` porque el valor de retorno es x87 y `rax` queda muerto; mini devuelve `rax`
   como `long` y mantiene el parámetro de `rdi`. Limitación de retorno x87 (no modelada).
+
+### Vigesimoséptima (21:17 UTC): retorno `bool` de phi de constantes 0/1 con una comparación
+Verdad Ghidra (c096, pool37): `bool fn(int *param_1) { bool bVar1; bVar1 = true; if (param_1 != 0)
+bVar1 = (*param_1 == 0); return bVar1; }`. La regla `bool` solo cubría un retorno que fuera directamente
+una comparación; ahora también un phi cuyas entradas son 0/1 y al menos una comparación (solo funciones
+normales; `_bool_phi_return`).
+- pool37 (ya visto al mirar errores, NO muestra limpia): retorno 22 → **24/37**.
+- corpus120 y holdout34: retorno sin cambio (99/120 y 27/40). Specs s30–s33 sin cambio; suite 24F.
+Pendiente del pool37 (no tocado): `undefined4/undefined8` (Ghidra) vs `int` (mini) en retornos con
+`? 0 : 0x10` y `uVar2 = 0xffffffff`; retornos x87 (`fld` a st0 → `void` en Ghidra).
