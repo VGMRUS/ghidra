@@ -451,3 +451,27 @@ Causa (c072/c092, memmove con `rep movsb`): el puntero se compara sin signo (`<=
 Ghidra lo tipa `undefined1 *` porque se accede como bytes. Regla antes de las de suma/comparación, solo funciones normales.
 Evidencia: 3 casos en todos los conjuntos (c072, c092, c268), los 3 `undefined1 *` en Ghidra; sin contraejemplos. Muestra pequeña.
 - corpus120 tipos 110 → **112/179**; fresh40 49 → **50/62** (ya mirada); resto sin cambio. Specs y suite sin regresión.
+
+## Hora 5 (21:40–22:40 UTC): cierre intermedio y MUESTRA LIMPIA v78 (22:01 UTC)
+
+### Muestra limpia v78 (`s33_v78_valid.json`, 18 casos)
+Muestra seed 78 con `corpus_build` ampliado a tamaño ≤180 bytes (la original, ≤96, ya estaba agotada por las
+muestras anteriores: 364 hojas en total). 40 casos sin solape con ningún conjunto previo; oráculo vivo.
+Excluidos por error del oráculo (NO medidos, 22 de 40):
+- 13: `OSError: File name too long` (el lote usa el hex como nombre de archivo ELF; falla > ~127 bytes).
+- 9: `AttributeError: Java slot is null` (causa no investigada).
+Lista en `s33_v78_excluded.json`. Muestra final: **18 casos válidos**: pequeña; cifras indicativas.
+
+### Regresión encontrada y revertida
+- 2e7c486c (consultas internas sin ancho no ensanchan `param_N`): en corpus/holdout/pool subía tipos
+  (+3/+1/+2), pero en la muestra limpia v78 bajaba 16 → 10. REVERTIDO. Se mantiene solo la corrección
+  del registro alto de retorno (2693e99e), que no altera v78.
+- Regla de `lea` de 32 bits (164fc51b): neutra en v78 (con y sin ella 10/16 según versión); se mantiene por h015.
+
+### Cifras de HEAD (22:00 UTC) frente al inicio de hora (005b9ccb)
+- corpus120: retorno 101/120 (inicio 99); tipos 109/179 (inicio 105); firmas 63/120 (inicio 63)
+- holdout34: retorno 29/40 (inicio 27); tipos 32/63 (inicio 29); firmas 21/40 (inicio 19)
+- pool_rest37 (visto): retorno 29/37 (inicio 26); tipos 33/54 (inicio 33)
+- fresh40 (seed 77, ya mirada): retorno 31/40 (inicio 29); tipos 49/62 (inicio 48)
+- v78 limpia (18): retorno 9/18; tipos 16/35 (inicio 16)  ← sin regresión
+- Specs s30–s33 sin regresión; suite 24F = línea base.
