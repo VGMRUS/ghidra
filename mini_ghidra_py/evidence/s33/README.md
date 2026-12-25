@@ -533,3 +533,11 @@ Cambio: alternativa exacta `*(T *)name` (sin paréntesis ni desplazamiento), sol
 - Lectura honesta: en una población distinta (matemáticas, SSE, x87) las mejoras de la hora no se transfieren:
   ni mejora ni regresión, pero el motor sigue lejos del original en esta población.
 - Archivo: `s33_libm40.json` (con `ghidra` y `stub: true`).
+
+### Diagnóstico libm (22:18 UTC), sin cambio de código
+Errores de retorno en libm40 (20 de 40): `void` (Ghidra) vs `uint`/`int` (mini) x6; `long` vs `int` x4;
+`ulong` vs `int` x3; `bool` vs `uint` x2; `undefined4` vs `void` x2; `double`/`float` vs `int`/`void` x3.
+Errores de tipo de parámetro (15): `ulong *` vs `undefined8 *` x5; `undefined4` vs `__m128` x2; `float *`/`double`/`uint` vs xmm x4.
+Causa de fondo: x86-64 libm usa x87 (`fld`/`fstp`) y SSE escalar para parámetros y retornos `double`/`float`.
+Mini deja restos `long double phi_x87_st1_loc_...` y tipa `double` como `int`.
+PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y parámetros SSE escalares; luego x87.
