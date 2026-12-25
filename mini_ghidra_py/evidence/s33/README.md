@@ -226,3 +226,21 @@ regla aritmética exigía `[A-Za-z0-9_(]` tras el operador; se admite también `
   (0xdd) en c010: su modelo NO invalida rax. **Revertido.**
 - `if (0) {` en c019/c067: no es un pliegue simple; Ghidra toma la rama contraria
   a la que sugiere el constante. No tocado.
+
+## Decimonovena tanda (20:38 UTC, hora 3): retorno x86 usado en otra sentencia → `void`
+
+Verdad Ghidra (c039, c057, c085, c086, c115; mismo mecanismo que processEntry):
+si el valor que sale por `return` también aparece en otra sentencia (lado derecho
+de una asignación o condición), Ghidra no lo devuelve. Se reutiliza
+`_drop_entry_return_used_elsewhere` para funciones x86 con un único `return` de
+valor, excluyendo constantes, `phi_*`/`call_result_*`, direcciones tomadas (`&x`,
+verdad live: `(*in_RAX)(&local_8); return local_8;`) y, en funciones normales,
+solo el lado derecho de las asignaciones (el destino de un store no es uso del valor).
+- Corpus120: retorno 88 → **96/120**. Idénticos 11, tipos 102, firmas 61 sin cambio.
+- Holdout34: sin cambio (26/40). Specs s30/s31/s32/s33 sin regresión.
+- Suite: 24 fallidos, los mismos (los 12 de test_sleigh ya estaban en la línea base).
+
+### Descartado / corregido en esta hora
+- Versión sin exclusiones: retorno 88 → 76 (constantes y phi falsos positivos). Corregido.
+- Versión sin `&` ni lado derecho: rompía `test_sleigh` `call-kills-escaped-stack-local` (live
+  confirma `return local_8;`) y `s30_reg_entry` (processEntry sí cuenta el lado izquierdo).

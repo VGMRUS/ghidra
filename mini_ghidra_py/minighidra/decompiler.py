@@ -5648,6 +5648,8 @@ class SemanticDecompiler:
                 )
                 return_tree = _strip_return_widening(result)
                 emit(f"return {self._render(return_tree)};")
+                if not getattr(self, "_x86_process_entry", False):
+                    self._pending_entry_return = self._render(return_tree)
                 if collect:
                     self._saw_value_return = True
                     # Ghidra's DataTypeAnalysis: un valor devuelto producido
@@ -10646,8 +10648,29 @@ class SemanticDecompiler:
         retorna.
         """
         rendered = getattr(self, "_pending_entry_return", None)
-        if not self._x86_process_entry or not rendered:
+        if not rendered:
             return body
+        if not self._x86_process_entry and (
+            re.fullmatch(r"[0-9a-fA-FxX()\-\s]+", rendered)
+            or re.search(r"\b(?:phi_|call_result_)", rendered)
+        ):
+            # Constantes y variables de phi/llamada: Ghidra conserva el tipo.
+            return body
+        if not self._x86_process_entry:
+            # Solo funciones x86 con un unico `return` de valor: con varios
+            # retornos (constantes en otras ramas) Ghidra conserva el tipo.
+            if str(getattr(self.analyzer.image, "architecture", "")) not in {
+                "x86",
+                "x86_64",
+            }:
+                return body
+            value_returns = sum(
+                1
+                for line in body
+                if re.search(r"\breturn [^;]", line)
+            )
+            if value_returns != 1:
+                return body
         for line in body:
             stripped = line.strip()
             is_return = stripped.startswith("return ") or (
@@ -10655,7 +10678,21 @@ class SemanticDecompiler:
             )
             if is_return:
                 continue
-            if rendered in stripped:
+            if not self._x86_process_entry and re.search(
+                r"&\s*" + re.escape(rendered), stripped
+            ):
+                # Verdad Ghidra 12.2 (live, test call-kills-escaped-stack-local):
+                # `(*in_RAX)(&local_8); return local_8;` conserva el retorno;
+                # tomar la direccion no cuenta como uso del valor.
+                continue
+            # Solo cuenta el uso del VALOR: el lado derecho de una asignacion
+            # (o una condicion), no el destino de un store al mismo sitio.
+            value_text = stripped
+            if not self._x86_process_entry:
+                assignment = re.match(r"^[^=]*?\S\s=\s(?!=)(?P<rhs>.*)$", stripped)
+                if assignment:
+                    value_text = assignment.group("rhs")
+            if rendered in value_text:
                 return self._replace_entry_return_with_void(body)
         return body
 
