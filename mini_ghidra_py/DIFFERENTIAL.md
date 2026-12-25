@@ -2098,3 +2098,59 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   Pendiente: tipado de punteros/enteros (`in_ECX`, `long`/`uint` en x64), signo de
   expresión (`-` vs `+`), CONCAT44, subregistros BH, y la regla de slot 2 sigue siendo
   una aproximación lineal sin CFG.
+
+## 8. Corpus neutro (sesión 33, 18:17–18:34 UTC)
+
+**Definición del corpus.** 40 funciones hoja de x86-64 extraídas de `libc.a`
+(objetos relocables, semilla 33): símbolos FUNC de 8..96 bytes en `.text`, sin
+`call`, sin salto que salga de la función, sin operando RIP-relativo, terminan en
+`ret`. Lista en `evidence/s33/corpus_libc_leaf.json` (generador `tools/corpus_build.py`).
+Es neutra en contenido (no se eligió por ser difícil); no es neutra en el modelo de
+llamada: se mide como función normal (`tools/live_fn.py`, stub `ret` en el entry
+0x1000 y la función en 0x1010, nombre `fn`), no como `processEntry`.
+
+**Oráculo.** `tools/live_fn_batch.py` + `live_probe_fn.py` (copias en
+`/home/user/ghidra_diff/tools`). Los 40 casos tienen salida viva de Ghidra 12.2.
+Espejo mini: `tools/mini_spec_run.py` con `"stub": true` en el spec.
+
+**Métrica.** `tools/corpus_metrics.py`: idénticos exactos, retorno, nº de
+parámetros, tipos de parámetro.
+
+| Medida | Base (18:17) | Ahora (18:33) |
+|---|---|---|
+| idénticos exactos | 0/40 | **4/40** |
+| tipo de retorno | 3/40 | **21/40** |
+| nº de parámetros | 36/40 | 36/40 |
+| tipos de parámetro (posición) | 0/51 | **15/51** |
+| firmas con todos los tipos | 0 | **8/40** |
+
+Cambios portados (todos verdad Ghidra 12.2 del corpus):
+1. Retorno constante → `undefined8` (`xor eax,eax; ret`, `mov eax,0x16; ret`).
+   Antes `int`.
+2. `syscall` (userop 5 de x86-64 SLEIGH) → sentencia `syscall();`. Estaba
+   descartado silenciosamente. NO se metió en `_sleigh_lock_userop_name`: esa
+   función alimenta `_sleigh_lock_marker_positions`, que exige exactamente dos
+   marcadores LOCK/UNLOCK; un tercero habría tumbado funciones con syscall.
+3. Parámetros `param_N` de funciones normales x86/x86-64 tipados por uso
+   (`long`, `int`, `uint *`, ...), reutilizando `_ghidra_usage_types`. Fuera de
+   convenciones de registro (`__thiscall`, `__fastcall`, `__vectorcall`,
+   `__stdcall`): para ellas se conserva el `uint32_t` previo porque no hay
+   captura viva de PE thiscall y `test_semantic_pseudocode_infers_x86_thiscall_register_argument`
+   lo afirma. Ese test NO se ha tocado.
+
+**Regresiones.** Specs s30/s31/s32 idénticos a la medición previa. Suite: sin
+fallos nuevos; tres subtests de `test_sleigh_internal_branches_and_bit_scan_semantics`
+(`bsf64-parameter`, `bsf64-zero-flag`, `bsr64-parameter`) pasan ahora como efecto
+del tipado por uso. Tests con fallo previo que siguen fallando: 24 (antes 27).
+
+**Hallazgo abierto.** `test_locked_memory_updates_preserve_sleigh_atomic_markers`
+(8 subtests) ya falla en la base: LOCK/UNLOCK no llegan a la salida. Misma raíz
+que el syscall antes de corregirse: la ruta de emisión no es la que
+`_execute_sleigh_semantics` cubre para esas instrucciones. Pendiente.
+
+**Brechas que siguen (por frecuencia en el corpus).** Ramas volteadas y `goto`
+sin resolver; `phi_*_loc` sin fusionar; cast raro `uchar(ulong)`; nombres de
+variables locales (`uVar1`, `iVar1`) y tipos de punteros `*(undefined4 *)`
+frente a `*param_2`; `ulong`/`uint` frente a `uint64_t` en aritmética con
+signo. Desglose en el cuerpo: 0/40 exactos porque casi todos los cuerpos
+difieren en algo de esta lista.

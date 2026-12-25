@@ -9938,8 +9938,16 @@ class SemanticDecompiler:
                             )
                             type_name = _ghidra_undefined_type(width)
                     else:
-                        type_name = default_type
-                        evidence.add(f"type-fallback:{default_type}")
+                        # Verdad Ghidra 12.2 (corpus libc, s33): los parametros
+                        # de funcion normal se tipan por su uso (`long`, `int`,
+                        # `uint *`); el ancho entero por defecto solo si no hay uso.
+                        usage_type = usage_types.get(name)
+                        if usage_type is not None and self._usage_typing_for_normal_functions():
+                            type_name = usage_type
+                            evidence.add("usage-typed")
+                        else:
+                            type_name = default_type
+                            evidence.add(f"type-fallback:{default_type}")
                 parameters.append(
                     FunctionParameter(
                         name,
@@ -10316,6 +10324,24 @@ class SemanticDecompiler:
         """Width of the memory access through ``name`` (0 if it is not a pointer)."""
         return self._pointer_widths.get(name, 0)
 
+    _REGISTER_ARGUMENT_CONVENTIONS = frozenset(
+        {"__thiscall", "__fastcall", "__vectorcall", "__stdcall"}
+    )
+
+    def _usage_typing_for_normal_functions(self) -> bool:
+        """Use-based types for `param_N` of ordinary x86/x86-64 functions.
+
+        Validated only for the default (stack/SysV) conventions against the
+        live oracle (corpus libc, s33). Register-argument conventions keep the
+        previous default types: no live Ghidra capture covers them yet
+        (`test_semantic_pseudocode_infers_x86_thiscall_register_argument`).
+        """
+        if str(getattr(self.analyzer.image, "architecture", "")) not in {"x86", "x86_64"}:
+            return False
+        convention = getattr(self, "_calling_convention", None)
+        name = getattr(convention, "name", "") or ""
+        return name not in self._REGISTER_ARGUMENT_CONVENTIONS
+
     def _ghidra_usage_types(self, body: list[str]) -> dict[str, str]:
         """Ghidra's C type for a live-in variable, inferred from its uses.
 
@@ -10327,7 +10353,7 @@ class SemanticDecompiler:
         `|` is `uint`/`ulong`, and anything else is `undefinedN` for the width of
         the access (`undefined4 in_EDI`, `undefined1 in_AL`).
         """
-        if not self._x86_process_entry:
+        if not self._x86_process_entry and not self._usage_typing_for_normal_functions():
             return {}
         # `return`/`if` no son operandos: sin limpiarlos, el `*` de un
         # deref suelto (`return *in_RDI;`) pareceria una multiplicacion.
@@ -10335,6 +10361,8 @@ class SemanticDecompiler:
         types: dict[str, str] = {}
         machine_bits = self.bits
         for name in self._usage_candidates(body):
+            if not self._x86_process_entry and not name.startswith("param_"):
+                continue
             escaped = re.escape(name)
             access = re.search(
                 r"\*\(" + r"([A-Za-z_][A-Za-z0-9_ ]*?)" + r"\s*\*\s*\)\s*\(\s*" + escaped + r"\b",
