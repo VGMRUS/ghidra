@@ -2070,6 +2070,40 @@ class SemanticDecompiler:
             return "stack_return_address"
         return f"stack_{offset:X}"
 
+    _ENTRY_FLAG_ONLY_OPS = frozenset({"INT_AND", "INT_SUB", "INT_EQUAL", "INT_NOTEQUAL", "INT_SLESS", "INT_LESS", "INT_SLESSEQUAL", "INT_LESSEQUAL", "INT_CARRY", "INT_SCARRY", "INT_SBORROW"})
+
+    def _entry_arg_register_read_first(self) -> bool:
+        """True if the processEntry argument register (EDX/RDX) is read before
+        any write, scanning SLEIGH p-code in address order (straight-line
+        approximation, no CFG). Experimental s32 rule for stack slot 2."""
+        name = "rdx" if self.bits == 64 else "edx"
+        cache = getattr(self, "_entry_arg_read_first_cache", None)
+        if cache is not None and cache[0] is self._sleigh_instructions:
+            return cache[1]
+        result = False
+        register = self._sleigh_translator.registers.get(name)
+        if register is not None and register.is_register:
+            lo, hi = register.offset, register.offset + register.size
+            for instruction in self._sleigh_instructions or ():
+                done = False
+                for operation in instruction.ops:
+                    if operation.opcode in self._ENTRY_FLAG_ONLY_OPS:
+                        continue
+                    for value in operation.inputs:
+                        if value.space == "register" and value.offset < hi and value.offset + value.size > lo:
+                            result, done = True, True
+                            break
+                    if done:
+                        break
+                    out = operation.output
+                    if out is not None and out.space == "register" and out.offset < hi and out.offset + out.size > lo:
+                        done = True
+                        break
+                if done:
+                    break
+        self._entry_arg_read_first_cache = (self._sleigh_instructions, result)
+        return result
+
     def _process_entry_stack_name(self, offset: int) -> str:
         """Ghidra's stack naming inside a ``processEntry`` function.
 
@@ -2086,6 +2120,8 @@ class SemanticDecompiler:
         if offset >= 0 and offset % self.pointer_size == 0:
             slot = offset // self.pointer_size
             if slot < 2:
+                return f"param_{argument_registers + slot + 1}"
+            if slot == 2 and self._entry_arg_register_read_first():
                 return f"param_{argument_registers + slot + 1}"
         if offset > 0:
             return f"in_stack_{offset & 0xFFFFFFFF:08x}"
