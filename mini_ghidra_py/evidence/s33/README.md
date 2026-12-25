@@ -304,3 +304,17 @@ lectura `mov eax,[rbp+0x10]` es de 32 bits; `_input_variable_bits` ignoraba el a
 `_stack_input_widths` para el nombre formal `param_N`. Solo processEntry.
 Specs s30–s33 sin cambio; corpus120 y holdout34 sin cambio; suite 24F sin nuevos.
 Pendiente en CALL_SAMPLE: `int unaff_retaddr` como 2.º argumento de `FUN_1020(...)` y nombre `FUN_1020`.
+
+### Vigesimoquinta (21:03 UTC): `push` de registro callee-saved no es argumento de llamada
+Verdad viva (CALL_SAMPLE): processEntry `FUN_00001020(param_3 + 10)` (un argumento) y función
+normal `live_fn.py x86_64`: `uVar1 = FUN_00001030(in_stack_00000008 + 10);` (un argumento).
+Mini añadía el `push rbp` de la prólogo (valor `unaff_retaddr` / `in_RBP`) como 2.º argumento
+por la ruta de "argumentos en el área saliente" (x64). Ahora esa ruta corta en un guardado de
+registro callee-saved. Solo afecta a llamadas con esos valores en esa ruta.
+- Test re-fijado a verdad viva: `test_printc.py::test_artifacts_expose_statements_terminators_and_calls`
+  pasa de 2 a 1 argumento (cita `live_fn.py` en el comentario).
+- processEntry CALL_SAMPLE: ya sin `unaff_retaddr` en la llamada; sin `int unaff_retaddr;`.
+- Specs s30–s33 y corpus120/holdout34 sin cambio; suite 24F sin nuevos.
+Pendiente: nombre `FUN_1020` (Ghidra `FUN_00001020`; sin evidencia en corpus, pero los tests
+mezclan 4/6/8 dígitos; requiere re-fijado con captura viva); `if (...) { }` vacío y `phi` en
+CALL_SAMPLE (Ghidra: `uVar1 = 0x2a;`).

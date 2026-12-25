@@ -7690,6 +7690,16 @@ class SemanticDecompiler:
                     if not self._stack_has_written(state, offset, self.bits):
                         break
                     value = self._read_stack_value(state, offset, self.bits)
+                    # Verdad Ghidra 12.2 (CALL_SAMPLE vivo): el guardado de un
+                    # registro callee-saved (`push rbp` de la prologo, retorno
+                    # falso `unaff_retaddr`) no es un argumento de pila.
+                    if getattr(value, "kind", None) == "var" and getattr(
+                        value, "value", None
+                    ) in {
+                        f"in_{register.upper()}"
+                        for register in convention.callee_saved_registers
+                    } | {"unaff_retaddr"}:
+                        break
                     stack_values.append(value)
                     stack_argument_offsets.append(offset)
         if not stack_values and state.pending_pushes:

@@ -790,7 +790,10 @@ class FunctionPrintingTests(unittest.TestCase):
         calls = [record for records in artifacts.calls.values() for record in records]
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].target_address, 0x401020)
-        self.assertEqual(len(calls[0].arguments), 2)
+        # Re-fixturado a Ghidra 12.2 VIVO (s33, live_fn.py x86_64 sobre el blob
+        # CALL_SAMPLE): `uVar1 = FUN_00001030(in_stack_00000008 + 10);` -> una
+        # sola entrada. El `push rbp` de la prologo no es argumento de la llamada.
+        self.assertEqual(len(calls[0].arguments), 1)
         self.assertTrue(artifacts.render_catalog)
 
         document = build_printable_function(artifacts)
