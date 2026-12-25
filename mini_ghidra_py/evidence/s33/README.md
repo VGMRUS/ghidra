@@ -108,3 +108,14 @@ ese blob con su convención (el oráculo `live_fn.py` carga la función con
 convención de pila: `fn(void)` con `in_stack_00000008`). **Revertido**; suite
 vuelve a 24 fallidos (los mismos). Pendiente: capturar el blob con convención
 SysV de 7 parámetros (processEntry de registros) y entonces re-fixturear.
+
+### Captura viva del blob CALL_SAMPLE como processEntry (19:34 UTC)
+
+`tools/live_run.py x86_64 <CALL_SAMPLE>` (ELF con e_entry):
+`undefined8 processEntry entry(undefined8 param_1,undefined8 param_2,int param_3);`
+Mini (tests): `int entry(undefined8 param_1,...,undefined8 param_6,long param_7)` (7 params).
+Divergencia: sobre-siembra de registros no leídos (rcx,r8,r9) y de `[rbp+0x10]`
+como `long param_7`, que Ghidra processEntry no trata como parámetro (regla de
+slot ≥3 local de s32). Los dos tests que fijan `uint64_t` codifican esta
+sobre-siembra; NO se cambian. Pendiente: corregir la sobre-siembra y luego
+re-fixturear con esta salida viva.
