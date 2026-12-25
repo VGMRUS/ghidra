@@ -349,3 +349,12 @@ no se resuelve con `iVar = *p`: mini nombra el local `pcode_load_32_*` (de la ca
 Ghidra lo tipa `int` por la comparación `1 == valor`. Una regla por nombre sería un ajuste a un caso.
 Sin efecto en corpus120, holdout34 ni pool37; **revertido**. Pendiente: tipar la carga por su uso en
 comparaciones con constante (propagación de tipo de Ghidra), no por el nombre del local.
+
+#### Causas de los fallos de nº de parámetros en pool37 (21:16 UTC)
+- c177 (`s_finitel.o:finitel`, `mov eax,[rsp+0x10]`): el oráculo `live_fn.py` declara `fn(void)` y muestra
+  la lectura de pila como `in_stack_00000010`; mini modela el ABI de registros y numera esa ranura como
+  `param_8` tras seis registros. Sesgo de medición del oráculo para funciones que leen pila; no se corrige
+  el motor por esto.
+- c129 (`mpn2ldbl.o:__mpn_construct_long_double`, resultado en st(0) con `fld tbyte`): Ghidra imprime
+  `void fn(void) { return; }` porque el valor de retorno es x87 y `rax` queda muerto; mini devuelve `rax`
+  como `long` y mantiene el parámetro de `rdi`. Limitación de retorno x87 (no modelada).
