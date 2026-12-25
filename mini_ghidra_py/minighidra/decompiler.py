@@ -3791,6 +3791,22 @@ class SemanticDecompiler:
         return {0x11: "LOCK", 0x12: "UNLOCK"}.get(operation.inputs[0].offset)
 
     @staticmethod
+    def _sleigh_syscall_userop(operation) -> bool:
+        """True for the x86-64 `syscall` userop (index 5 in the packaged SLEIGH).
+
+        Verdad Ghidra 12.2 (corpus libc, s33): `syscall(); return 0xba;`. It is a
+        plain statement, not a LOCK/UNLOCK marker, so it must not enter
+        `_sleigh_lock_userop_name` (that set requires exactly LOCK and UNLOCK).
+        """
+        return (
+            operation.opcode == "CALLOTHER"
+            and operation.output is None
+            and bool(operation.inputs)
+            and operation.inputs[0].space == "const"
+            and operation.inputs[0].offset == 5
+        )
+
+    @staticmethod
     def _sleigh_round_userop_name(operation) -> str | None:
         if (
             operation.opcode != "CALLOTHER"
@@ -3858,6 +3874,8 @@ class SemanticDecompiler:
         for operation in operations:
             if operation.opcode == "CALLOTHER":
                 if self._sleigh_lock_userop_name(operation) is not None:
+                    continue
+                if self._sleigh_syscall_userop(operation):
                     continue
                 round_name = self._sleigh_round_userop_name(operation)
                 if (
@@ -3942,6 +3960,10 @@ class SemanticDecompiler:
             if opcode == "IMARK":
                 continue
             if opcode == "CALLOTHER":
+                if self._sleigh_syscall_userop(operation):
+                    if collect:
+                        emitted.append("syscall();")
+                    continue
                 marker = self._sleigh_lock_userop_name(operation)
                 if marker is not None:
                     if collect:
@@ -4119,6 +4141,8 @@ class SemanticDecompiler:
                         continue
                     if opcode == "CALLOTHER":
                         if self._sleigh_lock_userop_name(operation) is not None:
+                            continue
+                        if self._sleigh_syscall_userop(operation):
                             continue
                         round_name = self._sleigh_round_userop_name(operation)
                         if round_name is None or operation.output is None:
