@@ -475,3 +475,16 @@ Lista en `s33_v78_excluded.json`. Muestra final: **18 casos válidos**: pequeña
 - fresh40 (seed 77, ya mirada): retorno 31/40 (inicio 29); tipos 49/62 (inicio 48)
 - v78 limpia (18): retorno 9/18; tipos 16/35 (inicio 16)  ← sin regresión
 - Specs s30–s33 sin regresión; suite 24F = línea base.
+
+### Muestra limpia v78 ampliada (22:04 UTC): 31 casos válidos
+El nombre del ELF de fixture se acorta por hash cuando el hex es > 120 caracteres (`live_fn.py`, fuera del repo).
+Los 13 casos «File name too long» se reejecutaron con Ghidra vivo y ahora son válidos.
+Quedan 9 excluidos por `AttributeError: Java slot is null` (error del oráculo, no investigado).
+- `s33_v78_valid.json`: **31 casos válidos** (de 40 muestreados, sin solape con ningún conjunto previo).
+- Inicio de hora (`005b9ccb`) → HEAD (`9e64f6ce`+):
+  - retorno **16 → 18/31** (mejora)
+  - tipos de parámetro 27/70 → 27/70 (sin cambio)
+  - firmas 5/31 → 5/31 (sin cambio)
+  - nº de parámetros 30/31 → 30/31
+- Esta es la medida fuera de muestra más sólida de la hora. Los tipos de parámetro NO mejoran en ella: las
+  mejoras de tipos de corpus120/holdout/fresh40 de esta hora son en parte sobreajuste a conjuntos ya mirados.

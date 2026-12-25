@@ -1,26 +1,13 @@
 {
  "excluded_oracle_errors": {
-  "v00": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
-  "v01": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
-  "v02": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
-  "v03": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
   "v06": "AttributeError: Java slot is null",
-  "v09": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
-  "v10": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
-  "v11": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
   "v12": "AttributeError: Java slot is null",
   "v14": "AttributeError: Java slot is null",
-  "v15": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
   "v17": "AttributeError: Java slot is null",
   "v19": "AttributeError: Java slot is null",
-  "v23": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
   "v25": "AttributeError: Java slot is null",
-  "v26": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
   "v27": "AttributeError: Java slot is null",
-  "v28": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
-  "v29": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d",
   "v32": "AttributeError: Java slot is null",
-  "v33": "AttributeError: Java slot is null",
-  "v38": "OSError: [Errno 36] File name too long: '/home/user/ghidra_d"
+  "v33": "AttributeError: Java slot is null"
  }
 }

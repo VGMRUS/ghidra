@@ -2219,3 +2219,4 @@ difieren en algo de esta lista.
 - **Hora 5, 21:51 UTC:** `lea` de destino de 32 bits lee la base de 32 bits (h015). holdout34 tipos 33/63, firmas 21/40; fresh40 tipos 49/62, firmas 32/40; sin regresiones.
 - **Hora 5, 21:54 UTC:** puntero usado como base de acceso de bytes (`(uint8_t *)(name...)`) → `undefined1 *` (memmove c072/c092). corpus120 tipos 112/179; sin regresiones. Evidencia pequeña (3 casos).
 - **Cierre intermedio hora 5 (22:01 UTC):** muestra limpia v78 (18 válidos de 40; 22 excluidos por error del oráculo) sin regresión (tipos 16/35). Revertida la generalización de 2e7c486c (bajaba v78 16→10). Ver evidence/s33/README.md.
+- **Hora 5, 22:04 UTC:** muestra limpia v78 ampliada: 31 casos válidos (9 excluidos por error del oráculo). Retorno 16→18/31; tipos 27/70 y firmas 5/31 sin cambio. Medida fuera de muestra más sólida de la hora; las mejoras de tipos en conjuntos ya mirados no se confirman aquí.
