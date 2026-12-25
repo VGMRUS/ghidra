@@ -393,3 +393,8 @@ Nunca se usaron para ajustar reglas ni para mirar errores.
 - Conclusión honesta: las mejoras de retorno se confirman fuera de muestra; las de tipos de parámetro
   de esta hora (`ulong`/`long` por comparación y desplazamiento, `int` por suma) mejoran corpus120 pero
   NO se confirman en esta muestra nueva. Sobreajuste parcial a corpus120 en tipos.
+
+### Diagnóstico muestra nueva (21:27 UTC), sin cambio de código
+- Errores de tipo de parámetro en s33_fresh40: dispersos (`int`→`long` c225 x2; `uint`→`ulong` c011; `int *`→`uint *` c168; `byte *`→`undefined1 *` c200; `int`/`undefined1`→`uint64_t` c255/c268). Los `uint64_t` son el bloqueo documentado de tests.
+- Errores de retorno en s33_fresh40 (agrupados): `void`→`long` x3 (c086, c164, c256); `undefined1`→`undefined8` x2 (c008, c120); `int`→`undefined8` x2 (c248, c251); el resto dispersos.
+- c164 (`syscall`-free, escritura en `%fs:`): `_drop_entry_return_used_elsewhere` SÍ elimina el retorno en el cuerpo intermedio (verificado: `return *(undefined8 *)(fs_base + 0x2f8);` → `return;`), pero la firma final vuelve a `long`. Pendiente: localizar en `decompile()` (~1090–1135) por qué la firma se recalcula desde el retorno original. NO aplicado.
