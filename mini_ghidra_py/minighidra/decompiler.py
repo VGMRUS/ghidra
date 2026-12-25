@@ -969,6 +969,7 @@ class SemanticDecompiler:
         self._declared_signature = None
         self._pending_declared_signature = None
         self._pending_entry_return = None
+        self._stack_input_widths = {}
         self._signed_pointee = {}
         self._signed_value_inputs = {}
         self._return_types = []
@@ -1788,6 +1789,15 @@ class SemanticDecompiler:
         slot_offset = (offset // self.pointer_size) * self.pointer_size
         slot_bit_offset = (offset - slot_offset) * 8
         if slot_bit_offset == 0 and bits <= self.bits:
+            if self._x86_process_entry:
+                # Verdad Ghidra 12.2 (`x64 488b442410c3`): el live-in de pila
+                # tiene el ancho de la lectura: `undefined8 in_stack_00000010;`.
+                if not hasattr(self, "_stack_input_widths"):
+                    self._stack_input_widths = {}
+                name = self._stack_name(offset)
+                self._stack_input_widths[name] = max(
+                    bits, self._stack_input_widths.get(name, 0)
+                )
             return _var(self._stack_name(offset), bits)
         if slot_bit_offset + bits <= self.bits:
             slot_value = _var(self._stack_name(slot_offset), self.bits)
@@ -10184,6 +10194,9 @@ class SemanticDecompiler:
             return stored
         match = re.fullmatch(r"in_stack_([0-9a-f]{8})", name)
         if match is not None:
+            read_width = getattr(self, "_stack_input_widths", {}).get(name)
+            if read_width:
+                return read_width
             return self._pointer_access_width(name) or 32
         bare = name[3:] if name.startswith("in_") else name
         aliases = self._ALIASES_64 if self.bits == 64 else self._ALIASES_32

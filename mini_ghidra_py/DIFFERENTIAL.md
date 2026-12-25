@@ -1876,6 +1876,7 @@ salían como `void entry(void)`), decompila con `Analyzer.pseudocode` y escribe
 | `s30_sig` | 69 | 64/69 | **67/69** |
 | `s31_ret` | 25 | 24/25 | **24/25** |
 | `s32_truths` (nuevo, verdades vivas 17:24-17:30) | 10 | — | **7/10** |
+| `s32_stack` (nuevo, 12 sondas vivas de pila 17:33) | 12 | — | **9/12** |
 
 Suite: **27 failed, 625 passed, 279 subtests** (mismo conjunto de fallos que
 al empezar la sesión; ningún test nuevo en rojo).
@@ -1914,6 +1915,14 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
    puntero se declara `char *`/`short *`/`int *`/`long *` y el desreferencio
    sale sin cast. Corrección de robustez: los stubs de tests sin
    `_x86_process_entry` usan `getattr(..., False)`.
+6. **Ancho del live-in de pila = ancho de la lectura** (verdad viva `x64
+   488b442410c3` → `undefined8 processEntry entry(void){undefined8
+   in_stack_00000010; return in_stack_00000010;}`; antes salía `undefined4`).
+   Se registra el ancho en `_initial_stack_value` y `_input_variable_bits` lo
+   usa.
+7. **Batería de pila viva** (`evidence/s32/s32_stack.json`, 12 casos, generada
+   con `tools/live_batch.py`): 9/12 IDENTICOS. Los tres que faltan son de la
+   regla de slots (abajo).
 5. **Entrada leída solo por extensión con signo** (verdades vivas): `0fbfc7c3`
    → `int processEntry entry(void){short in_DI;return (int)in_DI;}`; `4863c7c3`
    → `long …{int in_EDI;return (long)in_EDI;}`. Se declara la entrada con el
@@ -1934,6 +1943,17 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   `int param_3` + `in_stack_00000008`. Causa NO verificada: el caso encaja con
   la regla de pila §s31-q (dos slots leídos, hueco más bajo = 1) pero mini
   aún no aplica la regla para ese par; no asumir la causa sin sonda.
+- **Regla de slots de pila (causa localizada, no corregida).** Verdades vivas
+  (`s32_stack`): `8b04248b54240801d0c3` → `…(undefined4 param_1,int param_2,
+  undefined4 param_3,int param_4){return param_2 + param_4;}`; `8b44240801d0c3`
+  → `…(int param_1,undefined4 param_2,undefined4 param_3,int param_4){return
+  param_4 + param_1;}`; `x64 488b442408488b5424104801d0c3` → `long …(undefined8
+  param_1,undefined8 param_2,long param_3,long param_4)`. Mini deja el slot 2
+  como `in_stack_00000008`. La causa está en `_process_entry_stack_name`
+  (decompiler.py ~2063-2082), que mapea sólo `slot < 2` a parámetro: aplica la
+  regla de la sesión 30, no la de §s31-q (hueco más bajo <= 1 → todos los slots
+  leídos son parámetros con huecos rellenos). Corregirla exige también la lista
+  de parámetros de la entrada; no se tocó en esta sesión.
 - `89f8c7072a000000c3` (`s32_truths`): `CONCAT44` con el registro alto
   `in_register_0000003c` (desplazamiento RDI+4).
 - Los dos subregistros BH de arriba aparecen también en `s32_truths`.
