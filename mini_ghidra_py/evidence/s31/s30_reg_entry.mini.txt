@@ -1,0 +1,97 @@
+x86_64_c3	x86_64	c3	void processEntry entry(void) { return; }
+x86_64_4889c7c3	x86_64	4889c7c3	void processEntry entry(void) { return; }
+x86_64_4889f8c3	x86_64	4889f8c3	void processEntry entry(void) { return; }
+x86_64_89c7c3	x86_64	89c7c3	void processEntry entry(void) { return; }
+x86_64_55c3	x86_64	55c3	void processEntry entry(void) { return; }
+x86_64_b82a000000	x86_64	b82a000000c3	undefined8 processEntry entry(void) { return 0x2a; }
+x86_64_b801000000	x86_64	b801000000c3	undefined8 processEntry entry(void) { return 1; }
+x86_64_31c0c3	x86_64	31c0c3	undefined8 processEntry entry(void) { return 0; }
+x86_64_89f8c3	x86_64	89f8c3	undefined4 processEntry entry(void) { undefined4 in_EDI; return in_EDI; }
+x86_64_89f0c3	x86_64	89f0c3	undefined4 processEntry entry(void) { undefined4 in_ESI; return in_ESI; }
+x86_64_89d0c3	x86_64	89d0c3	undefined4 processEntry entry(undefined4 param_1) { return param_1; }
+x86_64_89c1c3	x86_64	89c1c3	void processEntry entry(void) { return; }
+x86_64_4489c0c3	x86_64	4489c0c3	undefined4 processEntry entry(void) { undefined4 in_R8D; return in_R8D; }
+x86_64_488b07c3	x86_64	488b07c3	undefined8 processEntry entry(void) { undefined8 *in_RDI; return *in_RDI; }
+x86_64_8b07c3	x86_64	8b07c3	undefined4 processEntry entry(void) { undefined4 *in_RDI; return *in_RDI; }
+x86_64_488b02c3	x86_64	488b02c3	undefined8 processEntry entry(undefined8 *param_1) { return *param_1; }
+x86_64_c7072a0000	x86_64	c7072a000000c3	void processEntry entry(void) { undefined4 *in_RDI; *in_RDI = 0x2a; return; }
+x86_64_01f8c3	x86_64	01f8c3	int processEntry entry(void) { int in_EAX; int in_EDI; return in_EAX + in_EDI; }
+x86_64_4801f8c3	x86_64	4801f8c3	long processEntry entry(void) { long in_RAX; long in_RDI; return in_RAX + in_RDI; }
+x86_64_4801d0c3	x86_64	4801d0c3	long processEntry entry(long param_1) { long in_RAX; return in_RAX + param_1; }
+x86_64_4829c8c3	x86_64	4829c8c3	long processEntry entry(void) { long in_RAX; long in_RCX; return in_RAX - in_RCX; }
+x86_64_89f8c7072a	x86_64	89f8c7072a000000c3	undefined4 processEntry entry(void) { undefined4 in_EDI; undefined4 *in_RDI; *in_RDI = 0x2a; return in_EDI; }
+x86_64_8917c3	x86_64	8917c3	void processEntry entry(undefined4 param_1) { undefined4 *in_RDI; *in_RDI = param_1; return; }
+x86_64_4885ff0f94	x86_64	4885ff0f94c0c3	bool processEntry entry(void) { long in_RDI; return in_RDI == 0; }
+x86_64_48f7d8c3	x86_64	48f7d8c3	long processEntry entry(void) { long in_RAX; return -in_RAX; }
+x86_64_8937c3	x86_64	8937c3	void processEntry entry(void) { undefined4 in_ESI; undefined4 *in_RDI; *in_RDI = in_ESI; return; }
+x86_64_8807c3	x86_64	8807c3	void processEntry entry(void) { undefined1 in_AL; undefined1 *in_RDI; *in_RDI = in_AL; return; }
+x86_64_488907c3	x86_64	488907c3	void processEntry entry(void) { undefined8 in_RAX; undefined8 *in_RDI; *in_RDI = in_RAX; return; }
+x86_64_8a07c3	x86_64	8a07c3	undefined1 processEntry entry(void) { undefined1 *in_RDI; return *in_RDI; }
+x86_c3	x86	c3	void processEntry entry(void) { return; }
+x86_89f8c3	x86	89f8c3	void processEntry entry(void) { return; }
+x86_89c8c3	x86	89c8c3	void processEntry entry(void) { return; }
+x86_89f0c3	x86	89f0c3	void processEntry entry(void) { return; }
+x86_89d8c3	x86	89d8c3	void processEntry entry(void) { return; }
+x86_89c0c3	x86	89c0c3	void processEntry entry(void) { return; }
+x86_c74424042a	x86	c74424042a000000c3	void processEntry entry(void) { return; }
+x86_c704242a00	x86	c704242a000000c3	void processEntry entry(void) { return; }
+x86_53c3	x86	53c3	void processEntry entry(void) { return; }
+x86_55c3	x86	55c3	void processEntry entry(void) { return; }
+x86_c9c3	x86	c9c3	void processEntry entry(void) { return; }
+x86_b82a000000	x86	b82a000000c3	undefined4 processEntry entry(void) { return 0x2a; }
+x86_31c0c3	x86	31c0c3	undefined4 processEntry entry(void) { return 0; }
+x86_83c002c3	x86	83c002c3	int processEntry entry(void) { int in_EAX; return in_EAX + 2; }
+x86_01c8c3	x86	01c8c3	int processEntry entry(void) { int in_EAX; int in_ECX; return in_EAX + in_ECX; }
+x86_0fafc1c3	x86	0fafc1c3	int processEntry entry(void) { int in_EAX; int in_ECX; return in_EAX * in_ECX; }
+x86_21f8c3	x86	21f8c3	uint processEntry entry(void) { uint in_EAX; uint in_EDI; return in_EAX & in_EDI; }
+x86_29d0c3	x86	29d0c3	int processEntry entry(int param_1) { int in_EAX; return in_EAX - param_1; }
+x86_89d0c3	x86	89d0c3	undefined4 processEntry entry(undefined4 param_1) { return param_1; }
+x86_8b00c3	x86	8b00c3	undefined4 processEntry entry(void) { undefined4 *in_EAX; return *in_EAX; }
+x86_8b01c3	x86	8b01c3	undefined4 processEntry entry(void) { undefined4 *in_ECX; return *in_ECX; }
+x86_8908c3	x86	8908c3	void processEntry entry(void) { undefined4 *in_EAX; undefined4 in_ECX; *in_EAX = in_ECX; return; }
+x86_8938c3	x86	8938c3	void processEntry entry(void) { undefined4 *in_EAX; undefined4 in_EDI; *in_EAX = in_EDI; return; }
+x86_8930c3	x86	8930c3	void processEntry entry(void) { undefined4 *in_EAX; undefined4 in_ESI; *in_EAX = in_ESI; return; }
+x86_8b0424c3	x86	8b0424c3	undefined4 processEntry entry(undefined4 param_1, undefined4 param_2) { return param_2; }
+x86_8b442404c3	x86	8b442404c3	undefined4 processEntry entry(undefined4 param_1, undefined4 param_2, undefined4 param_3) { return param_3; }
+x86_8b442408c3	x86	8b442408c3	undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }
+x86_8b4424048b	x86	8b4424048b54240801d0c3	int processEntry entry(undefined4 param_1, undefined4 param_2, int param_3) { int in_stack_00000008; return param_3 + in_stack_00000008; }
+x86_8b4508c3	x86	8b4508c3	undefined4 processEntry entry(void) { int unaff_retaddr; return *(undefined4 *)(unaff_retaddr + 8); }
+x86_c745fc2a00	x86	c745fc2a000000c3	void processEntry entry(void) { int unaff_retaddr; *(undefined4 *)(unaff_retaddr + -4) = 0x2a; return; }
+x86_5589e58b45	x86	5589e58b45085dc3	undefined4 processEntry entry(undefined4 param_1, undefined4 param_2, undefined4 param_3) { return param_3; }
+x86_8b442404c7	x86	8b442404c70001000000c3	void processEntry entry(undefined4 param_1, undefined4 param_2, undefined4 *param_3) { *param_3 = 1; return; }
+x86_8b44240401	x86	8b44240401c8c3	int processEntry entry(undefined4 param_1, undefined4 param_2, int param_3) { int in_ECX; return param_3 + in_ECX; }
+x86_8906c3	x86	8906c3	void processEntry entry(void) { undefined4 in_EAX; undefined4 *in_ESI; *in_ESI = in_EAX; return; }
+x86_01f0c3	x86	01f0c3	int processEntry entry(void) { int in_EAX; int in_ESI; return in_EAX + in_ESI; }
+arm_1eff2fe1	arm	1eff2fe1	void processEntry entry(void) { code_b0: // 0x1000: bx v4 = lr_in & 1; v9 = v4 != 0; v10 = v9; v11 = lr_in & 0xfffffffe; return; }
+arm_0100a0e11e	arm	0100a0e11eff2fe1	undefined4 processEntry entry(void) { code_b0: // 0x1000: mov v4 = r1_in; code_b1: // 0x1004: bx v13 = lr_in & 1; v18 = v13 != 0; v19 = v18; v20 = lr_in & 0xfffffffe; return v4; }
+arm_002091e51e	arm	002091e51eff2fe1	void processEntry entry(void) { code_b0: // 0x1000: ldr v4 = r1_in + 0; v10 = *(uint32_t *)v4; code_b1: // 0x1004: bx v19 = lr_in & 1; v24 = v19 != 0; v25 = v24; v26 = lr_in & 0xfffffffe; return; }
+arm_0100a0e31e	arm	0100a0e31eff2fe1	undefined4 processEntry entry(void) { code_b0: // 0x1000: mov v0 = 1 >> 0x1f; v5 = 0 == 0; v7 = v5 && cy_in; v8 = 0 != 0; v9 = subpiece(v0, 0); v10 = v8 && v9; v11 = v7 || v10; v12 = 1; v17 = v12 < 0; v18 = v12 == 0; v19 = v11; v21 = ov_in; code_b1: // 0x1004: bx v26 = lr_in & 1; v31 = v26 != 0; v32 = v31; v33 = lr_in & 0xfffffffe; return v12; }
+arm_0000a0e31e	arm	0000a0e31eff2fe1	undefined4 processEntry entry(void) { code_b0: // 0x1000: mov v0 = 0 >> 0x1f; v5 = 0 == 0; v7 = v5 && cy_in; v8 = 0 != 0; v9 = subpiece(v0, 0); v10 = v8 && v9; v11 = v7 || v10; v12 = 0; v17 = v12 < 0; v18 = v12 == 0; v19 = v11; v21 = ov_in; code_b1: // 0x1004: bx v26 = lr_in & 1; v31 = v26 != 0; v32 = v31; v33 = lr_in & 0xfffffffe; return v12; }
+arm_010080e01e	arm	010080e01eff2fe1	int processEntry entry(int param_1) { code_b0: // 0x1000: add v1 = cy_in; v10 = carry(param_1, r1_in); v11 = scarry(param_1, r1_in); v12 = param_1 + r1_in; v17 = v12 < 0; v18 = v12 == 0; code_b1: // 0x1004: bx v23 = lr_in & 1; v28 = v23 != 0; v29 = v28; v30 = lr_in & 0xfffffffe; return v12; }
+arm_010040e01e	arm	010040e01eff2fe1	int processEntry entry(int param_1) { code_b0: // 0x1000: sub v1 = cy_in; v10 = r1_in <= param_1; v11 = sborrow(param_1, r1_in); v12 = param_1 - r1_in; v17 = v12 < 0; v18 = v12 == 0; code_b1: // 0x1004: bx v23 = lr_in & 1; v28 = v23 != 0; v29 = v28; v30 = lr_in & 0xfffffffe; return v12; }
+arm_020080e01e	arm	020080e01eff2fe1	int processEntry entry(int param_1) { code_b0: // 0x1000: add v1 = cy_in; v10 = carry(param_1, r2_in); v11 = scarry(param_1, r2_in); v12 = param_1 + r2_in; v17 = v12 < 0; v18 = v12 == 0; code_b1: // 0x1004: bx v23 = lr_in & 1; v28 = v23 != 0; v29 = v28; v30 = lr_in & 0xfffffffe; return v12; }
+arm_040080e01e	arm	040080e01eff2fe1	int processEntry entry(int param_1) { code_b0: // 0x1000: add v1 = cy_in; v10 = carry(param_1, r4_in); v11 = scarry(param_1, r4_in); v12 = param_1 + r4_in; v17 = v12 < 0; v18 = v12 == 0; code_b1: // 0x1004: bx v23 = lr_in & 1; v28 = v23 != 0; v29 = v28; v30 = lr_in & 0xfffffffe; return v12; }
+arm_050080e01e	arm	050080e01eff2fe1	int processEntry entry(int param_1) { code_b0: // 0x1000: add v1 = cy_in; v10 = carry(param_1, r5_in); v11 = scarry(param_1, r5_in); v12 = param_1 + r5_in; v17 = v12 < 0; v18 = v12 == 0; code_b1: // 0x1004: bx v23 = lr_in & 1; v28 = v23 != 0; v29 = v28; v30 = lr_in & 0xfffffffe; return v12; }
+arm_910000e01e	arm	910000e01eff2fe1	int processEntry entry(int param_1) { code_b0: // 0x1000: mul v8 = r1_in * param_1; v13 = v8 < 0; v14 = v8 == 0; code_b1: // 0x1004: bx v19 = lr_in & 1; v24 = v19 != 0; v25 = v24; v26 = lr_in & 0xfffffffe; return v8; }
+arm_002081e51e	arm	002081e51eff2fe1	void processEntry entry(void) { code_b0: // 0x1000: str v4 = r1_in + 0; *(uint32_t *)v4 = r2_in; code_b1: // 0x1004: bx v19 = lr_in & 1; v24 = v19 != 0; v25 = v24; v26 = lr_in & 0xfffffffe; return; }
+arm_04d04de200	arm	04d04de2000090e504d08de21eff2fe1	undefined4 processEntry entry(int param_1) { code_b0: // 0x1000: sub v0 = 4 >> 0x1f; v5 = 0 == 0; v7 = v5 && cy_in; v8 = 0 != 0; v9 = subpiece(v0, 0); v10 = v8 && v9; v11 = v7 || v10; v16 = 4 <= entry_sp; v17 = sborrow(entry_sp, 4); v18 = entry_sp - 4; v23 = v18 < 0; v24 = v18 == 0; code_b1: // 0x1004: ldr v29 = param_1 + 0; v35 = *(uint32_t *)v29; code_b2: // 0x1008: add v40 = 4 >> 0x1f; v45 = 0 == 0; v46 = v45 && cy_in; v47 = 0 != 0; v48 = subpiece(v40, 0); v49 = v47 && v48; v50 = v46 || v49; v51 = carry(v18, 4); v52 = scarry(v18, 4); v53 = v18 + 4; v58 = v53 < 0; v59 = v53 == 0; code_b3: // 0x100c: bx v64 = lr_in & 1; v69 = v64 != 0; v70 = v69; v71 = lr_in & 0xfffffffe; return v35; }
+thumb_7047	thumb	7047	void processEntry entry(void) { code_b0: // 0x1000: bx v4 = lr_in & 1; v9 = v4 != 0; v10 = v9; v11 = lr_in & 0xfffffffe; return; }
+thumb_08467047	thumb	08467047	undefined4 processEntry entry(void) { code_b0: // 0x1000: mov v4 = r1_in; code_b1: // 0x1002: bx v13 = lr_in & 1; v18 = v13 != 0; v19 = v18; v20 = lr_in & 0xfffffffe; return v4; }
+thumb_11687047	thumb	11687047	void processEntry entry(void) { code_b0: // 0x1000: ldr v4 = r2_in + 0; v10 = *(uint32_t *)v4; code_b1: // 0x1002: bx v19 = lr_in & 1; v24 = v19 != 0; v25 = v24; v26 = lr_in & 0xfffffffe; return v10; }
+thumb_01207047	thumb	01207047	undefined4 processEntry entry(void) { code_b0: // 0x1000: movs v0 = 1; v5 = v0 < 0; v6 = v0 == 0; v7 = v6; v8 = v5; code_b1: // 0x1002: bx v13 = lr_in & 1; v18 = v13 != 0; v19 = v18; v20 = lr_in & 0xfffffffe; return v0; }
+thumb_00207047	thumb	00207047	undefined4 processEntry entry(void) { code_b0: // 0x1000: movs v0 = 0; v5 = v0 < 0; v6 = v0 == 0; v7 = v6; v8 = v5; code_b1: // 0x1002: bx v13 = lr_in & 1; v18 = v13 != 0; v19 = v18; v20 = lr_in & 0xfffffffe; return v0; }
+thumb_08407047	thumb	08407047	uint processEntry entry(uint param_1) { code_b0: // 0x1000: ands v8 = param_1 & r1_in; v13 = v8 < 0; v14 = v8 == 0; v15 = v14; v16 = v13; code_b1: // 0x1002: bx v21 = lr_in & 1; v26 = v21 != 0; v27 = v26; v28 = lr_in & 0xfffffffe; return v8; }
+thumb_10407047	thumb	10407047	uint processEntry entry(uint param_1) { code_b0: // 0x1000: ands v8 = param_1 & r2_in; v13 = v8 < 0; v14 = v8 == 0; v15 = v14; v16 = v13; code_b1: // 0x1002: bx v21 = lr_in & 1; v26 = v21 != 0; v27 = v26; v28 = lr_in & 0xfffffffe; return v8; }
+thumb_20447047	thumb	20447047	int processEntry entry(int param_1) { code_b0: // 0x1000: add v8 = param_1 + r4_in; code_b1: // 0x1002: bx v17 = lr_in & 1; v22 = v17 != 0; v23 = v22; v24 = lr_in & 0xfffffffe; return v8; }
+thumb_0a607047	thumb	0a607047	void processEntry entry(void) { code_b0: // 0x1000: str v4 = r1_in + 0; *(uint32_t *)v4 = r2_in; code_b1: // 0x1002: bx v19 = lr_in & 1; v24 = v19 != 0; v25 = v24; v26 = lr_in & 0xfffffffe; return; }
+thumb_10b500f000	thumb	10b500f000f810bd	void processEntry entry(void) { code_b0: // 0x1000: push v4 = entry_sp; v9 = v4 - 4; *(uint32_t *)v9 = lr_in; v20 = v9 - 4; *(uint32_t *)v20 = r4_in; v30 = v20; code_b1: // 0x1002: bl v35 = 0x1006 | 1; v40 = 1; v41 = v40; call 0x1006(); code_b2: // 0x1006: pop v43 = v30; v48 = *(uint32_t *)v43; v53 = v43 + 4; v58 = *(uint32_t *)v53; v63 = v53 + 4; v68 = v63; v73 = v58 & 1; v78 = v73 != 0; v79 = v78; v80 = v58 & 0xfffffffe; return; }
+aarch64_c0035fd6	aarch64	c0035fd6	void entry(void) { code_b0: // 0x1000: ret v8 = x30_in; return; }
+aarch64_ff8300d1ff	aarch64	ff8300d1ff830091c0035fd6	void entry(void) { code_b0: // 0x1000: sub v8 = entry_sp - 0x20; code_b1: // 0x1004: add v17 = 0x20; v26 = carry(v8, v17); v27 = scarry(v8, v17); v28 = v8 + v17; v37 = v28 < 0; v38 = v28 == 0; v39 = v28; code_b2: // 0x1008: ret v56 = x30_in; return; }
+aarch64_fd7bbfa9fd	aarch64	fd7bbfa9fd7bc1a8c0035fd6	void entry(void) { code_b0: // 0x1000: stp v8 = x29_in; v25 = x30_in; v42 = entry_sp + 0xfffffffffffffff0; *(uint64_t *)v42 = v8; v53 = v42 + 8; *(uint64_t *)v53 = v25; code_b1: // 0x1004: ldp v63 = v42; v72 = v42 + 0x10; v81 = *(uint64_t *)v63; v90 = v63 + 8; v99 = *(uint64_t *)v90; v108 = v81; v117 = v99; code_b2: // 0x1008: ret v126 = v117; return; }
+aarch64_200080d2c0	aarch64	200080d2c0035fd6	undefined8 entry(void) { code_b0: // 0x1000: mov v0 = 1; code_b1: // 0x1004: ret v17 = x30_in; return v0; }
+aarch64_00008052c0	aarch64	00008052c0035fd6	undefined8 entry(void) { code_b0: // 0x1000: mov v0 = 0; code_b1: // 0x1004: ret v17 = x30_in; return v0; }
+aarch64_e00301aac0	aarch64	e00301aac0035fd6	undefined8 entry(undefined8 param_1, undefined8 param_2) { code_b0: // 0x1000: mov v8 = param_2; code_b1: // 0x1004: ret v25 = x30_in; return v8; }
+aarch64_200000f9c0	aarch64	200000f9c0035fd6	void entry(long param_1, long param_2) { code_b0: // 0x1000: str v8 = param_2; *(uint64_t *)v8 = param_1; code_b1: // 0x1004: ret v35 = x30_in; return; }
+aarch64_200000b9c0	aarch64	200000b9c0035fd6	void entry(int param_1, long param_2) { code_b0: // 0x1000: str v8 = param_2; *(uint32_t *)v8 = param_1; code_b1: // 0x1004: ret v31 = x30_in; return; }
+aarch64_200040f9c0	aarch64	200040f9c0035fd6	undefined8 entry(undefined8 param_1, undefined8 * param_2) { code_b0: // 0x1000: ldr v8 = param_2; v18 = *(uint64_t *)v8; code_b1: // 0x1004: ret v35 = x30_in; return v18; }
+aarch64_200040b9c0	aarch64	200040b9c0035fd6	undefined4 entry(undefined8 param_1, undefined4 * param_2) { code_b0: // 0x1000: ldr v8 = param_2; v18 = *(uint32_t *)v8; v23 = zext(v18); code_b1: // 0x1004: ret v40 = x30_in; return v23; }

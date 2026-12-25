@@ -8415,6 +8415,23 @@ class SemanticDecompiler:
                 operator = self._BINARY_OPERATORS.get(operation)
             if operator is None:
                 return None
+            if kind == "op" and operation in {"ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"}:
+                # Verdad Ghidra 12.2: la signatura de una comparacion depende
+                # de la operacion: setl/setg -> `int`, setb/seta -> `uint`
+                # (sonda viva x86-64 `39f70f92c0c3` -> `bool
+                # processEntry entry(void){uint in_ESI;uint in_EDI;return
+                # in_EDI < in_ESI;}`; `39f70f9cc0c3` -> `int in_ESI`).
+                if not hasattr(self, "_unsigned_compare_vars"):
+                    self._unsigned_compare_vars = set()
+                    self._signed_compare_vars = set()
+                bucket = (
+                    self._unsigned_compare_vars
+                    if operation in {"ult", "ule", "ugt", "uge"}
+                    else self._signed_compare_vars
+                )
+                for operand in (left, right):
+                    if operand.kind == "var" and isinstance(operand.value, str):
+                        bucket.add(operand.value)
             if kind == "op" and operation in {"eq", "ne"}:
                 # TypeOpEqual (typeop.cc): el operando mas estrecho se castea
                 # al ancho de la comparacion; los del mismo ancho no llevan
@@ -10076,7 +10093,16 @@ class SemanticDecompiler:
     }
 
     def _live_in_declaration_order(self, name: str):
-        """Orden de declaracion de Ghidra: desplazamiento del registro."""
+        """Orden de declaracion de Ghidra: desplazamiento del registro.
+
+        Verdad Ghidra 12.2: `unaff_retaddr` se ordena como el registro de
+        direccion de retorno (EBP/RBP, rango 5): `x86 897dfcc3` ->
+        `int unaff_retaddr;undefined4 in_EDI;` (EBP 0x14 < EDI 0x1c) y
+        `x86 894508c3` -> `undefined4 in_EAX;int unaff_retaddr;` (EAX 0 <
+        EBP 0x14).
+        """
+        if name == "unaff_retaddr":
+            return (0, self._REGISTER_RANK["rbp"] * (self.bits // 8), name)
         body = name
         for prefix in ("in_stack_", "unaff_", "in_"):
             if body.startswith(prefix):
@@ -10173,7 +10199,12 @@ class SemanticDecompiler:
                 text,
             ):
                 width = self._input_variable_bits(name)
-                types[name] = _ghidra_signed_type(width, machine_bits)
+                unsigned_vars = getattr(self, "_unsigned_compare_vars", set())
+                signed_vars = getattr(self, "_signed_compare_vars", set())
+                if name in unsigned_vars and name not in signed_vars:
+                    types[name] = _ghidra_unsigned_type(width, machine_bits)
+                else:
+                    types[name] = _ghidra_signed_type(width, machine_bits)
                 continue
             direct = re.search(r"(?<![A-Za-z0-9_)])\*\s*" + escaped + r"\b", text)
             if direct is not None:
@@ -10258,7 +10289,17 @@ class SemanticDecompiler:
         `(ulong)(uint)in_EDI`) y `undefined8 processEntry entry(undefined8
         *param_1){return *param_1;}` (el load tampoco lleva cast).
         """
-        return self._render(self._unwrap_extension(value))
+        # Verdad Ghidra 12.2 (`0fbe07c3`): `movsx` conserva el cast
+        # `return (int)*in_RDI;`; solo el `zext` implicito se borra.
+        inner = value
+        while (
+            inner.kind in {"zext", "trunc"}
+            and inner.args
+            and inner.args[0].bits
+            and inner.args[0].bits <= inner.bits
+        ):
+            inner = inner.args[0]
+        return self._render(inner)
 
     def _drop_entry_return_used_elsewhere(self, body: list[str]) -> list[str]:
         """Drop a ``processEntry`` return value that another statement also uses.
@@ -10373,6 +10414,14 @@ class SemanticDecompiler:
         # processEntry entry(void){long in_RDI; return in_RDI == 0;}` -- el
         # zext del `setcc` desaparece y el tipo de retorno es `bool`.
         unwrapped = self._unwrap_extension(value)
+        # Verdad Ghidra 12.2 (`0fbe07c3`): el retorno de un `movsx` a 32 bits
+        # es `int` (con signo), no `undefined1`. Solo se quitan zext/trunc
+        # para encontrar el sext.
+        extension = value
+        while extension.kind in {"zext", "trunc"} and extension.args and extension.args[0].bits:
+            extension = extension.args[0]
+        if extension.kind == "sext" and extension.bits:
+            return _ghidra_signed_type(extension.bits, self.bits)
         if (
             unwrapped.kind in {"op", "unary", "binary"}
             and str(unwrapped.value) in self._COMPARISON_OPERATIONS

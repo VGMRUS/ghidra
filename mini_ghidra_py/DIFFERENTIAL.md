@@ -1843,3 +1843,81 @@ evidencia (RAW gcc → `__cdecl` implícito; verdades RAW en la memoria);
 `test_sleigh.py:340-362`, `test_minighidra.py:1217-1231`, `test_gui.py:151`,
 `test_install_switch_defaults.py`, `test_jumptable_model.py`); (7) bug vivo
 `TypeError` en `a64_while_dec`/`a64_do_while`.
+
+## Sesión 32 (2026-12-25, 17:11:56 → 18:11:56+ UTC) — entorno reconstruido, runner propio y tres reglas de tipado
+
+**Entorno.** Al empezar `/home/user/ghidra/.venv`, `/home/user/ghidra_diff` y
+`/home/user/ghidra_dist` no existían (HEAD había vuelto a `82364c10`). Se
+reconstruyó: venv con las dependencias, stub de `javac`, Ghidra 12.2 re-extraído
+desde los volúmenes `ghidra_12.2_PUBLIC_20261016.7z.001-006` de `origin/master`
+(concatenados y extraídos con py7zr; `support/pyghidraRun` presente). Los specs
+ya contienen la verdad viva (`ghidra` literal), así que el diferencial no
+requiere relanzar Ghidra; sólo el lado mini.
+
+**Sincronización.** El árbol local (`f0177bd5`) quedó por detrás de la rama
+remota `70c32aac`, que contiene la fusión con los commits de la sesión 27. Se
+restauró a `origin/arena/79b0c93e-ghidra` (`git reset --hard` tras confirmar
+que el remoto es un superconjunto de los cambios de `f0177bd5`) y se volvió a
+medir: las cifras coinciden con las de la sesión 31 (62/97, 17/24, 64/69, 24/25).
+
+**Runner.** `mini_ghidra_py/tools/mini_spec_run.py <spec.json> [--show]`
+construye el ELF con `make_elf.build_elf`, fuerza `e_entry` par (verdad: thumb
+con `e_entry` impar no marca `processEntry`; sin este fix los 10 casos thumb
+salían como `void entry(void)`), decompila con `Analyzer.pseudocode` y escribe
+`<spec>.mini.txt` y `<spec>.cmp.txt`. La comparación ignora sólo espacios
+(Ghidra y mini difieren en `int a,int b` vs `int a, int b` y en `(int) *p`).
+
+**Medición (17:19-17:22 UTC).**
+
+| Spec | Casos | s31 (inicio) | s32 |
+|---|---|---|---|
+| `s30_reg_entry` | 97 | 62/97 | **62/97** |
+| `s30_foo` | 24 | 17/24 | **17/24** |
+| `s30_sig` | 69 | 64/69 | **66/69** |
+| `s31_ret` | 25 | 24/25 | **24/25** |
+
+Suite: **27 failed, 625 passed, 279 subtests** (mismo conjunto de fallos que
+al empezar la sesión; ningún test nuevo en rojo).
+
+**Cambios de la sesión (motor).**
+
+1. **Signo de los operandos de comparación según la operación.** `setl/setg`
+   (`slt/sle/sgt/sge`) → `int`/`long`; `setb/seta` (`ult/ule/ugt/uge`) →
+   `uint`/`ulong`. Verdad viva x86-64 `39f70f92c0c3` → `bool processEntry
+   entry(void){uint in_ESI;uint in_EDI;return in_EDI < in_ESI;}`; `39f70f9cc0c3`
+   → `… int in_ESI; int in_EDI; …`. El registro se hace en el renderizado de la
+   comparación (`_unsigned_compare_vars` / `_signed_compare_vars`).
+2. **`unaff_retaddr` se ordena como el registro de retorno (EBP/RBP).** Verdades:
+   `x86 897dfcc3` → `int unaff_retaddr;undefined4 in_EDI;` (EBP 0x14 < EDI
+   0x1c) y `x86 894508c3` → `undefined4 in_EAX;int unaff_retaddr;` (EAX 0 < EBP
+   0x14). Una regla "siempre primero" era incorrecta; probada y descartada.
+3. **Retorno de `movsx` (sext) con tipo signado y cast conservado.** Verdad
+   `0fbe07c3` → `int processEntry entry(void){char *in_RDI;return (int)*in_RDI;}`.
+   Se conserva el `(int)`, sólo se quitan `zext`/`trunc` al imprimir el retorno
+   (un `zext` a 64 bits del `movsx eax` sigue sin cast), y el tipo de retorno de
+   un `sext` a 32 bits es `int`. Quedan `char *in_RDI` (Ghidra) vs `undefined8
+   in_RDI` (mini) y el cast `(undefined1 *)` en vez de `*in_RDI`: tipado de
+   punteros por ancho de carga, pendiente.
+
+**Lo que sigue pendiente (verificado en esta sesión).**
+
+- Cuerpo ARM: en `s30_reg_entry` hay 13 casos arm/thumb/aarch64 con firma
+  idéntica y cuerpo distinto. Es el ruido `code_bN: // 0x…:`, los temporales SSA
+  (`v4 = lr_in & 1`) y `bx`/`ret` no simplificados. Pendiente grande.
+- `89f8c7072a000000c3` (x64): Ghidra `undefined4 in_register_0000003c;
+  *(undefined4 *)CONCAT44(in_register_0000003c,in_EDI) = 0x2a;` vs mini
+  `undefined4 *in_RDI; *in_RDI = 0x2a;`. Requiere el par de registros
+  `in_register_XXXXXXXX` + CONCAT44 para el puntero de 64 bits.
+- `8b4424048b54240801d0c3` (x32): Ghidra `(undefined4 param_1,undefined4
+  param_2,int param_3,int param_4){return param_3 + param_4;}` vs mini con
+  `int param_3` + `in_stack_00000008`. Causa NO verificada: el caso encaja con
+  la regla de pila §s31-q (dos slots leídos, hueco más bajo = 1) pero mini
+  aún no aplica la regla para ese par; no asumir la causa sin sonda.
+- `8d442404c3` (x32): `lea` a un slot de pila → Ghidra `undefined1 *…(undefined4
+  param_1,undefined4 param_2,undefined1 param_3){return &param_3;}`.
+- `0fbe07c3` (ver punto 3): `char *in_RDI` y cast del load.
+- `arm_04d04de2…` y `thumb_10b500f0…` (push/pop) no se tocaron.
+- `test_arm_print.py::test_nested_deref_inlines_temporaries`,
+  `test_collapse.py::…loop_condition…`, `test_install_switch_defaults.py` ×4,
+  `test_jumptable_model.py`, `test_minighidra.py` ×4 y `test_printc.py` ×1:
+  fallos conocidos desde la sesión 31; re-fixturear sólo con verdades vivas.
