@@ -5666,7 +5666,31 @@ class SemanticDecompiler:
                             return_family,
                         )
                         ret_bits = write_bits or result.bits or self.bits
+                        def _narrow16(node):
+                            while node.kind in ("zext", "sext", "cast") and node.args:
+                                node = node.args[0]
+                            return node.bits == 16 or (
+                                node.kind == "load" and getattr(node, "bits", 0) == 16
+                            )
                         if (
+                            return_tree.kind == "op"
+                            and return_tree.value == "and"
+                            and ret_bits == 32
+                            and len(return_tree.args) == 2
+                            and any(
+                                a.kind == "const" and int(a.value) <= 0xFFFF
+                                for a in return_tree.args
+                            )
+                            and any(
+                                _narrow16(a) for a in return_tree.args
+                                if a.kind != "const"
+                            )
+                            and not getattr(self, "_x86_process_entry", False)
+                        ):
+                            # Verdad Ghidra 12.2 (corpus libc, s33): `movzx eax,
+                            # word [..]; and eax,0x800; ret` -> `ushort fn(...)`.
+                            self._return_type = "ushort"
+                        elif (
                             return_tree.kind == "op"
                             and return_tree.value in {"and", "or", "xor", "lshr"}
                             and ret_bits == 32

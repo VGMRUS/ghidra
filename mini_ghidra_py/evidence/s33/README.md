@@ -52,3 +52,16 @@ Motor base = commit `57236b9b` (antes de la sesión 33), mismo runner
 
 Nota: `corpus_metrics.py` normaliza espacios de otra forma y cuenta 4 exactos
 donde el runner cuenta 5; las cifras de arriba son del runner.
+
+## Séptima tanda (19:04 UTC): `and` de 16 bits → `ushort`
+
+Regla: retorno de 32 bits cuyo `and` tiene una constante ≤ 0xFFFF y un operando
+de 16 bits (`movzx eax, word [..]; and eax, 0x800; ret`) → `ushort` (verdad Ghidra
+c023). Corpus120: retorno 76 → **83/120**; tipos 50/179 y firmas 19/120 sin cambio.
+Lote fuera de muestra (40): retorno 20 → **23/40**. Specs s30/s31/s32 sin cambio;
+suite 24F sin fallos nuevos.
+
+Diagnóstico pendiente (sin cambio de código): los 9 casos `void`→`long` (mini
+`long`, Ghidra `void`), p. ej. c028, son bucles cuyo `rax` final es un phi de
+estados de bucle; Ghidra no lo trata como valor de retorno. No intentado: requiere
+la regla de "valor de retorno vivo en todas las salidas", no un ajuste de tipo.
