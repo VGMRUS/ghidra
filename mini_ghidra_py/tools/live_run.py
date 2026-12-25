@@ -1,5 +1,5 @@
 """Usage: live_run.py <arch> <hex> — build ELF (e_entry par) and print Ghidra's verdict."""
-import subprocess, sys, tempfile, os
+import subprocess, sys, os
 sys.path.insert(0, "/home/user/ghidra/mini_ghidra_py/tools")
 from make_elf import build_elf
 ARCH = {"x86": ("x86", False, "gcc"), "x86_64": ("x86_64", False, "gcc")}

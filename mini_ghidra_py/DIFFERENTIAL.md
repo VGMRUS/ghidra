@@ -1943,6 +1943,17 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   `int param_3` + `in_stack_00000008`. Causa NO verificada: el caso encaja con
   la regla de pila §s31-q (dos slots leídos, hueco más bajo = 1) pero mini
   aún no aplica la regla para ese par; no asumir la causa sin sonda.
+- **Intento descartado (17:35-17:36): renombrar `in_stack_*` ≥ 2 a `param_N`
+  en el cuerpo.** El cuerpo sale bien (`x32_slot2_add_eax` → `return param_4 +
+  param_1;`), pero la lista de parámetros NO se construye desde el texto: sale de
+  `_used_parameter_names` / `_run_paramid_analysis` (grafo de valores, slots de
+  pentry 0 y 1). Resultado: `int …(int param_1){return param_4 + param_1;}`, C
+  inválido con `param_4` sin declarar. Revertido. Para que el renombrado sea
+  válido, el slot ≥ 2 debe entrar en el análisis ParamID. Además el criterio
+  "usa EDX" no basta: en `8b04248b54240801d0c3` EDX se sobrescribe antes de
+  leerse y Ghidra igualmente declara `param_4`. Pendiente: la regla completa
+  es "slot de pila leído con hueco más bajo <= 1, O registro de parámetro leído",
+  verificar con más sondas antes de implementar.
 - **Regla de slots de pila (causa localizada, no corregida).** Verdades vivas
   (`s32_stack`): `8b04248b54240801d0c3` → `…(undefined4 param_1,int param_2,
   undefined4 param_3,int param_4){return param_2 + param_4;}`; `8b44240801d0c3`
