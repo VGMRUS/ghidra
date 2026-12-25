@@ -297,3 +297,10 @@ LHS es un identificador simple igual al valor devuelto no cuenta como uso (un st
 2. `long param_3` frente a `int param_3`: `param_3 + 10` debe tipar `int` (suma con operando 32 bits).
 3. Nombre de la llamada `FUN_1020` frente a `FUN_00001020` (formato de dirección de la llamada).
 4. `call_result_100C`/`phi_rax_loc_101A` en lugar de `uVar1` (nombrado de locales de retorno).
+
+### Vigesimocuarta (20:59 UTC): processEntry — parámetro de pila tipado con el ancho de su lectura
+CALL_SAMPLE como processEntry: mini `long param_3` → **`int param_3`** (igual que Ghidra vivo). La
+lectura `mov eax,[rbp+0x10]` es de 32 bits; `_input_variable_bits` ignoraba el ancho guardado en
+`_stack_input_widths` para el nombre formal `param_N`. Solo processEntry.
+Specs s30–s33 sin cambio; corpus120 y holdout34 sin cambio; suite 24F sin nuevos.
+Pendiente en CALL_SAMPLE: `int unaff_retaddr` como 2.º argumento de `FUN_1020(...)` y nombre `FUN_1020`.

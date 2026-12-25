@@ -2202,3 +2202,4 @@ difieren en algo de esta lista.
 - **Vigesimoprimera tanda (20:52 UTC).** Variable con comparación sin signo y suma → `ulong` (la suma es neutra al signo). Corpus120 tipos 102→104/179, firmas 61→63/120; holdout sin cambio; sin regresiones. Pointee `long *` de 64 bits probado y descartado (no generaliza).
 - **Vigesimosegunda tanda (20:54 UTC).** Parámetro que se desplaza lógicamente (`x >> n`) → `ulong` (c045). Corpus120 tipos 104→105/179; sin regresiones.
 - **Vigesimotercera tanda (20:57 UTC).** processEntry: la definición `v = ...` del valor devuelto ya no cuenta como uso (CALL_SAMPLE `void`→`undefined8`, como Ghidra vivo). Corpus120/holdout sin cambio; sin regresiones. Pendiente: argumento espurio `unaff_retaddr` en llamada, `int` vs `long` de `param_3 + 10`.
+- **Vigesimocuarta tanda (20:59 UTC).** processEntry: parámetro de pila tipado con el ancho de su lectura (`int param_3`, verdad viva CALL_SAMPLE). Sin regresiones.

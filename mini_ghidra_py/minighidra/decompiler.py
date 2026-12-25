@@ -10424,6 +10424,13 @@ class SemanticDecompiler:
         stored = self._input_register_widths.get(name)
         if stored:
             return stored
+        if self._x86_process_entry:
+            # Verdad Ghidra 12.2 (CALL_SAMPLE vivo, processEntry): el parametro de
+            # pila se tipa con el ancho de su lectura (`mov eax,[rbp+0x10]` ->
+            # `int param_3`, no `long`).
+            read_width = getattr(self, "_stack_input_widths", {}).get(name)
+            if read_width:
+                return read_width
         match = re.fullmatch(r"in_stack_([0-9a-f]{8})", name)
         if match is not None:
             read_width = getattr(self, "_stack_input_widths", {}).get(name)
