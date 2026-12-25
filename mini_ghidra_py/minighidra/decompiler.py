@@ -5666,7 +5666,17 @@ class SemanticDecompiler:
                             return_family,
                         )
                         ret_bits = write_bits or result.bits or self.bits
-                        if return_tree.kind == "const" and not getattr(
+                        if (
+                            return_tree.kind == "op"
+                            and return_tree.value in {"and", "or", "xor", "lshr"}
+                            and ret_bits == 32
+                            and not getattr(self, "_x86_process_entry", False)
+                        ):
+                            # Verdad Ghidra 12.2 (corpus libc, s33): el resultado
+                            # bit a bit o de desplazamiento logico es `uint` (`and
+                            # eax,0x100f; ret` -> `uint fn(...)`), no `int`.
+                            self._return_type = "uint"
+                        elif return_tree.kind == "const" and not getattr(
                             self, "_x86_process_entry", False
                         ):
                             # Verdad Ghidra 12.2 (corpus libc, s33): un retorno

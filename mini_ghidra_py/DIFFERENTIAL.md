@@ -2183,3 +2183,6 @@ difieren en algo de esta lista.
   tipos 45→50/179, firmas completas 17→19/120. Specs sin cambio; sin fallos nuevos.
   Medición final corpus120: exactos 7/120, retorno 59/120, nº parámetros 105/120,
   tipos 50/179, firmas completas 19/120, excepciones 0.
+- **Quinta tanda (18:54 UTC).** Retorno cuyo nodo superior es `and`/`or`/`xor`/`lshr`
+  de 32 bits → `uint` (Ghidra). Corpus120: retorno 59→**76/120**; sin cambio en el
+  resto de métricas; specs sin cambio; sin fallos nuevos (24F).
