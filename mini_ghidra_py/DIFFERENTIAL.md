@@ -2192,3 +2192,4 @@ difieren en algo de esta lista.
 - **Undécima tanda (19:30 UTC).** Destino de store `*(T *)p = ...>>...` de 32 bits → `uint *`. Tipos de parámetro corpus120 74→80/179; sin regresiones.
 - **Intento revertido (19:33 UTC).** Parámetro sin tipo inferido → `undefinedN` (live c058) mejora ptypes 80→86, pero rompe 2 tests `uint64_t` (CALL_SAMPLE) sin salida viva de su convención. Revertido; pendiente captura viva.
 - **Diagnóstico nº de parámetros (19:34 UTC).** 15/120 diferencias; causa dominante: lecturas de entrada que alimentan registros muertos (Ghidra ActionDeadCode antes de ParamID). Pendiente liveness.
+- **Duodécima tanda (19:38 UTC).** Parámetro entero `param_N` sin aparición en el cuerpo y sin evidencia de retorno/vectorial se descarta (código muerto). Corpus120 exactos 7→9, nº params 105→108; holdout34 34→36; sin fallos nuevos.

@@ -130,3 +130,16 @@ lectura en `mov r10d, ecx` (`_record_parameter_sources`, `use_kind`). Afecta a
 c010, c019, c067, c091, c108 y similares.
 Arreglo correcto: liveness (ActionDeadCode) antes de sembrar parámetros. No es un
 cambio local; pendiente. No intentado en s33 por riesgo de regresión.
+
+## Duodécima tanda (19:38 UTC): parámetro enteros muertos fuera
+
+Un `param_N` entero solo cuenta como parámetro si su nombre aparece en el cuerpo
+final, o si su evidencia llega al retorno (`return`) o es vectorial (`vector-`,
+xmm vivo en la entrada). Ghidra elimina antes (ActionDeadCode) las lecturas que
+solo alimentan registros muertos (c010: `mov r10d, ecx; syscall`).
+- Corpus120: exactos 7 → **9/120**; nº parámetros 105 → **108/120**.
+- Holdout34: nº parámetros 34 → **36/40**.
+- Specs s30/s31/s32 y s33 sin regresión. Suite: 24 fallidos, los mismos.
+- Un primer intento (sin excepción vectorial) rompía
+  `test_semantic_pseudocode_maps_windows_x64_float_parameter` (movss xmm0; ret);
+  se corrigió con la excepción `vector-`, sin tocar el test.

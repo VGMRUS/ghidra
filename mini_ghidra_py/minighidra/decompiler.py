@@ -9930,10 +9930,24 @@ class SemanticDecompiler:
             self._used_parameter_names.update(active_names)
 
         usage_types = self._ghidra_usage_types(body)
+        body_text = " ".join(body)
         used = {
             int(match.group(1))
             for name in self._used_parameter_names
             if (match := re.fullmatch(r"param_(\d+)", name))
+            # Verdad Ghidra 12.2 (corpus libc, s33, c010): una lectura de
+            # registro que solo alimenta un registro muerto (`mov r10d, ecx`
+            # antes de `syscall`) no es parametro; ActionDeadCode la elimina.
+            and (
+                re.search(rf"\bparam_{match.group(1)}\b", body_text)
+                # Un valor que llega al retorno o es un registro vectorial
+                # (xmm vivo en la entrada) no es codigo muerto aunque el cuerpo
+                # ya no lo muestre (`movss xmm0,xmm0; ret`).
+                or any(
+                    "return" in evidence or evidence.startswith("vector-")
+                    for evidence in self._parameter_evidence.get(name, ())
+                )
+            )
         }
         float_used = {
             int(match.group(1))
