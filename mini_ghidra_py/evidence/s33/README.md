@@ -143,3 +143,16 @@ solo alimentan registros muertos (c010: `mov r10d, ecx; syscall`).
 - Un primer intento (sin excepción vectorial) rompía
   `test_semantic_pseudocode_maps_windows_x64_float_parameter` (movss xmm0; ret);
   se corrigió con la excepción `vector-`, sin tocar el test.
+
+## Decimotercera tanda (19:42 UTC): plegado de `if (cond) { }` vacío
+
+Verdad Ghidra (c016, c108, h005, h008, h016): una rama vacía sin `else` hace muerta
+la condición; ActionDeadCode elimina su lectura. Se pliega el par `if (cond) {`
++ `}` solo si la condición no tiene llamadas/syscall y NO va seguido de `else`
+(un primer intento sin esa guarda dejó `else` huérfanos; corregido y medido).
+- Corpus120: idénticos (runner) 9 → **11/120**; nº parámetros 108 → **110/120**;
+  tipos 80/179 sin cambio.
+- Holdout34: idénticos (runner) 5 → **7/40**; nº parámetros 36 → **38/40**;
+  tipos 28 → 27/63 (un parámetro menos en h005/h016/h008, donde Ghidra tampoco
+  lo tiene; el contador de tipos cambia por posición).
+- Specs s30/s31/s32 y s33 sin regresión. Suite: 24 fallidos, los mismos.

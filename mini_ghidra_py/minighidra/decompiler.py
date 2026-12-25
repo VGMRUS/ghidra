@@ -1065,6 +1065,7 @@ class SemanticDecompiler:
         body = self._prune_dead_phis(body)
         body = self._drop_unused_call_results(body)
         body = self._structure_control_flow(body)
+        body = self._drop_empty_ifs(body)
         body = self._drop_entry_return_used_elsewhere(body)
         if self._declared_signature is not None:
             parameters = list(self._declared_signature.parameters)
@@ -9694,6 +9695,34 @@ class SemanticDecompiler:
         if not initializers:
             return f"(({ctype.name}){{ 0 }})"
         return f"(({ctype.name}){{ {', '.join(initializers)} }})"
+
+    @staticmethod
+    def _drop_empty_ifs(body: list[str]) -> list[str]:
+        """Quita `if (cond) {` + `}` sin efecto (verdad Ghidra 12.2, c016/c108:
+        una rama vacia hace muerta la condicion; ActionDeadCode elimina la
+        lectura). Solo si la condicion no contiene llamadas ni `syscall`."""
+        kept: list[str] = []
+        index = 0
+        while index < len(body):
+            line = body[index]
+            head = re.fullmatch(r"\s*if \((?P<cond>.+)\) \{\s*", line)
+            if (
+                head
+                and index + 1 < len(body)
+                and body[index + 1].strip() == "}"
+                and not (
+                    index + 2 < len(body)
+                    and body[index + 2].strip().startswith("else")
+                )
+                and not re.search(
+                    r"FUN_|syscall|call_result|\bcall\b", head.group("cond")
+                )
+            ):
+                index += 2
+                continue
+            kept.append(line)
+            index += 1
+        return kept
 
     def _prune_dead_phis(self, body: list[str]) -> list[str]:
         phi_values = {
