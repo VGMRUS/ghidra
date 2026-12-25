@@ -318,3 +318,14 @@ registro callee-saved. Solo afecta a llamadas con esos valores en esa ruta.
 Pendiente: nombre `FUN_1020` (Ghidra `FUN_00001020`; sin evidencia en corpus, pero los tests
 mezclan 4/6/8 dígitos; requiere re-fijado con captura viva); `if (...) { }` vacío y `phi` en
 CALL_SAMPLE (Ghidra: `uVar1 = 0x2a;`).
+
+### Vigesimosexta (21:07 UTC): parámetro sin uso en función normal → `undefinedN` (DESCARTADO, revertido)
+Probado: parámetros sin uso de funciones normales con `undefined<ancho de lectura>` en vez de `uint64_t`.
+- Corpus120 tipos 105 → **111/179**, firmas 63 → 64; holdout34 tipos 29 → **31/63**. Specs s30–s33 sin cambio.
+- Pero 3 tests fallan (fijan `uint64_t` para parámetros de registro de funciones normales):
+  `test_clangdoc.py:305` (CALL_SAMPLE), `test_minighidra.py:1214` (`uint32_t` thiscall),
+  `test_printc.py:634` (`uint64_t param_1,`).
+- No hay captura VIVA para esa convención (`live_run.py` solo hace processEntry; `live_fn.py` carga
+  con convención de pila), así que no se re-fijan los tests. **Revertido**; suite 24F (base).
+- Para desbloquear: captura viva de funciones normales con parámetros de registro (p. ej. un
+  processEntry que llame a la función de prueba, o un driver de `live_fn` con convención SysV).
