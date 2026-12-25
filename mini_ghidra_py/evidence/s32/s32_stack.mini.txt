@@ -1,5 +1,5 @@
 x32_slot2_plus_slot0_add	x86	8b04248b54240801d0c3	int processEntry entry(undefined4 param_1, int param_2) { int in_stack_00000008; return param_2 + in_stack_00000008; }
-x32_slot2_add_eax	x86	8b44240801d0c3	int processEntry entry(int param_1) { int in_stack_00000008; return in_stack_00000008 + param_1; }
+x32_slot2_add_eax	x86	8b44240801d0c3	int processEntry entry(int param_1, undefined4 param_2, undefined4 param_3, int param_4) { return param_4 + param_1; }
 x32_slot3_only	x86	8b44240cc3	undefined4 processEntry entry(void) { undefined4 in_stack_0000000c; return in_stack_0000000c; }
 x32_slot0_plus_slot1	x86	8b04248b54240401d0c3	int processEntry entry(undefined4 param_1, int param_2, int param_3) { return param_2 + param_3; }
 x32_slot4_plus_slot5	x86	8b4424108b54241401d0c3	int processEntry entry(void) { int in_stack_00000010; int in_stack_00000014; return in_stack_00000010 + in_stack_00000014; }
