@@ -175,3 +175,24 @@ desplazamiento (c008 `undefined8 param_1`). Corregido en la regla de comparació
 - Holdout34, specs y suite (24F) sin cambios ni fallos nuevos.
 - Limitación: el parámetro sin uso tipado sigue como `uint64_t` (no `undefined8`),
   por el par de tests `CALL_SAMPLE`; ver tanda intentada revertida (19:33).
+
+## Resumen de la hora 2 (inicio 2026-12-25 19:23:54 UTC; 20:23:54 UTC)
+
+Corpus120 (`s33_corpus120.json`), inicio → estado actual:
+| Medida | 19:23 (6cc56186) | Actual |
+|---|---|---|
+| idénticos exactos (runner) | 7 | **11** (metrics: 9) |
+| tipo de retorno | 83 | **88** |
+| número de parámetros | 105 | **110** |
+| tipos de parámetro | 50/179 | **90/179** |
+| firma completa (todos los tipos) | 19 | **50** |
+
+Holdout34 (40, fuera de muestra): exactos 5 → 7 (runner); nº params 36 → 38;
+retorno 26 (sin cambio desde 19:27); tipos 27/63.
+
+Specs s30/s31/s32 sin regresión. Suite: 24 fallidos, los mismos que al inicio.
+
+Pendientes documentados: (1) parámetros sin tipo `uint64_t` vs `undefined8` (live
+confirma `undefined8`, pero 2 tests fijan `uint64_t` y 7 parámetros de CALL_SAMPLE
+frente a 3 vivos); (2) void→long (9, liveness de rax); (3) c039 `if (c) {} else {}`
+y c011 SSE; (4) nº parámetros sobre-siembra restante (c004, c082 `in_stack`).
