@@ -2188,3 +2188,4 @@ difieren en algo de esta lista.
   resto de métricas; specs sin cambio; sin fallos nuevos (24F).
 - **Séptima tanda (19:04 UTC).** `and` de 16 bits con constante ≤0xFFFF → `ushort`. Corpus120 retorno 76→83/120; holdout34 retorno 20→23/40; sin regresiones.
 - **Octava/novena tanda (19:26 UTC).** Retorno `phi` de constantes → `undefined8`; retorno `phi` con `and/or/xor/lshr` de 32 bits → `uint`. Corpus120 retorno 83→88/120; holdout34 23→26/40; sin regresiones.
+- **Décima tanda (19:28 UTC).** Acceso `*(T *)(name + k)` no marca `name` como `T *` (cae a `long`). Tipos de parámetro corpus120 50→74/179; holdout34 21→28/63; s30_sig 67→68; sin fallos nuevos.

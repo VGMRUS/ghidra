@@ -10425,7 +10425,13 @@ class SemanticDecompiler:
             if name == "unaff_retaddr":
                 types[name] = "int"
                 continue
-            if access is not None:
+            if access is not None and not re.match(
+                r"\s*\+\s*(?:0x[0-9a-fA-F]+|\d+)\s*\)",
+                text[access.end():],
+            ) and not re.search(
+                r"\*\(\s*\w+\s*\*\s*\)\s*\(\s*" + escaped + r"\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)",
+                text,
+            ):
                 base = access.group(1).strip()
                 width = type_size_bits(base) or 0
                 if width:

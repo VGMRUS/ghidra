@@ -74,3 +74,18 @@ la regla de "valor de retorno vivo en todas las salidas", no un ajuste de tipo.
   casts) → `uint` (c020, verdad Ghidra).
 - Corpus120: retorno 83 → **88/120**. Holdout34: retorno 23 → **26/40**.
   Specs s30/s31/s32 sin cambio; suite 24F sin fallos nuevos.
+
+## Décima tanda (19:28 UTC): acceso con desplazamiento no es puntero
+
+Verdad Ghidra (c007, c001, c028): `*(T *)(name + k)` con desplazamiento constante
+no tipa `name` como `T *`; Ghidra lo deja como `long name` (propagación de tipo
+del registro base). Regla: si el acceso es `*(T *)(name + k)`, no se usa la regla
+de acceso `T *`; cae a la regla de operando de `+` (`long`/`int`). El caso de
+`param_1[2]` (c020, `int *`) se mantiene porque no aparece como `(name + k)`
+parentizado en el texto del cuerpo.
+
+Medidas (corpus120 / holdout34 / specs):
+- Tipos de parámetro: corpus120 50 → **74/179**; holdout34 21 → **28/63**.
+- Specs: s30_sig 67 → 68/69 idénticos; resto sin cambio.
+- Suite: 24 fallidos, mismos que antes (sin fallos nuevos).
+- Idénticos exactos corpus120: 7/120 (sin cambio).
