@@ -2208,3 +2208,4 @@ difieren en algo de esta lista.
 - **Entre tandas 25 y 26:** `if` vacío con condición `call_result_*` ya se elimina (sin regresiones, commit 94ef23e3).
 - **Validación fuera de muestra (21:13 UTC), 37 casos nuevos con Ghidra vivo:** retorno 17→22/37, tipos 32→33/54, firmas 17/37, exactos 0/37. Sin regresiones respecto a ee967775.
 - **Vigesimoséptima tanda (21:17 UTC).** Retorno `bool` cuando el phi del retorno son constantes 0/1 y una comparación (funciones normales). Pool37 retorno 22→24/37; corpus120/holdout sin cambio; sin regresiones. Nota: pool37 ya se usó para mirar errores.
+- **Vigesimoctava tanda (21:18 UTC).** Retorno de ternario de constantes (`c ? 0 : 0x10`) → `undefined8`. Pool37 (visto) retorno 24→26/37; corpus120/holdout sin cambio; sin regresiones.

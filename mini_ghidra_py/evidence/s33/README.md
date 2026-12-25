@@ -368,3 +368,8 @@ normales; `_bool_phi_return`).
 - corpus120 y holdout34: retorno sin cambio (99/120 y 27/40). Specs s30–s33 sin cambio; suite 24F.
 Pendiente del pool37 (no tocado): `undefined4/undefined8` (Ghidra) vs `int` (mini) en retornos con
 `? 0 : 0x10` y `uVar2 = 0xffffffff`; retornos x87 (`fld` a st0 → `void` en Ghidra).
+
+### Vigesimoctava (21:18 UTC): retorno de un ternario de constantes → `undefined8`
+Verdad Ghidra (c193, c114): `return cond ? 0 : 0x10;` no tiene tipo propio (`undefined8`), igual que el
+phi de constantes. Se extiende la regla de retorno constante a `select` de dos brazos constantes (no bool).
+- pool37 (ya visto): retorno 24 → **26/37**. corpus120 y holdout34 sin cambio. Specs s30–s33 sin cambio; suite 24F.

@@ -5748,6 +5748,18 @@ class SemanticDecompiler:
                         elif (
                             return_tree.kind == "const"
                             or self._phi_all_const(return_tree)
+                            # Verdad Ghidra 12.2 (corpus libc, s33, c193/c114):
+                            # un ternario de constantes (`cond ? 0 : 0x10`) no
+                            # tiene tipo propio: `undefined8 fn(...)`.
+                            or (
+                                return_tree.kind == "select"
+                                and len(return_tree.args) == 3
+                                and return_tree.bits != 1
+                                and all(
+                                    _strip_casts(arm).kind == "const"
+                                    for arm in return_tree.args[1:]
+                                )
+                            )
                         ) and not getattr(self, "_x86_process_entry", False):
                             # Verdad Ghidra 12.2 (corpus libc, s33): un retorno
                             # constante, o un phi solo de constantes (`mov eax,
