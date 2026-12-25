@@ -329,3 +329,16 @@ Probado: parámetros sin uso de funciones normales con `undefined<ancho de lectu
   con convención de pila), así que no se re-fijan los tests. **Revertido**; suite 24F (base).
 - Para desbloquear: captura viva de funciones normales con parámetros de registro (p. ej. un
   processEntry que llame a la función de prueba, o un driver de `live_fn` con convención SysV).
+
+### Validación fuera de muestra de esta hora (21:13 UTC): `s33_pool_rest37.json`
+Pool `corpus_holdout34.json` (200): 109 solapan con corpus120 y 54 con holdout34, así que solo quedan
+**37 casos realmente nuevos**. Oráculo VIVO (`live_fn_batch.py`, Ghidra 12.2, sin embeber en el repo
+salvo el campo `ghidra` del spec; el texto vivo sin el prototipo previo).
+- Motor de inicio de hora (`ee967775`) → motor actual:
+  - exactos 0 → 0/37
+  - retorno 17 → **22/37**
+  - nº de parámetros 35 → 35/37
+  - tipos de parámetro 32 → **33/54**
+  - firmas completas 17 → 17/37
+- Las reglas de tipo de esta hora (`ulong` por comparación sin signo, `ulong` por desplazamiento,
+  retorno sin uso) se confirman fuera de muestra sin degradar nada.
