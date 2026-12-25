@@ -34,3 +34,21 @@ Lectura honesta: el número exacto es bajo porque casi todos los cuerpos difiere
 en estructura (ramas volteadas, `goto`, `phi` sin fundir), nombres de locales
 (`uVar1`, `iVar1`) y tipos de puntero. El corpus sí es neutro en contenido
 (no se eligió por dificultad), pero sólo cubre funciones hoja.
+
+## Validación fuera de muestra (19:02 UTC)
+
+Lote nuevo de 40 funciones (semilla 34, excluidas las 120 anteriores), no usado
+para ajustar ninguna regla: `corpus_holdout34_40.json`, spec `s33_holdout34.json`.
+Motor base = commit `57236b9b` (antes de la sesión 33), mismo runner
+(`mini_spec_run.py` con `stub`).
+
+| Medida | Base 57236b9b | Motor actual |
+|---|---|---|
+| idénticos exactos (runner) | 0/40 | **5/40** |
+| tipo de retorno | 8/40 | **20/40** |
+| número de parámetros | 34/40 | 34/40 |
+| tipos de parámetro (posición) | 0/63 | **21/63** |
+| firma con todos los tipos | 5/40 | **9/40** |
+
+Nota: `corpus_metrics.py` normaliza espacios de otra forma y cuenta 4 exactos
+donde el runner cuenta 5; las cifras de arriba son del runner.
