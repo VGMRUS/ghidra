@@ -5642,7 +5642,15 @@ class SemanticDecompiler:
                             return_family,
                         )
                         ret_bits = write_bits or result.bits or self.bits
-                        if ret_bits in (8, 16, 32) and ret_bits < self.bits:
+                        if return_tree.kind == "const" and not getattr(
+                            self, "_x86_process_entry", False
+                        ):
+                            # Verdad Ghidra 12.2 (corpus libc, s33): un retorno
+                            # constante (`xor eax,eax; ret`, `mov eax,0x16; ret`)
+                            # no tiene tipo propio; el registro de retorno se
+                            # imprime con su ancho completo: `undefined8 fn(...)`.
+                            self._return_type = f"undefined{self.pointer_size}"
+                        elif ret_bits in (8, 16, 32) and ret_bits < self.bits:
                             self._return_type = "int" if ret_bits == 32 else f"int{ret_bits}_t"
                         elif write_bits == 64:
                             self._return_type = "long"

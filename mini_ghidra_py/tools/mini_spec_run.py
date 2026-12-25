@@ -48,9 +48,24 @@ def pretty(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def mini_output(arch: str, hex_bytes: str, symbol: str) -> str:
+def mini_output(arch: str, hex_bytes: str, symbol: str, stub: bool = False) -> str:
     march, thumb = ARCH_MAP[arch]
     blob = bytes.fromhex(hex_bytes)
+    if stub:
+        # Funcion normal (no entry): e_entry apunta a un stub `ret` en 0x1000;
+        # la funcion medida queda en 0x1010 (espejo de live_fn.py).
+        data = build_elf(march, 0x1000, [("stub", b"\xc3" + b"\x90" * 15, False), (symbol, blob, thumb)], thumb=False)
+        with tempfile.NamedTemporaryFile(suffix=".elf", delete=False) as handle:
+            handle.write(data)
+            path = handle.name
+        try:
+            analyzer = Analyzer(BinaryImage.load(path))
+            function = analyzer.function_at(0x1010)
+            return pretty(analyzer.pseudocode(function))
+        except Exception as error:  # noqa: BLE001
+            return f"EXCEPCION {type(error).__name__}: {error}"
+        finally:
+            Path(path).unlink(missing_ok=True)
     data = build_elf(march, 0x1000, [(symbol, blob, thumb)], thumb=thumb)
     # Verdad Ghidra 12.2: `processEntry` solo se marca si e_entry es PAR
     # (un e_entry impar de thumb no cuenta). build_elf(thumb=True) lo deja
@@ -86,7 +101,7 @@ def main(argv: list[str]) -> int:
         if only and name not in only:
             continue
         total += 1
-        mini = mini_output(case["arch"], case["hex"], case.get("symbol", "entry"))
+        mini = mini_output(case["arch"], case["hex"], case.get("symbol", "entry"), stub=bool(case.get("stub")))
         truth = one_line(case["ghidra"])
         same = one_line(mini) == truth
         shown_mini = pretty(mini) if not mini.startswith("EXCEPCION") else mini
