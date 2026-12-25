@@ -398,3 +398,14 @@ Nunca se usaron para ajustar reglas ni para mirar errores.
 - Errores de tipo de parámetro en s33_fresh40: dispersos (`int`→`long` c225 x2; `uint`→`ulong` c011; `int *`→`uint *` c168; `byte *`→`undefined1 *` c200; `int`/`undefined1`→`uint64_t` c255/c268). Los `uint64_t` son el bloqueo documentado de tests.
 - Errores de retorno en s33_fresh40 (agrupados): `void`→`long` x3 (c086, c164, c256); `undefined1`→`undefined8` x2 (c008, c120); `int`→`undefined8` x2 (c248, c251); el resto dispersos.
 - c164 (`syscall`-free, escritura en `%fs:`): `_drop_entry_return_used_elsewhere` SÍ elimina el retorno en el cuerpo intermedio (verificado: `return *(undefined8 *)(fs_base + 0x2f8);` → `return;`), pero la firma final vuelve a `long`. Pendiente: localizar en `decompile()` (~1090–1135) por qué la firma se recalcula desde el retorno original. NO aplicado.
+
+### CORRECCIÓN (21:28 UTC) al diagnóstico anterior
+- El diagnóstico de c164 («la firma final vuelve a `long`») era FALSO: se leyó un `.cmp.txt` obsoleto.
+  Al medir `ee967775` para la comparación sobrescribí `s33_fresh40.mini.txt/.cmp.txt` y no los regeneré con HEAD.
+  Regenerado con HEAD: c164 = `void fn(long param_1)`, coincide con Ghidra.
+- Cifras válidas de HEAD sobre s33_fresh40 (regeneradas): exactos 2/40; retorno 29/40 (11 fallos); nº params 37/40;
+  tipos 48/62; firmas 31/40.
+- Fallos de retorno vigentes (11): c008, c120 (`undefined1`→`undefined8`); c026 (`short`→`uint`); c086 (`void`→`long`);
+  c090 (`uint`→`int`); c094 (`undefined1`→`int`); c248, c251 (`int`→`undefined8`); c263 (`long`→`undefined8`);
+  c268 (`undefined1`→`long`); c285 (`ulong`→`int`).
+- Lección de método: tras medir otra versión, regenerar siempre los artefactos con HEAD antes de leer diagnósticos.

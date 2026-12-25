@@ -2211,3 +2211,4 @@ difieren en algo de esta lista.
 - **Vigesimoctava tanda (21:18 UTC).** Retorno de ternario de constantes (`c ? 0 : 0x10`) → `undefined8`. Pool37 (visto) retorno 24→26/37; corpus120/holdout sin cambio; sin regresiones.
 - **Vigesimonovena tanda (21:20 UTC).** Retorno que es una carga directa de 8–64 bits → `undefinedN` (funciones normales). Corpus120 retorno 99→100/120; holdout34 27→28/40; pool37 (visto) 26→29/37; sin regresiones.
 - **Muestra nueva (21:26 UTC), 40 casos seed 77, nunca usados:** retorno 27→29/40 (confirmado); tipos 48/62 y firmas 31/40 sin cambio (las mejoras de tipos de la hora no se confirman fuera de corpus120); exactos 2/40.
+- **Corrección 21:28 UTC:** el diagnóstico de c164 de 21:27 usaba un `.cmp` obsoleto; con HEAD c164 coincide. Muestra nueva con HEAD: retorno 29/40 (11 fallos documentados en evidence/s33/README.md).
