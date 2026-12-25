@@ -10486,7 +10486,7 @@ class SemanticDecompiler:
                     # un store cuyo valor es un desplazamiento logico tambien es
                     # `uint *` (`*param_2 = *param_1 >> 0x1f;`).
                     stored = (
-                        rf"\*\(\s*{re.escape(base)}\s*\*\s*\)\s*\(?\s*{escaped}\b\s*\)?\s*=\s*[^;]*>>"
+                        rf"\*\(\s*{re.escape(base)}\s*\*\s*\)\s*\(?\s*{escaped}\b\s*\)?\s*=\s*[^;]*(?:>>|(?<!&)&(?!&)|(?<!\|)\|(?!\|))"
                     )
                     if width == 32 and (re.search(loaded, text) or re.search(stored, text)):
                         base = "uint"

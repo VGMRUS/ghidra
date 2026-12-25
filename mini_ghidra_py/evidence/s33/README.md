@@ -156,3 +156,12 @@ la condición; ActionDeadCode elimina su lectura. Se pliega el par `if (cond) {`
   tipos 28 → 27/63 (un parámetro menos en h005/h016/h008, donde Ghidra tampoco
   lo tiene; el contador de tipos cambia por posición).
 - Specs s30/s31/s32 y s33 sin regresión. Suite: 24 fallidos, los mismos.
+
+## Decimocuarta tanda (19:43 UTC): destino de store con `&`/`|` de 32 bits → `uint *`
+
+Verdad Ghidra (c027): `*param_1 = *param_1 & 0xfffffffe | param_2;` tipa
+`param_1` como `uint *`. Misma regla que la de `>>` (tanda 11), ampliada a
+operadores bit a bit (excluye `&&`/`||`).
+- Corpus120: tipos de parámetro 80 → **89/179**. Idénticos 11/120 y nº params
+  110/120 sin cambio.
+- Holdout34: tipos 27/63 sin cambio. Specs sin cambio. Suite 24F sin fallos nuevos.
