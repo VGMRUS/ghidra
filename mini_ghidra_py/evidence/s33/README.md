@@ -251,3 +251,23 @@ Verdad Ghidra (c043, c089): `0x7ff0... - (x & 0x7fff...) >> 0x3f` devuelve `ulon
 Misma regla que la de 32 bits (`uint`), con búsqueda recursiva de la operación.
 - Corpus120: retorno 96 → **99/120**. Holdout34: retorno 26 → **27/40**.
 - Idénticos, tipos y specs sin cambio; suite 24F sin fallos nuevos.
+
+## Vigesimoprimera tanda (20:52 UTC, hora 4): suma neutra al signo y comparación sin signo
+
+Verdad Ghidra (c056, c110): `cmp rdx,0x3fff; ja` con `param_2 + param_3` en el
+cuerpo da `ulong param_3`. La rama aritmética de `_ghidra_usage_types` devolvía
+`long` antes de mirar la comparación sin signo. Ahora una variable con comparación
+sin signo y sin comparación con signo se tipa `ulong` aunque aparezca en una suma
+(solo funciones normales).
+- Corpus120: tipos 102 → **104/179**, firmas 61 → **63/120**. Retorno 99 y exactos 9 sin cambio.
+- Holdout34: sin cambio (tipos 29/63, firmas 19/40). Specs s30–s33 sin regresión; suite 24F sin fallos nuevos.
+
+### Investigado y NO aceptado en esta hora
+- Pistas `long *` para pointee de 64 bits (`*p + k`, `lVar = *p`, `*p <`): mejoran c081/c086/c107 pero
+  rompen c047, c097, c105 (Ghidra `undefined8 *`) y c059 (Ghidra `ulong *`). Con la pista `lVar` sola
+  no cambia nada. No hay regla fiable con 8 casos; revertido. Pendiente: modelar el consumidor real.
+- `if (0)` espurio (c067/c019): la condición constante viene del estado de ruta (rax tras `syscall`
+  se conserva como constante). Ghidra en c067 sí resuelve a la rama `else` (`return 100`), pero el
+  `if (0)` se emite desde `printc.py` a partir de bloques estructurados y no desde texto; plegar la
+  rama en el render de texto no tuvo efecto. Pendiente: plegar en la construcción de bloques.
+  c019 es distinto: Ghidra toma la rama `then`, mini la `else`; el problema de fondo es `rax` tras syscall.

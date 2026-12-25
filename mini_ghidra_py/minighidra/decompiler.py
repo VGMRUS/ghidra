@@ -10536,6 +10536,18 @@ class SemanticDecompiler:
                 text,
             ):
                 width = self._input_variable_bits(name)
+                # Verdad Ghidra 12.2 (corpus libc, s33, c056/c110): la suma es
+                # neutra al signo; si la misma variable se compara sin signo
+                # (`cmp rdx,0x3fff; ja`) es `ulong`, aunque aparezca en `a + b`.
+                unsigned_vars = getattr(self, "_unsigned_compare_vars", set())
+                signed_vars = getattr(self, "_signed_compare_vars", set())
+                if (
+                    not self._x86_process_entry
+                    and name in unsigned_vars
+                    and name not in signed_vars
+                ):
+                    types[name] = _ghidra_unsigned_type(width, machine_bits)
+                    continue
                 types[name] = _ghidra_signed_type(width, machine_bits)
                 continue
             # Verdad Ghidra 12.2: los operandos de una comparacion son con
