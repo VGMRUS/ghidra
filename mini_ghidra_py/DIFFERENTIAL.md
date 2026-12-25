@@ -2043,3 +2043,12 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   temporales. Medidas: s32_stack 10/12, s32_stack2 9/10, s32_truths 7/10,
   s32_stack3 5/5, s32_holdout 6/7, s30_reg_entry 62/97, s30_foo 17/24,
   s30_sig 67/69, s31_ret 24/25; pytest 27 failed / 625 passed (igual).
+
+- **Slot 1 también siembra el taint (17:49).** Las cargas `[esp+4]` se detectan en
+  el p-code por la suma `INT_ADD(const 4, ESP)` (SLEIGH pone la constante primero)
+  seguida de `LOAD`; sus temporales `unique` se olvidan cuando otra operación los
+  reescribe. Medidas: s32_stack2 **10/10** (antes 9/10; cierra
+  `x32_slot2_slot1_no_edx`), s30_reg_entry 62→**63/97**, s32_stack 10/12,
+  s32_stack3 5/5, s32_truths 7/10, s32_holdout 6/7, s30_foo 17/24, s30_sig 67/69,
+  s31_ret 24/25; pytest 27 failed / 625 passed (igual). Sin regresiones.
+  Límite: sigue siendo una aproximación lineal (orden de direcciones, sin CFG).

@@ -2094,10 +2094,18 @@ class SemanticDecompiler:
                 )
             used = False
             temps: set = set()
+            sp_name = "rsp" if self.bits == 64 else "esp"
+            sp = registers.get(sp_name)
+            addr4: set = set()
             for instruction in self._sleigh_instructions or ():
                 temps = set()
                 for operation in instruction.ops:
-                    reads = any(hit(v, tainted) for v in operation.inputs) or any(
+                    if operation.output is not None and operation.output.space == "unique":
+                        addr4 = {k for k in addr4 if k[0] != operation.output.offset}
+                    if sp is not None and operation.opcode == "INT_ADD" and operation.output is not None and operation.output.space == "unique" and len(operation.inputs) == 2 and sorted((operation.inputs[0].space, operation.inputs[1].space)) == ["const", "register"] and any(v.space == "register" and v.offset == sp.offset for v in operation.inputs) and any(v.space == "const" and v.offset == 4 for v in operation.inputs):
+                        addr4.add((operation.output.offset, operation.output.size))
+                    slot1_load = (operation.opcode == "LOAD" and len(operation.inputs) == 2 and operation.inputs[1].space == "unique" and any(operation.inputs[1].offset == off for off, _s in addr4))
+                    reads = slot1_load or any(hit(v, tainted) for v in operation.inputs) or any(
                         v.space == "unique" and any(
                             v.offset < off + size and off < v.offset + v.size
                             for off, size in temps)

@@ -2,7 +2,7 @@ x32_slot1_then_edx_mov	x86	8b44240489d0c3	undefined4 processEntry entry(undefine
 x32_edx_then_slot2_ret	x86	89d08b442408c3	undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }
 x32_slot2_imul_edx	x86	8b4424080fafc2c3	int processEntry entry(int param_1, undefined4 param_2, undefined4 param_3, int param_4) { return param_4 * param_1; }
 x32_slot4_add_edx	x86	8b44241001d0c3	int processEntry entry(int param_1) { int in_stack_00000010; return in_stack_00000010 + param_1; }
-x32_slot2_slot1_no_edx	x86	8b4424088b5c240401d8c3	int processEntry entry(undefined4 param_1, undefined4 param_2, int param_3) { int in_stack_00000008; return in_stack_00000008 + param_3; }
+x32_slot2_slot1_no_edx	x86	8b4424088b5c240401d8c3	int processEntry entry(undefined4 param_1, undefined4 param_2, int param_3, int param_4) { return param_4 + param_3; }
 x64_slot2_add_rdx	x86_64	488b4424104801d0c3	long processEntry entry(long param_1, undefined8 param_2, undefined8 param_3, long param_4) { return param_4 + param_1; }
 x64_rdx_then_slot1_ret	x86_64	4889d0488b442408c3	undefined8 processEntry entry(undefined8 param_1, undefined8 param_2, undefined8 param_3) { return param_3; }
 x32_slot1_slot2_no_edx	x86	8b4424048b442408c3	undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }
