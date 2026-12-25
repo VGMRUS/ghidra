@@ -1958,10 +1958,12 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
 - **Batería 2 de pila (`evidence/s32/s32_stack2.json`, 17:38): sólo importa el
   VALOR VIVO.** Verdades: `89d08b442408c3` (EDX leído y sobrescrito antes de
   retornar) → `undefined4 processEntry entry(void){undefined4 in_stack_00000008;
-  return in_stack_00000008;}` (EDX no es parámetro); `8b4424048b442408c3`
-  (slots 1 y 2, sin EDX, slot 0 sin leer) → `…(undefined4 param_1,undefined4
-  param_2,…)`: el slot 1 es parámetro `param_3`... pero el slot 2 queda local
-  cuando sólo se lee `[esp+8]` sin slot 0/1 vivos (`8b442408c3`, `8b4424088b5c2404…`).
+  return in_stack_00000008;}` (EDX no es parámetro). `8b4424048b442408c3` (slots
+  1 y 2 leídos; el slot 1 se sobrescribe antes de usarse) → `undefined4
+  processEntry entry(void){undefined4 in_stack_00000008; return
+  in_stack_00000008;}`. En cambio `8b4424088b5c240401d8c3` (slots 1 y 2 ambos
+  vivos, sin EDX) → `int processEntry entry(undefined4 param_1,undefined4
+  param_2,int param_3,int param_4){return param_4 + param_3;}`.
   Slot 4 nunca es parámetro: `8b44241001d0c3` (con EDX vivo) → `int
   processEntry entry(int param_1){int in_stack_00000010; return in_stack_00000010
   + param_1;}`. Hipótesis de trabajo (A: slot 2 es parámetro si EDX/RDX está vivo
