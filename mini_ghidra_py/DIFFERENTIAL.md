@@ -2030,3 +2030,16 @@ Cada caso tarda ~8 s. Las verdades nuevas están en `evidence/s32/s32_truths.jso
   intento descartado). No portado: un parche sin esa dependencia de orden
   rompería los casos de slot 2 local. Pytest tras la sesión: 27 failed /
   625 passed / 279 subtests (igual que la base).
+
+- **Muestra de control (`evidence/s32/s32_holdout.json`, 17:47): 6/7 idénticos.**
+  Sondas NO usadas para diseñar la regla. Ganadas: `add eax,edx` con slot 2 →
+  param; slot 2 sólo → local; `mov edx,[esp+8]` → local; `mov eax,edx` seguido de
+  `add` con slot 2 → param; x64 `add rax,rdx` → param. Comparación
+  `cmp eax,edx; sete al` → `bool …(param_4 == param_1)`: el taint sí la cuenta
+  (quitar la exclusión de flags la ganó). Fallo residual: x64
+  `h_x64_add_rdx_slot2` — mini tipa slot 2 como `long` y hace `(uint)param_4 + param_1`;
+  Ghidra da `int param_4` (tipado, no la regla de parámetros).
+- Versión final de la regla (17:47): sin exclusión de flags; taint sobre p-code con
+  temporales. Medidas: s32_stack 10/12, s32_stack2 9/10, s32_truths 7/10,
+  s32_stack3 5/5, s32_holdout 6/7, s30_reg_entry 62/97, s30_foo 17/24,
+  s30_sig 67/69, s31_ret 24/25; pytest 27 failed / 625 passed (igual).

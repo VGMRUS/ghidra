@@ -1,0 +1,21 @@
+h_add_edx_slot2	IDENTICO	x86	8b44240801d0c3
+  ghidra: int processEntry entry(int param_1,undefined4 param_2,undefined4 param_3,int param_4) { return param_4 + param_1; }
+  mini  : int processEntry entry(int param_1, undefined4 param_2, undefined4 param_3, int param_4) { return param_4 + param_1; }
+h_slot2_only	IDENTICO	x86	8b442408c3
+  ghidra: undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }
+  mini  : undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }
+h_load_edx_mov	IDENTICO	x86	8b54240889d0c3
+  ghidra: undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }
+  mini  : undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }
+h_mov_edx_then_slot2_add	IDENTICO	x86	89d08b44240801d0c3
+  ghidra: int processEntry entry(int param_1,undefined4 param_2,undefined4 param_3,int param_4) { return param_4 + param_1; }
+  mini  : int processEntry entry(int param_1, undefined4 param_2, undefined4 param_3, int param_4) { return param_4 + param_1; }
+h_cmp_edx_slot2	IDENTICO	x86	8b44240839d00f94c00fb6c0c3
+  ghidra: bool processEntry entry(int param_1,undefined4 param_2,undefined4 param_3,int param_4) { return param_4 == param_1; }
+  mini  : bool processEntry entry(int param_1, undefined4 param_2, undefined4 param_3, int param_4) { return param_4 == param_1; }
+h_x64_add_rdx_slot2	DIFIERE	x86_64	488b44241001d0c3
+  ghidra: int processEntry entry(int param_1,undefined8 param_2,undefined8 param_3,int param_4) { return param_4 + param_1; }
+  mini  : int processEntry entry(int param_1, undefined8 param_2, undefined8 param_3, long param_4) { return (uint)param_4 + param_1; }
+h_x64_slot2_only	IDENTICO	x86_64	488b442410c3
+  ghidra: undefined8 processEntry entry(void) { undefined8 in_stack_00000010; return in_stack_00000010; }
+  mini  : undefined8 processEntry entry(void) { undefined8 in_stack_00000010; return in_stack_00000010; }

@@ -2070,8 +2070,6 @@ class SemanticDecompiler:
             return "stack_return_address"
         return f"stack_{offset:X}"
 
-    _ENTRY_FLAG_ONLY_OPS = frozenset({"INT_AND", "INT_SUB", "INT_EQUAL", "INT_NOTEQUAL", "INT_SLESS", "INT_LESS", "INT_SLESSEQUAL", "INT_LESSEQUAL", "INT_CARRY", "INT_SCARRY", "INT_SBORROW"})
-
     def _entry_arg_register_read_first(self) -> bool:
         """True if the processEntry argument register (EDX/RDX) feeds a used
         value: its taint reaches the return register, a store or a call, in
@@ -2099,8 +2097,6 @@ class SemanticDecompiler:
             for instruction in self._sleigh_instructions or ():
                 temps = set()
                 for operation in instruction.ops:
-                    if operation.opcode in self._ENTRY_FLAG_ONLY_OPS:
-                        continue
                     reads = any(hit(v, tainted) for v in operation.inputs) or any(
                         v.space == "unique" and any(
                             v.offset < off + size and off < v.offset + v.size
