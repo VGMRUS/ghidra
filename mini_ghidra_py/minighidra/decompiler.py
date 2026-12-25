@@ -10439,7 +10439,13 @@ class SemanticDecompiler:
                     # cuyo valor se desplaza logicamente (`*param_1 >> 0x1f`) es
                     # `uint *`, no `undefined4 *`.
                     loaded = rf"\*\(\s*{re.escape(base)}\s*\*\s*\)\s*\(?\s*{escaped}\b\s*\)?\s*>>"
-                    if width == 32 and re.search(loaded, text):
+                    # Verdad Ghidra 12.2 (corpus libc, s33, c003): el destino de
+                    # un store cuyo valor es un desplazamiento logico tambien es
+                    # `uint *` (`*param_2 = *param_1 >> 0x1f;`).
+                    stored = (
+                        rf"\*\(\s*{re.escape(base)}\s*\*\s*\)\s*\(?\s*{escaped}\b\s*\)?\s*=\s*[^;]*>>"
+                    )
+                    if width == 32 and (re.search(loaded, text) or re.search(stored, text)):
                         base = "uint"
                     self._pointer_widths[name] = width
                     types[name] = f"{base} *"

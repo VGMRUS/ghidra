@@ -89,3 +89,10 @@ Medidas (corpus120 / holdout34 / specs):
 - Specs: s30_sig 67 → 68/69 idénticos; resto sin cambio.
 - Suite: 24 fallidos, mismos que antes (sin fallos nuevos).
 - Idénticos exactos corpus120: 7/120 (sin cambio).
+
+## Undécima tanda (19:30 UTC): destino de store con `>>` → `uint *`
+
+Verdad Ghidra (c003): `*param_2 = *param_1 >> 0x1f;` tipa `param_2` como `uint *`.
+Misma regla que la de carga, aplicada al destino de la asignación.
+- Tipos de parámetro corpus120: 74 → **80/179**. Holdout34 sin cambio (28/63).
+- Specs sin cambio; suite 24F sin fallos nuevos.
