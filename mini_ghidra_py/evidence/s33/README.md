@@ -342,3 +342,10 @@ salvo el campo `ghidra` del spec; el texto vivo sin el prototipo previo).
   - firmas completas 17 → 17/37
 - Las reglas de tipo de esta hora (`ulong` por comparación sin signo, `ulong` por desplazamiento,
   retorno sin uso) se confirman fuera de muestra sin degradar nada.
+
+### Intento descartado (21:15 UTC): pointee de 32 bits `int`/`uint` por `iVar`/`uVar`
+En el pool de 37 (ya visto, no es muestra limpia) el 4× `int *` vs `undefined4 *` (c096, c114, c179, c193)
+no se resuelve con `iVar = *p`: mini nombra el local `pcode_load_32_*` (de la carga LOCK/CMPXCHG) y
+Ghidra lo tipa `int` por la comparación `1 == valor`. Una regla por nombre sería un ajuste a un caso.
+Sin efecto en corpus120, holdout34 ni pool37; **revertido**. Pendiente: tipar la carga por su uso en
+comparaciones con constante (propagación de tipo de Ghidra), no por el nombre del local.
