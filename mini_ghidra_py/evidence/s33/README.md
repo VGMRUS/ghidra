@@ -16,15 +16,15 @@ Regenerar la comparación:
     .venv/bin/python tools/mini_spec_run.py evidence/s33/s33_corpus120.json
     .venv/bin/python tools/corpus_metrics.py evidence/s33/s33_corpus120.json
 
-## Resultados (18:51 UTC, tras los cambios de s33)
+## Resultados (18:53 UTC, tras los cambios de s33)
 
 | Medida | 40 casos | 120 casos |
 |---|---|---|
 | idénticos exactos | 4/40 | **7/120** (5,8 %) |
 | tipo de retorno | 21/40 | **59/120** (49 %) |
 | número de parámetros | 36/40 | **105/120** (88 %) |
-| tipos de parámetro (por posición) | 16/51 | **45/179** (25 %) |
-| firma con todos los tipos | 9/40 | **17/120** (14 %) |
+| tipos de parámetro (por posición) | 16/51 | **50/179** (28 %) |
+| firma con todos los tipos | 9/40 | **19/120** (16 %) |
 | excepciones de mini | 0 | 0 |
 
 Base de la sesión (18:17, antes de tocar nada): 0/40 exactos, retorno 3/40,

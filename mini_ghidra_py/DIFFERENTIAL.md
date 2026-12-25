@@ -2178,3 +2178,8 @@ difieren en algo de esta lista.
     Corpus: ptipos 15→16/51, firmas completas 8→9/40. Specs sin cambio; sin fallos nuevos.
   - Pendientes observados en el corpus: tipo `uint *` frente a `undefined4 *` (Ghidra
     elige por signo del uso), rama `if` volteada, cast redundante `(uchar)(ulong)`.
+- **Cuarta tanda (18:51–18:53 UTC).** Corpus ampliado a 120 (oráculo vivo 120/120,
+  `evidence/s33/README.md`). Acceso de 32 bits con `>>` lógico → `uint *` (Ghidra):
+  tipos 45→50/179, firmas completas 17→19/120. Specs sin cambio; sin fallos nuevos.
+  Medición final corpus120: exactos 7/120, retorno 59/120, nº parámetros 105/120,
+  tipos 50/179, firmas completas 19/120, excepciones 0.

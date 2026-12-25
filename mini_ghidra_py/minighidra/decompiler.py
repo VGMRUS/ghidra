@@ -10375,6 +10375,12 @@ class SemanticDecompiler:
                 base = access.group(1).strip()
                 width = type_size_bits(base) or 0
                 if width:
+                    # Verdad Ghidra 12.2 (corpus libc, s33): un acceso de 32 bits
+                    # cuyo valor se desplaza logicamente (`*param_1 >> 0x1f`) es
+                    # `uint *`, no `undefined4 *`.
+                    loaded = rf"\*\(\s*{re.escape(base)}\s*\*\s*\)\s*\(?\s*{escaped}\b\s*\)?\s*>>"
+                    if width == 32 and re.search(loaded, text):
+                        base = "uint"
                     self._pointer_widths[name] = width
                     types[name] = f"{base} *"
                     continue
