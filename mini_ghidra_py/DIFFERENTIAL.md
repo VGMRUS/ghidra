@@ -2221,3 +2221,4 @@ difieren en algo de esta lista.
 - **Cierre intermedio hora 5 (22:01 UTC):** muestra limpia v78 (18 válidos de 40; 22 excluidos por error del oráculo) sin regresión (tipos 16/35). Revertida la generalización de 2e7c486c (bajaba v78 16→10). Ver evidence/s33/README.md.
 - **Hora 5, 22:04 UTC:** muestra limpia v78 ampliada: 31 casos válidos (9 excluidos por error del oráculo). Retorno 16→18/31; tipos 27/70 y firmas 5/31 sin cambio. Medida fuera de muestra más sólida de la hora; las mejoras de tipos en conjuntos ya mirados no se confirman aquí.
 - **Cierre hora 5, 22:06 UTC:** muestra limpia v78 completa, 40/40 válidos (errores de oráculo transitorios, reejecutados). Retorno 16→18/40; tipos 36/88 y firmas 5/40 sin cambio; sin regresiones.
+- **Hora 5, 22:09 UTC:** `*(T *)name + x` cuenta como desreferencia directa (puntero). corpus120 tipos 110/179 firmas 64/120; holdout34 tipos 33/63; pool37 tipos 34/54; v78 sin cambio; sin regresiones.

@@ -501,3 +501,11 @@ Resultado sobre los 40 casos (`s33_v78_valid.json`, `s33_v78_excluded.json` vac�
   - nº de parámetros 39/40 → 39/40
 - Medida fuera de muestra: sin regresión en nada; mejora solo en retorno.
 - Las cifras de «31 válidos» de 22:04 quedan superadas por esta.
+
+### 22:09 UTC: desreferencia directa seguida de suma marca puntero
+Causa (v78 v06, `*(undefined8 *)param_2 + x` más `*(undefined8 *)(param_2 + 0x68)`): la comprobación
+`has_direct_deref` no contaba `*(T *)name` cuando el valor se sumaba después; el parámetro caía a `long`.
+Cambio: alternativa exacta `*(T *)name` (sin paréntesis ni desplazamiento), solo funciones normales.
+- corpus120 tipos 109 → **110/179**, firmas 63 → **64/120**; holdout34 tipos 32 → **33/63**; pool37 tipos 33 → **34/54**;
+  v78 (40 limpios) sin cambio 36/88 (el parámetro pasa a `undefined8 *`; Ghidra usa `long *`, problema de nombre
+  ya documentado); fresh40 sin cambio. Specs s30–s33 sin regresión. Suite 24F = línea base.

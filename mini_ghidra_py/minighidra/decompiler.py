@@ -10580,7 +10580,14 @@ class SemanticDecompiler:
             ) is not None or re.search(
                 r"\*\(\s*\w+\s*\*\s*\)\s*\(?\s*" + escaped + r"\s*\)?\s*[^+\w\s)]",
                 text,
-            ) is not None
+            ) is not None or (
+                # Verdad Ghidra 12.2 (s33 v78, v06): `*(undefined8 *)name + x` es
+                # una desreferencia directa del puntero (sin desplazamiento entre
+                # parentesis), aunque el valor se sume despues.
+                not self._x86_process_entry
+                and re.search(r"\*\(\s*\w+\s*\*\s*\)\s*" + escaped + r"\b", text)
+                is not None
+            )
             if access is not None and (
                 has_direct_deref
                 or (
