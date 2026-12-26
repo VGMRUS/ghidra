@@ -541,3 +541,11 @@ Errores de tipo de parámetro (15): `ulong *` vs `undefined8 *` x5; `undefined4`
 Causa de fondo: x86-64 libm usa x87 (`fld`/`fstp`) y SSE escalar para parámetros y retornos `double`/`float`.
 Mini deja restos `long double phi_x87_st1_loc_...` y tipa `double` como `int`.
 PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y parámetros SSE escalares; luego x87.
+
+## 06:48 UTC (2026-12-26) — reproducción en entorno nuevo
+
+- `.venv` recreado (`pip install -e mini_ghidra_py`). Ghidra 12.2 reconstruido desde `ghidra_12.2_PUBLIC_20261016.7z.*` a `/home/user/ghidra_dist/extract` (fuera del repo); oráculo vivo `live_fn.py` operativo.
+- Entorno (no versionado): `chmod +x` a binarios `os/linux_x86_64`; `javac` stub en el runtime de jdk4py porque el launcher lo exige; `live_probe_fn.py` y `proj/` recreados en `/home/user/ghidra_diff`.
+- Reproducción de métricas con HEAD `fee7058d`: `s33_corpus120` → retorno 101/120, tipos 110/179, firmas 64/120 (idéntico). `s33_v78_valid` → retorno 18/40, nº params 39/40, tipos 36/88, firmas 5/40 (idéntico).
+- Revalidación de v78 contra el oráculo vivo (40 casos, re-ejecutados): las métricas con la salida viva normalizada (quitando el prefijo `firma; `) coinciden con la referencia guardada.
+- `s33_v79_40.json` estaba vacío (`{}`): no generado. Pendiente.
