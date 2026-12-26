@@ -596,3 +596,10 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Regla: en un `ret` con valor de rax (sin llamada), si ninguna instrucción de la función escribe la familia de rax (ni explícita ni implícita: call, mul/div, cmpxchg, xchg, xadd, pop…), el retorno es void. Se añade como cláusula a la regla x87.
 - Resultado: total de retornos 302→303/403 (libm40 26→27/40; el resto igual, incl. v81 gcc 25/40). Suite 24/626 idéntica. Specs s31/s30/s32 iguales.
 - Censo global de retornos (9 muestras, 403 casos): 303 OK. Clases principales de fallo: ulong/uint→int (signo), void→undefined8/long, undefined1[16] (128 bits).
+
+## 17:54 UTC (2026-12-26) — uint por bitops dentro de un ternario
+
+- Regla existente de `uint` (bitops and/or/xor/lshr en el nivel superior del retorno) ahora también mira las ramas de un `select` (ternario). Ej.: `inet_netof` (`cond ? (x>>8) : (x>>16)`) → `uint`.
+- Resultado: total 303→304/403 (v79 13→14/25). Resto igual. Suite 24/626 idéntica. Specs s30/s31/s32 iguales.
+- Probado y descartado: aceptar par `rdx` sin llamadores (`is not False` en el ramo de 128 bits): regresión 303→191 (`rdx` se escribe en muchas funciones que no son de 128 bits). Revertido.
+- Investigado sin regla: `bool` por `phi` con `and` de flag 1-bit y datos (xdrmem_*, v11): depende de flags, no es regla barata.

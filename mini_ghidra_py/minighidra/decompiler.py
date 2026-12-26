@@ -5816,6 +5816,12 @@ class SemanticDecompiler:
                             (
                                 return_tree.kind == "op"
                                 and return_tree.value in {"and", "or", "xor", "lshr"}
+                                or return_tree.kind == "select"
+                                and len(return_tree.args) == 3
+                                and any(
+                                    _contains_unsigned_bitop(a)
+                                    for a in return_tree.args[1:]
+                                )
                                 or any(
                                     _strip_casts(a).kind == "op"
                                     and _strip_casts(a).value in {"and", "or", "xor", "lshr"}
