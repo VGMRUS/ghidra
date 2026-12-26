@@ -1,0 +1,38 @@
+{
+ "h2_slot1_add_slot2_only": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b4c24048b442408c3",
+  "ghidra": "undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }"
+ },
+ "h2_slot2_xor_edx_ret": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b442408c1ea1f01d0c3",
+  "ghidra": "int processEntry entry(int param_1,undefined4 param_2,undefined4 param_3,int param_4) { return param_4 - (param_1 >> 0x1f); }"
+ },
+ "h2_edx_store_slot2": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b442408891424c3",
+  "ghidra": "undefined4 processEntry entry(void) { undefined4 in_stack_00000008; return in_stack_00000008; }"
+ },
+ "h2_slot2_sub_edx": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b44240829d0c3",
+  "ghidra": "int processEntry entry(int param_1,undefined4 param_2,undefined4 param_3,int param_4) { return param_4 - param_1; }"
+ },
+ "h2_slot2_shift_ret": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b442408c1e002c3",
+  "ghidra": "int processEntry entry(void) { int in_stack_00000008; return in_stack_00000008 << 2; }"
+ },
+ "h2_x64_slot2_slot1": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "488b4c24088b4424104801c8c3",
+  "ghidra": "long processEntry entry(undefined8 param_1,undefined8 param_2,long param_3,uint param_4) { return (ulong)param_4 + param_3; }"
+ }
+}

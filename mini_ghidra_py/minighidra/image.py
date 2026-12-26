@@ -6,10 +6,17 @@ import hashlib
 import io
 import zipfile
 from bisect import bisect_right
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from .model import PEUnwindInfo, PEUnwindOperation
+from .model import (
+    MachOUnwindEntry,
+    PEArm64UnwindInfo,
+    PEArmUnwindInfo,
+    PEUnwindInfo,
+    PEUnwindOperation,
+)
 
 
 class LoadError(ValueError):
@@ -42,8 +49,13 @@ class BinaryImage:
         pe_exception_function_ranges: Optional[list[tuple[int, int]]] = None,
         pe_tls_callbacks: Optional[list[int]] = None,
         pe_unwind_infos: Optional[dict[int, PEUnwindInfo]] = None,
+        pe_arm_unwind_infos: Optional[dict[int, PEArmUnwindInfo]] = None,
+        pe_arm64_unwind_infos: Optional[dict[int, PEArm64UnwindInfo]] = None,
+        macho_unwind_infos: Optional[dict[int, MachOUnwindEntry]] = None,
         arm_float_abi: Optional[str] = None,
         container_member: Optional[str] = None,
+        elf_osabi: Optional[int] = None,
+        elf_type: Optional[int] = None,
     ) -> None:
         self.path = path
         self.raw = raw
@@ -53,6 +65,10 @@ class BinaryImage:
         self.bits = bits
         self.arm_float_abi = _normalize_arm_float_abi(arm_float_abi)
         self.container_member = container_member
+        # ELF e_ident[EI_OSABI] and e_type (ElfProgramBuilder.processEntryPoints
+        # only assigns the ``processEntry`` model for Linux/NONE ET_EXEC/ET_DYN).
+        self.elf_osabi = elf_osabi
+        self.elf_type = elf_type
         if self.arm_float_abi is not None and architecture.removesuffix("_be") not in {
             "arm",
             "arm_thumb",
@@ -75,6 +91,9 @@ class BinaryImage:
         )
         self.pe_tls_callbacks = sorted(set(pe_tls_callbacks or []))
         self.pe_unwind_infos = dict(pe_unwind_infos or {})
+        self.pe_arm_unwind_infos = dict(pe_arm_unwind_infos or {})
+        self.pe_arm64_unwind_infos = dict(pe_arm64_unwind_infos or {})
+        self.macho_unwind_infos = dict(macho_unwind_infos or {})
         self.sha256 = hashlib.sha256(raw).hexdigest()
         self.pe = None
         if self.format == "PE":
@@ -268,9 +287,22 @@ class BinaryImage:
             )
 
         entrypoint = _entrypoint(parsed, format_name, image_base)
+        elf_osabi = elf_type = None
+        if format_name == "ELF":
+            header = getattr(parsed, "header", None)
+            ident = getattr(header, "identity", None)
+            elf_osabi = _enum_int(getattr(ident, "osabi", None))
+            elf_type = _enum_int(getattr(header, "file_type", None))
         symbols, imports, exports = _collect_symbols(
             parsed, format_name, image_base, sections
         )
+        if format_name == "PE":
+            for symbol in _pe_coff_symbols(path, parsed, image_base):
+                if not any(
+                    item.address == symbol.address and item.name == symbol.name
+                    for item in symbols
+                ):
+                    symbols.append(symbol)
         plt_stubs, import_slots = _collect_elf_plt_metadata(parsed, format_name)
         for address, name in plt_stubs.items():
             if not _inside_any_section(address, sections):
@@ -282,18 +314,34 @@ class BinaryImage:
         symbols.sort(key=lambda item: (item.address, item.name.lower()))
         libraries = _collect_libraries(parsed)
         macho_function_starts = _collect_macho_function_starts(parsed, format_name)
+        macho_unwind_infos = _collect_macho_unwind_infos(
+            parsed, format_name, sections, _collect_macho_text_base(parsed, format_name)
+        )
         pe_exception_function_ranges = _collect_pe_exception_function_ranges(
             parsed, format_name, bits, image_base, sections, architecture
         )
         pe_tls_callbacks = _collect_pe_tls_callbacks(parsed, format_name, image_base)
-        pe_unwind_infos = _collect_pe_unwind_infos(
-            parsed,
-            format_name,
-            bits,
-            image_base,
-            sections,
-            pe_exception_function_ranges,
-        )
+        pe_unwind_infos: dict[int, PEUnwindInfo] = {}
+        pe_arm_unwind_infos: dict[int, PEArmUnwindInfo] = {}
+        pe_arm64_unwind_infos: dict[int, PEArm64UnwindInfo] = {}
+        if format_name == "PE":
+            if bits == 64 and architecture == "x86_64":
+                pe_unwind_infos = _collect_pe_unwind_infos(
+                    parsed,
+                    format_name,
+                    bits,
+                    image_base,
+                    sections,
+                    pe_exception_function_ranges,
+                )
+            elif bits == 32 and architecture in {"arm", "arm_thumb"}:
+                pe_arm_unwind_infos = _collect_pe_arm_unwind_infos(
+                    parsed, image_base, sections, pe_exception_function_ranges
+                )
+            elif bits == 64 and architecture in {"aarch64", "aarch64_be"}:
+                pe_arm64_unwind_infos = _collect_pe_arm64_unwind_infos(
+                    parsed, image_base, sections, pe_exception_function_ranges
+                )
 
         return cls(
             path=path,
@@ -303,6 +351,8 @@ class BinaryImage:
             bits=bits,
             image_base=image_base,
             entrypoint=entrypoint,
+            elf_osabi=elf_osabi,
+            elf_type=elf_type,
             sections=sections,
             symbols=symbols,
             imports=imports,
@@ -316,6 +366,9 @@ class BinaryImage:
             pe_exception_function_ranges=pe_exception_function_ranges,
             pe_tls_callbacks=pe_tls_callbacks,
             pe_unwind_infos=pe_unwind_infos,
+            pe_arm_unwind_infos=pe_arm_unwind_infos,
+            pe_arm64_unwind_infos=pe_arm64_unwind_infos,
+            macho_unwind_infos=macho_unwind_infos,
             arm_float_abi=selected_float_abi,
             container_member=container_member,
         )
@@ -466,6 +519,8 @@ def _detect_arm_float_abi(
 
 def _normalize_architecture(value: str) -> tuple[str, int]:
     normalized = value.strip().lower().replace("-", "_").replace(" ", "")
+    if normalized in {"x86_16", "x8616", "i86", "16", "x86_real"}:
+        return "x86_16", 16
     if normalized in {"x86", "i386", "i486", "i586", "i686", "32", "x86_32"}:
         return "x86", 32
     if normalized in {"x86_64", "amd64", "x64", "64", "x8664"}:
@@ -483,7 +538,7 @@ def _normalize_architecture(value: str) -> tuple[str, int]:
     if normalized in {"aarch64_be", "arm64_be", "aarch64eb"}:
         return "aarch64_be", 64
     raise LoadError(
-        "Arquitectura no válida. Usa x86, x86_64, arm/arm_be/arm_thumb o aarch64/aarch64_be."
+        "Arquitectura no válida. Usa x86/x86_16, x86_64, arm/arm_be/arm_thumb o aarch64/aarch64_be."
     )
 
 
@@ -609,6 +664,15 @@ def _image_base(binary: Any, format_name: str) -> int:
         return 0
 
 
+def _enum_int(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        return int(getattr(value, "value", value))
+    except (TypeError, ValueError):
+        return None
+
+
 def _entrypoint(binary: Any, format_name: str, image_base: int) -> Optional[int]:
     if format_name == "PE":
         optional_header = getattr(binary, "optional_header", None)
@@ -670,6 +734,214 @@ def _inside_any_section(address: int, sections: list) -> bool:
     return any(section.contains(address) for section in sections)
 
 
+def _decode_arm64_compact_unwind(encoding: int) -> dict:
+    """Decode an ARM64 compact-unwind encoding (Apple ``compact_unwind_encoding.h``)."""
+    mode_bits = encoding & 0x0F000000
+    saved: list[str] = []
+    pair_masks = (
+        (0x00000001, ("x19", "x20")),
+        (0x00000002, ("x21", "x22")),
+        (0x00000004, ("x23", "x24")),
+        (0x00000008, ("x25", "x26")),
+        (0x00000010, ("x27", "x28")),
+        (0x00000100, ("d8", "d9")),
+        (0x00000200, ("d10", "d11")),
+        (0x00000400, ("d12", "d13")),
+        (0x00000800, ("d14", "d15")),
+    )
+    for mask, names in pair_masks:
+        if encoding & mask:
+            saved.extend(names)
+    result: dict = {
+        "mode": "none",
+        "stack_size": None,
+        "saved_registers": tuple(saved),
+        "dwarf_offset": None,
+        "pauth_lr_offset": None,
+    }
+    if mode_bits == 0x02000000:  # UNWIND_ARM64_MODE_FRAMELESS
+        result["mode"] = "frameless"
+        result["stack_size"] = 16 * ((encoding & 0x00FFF000) >> 12)
+    elif mode_bits == 0x03000000:  # UNWIND_ARM64_MODE_DWARF
+        result["mode"] = "dwarf"
+        result["dwarf_offset"] = encoding & 0x00FFFFFF
+    elif mode_bits == 0x04000000:  # UNWIND_ARM64_MODE_FRAME
+        result["mode"] = "frame"
+        result["saved_registers"] = ("fp", "lr", *saved)
+    elif mode_bits == 0x05000000:  # UNWIND_ARM64_MODE_FRAME_PAUTH_LR
+        result["mode"] = "frame_pauth_lr"
+        result["pauth_lr_offset"] = (encoding & 0x00FFF000) >> 12
+        result["saved_registers"] = ("fp", "lr", *saved)
+    return result
+
+
+def _collect_macho_text_base(binary: Any, format_name: str) -> int | None:
+    """Virtual address of the Mach-O ``__TEXT`` segment (offset base)."""
+    if format_name != "Mach-O":
+        return None
+    for segment in _iter_attr(binary, "segments"):
+        if str(getattr(segment, "name", "")).strip() == "__TEXT":
+            return _first_int_attr(segment, ("virtual_address",), default=None)
+    return None
+
+
+def _collect_macho_unwind_infos(
+    binary: Any, format_name: str, sections: Iterable, text_base: int | None
+) -> dict[int, MachOUnwindEntry]:
+    """Decode the Mach-O ``__TEXT,__unwind_info`` compact-unwind table."""
+    if format_name != "Mach-O" or text_base is None:
+        return {}
+    section = None
+    for candidate in sections:
+        name = str(getattr(candidate, "name", ""))
+        if "unwind_info" in name:
+            section = candidate
+            break
+    if section is None or not section.data:
+        return {}
+
+    def word(offset: int) -> int | None:
+        if offset < 0 or offset + 4 > len(section.data):
+            return None
+        return int.from_bytes(section.data[offset : offset + 4], "little")
+
+    version = word(0)
+    if version != 1:
+        return {}
+    common_offset = word(4) or 0
+    common_count = word(8) or 0
+    personality_count = word(16) or 0
+    index_offset = word(20) or 0
+    index_count = word(24) or 0
+    common_encodings = [
+        value
+        for value in (word(common_offset + 4 * i) for i in range(common_count))
+        if value is not None
+    ]
+    # personalityCount words at personalityArraySectionOffset hold image-
+    # relative personality RVAs; they are not referenced per entry.
+
+    entries: dict[int, MachOUnwindEntry] = {}
+    lsda_maps: dict[int, dict[int, int]] = {}
+    page_bounds: list[tuple[int, int, int]] = []
+    for top in range(index_count):
+        base = index_offset + 12 * top
+        function_offset = word(base)
+        page_offset = word(base + 4)
+        lsda_offset = word(base + 8)
+        if function_offset is None or page_offset is None:
+            continue
+        page_bounds.append((function_offset, page_offset, lsda_offset or 0))
+
+    for top, (function_offset, page_offset, lsda_offset) in enumerate(page_bounds):
+        next_function_offset = (
+            page_bounds[top + 1][0] if top + 1 < len(page_bounds) else None
+        )
+        page_address = page_offset
+        kind = word(page_address)
+        if kind is None:
+            continue
+        entry_page_offset = int.from_bytes(
+            section.data[page_address + 4 : page_address + 6], "little"
+        )
+        entry_count = int.from_bytes(
+            section.data[page_address + 6 : page_address + 8], "little"
+        )
+        page_encodings: list[int] = []
+        encodings_page_offset = 0
+        if kind == 3:  # compressed page
+            encodings_page_offset = int.from_bytes(
+                section.data[page_address + 8 : page_address + 10], "little"
+            )
+            encodings_count = int.from_bytes(
+                section.data[page_address + 10 : page_address + 12], "little"
+            )
+            page_encodings = [
+                value
+                for value in (
+                    word(page_address + encodings_page_offset + 4 * i)
+                    for i in range(encodings_count)
+                )
+                if value is not None
+            ]
+
+        def encoding_for(index: int) -> int | None:
+            if kind == 2:  # regular: encoding inline
+                return word(page_address + entry_page_offset + 8 * index + 4)
+            raw = word(page_address + entry_page_offset + 4 * index)
+            if raw is None:
+                return None
+            encoding_index = (raw >> 24) & 0xFF
+            if encoding_index < len(common_encodings):
+                return common_encodings[encoding_index]
+            page_index = encoding_index - len(common_encodings)
+            if 0 <= page_index < len(page_encodings):
+                return page_encodings[page_index]
+            return None
+
+        # LSDA map for this page range.
+        lsda_map: dict[int, int] = {}
+        if lsda_offset:
+            cursor = lsda_offset
+            while True:
+                entry_function = word(cursor)
+                entry_lsda = word(cursor + 4)
+                if entry_function is None or entry_lsda is None:
+                    break
+                if entry_function > (next_function_offset or 0xFFFFFFFF):
+                    break
+                lsda_map[text_base + entry_function] = text_base + entry_lsda
+                cursor += 8
+        lsda_maps[top] = lsda_map
+
+        previous_address = None
+        previous_entry = None
+        for index in range(entry_count):
+            raw_offset = word(page_address + entry_page_offset + (8 if kind == 2 else 4) * index)
+            if raw_offset is None:
+                break
+            function_page_offset = raw_offset & (0xFFFFFFFF if kind == 2 else 0x00FFFFFF)
+            address = (
+                text_base + function_page_offset
+                if kind == 2
+                else text_base + function_offset + function_page_offset
+            )
+            encoding = encoding_for(index)
+            if encoding is None:
+                continue
+            decoded = _decode_arm64_compact_unwind(encoding)
+            entry = MachOUnwindEntry(
+                address=address,
+                encoding=encoding,
+                is_function_start=not bool(encoding & 0x80000000),
+                has_lsda=bool(encoding & 0x40000000),
+                **decoded,
+            )
+            entries[address] = entry
+            if previous_entry is not None:
+                entries[previous_address] = replace(
+                    previous_entry, end_address=address
+                )
+            previous_address = address
+            previous_entry = entry
+        if previous_entry is not None:
+            end_address = (
+                text_base + next_function_offset if next_function_offset else None
+            )
+            entries[previous_address] = replace(previous_entry, end_address=end_address)
+
+    for entry_address, entry in entries.items():
+        if entry.has_lsda:
+            for lsda_map in lsda_maps.values():
+                if entry_address in lsda_map:
+                    entries[entry_address] = replace(
+                        entry, lsda_address=lsda_map[entry_address]
+                    )
+                    break
+    _ = personality_count  # exposed by the header; not referenced per entry.
+    return entries
+
+
 def _collect_macho_function_starts(binary: Any, format_name: str) -> list[int]:
     """Translate LIEF's LC_FUNCTION_STARTS offsets to virtual addresses."""
     if format_name != "Mach-O":
@@ -729,6 +1001,8 @@ def _collect_pe_exception_function_ranges(
         return []
     if bits == 32 and architecture in {"arm", "arm_thumb"}:
         return _collect_pe_arm32_exception_ranges(binary, image_base, sections)
+    if bits == 64 and architecture in {"aarch64", "aarch64_be"}:
+        return _collect_pe_arm64_exception_ranges(binary, image_base, sections)
     if bits != 64 or architecture not in {None, "x86_64"}:
         return []
 
@@ -772,12 +1046,13 @@ def _collect_pe_exception_function_ranges(
 def _collect_pe_arm32_exception_ranges(
     binary: Any, image_base: int, sections: Iterable
 ) -> list[tuple[int, int]]:
-    """Recover ARM32 packed-function lengths from the PE exception table.
+    """Recover ARM32 function lengths from the PE exception table.
 
     Ghidra's ``ImageRuntimeFunctionEntries_ARM`` layout has a Thumb-mode bit in
     BeginAddress and a two-bit UnwindData discriminator. For packed entries,
     bits 2..12 hold FunctionLength in halfword units. Entries pointing to ARM
-    xdata (low discriminator bits zero) are not guessed or treated as packed.
+    xdata (low discriminator bits zero) take their length from the xdata
+    header's 18-bit FunctionLength field (also in halfword units).
     """
     directory_rva, directory_size = _pe_exception_directory(binary)
     if directory_rva is None or directory_size < 8:
@@ -789,9 +1064,15 @@ def _collect_pe_arm32_exception_ranges(
     for offset in range(0, min(len(table) - 7, 8 * 200_000), 8):
         begin_rva = int.from_bytes(table[offset : offset + 4], "little") & ~1
         unwind_data = int.from_bytes(table[offset + 4 : offset + 8], "little")
-        if begin_rva == 0 or (unwind_data & 0x3) == 0:
+        if begin_rva == 0:
             continue
-        function_length = (unwind_data >> 2) & 0x7FF
+        if (unwind_data & 0x3) == 0:
+            header = _read_pe_rva(sections, image_base, unwind_data, 4)
+            if header is None:
+                continue
+            function_length = int.from_bytes(header, "little") & 0x3FFFF
+        else:
+            function_length = (unwind_data >> 2) & 0x7FF
         if function_length == 0:
             continue
         start = image_base + begin_rva
@@ -834,6 +1115,462 @@ def _read_pe_rva(
         if relative >= 0 and relative + size <= len(section.data):
             return section.data[relative : relative + size]
     return None
+
+
+def _decode_pe_arm_unwind_codes(code_data: bytes) -> tuple[PEUnwindOperation, ...]:
+    """Decode the shared ARMNT unwind-code byte stream (Wine ``ntdll`` rules)."""
+    operations: list[PEUnwindOperation] = []
+    offset = 0
+    while offset < len(code_data):
+        op = code_data[offset]
+        if op <= 0x7F:
+            length = 1
+        elif op <= 0xBF:
+            length = 2
+        elif op <= 0xDF:
+            length = 1
+        elif op <= 0xE7:
+            length = 1
+        elif op <= 0xF6:
+            length = 2
+        elif op in (0xF7, 0xF9):
+            length = 3
+        elif op in (0xF8, 0xFA):
+            length = 4
+        else:
+            length = 1
+        if offset + length > len(code_data):
+            break
+        val = int.from_bytes(code_data[offset : offset + length], "big")
+        name = "ARM_UNKNOWN"
+        operand = None
+        register = None
+        op_info = val & 0xFF if length > 1 else op
+        if op <= 0x7F:  # add sp, sp, #4*op
+            name = "ARM_ALLOC_SMALL"
+            operand = 4 * op
+        elif op <= 0xBF:  # pop {r0-r12, lr}
+            name = "ARM_POP_MASK"
+            operand = val & 0x1FFF
+            register = "lr" if val & 0x2000 else None
+        elif op <= 0xCF:  # mov sp, rX
+            name = "ARM_MOV_SP"
+            register = f"r{val & 0x0F}"
+        elif op <= 0xD7:  # pop {r4-rX, lr}
+            name = "ARM_POP_RANGE"
+            operand = (val & 0x03) + 4
+            register = "lr" if val & 0x04 else None
+        elif op <= 0xDF:  # pop {r4-rX, lr}
+            name = "ARM_POP_RANGE"
+            operand = (val & 0x03) + 8
+            register = "lr" if val & 0x04 else None
+        elif op <= 0xE7:  # vpop {d8-dX}
+            name = "ARM_VPOP"
+            operand = (val & 0x07) + 8
+        elif op <= 0xEB:  # add sp, sp, #4*n
+            name = "ARM_ALLOC_LARGE"
+            operand = 4 * (val & 0x3FF)
+        elif op <= 0xED:  # pop {r0-r7, lr}
+            name = "ARM_POP_MASK"
+            operand = val & 0xFF
+            register = "lr" if val & 0x100 else None
+        elif op <= 0xEE:  # Microsoft-specific extension opcode
+            name = "ARM_MSFT_OP"
+            operand = val & 0xFF
+        elif op <= 0xEF and (val & 0xFF) <= 0x0F:  # ldr lr, [sp], #4*n
+            name = "ARM_POP_LR"
+            operand = 4 * (val & 0x0F)
+        elif op <= 0xF4:
+            name = "ARM_UNSUPPORTED"
+            operand = val
+        elif op <= 0xF5:  # vpop {dS-dE}
+            name = "ARM_VPOP_RANGE"
+            operand = ((val >> 4) & 0x0F) | ((val & 0x0F) << 8)
+        elif op <= 0xF6:  # vpop {dS+16-dE+16}
+            name = "ARM_VPOP_RANGE16"
+            operand = ((val >> 4) & 0x0F) | ((val & 0x0F) << 8)
+        elif op in (0xF7, 0xF9):
+            name = "ARM_ALLOC_LARGE"
+            operand = 4 * (val & 0xFFFF)
+        elif op in (0xF8, 0xFA):
+            name = "ARM_ALLOC_HUGE"
+            operand = 4 * (val & 0xFFFFFF)
+        elif op <= 0xFC:
+            name = "ARM_NOP"
+        elif op == 0xFD:
+            name = "ARM_BX_LR"
+        elif op == 0xFE:
+            name = "ARM_BRANCH"
+        else:
+            name = "ARM_END"
+        operations.append(
+            PEUnwindOperation(
+                opcode=op,
+                name=name,
+                code_offset=offset,
+                op_info=op_info,
+                operand=operand,
+                register=register,
+            )
+        )
+        if name in {"ARM_BX_LR", "ARM_BRANCH", "ARM_END"}:
+            break
+        offset += length
+    return tuple(operations)
+
+
+def _parse_pe_arm_unwind_info(
+    unwind_rva: int, sections: Iterable, image_base: int
+) -> Optional[PEArmUnwindInfo]:
+    """Decode an ARMNT ``.xdata`` record (header, epilogs, codes, handler)."""
+    header = _read_pe_rva(sections, image_base, unwind_rva, 4)
+    if header is None:
+        return None
+    word = int.from_bytes(header, "little")
+    function_length = word & 0x3FFFF
+    version = (word >> 18) & 0x3
+    exception_data_present = bool((word >> 20) & 1)
+    epilog_in_header = bool((word >> 21) & 1)
+    function_fragment = bool((word >> 22) & 1)
+    epilog_count = (word >> 23) & 0x1F
+    code_words = (word >> 28) & 0x0F
+    cursor = unwind_rva + 4
+    if epilog_count == 0 and code_words == 0:
+        ext = _read_pe_rva(sections, image_base, cursor, 4)
+        if ext is None:
+            return None
+        ext_word = int.from_bytes(ext, "little")
+        epilog_count = ext_word & 0xFFFF
+        code_words = (ext_word >> 16) & 0xFF
+        cursor += 4
+    epilogs: list[tuple[int, int, int]] = []
+    if not epilog_in_header and epilog_count:
+        descriptors = _read_pe_rva(sections, image_base, cursor, epilog_count * 4)
+        if descriptors is None:
+            return None
+        for index in range(epilog_count):
+            record = int.from_bytes(descriptors[index * 4 : index * 4 + 4], "little")
+            epilogs.append((record & 0x3FFFF, (record >> 20) & 0xF, record >> 24))
+        cursor += epilog_count * 4
+    code_data = b""
+    if code_words:
+        raw = _read_pe_rva(sections, image_base, cursor, code_words * 4)
+        if raw is None:
+            return None
+        code_data = raw
+        cursor += code_words * 4
+    operations = _decode_pe_arm_unwind_codes(code_data)
+    handler_rva = None
+    if exception_data_present:
+        handler = _read_pe_rva(sections, image_base, cursor, 4)
+        if handler is not None:
+            value = int.from_bytes(handler, "little")
+            if value:
+                handler_rva = value
+    saved: list[str] = []
+    for operation in operations:
+        if operation.name in {"ARM_POP_MASK", "ARM_POP_RANGE"} and operation.register:
+            saved.append(operation.register)
+        if operation.name == "ARM_POP_LR":
+            saved.append("lr")
+    stack_allocation = sum(
+        operation.operand or 0
+        for operation in operations
+        if operation.name.startswith("ARM_ALLOC")
+    )
+    return PEArmUnwindInfo(
+        unwind_rva=unwind_rva,
+        version=version,
+        exception_data_present=exception_data_present,
+        epilog_in_header=epilog_in_header,
+        function_fragment=function_fragment,
+        function_length=function_length * 2,
+        epilog_count=epilog_count,
+        code_words=code_words,
+        epilogs=tuple(epilogs),
+        operations=operations,
+        stack_allocation_bytes=stack_allocation or None,
+        saved_registers=tuple(sorted(set(saved))),
+        handler_rva=handler_rva,
+    )
+
+
+def _collect_pe_arm_unwind_infos(
+    binary: Any,
+    image_base: int,
+    sections: Iterable,
+    function_ranges: Iterable[tuple[int, int]],
+) -> dict[int, PEArmUnwindInfo]:
+    """Decode ARMNT ``.xdata`` records referenced by the PE exception table."""
+    directory_rva, directory_size = _pe_exception_directory(binary)
+    if directory_rva is None or directory_size < 8:
+        return {}
+    table = _read_pe_rva(sections, image_base, directory_rva, directory_size)
+    if table is None:
+        return {}
+    valid_starts = {start for start, _end in function_ranges}
+    result = {}
+    for offset in range(0, min(len(table) - 7, 8 * 200_000), 8):
+        begin_rva = int.from_bytes(table[offset : offset + 4], "little") & ~1
+        unwind_data = int.from_bytes(table[offset + 4 : offset + 8], "little")
+        if begin_rva == 0 or (unwind_data & 0x3) != 0:
+            continue
+        start = image_base + begin_rva
+        if start not in valid_starts:
+            continue
+        info = _parse_pe_arm_unwind_info(unwind_data, sections, image_base)
+        if info is not None:
+            result[start] = info
+    return result
+
+
+def _decode_pe_arm64_unwind_codes(code_data: bytes) -> tuple[PEUnwindOperation, ...]:
+    """Decode the ARM64 unwind-code byte stream (Wine ``ntdll`` rules)."""
+    operations: list[PEUnwindOperation] = []
+    offset = 0
+    save_next = 2
+    while offset < len(code_data):
+        op = code_data[offset]
+        if op <= 0xBF:
+            length = 1
+        elif op <= 0xDF:
+            length = 2
+        elif op == 0xE0:
+            length = 4
+        elif op == 0xE2:
+            length = 2
+        elif op == 0xE7:
+            length = 3
+        else:
+            length = 1
+        if offset + length > len(code_data):
+            break
+        val = int.from_bytes(code_data[offset : offset + min(2, length)], "big")
+        name = "A64_UNSUPPORTED"
+        operand = None
+        register = None
+        op_info = op
+        if op < 0x20:
+            name = "A64_ALLOC_S"
+            operand = 16 * (val & 0x1F)
+        elif op < 0x40:
+            name = "A64_SAVE_R19R20"
+            register = "x19"
+            operand = save_next
+        elif op < 0x80:
+            name = "A64_SAVE_FPLR"
+            register = "fp/lr"
+            operand = (val & 0x3F) * 8
+        elif op < 0xC0:
+            name = "A64_SAVE_FPLR_X"
+            register = "fp/lr"
+            operand = (-(val & 0x3F) - 1) * 8
+        elif op < 0xC8:
+            name = "A64_ALLOC_M"
+            operand = 16 * (val & 0x7FF)
+        elif op < 0xCC:
+            name = "A64_SAVE_REGP"
+            register = f"x{19 + ((val >> 6) & 0xF)}"
+            operand = save_next
+        elif op < 0xD0:
+            name = "A64_SAVE_REGP_X"
+            register = f"x{19 + ((val >> 6) & 0xF)}"
+            operand = -((val & 0x3F) + 1) * 8
+        elif op < 0xD4:
+            name = "A64_SAVE_REG"
+            register = f"x{19 + ((val >> 6) & 0xF)}"
+            operand = (val & 0x3F) * 8
+        elif op < 0xD6:
+            name = "A64_SAVE_REG_X"
+            register = f"x{19 + ((val >> 5) & 0xF)}"
+            operand = -((val & 0x1F) + 1) * 8
+        elif op < 0xD8:
+            name = "A64_SAVE_LRPAIR"
+            register = f"x{19 + 2 * ((val >> 6) & 0x7)}"
+            operand = (val & 0x3F) * 8
+        elif op < 0xDA:
+            name = "A64_SAVE_FREGP"
+            register = f"d{8 + ((val >> 6) & 0x7)}"
+            operand = save_next
+        elif op < 0xDC:
+            name = "A64_SAVE_FREGP_X"
+            register = f"d{8 + ((val >> 6) & 0x7)}"
+            operand = -((val & 0x3F) + 1) * 8
+        elif op < 0xDE:
+            name = "A64_SAVE_FREG"
+            register = f"d{8 + ((val >> 6) & 0x7)}"
+            operand = (val & 0x3F) * 8
+        elif op == 0xDE:
+            name = "A64_SAVE_FREG_X"
+            register = f"d{8 + ((val >> 5) & 0x7)}"
+            operand = -((val & 0x3F) + 1) * 8
+        elif op == 0xE0:
+            name = "A64_ALLOC_L"
+            operand = 16 * int.from_bytes(code_data[offset + 1 : offset + 4], "big")
+        elif op == 0xE1:
+            name = "A64_SET_FP"
+        elif op == 0xE2:
+            name = "A64_ADD_FP"
+            operand = 8 * (val & 0xFF)
+        elif op == 0xE3:
+            name = "A64_NOP"
+        elif op == 0xE4:
+            name = "A64_END"
+        elif op == 0xE5:
+            name = "A64_END_C"
+        elif op == 0xE6:
+            name = "A64_SAVE_NEXT"
+            save_next += 2
+            offset += length
+            continue
+        elif op == 0xE7:
+            name = "A64_SAVE_ANY_REG"
+            register = f"x{code_data[offset + 1] & 0x3F}"
+            operand = code_data[offset + 2]
+        elif 0xE9 <= op <= 0xEC:
+            name = "A64_MSFT_OP"
+            operand = op
+        elif op == 0xFC:
+            name = "A64_PAC_SIGN_LR"
+        operations.append(
+            PEUnwindOperation(
+                opcode=op,
+                name=name,
+                code_offset=offset,
+                op_info=op_info,
+                operand=operand,
+                register=register,
+            )
+        )
+        if name == "A64_END":
+            break
+        save_next = 2
+        offset += length
+    return tuple(operations)
+
+
+def _parse_pe_arm64_unwind_info(
+    unwind_rva: int, sections: Iterable, image_base: int
+) -> Optional[PEArm64UnwindInfo]:
+    """Decode an ARM64 ``.xdata`` record (header, epilogs, codes, handler)."""
+    header = _read_pe_rva(sections, image_base, unwind_rva, 4)
+    if header is None:
+        return None
+    word = int.from_bytes(header, "little")
+    function_length = word & 0x3FFFF
+    version = (word >> 18) & 0x3
+    exception_data_present = bool((word >> 20) & 1)
+    epilog_in_header = bool((word >> 21) & 1)
+    function_fragment = bool((word >> 22) & 1)
+    epilog_count = (word >> 23) & 0x1F
+    code_words = (word >> 28) & 0x0F
+    cursor = unwind_rva + 4
+    if epilog_count == 0 and code_words == 0:
+        ext = _read_pe_rva(sections, image_base, cursor, 4)
+        if ext is None:
+            return None
+        ext_word = int.from_bytes(ext, "little")
+        epilog_count = ext_word & 0xFFFF
+        code_words = (ext_word >> 16) & 0xFF
+        cursor += 4
+    epilogs: list[tuple[int, int]] = []
+    if not epilog_in_header and epilog_count:
+        descriptors = _read_pe_rva(sections, image_base, cursor, epilog_count * 4)
+        if descriptors is None:
+            return None
+        for index in range(epilog_count):
+            record = int.from_bytes(descriptors[index * 4 : index * 4 + 4], "little")
+            epilogs.append((record & 0x3FFFF, record >> 22))
+        cursor += epilog_count * 4
+    code_data = b""
+    if code_words:
+        raw = _read_pe_rva(sections, image_base, cursor, code_words * 4)
+        if raw is None:
+            return None
+        code_data = raw
+        cursor += code_words * 4
+    operations = _decode_pe_arm64_unwind_codes(code_data)
+    handler_rva = None
+    if exception_data_present:
+        handler = _read_pe_rva(sections, image_base, cursor, 4)
+        if handler is not None:
+            value = int.from_bytes(handler, "little")
+            if value:
+                handler_rva = value
+    saved: list[str] = []
+    for operation in operations:
+        if operation.name.startswith("A64_SAVE") and operation.register:
+            if operation.name != "A64_SAVE_NEXT":
+                saved.append(operation.register)
+    stack_allocation = sum(
+        operation.operand or 0
+        for operation in operations
+        if operation.name.startswith("A64_ALLOC")
+    )
+    return PEArm64UnwindInfo(
+        unwind_rva=unwind_rva,
+        version=version,
+        exception_data_present=exception_data_present,
+        epilog_in_header=epilog_in_header,
+        function_fragment=function_fragment,
+        function_length=function_length * 4,
+        epilog_count=epilog_count,
+        code_words=code_words,
+        epilogs=tuple(epilogs),
+        operations=operations,
+        stack_allocation_bytes=stack_allocation or None,
+        saved_registers=tuple(sorted(set(saved))),
+        handler_rva=handler_rva,
+    )
+
+
+def _collect_pe_arm64_exception_ranges(
+    binary: Any, image_base: int, sections: Iterable
+) -> list[tuple[int, int]]:
+    """Read the 12-byte ARM64 runtime-function entries (Begin/End/UnwindData)."""
+    directory_rva, directory_size = _pe_exception_directory(binary)
+    if directory_rva is None or directory_size < 12:
+        return []
+    table = _read_pe_rva(sections, image_base, directory_rva, directory_size)
+    if table is None:
+        return []
+    ranges = set()
+    for offset in range(0, min(len(table) - 11, 12 * 200_000), 12):
+        start_rva = int.from_bytes(table[offset : offset + 4], "little")
+        end_rva = int.from_bytes(table[offset + 4 : offset + 8], "little")
+        if start_rva == 0 or end_rva <= start_rva:
+            continue
+        ranges.add((image_base + start_rva, image_base + end_rva))
+    return sorted(ranges)
+
+
+def _collect_pe_arm64_unwind_infos(
+    binary: Any,
+    image_base: int,
+    sections: Iterable,
+    function_ranges: Iterable[tuple[int, int]],
+) -> dict[int, PEArm64UnwindInfo]:
+    """Decode ARM64 ``.xdata`` records referenced by the PE exception table."""
+    directory_rva, directory_size = _pe_exception_directory(binary)
+    if directory_rva is None or directory_size < 12:
+        return {}
+    table = _read_pe_rva(sections, image_base, directory_rva, directory_size)
+    if table is None:
+        return {}
+    valid_starts = {start for start, _end in function_ranges}
+    result = {}
+    for offset in range(0, min(len(table) - 11, 12 * 200_000), 12):
+        start_rva = int.from_bytes(table[offset : offset + 4], "little")
+        unwind_data = int.from_bytes(table[offset + 8 : offset + 12], "little")
+        if start_rva == 0 or (unwind_data & 0x3) != 0:
+            continue
+        start = image_base + start_rva
+        if start not in valid_starts:
+            continue
+        info = _parse_pe_arm64_unwind_info(unwind_data, sections, image_base)
+        if info is not None:
+            result[start] = info
+    return result
 
 
 def _collect_pe_unwind_infos(
@@ -1110,6 +1847,83 @@ def _collect_pe_tls_callbacks(
         if address > 0 and address not in callbacks:
             callbacks.append(address)
     return callbacks
+
+
+def _pe_coff_symbols(path: Any, binary: Any, image_base: int) -> list:
+    """Lee la tabla de símbolos COFF de un PE (lief 1.0 no la expone).
+
+    Entradas IMAGE_SYMBOL de 18 bytes; las de tipo función (Type=0x20,
+    DT_FUNCTION) con StorageClass EXTERNAL(2)/STATIC(3) apuntan a
+    Value + RVA de la sección.  Necesario para emparejar con Ghidra, que
+    crea funciones con esos nombres (p.ej. ``___report_gsfailure``).
+    """
+    import struct
+
+    from .model import Symbol
+
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return []
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return []
+    (pe_off,) = struct.unpack_from("<I", data, 0x3C)
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\0\0":
+        return []
+    coff = pe_off + 4
+    _machine, num_sections, _ts, sym_ptr, num_syms = struct.unpack_from(
+        "<HHIII", data, coff
+    )
+    if not sym_ptr or not num_syms or sym_ptr + num_syms * 18 > len(data):
+        return []
+    str_off = sym_ptr + num_syms * 18
+
+    def sym_name(offset: int) -> str:
+        raw = data[offset : offset + 8]
+        if raw[:4] == b"\0\0\0\0":
+            (str_at,) = struct.unpack_from("<I", data, offset + 4)
+            if str_off + str_at >= len(data):
+                return ""
+            end = data.index(b"\0", str_off + str_at) if b"\0" in data[str_off + str_at :] else len(data)
+            return data[str_off + str_at : end].decode("latin-1", "replace")
+        return raw.split(b"\0", 1)[0].decode("latin-1", "replace")
+
+    section_rva = []
+    try:
+        section_rva = [
+            int(getattr(section, "virtual_address", 0)) for section in binary.sections
+        ]
+    except (TypeError, RuntimeError):
+        pass
+
+    results = []
+    index = 0
+    while index < num_syms:
+        entry = sym_ptr + index * 18
+        if entry + 18 > len(data):
+            break
+        name = sym_name(entry)
+        (value,) = struct.unpack_from("<I", data, entry + 8)
+        (section_number,) = struct.unpack_from("<h", data, entry + 12)
+        (sym_type,) = struct.unpack_from("<H", data, entry + 14)
+        storage_class = data[entry + 16]
+        aux_count = data[entry + 17]
+        if (
+            name
+            and sym_type == 0x20
+            and storage_class in (2, 3)
+            and 1 <= section_number <= len(section_rva)
+        ):
+            results.append(
+                Symbol(
+                    name,
+                    image_base + section_rva[section_number - 1] + value,
+                    kind="function",
+                )
+            )
+        index += 1 + aux_count
+    return results
 
 
 def _collect_symbols(binary: Any, format_name: str, image_base: int, sections: list):

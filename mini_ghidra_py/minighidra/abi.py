@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 try:
-    from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs, CsError
+    from capstone import CS_ARCH_X86, CS_MODE_16, CS_MODE_32, CS_MODE_64, Cs, CsError
     from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 except ImportError as exc:  # pragma: no cover - dependency declared by package
     raise RuntimeError(
@@ -41,6 +41,10 @@ class CallingConvention:
     cleanup: str = "caller"
     print_name: bool = False
     hidden_argument_registers: tuple[str, ...] = ()
+    # Ghidra ``<prototype name="processEntry">``: the input pentry list of the
+    # model replaces the default one (x86-64/x86 GCC cspecs).  ``None`` keeps
+    # ``argument_registers``.
+    process_entry_argument_registers: tuple[str, ...] | None = None
 
     @property
     def parameter_register_count(self) -> int:
@@ -97,6 +101,60 @@ _X64_WIN_VOLATILE = (
     *(f"xmm{index}" for index in range(6)),
 )
 
+# ``<prototype name="processEntry">`` of the GCC cspecs (x86-64-gcc.cspec:258,
+# x86gcc.cspec:315, ARM.cspec:288).  Ghidra's ElfProgramBuilder.processEntryPoints
+# assigns it to the function at e_entry of a Linux ELF (ElfLoader calls it
+# "entry"): its only register input is the third slot of the default model
+# (x86-64: RDX, x86: EDX, ARM: r0) followed by the stack, so the remaining
+# registers of the default model become local ``in_<REG>`` variables instead
+# of parameters (verdad Ghidra 12.2, ELF con simbolo `entry` en 0x1000:
+# `undefined4 processEntry entry(undefined4 param_1) { return param_1; }`
+# para `mov eax, edx; ret`, `undefined4 processEntry entry(void) { undefined4
+# in_EDI; return in_EDI; }` para `mov eax, edi; ret`).  The ARM model keeps
+# the r0-r3 pentries of __stdcall (only the fake return address changes).
+# AARCH64's cspec does not define processEntry.
+PROCESS_ENTRY_CALLING_CONVENTION_NAME = "processEntry"
+
+PROCESS_ENTRY_ARGUMENT_REGISTERS_X64 = ("rdx",)
+PROCESS_ENTRY_ARGUMENT_REGISTERS_X86 = ("edx",)
+# ARM.cspec:288 -- `<prototype name="processEntry">` tiene un unico pentry de
+# registro, r0, seguido de la pila; por eso r1..rN son locales `in_rN` y no
+# parametros (verdad Ghidra 12.2, ELF `processEntry entry`: `int processEntry
+# entry(int param_1){int in_r1; return param_1 + in_r1;}` para `add r0, r0, r1`).
+PROCESS_ENTRY_ARGUMENT_REGISTERS_ARM = ("r0",)
+
+
+def process_entry_calling_convention(
+    convention: CallingConvention,
+) -> CallingConvention:
+    """Return the ``processEntry`` model built on top of ``convention``."""
+    if convention.name == PROCESS_ENTRY_CALLING_CONVENTION_NAME:
+        return convention
+    registers = convention.process_entry_argument_registers
+    if registers is None and convention.name in {
+        "aapcs",
+        "aapcs_softfp",
+        "arm_win32",
+    }:
+        registers = PROCESS_ENTRY_ARGUMENT_REGISTERS_ARM
+    return replace(
+        convention,
+        name=PROCESS_ENTRY_CALLING_CONVENTION_NAME,
+        print_name=True,
+        argument_registers=(
+            registers if registers is not None and convention.name
+            in {"aapcs", "aapcs_softfp", "arm_win32"}
+            else convention.argument_registers
+        ),
+        process_entry_argument_registers=registers,
+    )
+
+
+def uses_process_entry_model(convention: CallingConvention) -> bool:
+    """True when the active model is Ghidra's ``processEntry`` prototype."""
+    return convention.name == PROCESS_ENTRY_CALLING_CONVENTION_NAME
+
+
 X86_CDECL = CallingConvention(
     "__cdecl",
     (),
@@ -105,6 +163,7 @@ X86_CDECL = CallingConvention(
     ("st0",),
     _X86_VOLATILE,
     _X86_PRESERVED,
+    process_entry_argument_registers=PROCESS_ENTRY_ARGUMENT_REGISTERS_X86,
 )
 X86_STDCALL = CallingConvention(
     "__stdcall",
@@ -189,6 +248,7 @@ SYSV_AMD64 = CallingConvention(
     _X64_SYSV_VOLATILE,
     _X64_SYSV_PRESERVED,
     vector_argument_registers=tuple(f"xmm{index}" for index in range(8)),
+    process_entry_argument_registers=PROCESS_ENTRY_ARGUMENT_REGISTERS_X64,
 )
 WINDOWS_X64 = CallingConvention(
     "__fastcall",
@@ -255,9 +315,20 @@ def default_calling_convention(analyzer: Any) -> CallingConvention:
     }:
         from .arm_abi import arm_calling_convention
 
+        # PE/ARMNT images follow ARM_win.cspec; ELF follows AAPCS with the
+        # float ABI the loader selected.
+        windows = str(getattr(analyzer.image, "format", "")) == "PE"
+        windows_name = (
+            "arm64_win"
+            if windows and analyzer.image.bits == 64
+            else "arm_win32"
+            if windows
+            else None
+        )
         return arm_calling_convention(
             analyzer.image.bits,
             architecture,
+            windows_name,
             floating_abi=getattr(analyzer.image, "arm_float_abi", None),
         )
     if architecture not in {"x86", "x86_64"}:
@@ -281,6 +352,9 @@ def calling_convention_by_name(
             "__stdcall": SYSV_AMD64 if fmt != "PE" else WINDOWS_X64,
             "__fastcall": WINDOWS_X64,
             "__thiscall": WINDOWS_X64_THISCALL,
+            PROCESS_ENTRY_CALLING_CONVENTION_NAME: process_entry_calling_convention(
+                SYSV_AMD64
+            ),
         }
     elif bits == 32:
         profiles = {
@@ -292,6 +366,9 @@ def calling_convention_by_name(
             "__regparm1": X86_REGPARM1,
             "__regparm2": X86_REGPARM2,
             "__regparm3": X86_REGPARM3,
+            PROCESS_ENTRY_CALLING_CONVENTION_NAME: process_entry_calling_convention(
+                X86_CDECL
+            ),
         }
     else:
         raise ValueError("Solo se admiten convenciones x86 y x86-64")
@@ -329,6 +406,10 @@ def calling_convention_for(analyzer: Any, function: Any) -> CallingConvention:
             return selected
 
     default = default_calling_convention(analyzer)
+    entry_model = process_entry_convention_for(analyzer, function, default)
+    if entry_model is not None:
+        cache[function.address] = entry_model
+        return entry_model
     if analyzer.image.architecture not in {"x86", "x86_64"}:
         cache[function.address] = default
         return default
@@ -347,6 +428,64 @@ def calling_convention_for(analyzer: Any, function: Any) -> CallingConvention:
         selected = _infer_x86_convention(analyzer, function, default)
     cache[function.address] = selected
     return selected
+
+
+_PROCESS_ENTRY_ARCHITECTURES = frozenset(
+    {"x86", "x86_64", "arm", "arm_be", "arm_thumb", "arm_thumb_be"}
+)
+
+
+def is_elf_entry_function(analyzer: Any, function: Any) -> bool:
+    """True when ``function`` is the ELF loader's entry function.
+
+    ElfProgramBuilder.processEntryPoints (12.2): the loader creates the
+    function at e_entry (``createEntryFunction`` keeps the name of a symbol
+    already there, otherwise ElfLoader.ELF_ENTRY_FUNCTION_NAME = "entry")
+    and gives it the ``processEntry`` model when e_entry != 0 and the file
+    is an executable/shared object (ET_EXEC=2 / ET_DYN=3) for Linux
+    (ELFOSABI_LINUX=3) or unspecified (ELFOSABI_NONE=0).  Raw binaries and
+    other formats never get it.
+    """
+    image = getattr(analyzer, "image", None)
+    if image is None or str(getattr(image, "format", "")).upper() != "ELF":
+        return False
+    entrypoint = getattr(image, "entrypoint", None)
+    if not entrypoint:
+        return False
+    osabi = getattr(image, "elf_osabi", None)
+    if osabi is not None and int(osabi) not in {0, 3}:
+        return False
+    elf_type = getattr(image, "elf_type", None)
+    if elf_type is not None and int(elf_type) not in {2, 3}:
+        return False
+    address = int(getattr(function, "address", -1))
+    if address == int(entrypoint):
+        return True
+    # Thumb symbols carry the interworking bit; the recovered function is
+    # keyed by the even address.
+    return (
+        getattr(image, "architecture", "") in {"arm_thumb", "arm_thumb_be"}
+        and address == (int(entrypoint) & ~1)
+    )
+
+
+def process_entry_convention_for(
+    analyzer: Any, function: Any, default: CallingConvention
+) -> CallingConvention | None:
+    """Ghidra's ``processEntry`` prototype for the ELF entry function.
+
+    The compiler specs define ``<prototype name="processEntry">`` for
+    x86-64 (gcc), x86-32 (gcc) and ARM32 (ARM.cspec); AARCH64 has none, so
+    its entry function keeps ``__cdecl`` (verdad Ghidra 12.2: `void
+    entry(void)` en aarch64 frente a `void processEntry entry(void)` en el
+    resto).
+    """
+    architecture = str(getattr(analyzer.image, "architecture", ""))
+    if architecture not in _PROCESS_ENTRY_ARCHITECTURES:
+        return None
+    if not is_elf_entry_function(analyzer, function):
+        return None
+    return process_entry_calling_convention(default)
 
 
 def _decorated_convention(
@@ -407,7 +546,14 @@ def _infer_x86_convention(
 
 
 def _capstone(analyzer: Any) -> Cs:
-    md = Cs(CS_ARCH_X86, CS_MODE_32 if analyzer.image.bits == 32 else CS_MODE_64)
+    md = Cs(
+        CS_ARCH_X86,
+        CS_MODE_16
+        if analyzer.image.bits == 16
+        else CS_MODE_32
+        if analyzer.image.bits == 32
+        else CS_MODE_64,
+    )
     md.detail = True
     return md
 

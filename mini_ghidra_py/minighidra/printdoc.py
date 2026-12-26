@@ -232,6 +232,7 @@ class PrintExpr:
     slot: int = -1
     display_format: int = DisplayFormat.none.value
     signed: bool = False
+    unsigned_print: bool = False
 
     @property
     def size(self) -> int:
@@ -950,6 +951,19 @@ class ExpressionConverter:
                 signed=signed,
                 **common,
             )
+        if kind == "const_unsigned":
+            # Constante marcada por markExplicitUnsigned (cast.cc:25-110):
+            # pushConstant la imprime con el sufijo U (verdad Ghidra 12.2:
+            # `return param_1 + 2U < 0x62;` en a64_compare_hi).
+            int_value = int(value or 0)
+            return PrintExpr(
+                kind="const",
+                int_value=int_value,
+                ctype=self.resolver.integer(bits or self.bits, False),
+                signed=False,
+                unsigned_print=True,
+                **common,
+            )
         if kind == "fp_const":
             number = float(value or 0.0)
             return PrintExpr(
@@ -974,8 +988,38 @@ class ExpressionConverter:
             operator = str(value)
             converted = tuple(self.convert(arg, op) for arg in args)
             signed = operator in _SIGNED_COMPARISONS or operator in {"sdiv", "srem", "ashr"}
-            width = max([arg.bits for arg in converted] + [bits, self.bits])
-            ctype = self.resolver.integer(1 if _is_boolean_op(operator) else width, False)
+            # arithmeticOutputStandard de Ghidra: el tipo del resultado sigue
+            # al de los operandos (con las constantes promovidas), sin que el
+            # tamano del registro de la arquitectura contamine el ancho (verdad
+            # Ghidra 12.2: `bool negcmp(int param_1) { return param_1 + -10 <
+            # 0; }`, donde `param_1 + -10` es int y no uint64_t).
+            operand_signed = any(
+                getattr(arg, "signed", False)
+                or getattr(getattr(arg, "ctype", None), "signed", False)
+                for arg in converted
+                if getattr(arg, "kind", "") != "const"
+            )
+            # markExplicitUnsigned (cast.cc): una constante marcada con U
+            # convierte la operacion en unsigned, y arithmeticOutputStandard
+            # propaga ese tipo al resultado (verdad Ghidra 12.2: `uint
+            # a64_compare_hi(int param_1) { if (param_1 + 2U < 0x62) {
+            # return param_1 + 2U; } return 0; }` -- la suma `param_1 + 2U`
+            # es uint32_t, sin ningun cast).
+            operand_unsigned_print = any(
+                getattr(arg, "unsigned_print", False) for arg in converted
+            )
+            if operand_unsigned_print:
+                operand_signed = False
+            signed = signed or operand_signed
+            widths = []
+            for arg in converted:
+                arg_type = getattr(arg, "ctype", None)
+                if arg_type is not None and getattr(arg_type, "size", None):
+                    widths.append(arg_type.size * 8)
+                elif getattr(arg, "bits", 0):
+                    widths.append(arg.bits)
+            width = max(widths + [bits, 8])
+            ctype = self.resolver.integer(1 if _is_boolean_op(operator) else width, signed)
             return PrintExpr(
                 kind="op",
                 args=converted,
@@ -997,6 +1041,19 @@ class ExpressionConverter:
         if kind in {"zext", "sext", "trunc"}:
             operand = self.convert(args[0], op) if args else None
             signed = kind == "sext"
+            # Un trunc al propio ancho del operando es identidad y no se
+            # imprime (castStandard, cast.cc; verdad Ghidra 12.2: `if
+            # (param_1 + 2U < 0x62)` sin ningun cast sobre param_1, que ya
+            # es un varnode int de 32 bits).
+            if kind == "trunc" and operand is not None:
+                operand_type = getattr(operand, "ctype", None)
+                operand_bits = (
+                    operand_type.size * 8
+                    if operand_type is not None and getattr(operand_type, "size", None)
+                    else 0
+                )
+                if operand_bits and operand_bits == bits:
+                    return operand
             return PrintExpr(
                 kind=kind,
                 args=(operand,) if operand is not None else (),
@@ -1012,6 +1069,11 @@ class ExpressionConverter:
                 ctype=self.resolver.integer(bits or self.bits, False),
                 **common,
             )
+        if kind in {"ptradd", "ptrsub"}:
+            # CPUI_PTRADD / CPUI_PTRSUB address expressions; the printer turns
+            # them into ``base[index]`` / ``base + off`` (see PrintC::opPtradd).
+            converted = tuple(self.convert(arg, op) for arg in args)
+            return PrintExpr(kind=kind, args=converted, **common)
         if kind in {"typed_load", "aggregate_load"}:
             pointer = self.convert(args[0], op) if args else None
             ctype = value if isinstance(value, CType) else None
@@ -1287,6 +1349,17 @@ class ExpressionConverter:
                     ctype=self.resolver.integer(1, False),
                     bits=1,
                 )
+        if kind == "flag_call":
+            # Los ops de flag de Ghidra se imprimen como llamadas con el
+            # tamano del operando en bytes (CARRY8/SCARRY8/SBORROW8).
+            converted = tuple(self.convert(arg, op) for arg in args)
+            return self._func(
+                str(value),
+                converted,
+                self.resolver.integer(1, False) if self.resolver else None,
+                op,
+                bits=1,
+            )
         if kind == "fp_func":
             converted = tuple(self.convert(arg, op) for arg in args)
             width = bits or 80
@@ -1329,6 +1402,9 @@ class ExpressionConverter:
                     "cast", op=op, args=(high,),
                     ctype=self.resolver.integer(total, False), bits=total,
                 )
+                # Los casts del árbol llevan la semántica de extensión/órden
+                # de bits: se materializan siempre (no pasan por castStandard).
+                high_cast.force_cast = True
                 shift = self._synth(
                     "const", op=op, int_value=low_bits,
                     ctype=self.resolver.integer(self.bits, False), bits=self.bits,
@@ -1341,6 +1417,7 @@ class ExpressionConverter:
                     "cast", op=op, args=(low,),
                     ctype=self.resolver.integer(low_bits, False), bits=low_bits,
                 )
+                low_cast.force_cast = True
                 return self._synth(
                     "op", op=op, args=(shifted, low_cast), name="or",
                     ctype=self.resolver.integer(total, False), bits=total,
@@ -1656,7 +1733,7 @@ class DocumentBuilder:
                 expression=self._expr_from_text(assignment.group("rhs"), op),
             )
 
-        return PrintStatement(kind="raw", op=op, text=text)
+        return PrintStatement(kind="raw", op=op, text=text.rstrip().removesuffix(";"))
 
     def _match_call(self, text: str, address: Optional[int]) -> Optional[PrintStatement]:
         if address is None:

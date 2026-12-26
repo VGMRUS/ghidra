@@ -1,0 +1,2154 @@
+"""PrintC artifacts (``DecompileArtifacts``) for ARM32/AArch64 from p-code SSA.
+
+Ghidra's ``PrintC`` is architecture-neutral: it consumes ``Funcdata``
+artifacts (statements, terminators, call sites, prototype, structure)
+produced by the decompiler.  For x86 the :class:`~minighidra.decompiler.
+SemanticDecompiler` backend builds those artifacts during its symbolic
+execution; for ARM this module builds the same artifacts directly from the
+SLEIGH p-code SSA that ``Analyzer.ssa`` produces.
+
+Faithfulness notes (the printer and the recovered semantics stay upstream
+ports, not new heuristics):
+
+* One statement per surviving p-code operation, operands referenced as
+  varnode names / constants / address nodes — the same statement granularity
+  Ghidra's ``PcodeOp``-per-statement printing has.  ``COPY`` outputs are
+  aliased away (Ghidra's decompiler propagates copy varnodes).
+* A boolean varnode consumed only by one ``CBRANCH`` is condensed into the
+  branch condition and its defining compare statement is dropped — the
+  presentation of Ghidra's branch-condition merge.
+* ``RETURN`` prints the value from ``SSAReturnSite`` (the candidate ABI
+  return-register versions the heritage already recorded).
+
+Everything downstream is reused unchanged: the ``_Expr`` expression IR, the
+typed C AST rendering (``_expression_ast`` / ``castStandard``), the
+control-flow structurer (``CollapseStructure`` / ``ActionFinalStructure``)
+and the ``printdoc``/``PrintC`` emission engine.
+"""
+
+from __future__ import annotations
+
+import bisect
+
+from .arm_decompiler import _ArmRenderer
+from .decompiler import (
+    CallRecord,
+    DecompileArtifacts,
+    SemanticDecompiler,
+    StatementRecord,
+    _binary,
+    _c_identifier,
+    _concat,
+    _const,
+    _extract,
+    _parameter_declaration,
+    _sign_extend,
+    _unary,
+    _var,
+    _zero_extend,
+    _Expr,
+)
+from .model import Function, FunctionSignature
+
+# P-code opcode -> _Expr "op" operator (SemanticDecompiler._BINARY_OPERATORS).
+_BINARY_OPS = {
+    "INT_ADD": "add",
+    "INT_SUB": "sub",
+    "INT_MULT": "mul",
+    "INT_DIV": "udiv",
+    "INT_SDIV": "sdiv",
+    "INT_REM": "urem",
+    "INT_SREM": "srem",
+    "INT_AND": "and",
+    "INT_OR": "or",
+    "INT_XOR": "xor",
+    "INT_LEFT": "shl",
+    "INT_RIGHT": "lshr",
+    "INT_SRIGHT": "ashr",
+    "INT_EQUAL": "eq",
+    "INT_NOTEQUAL": "ne",
+    "INT_LESS": "ult",
+    "INT_LESSEQUAL": "ule",
+    "INT_SLESS": "slt",
+    "INT_SLESSEQUAL": "sle",
+    "BOOL_AND": "land",
+    "BOOL_OR": "lor",
+    "BOOL_XOR": "ne",
+}
+
+# Opcodes cuyo TypeOp tiene inherits_sign (typeop.cc addlflags).  Un
+# operando constante de uno de estos ops puede imprimirse con el sufijo U
+# (CastStrategy::markExplicitUnsigned, cast.cc:25-110).
+_INHERITS_SIGN_OPCODES = {
+    "INT_EQUAL", "INT_NOTEQUAL", "INT_SLESS", "INT_SLESSEQUAL",
+    "INT_LESS", "INT_LESSEQUAL", "INT_ADD", "INT_SUB", "INT_2COMP",
+    "INT_NEGATE", "INT_XOR", "INT_AND", "INT_OR", "INT_LEFT", "INT_RIGHT",
+    "INT_SRIGHT", "INT_MULT", "INT_DIV", "INT_SDIV", "INT_REM", "INT_SREM",
+}
+# inherits_sign_zero == inheritsSignFirstParamOnly: solo el primer operando
+# hereda signo (el operando derecho de un shift/rem nunca lleva U).
+_INHERITS_SIGN_FIRST_ONLY = {"INT_LEFT", "INT_RIGHT", "INT_SRIGHT", "INT_REM", "INT_SREM"}
+# Nombre del operador en el arbol _Expr para los opcodes con inherits_sign
+# (el mapeo inverso de _BINARY_OPS/_UNARY_OPS).
+def _expr_op_name(opcode: str) -> str:
+    if opcode in _BINARY_OPS:
+        return _BINARY_OPS[opcode]
+    return _UNARY_OPS.get(opcode, "")
+
+
+_UNARY_OPS = {
+    "INT_NEGATE": "bitnot",
+    "INT_NOT": "bitnot",
+    "INT_2COMP": "neg",
+    "BOOL_NEGATE": "boolnot",
+}
+
+_COMPARE_OPS = {
+    "INT_EQUAL",
+    "INT_NOTEQUAL",
+    "INT_LESS",
+    "INT_LESSEQUAL",
+    "INT_SLESS",
+    "INT_SLESSEQUAL",
+    "BOOL_AND",
+    "BOOL_OR",
+    "BOOL_XOR",
+}
+
+# Pure p-code opcodes: no side effects, so their outputs can die with their
+# last use (Ghidra's dead-code elimination) or be propagated into expression
+# trees (Ghidra's ActionMarkImplied).  ``LOAD`` joins for the DCE pass only.
+_PURE_OPS = {
+    "COPY",
+    "SUBPIECE",
+    "PIECE",
+    "MULTIEQUAL",
+    "INT_ADD",
+    "INT_SUB",
+    "INT_MULT",
+    "INT_DIV",
+    "INT_SDIV",
+    "INT_REM",
+    "INT_SREM",
+    "INT_AND",
+    "INT_OR",
+    "INT_XOR",
+    "INT_LEFT",
+    "INT_RIGHT",
+    "INT_SRIGHT",
+    "INT_EQUAL",
+    "INT_NOTEQUAL",
+    "INT_LESS",
+    "INT_LESSEQUAL",
+    "INT_SLESS",
+    "INT_SLESSEQUAL",
+    "INT_ZEXT",
+    "INT_SEXT",
+    "INT_NEGATE",
+    "INT_NOT",
+    "INT_2COMP",
+    "BOOL_AND",
+    "BOOL_OR",
+    "BOOL_XOR",
+    "BOOL_NEGATE",
+    "INT_CARRY",
+    "INT_SCARRY",
+    "INT_SBORROW",
+    "LOAD",
+}
+
+# Defining opcodes whose expressions propagate into use sites when the
+# expression stays small (Ghidra's ActionMarkImplied inflates temporaries
+# into their readers).  LOAD is special-cased; calls/stores never propagate.
+_IMPLIED_DEF_OPS = _PURE_OPS - {"MULTIEQUAL"}
+
+# Expression ops printable inline as a branch condition (Ghidra's
+# branch-condition merge generalises from compares to boolean expressions:
+# `if (!(x == 0))`, `if (x & 1)`, ...).
+_CONDENSABLE_OPS = _IMPLIED_DEF_OPS | set(_BINARY_OPS) | set(_UNARY_OPS)
+
+# Cap on the expanded node count of one implied expression (the flat model
+# mirrors Ghidra's expression trees; unbounded DAG expansion must not feed
+# the RPN emitter a monstrous tree).
+_IMPLIED_MAX_NODES = 16
+
+
+def _unsigned_type(width: int) -> str:
+    if width <= 8:
+        return "uint8_t"
+    if width <= 16:
+        return "uint16_t"
+    if width <= 32:
+        return "uint32_t"
+    if width <= 64:
+        return "uint64_t"
+    return "unsigned __int128"
+
+def _integer_type_bits(type_name: str) -> int:
+    """Bits de un tipo entero del lenguaje C (0 si no se conoce)."""
+    digits = "".join(ch for ch in type_name if ch.isdigit())
+    if digits:
+        try:
+            return int(digits)
+        except ValueError:
+            return 0
+    if type_name in {"char", "signed char", "unsigned char", "uchar", "bool"}:
+        return 8
+    if type_name in {"short", "signed short", "unsigned short", "ushort"}:
+        return 16
+    if type_name in {"int", "signed int", "unsigned", "unsigned int", "uint"}:
+        return 32
+    if type_name in {"long", "long int", "unsigned long", "ulong", "long long"}:
+        return 64
+    return 0
+
+
+def _type_name_bits(type_name: str) -> int:
+    """Bits de un tipo entero C por nombre (0 si no se conoce)."""
+    return _integer_type_bits(type_name)
+
+
+def _constant_fits(value: int, type_name: str) -> bool:
+    """Si una constante cabe sin perdida en el tipo entero destino."""
+    bits = _type_name_bits(type_name)
+    if bits <= 0:
+        return False
+    limit = 1 << bits
+    return -limit <= value < limit
+
+
+def _elide_redundant_casts(
+    expression: _Expr, var_types: dict[str, str]
+) -> _Expr:
+    """castStandard de Ghidra (cast.cc): un cast al propio tipo del operando,
+    una truncacion identidad sobre una variable ya estrecha o un cast de
+    constante que cabe sin perdida no se imprimen (verdad Ghidra 12.2:
+    `bool negcmp(int param_1) { return param_1 + -10 < 0; }`,
+    `bool tb_lt0(long param_1) { return param_1 < 0; }`)."""
+    return _strip_redundant_casts(expression, var_types, ret_type=None)
+
+
+def _elide_return_casts(
+    expression: _Expr, ret_type: str, var_types: dict[str, str]
+) -> _Expr:
+    """Quita del retorno los casts que Ghidra's castStandard no imprimiria:
+    la cadena de ensanchado (uint64_t)(uint32_t)(...) del registro de
+    retorno y los casts redundantes cuyo tipo destino coincide con el tipo
+    ya conocido del operando (cast.cc: un cast al propio tipo no se
+    imprime)."""
+    node = expression
+    while node.kind in {"zext", "sext"} and node.args:
+        node = node.args[0]
+
+    return _strip_redundant_casts(node, var_types, ret_type=ret_type)
+
+
+def _strip_redundant_casts(
+    expression: _Expr,
+    var_types: dict[str, str],
+    ret_type: str | None,
+) -> _Expr:
+    """Elimina los casts redundantes de un arbol de expresiones."""
+    def strip(node: _Expr) -> _Expr:
+        if node.kind == "cast" and node.args:
+            inner = strip(node.args[0])
+            target = str(node.value)
+            if inner.kind in {"var", "const"} and ret_type is not None and target == ret_type:
+                return inner
+            if inner.kind == "var" and var_types.get(str(inner.value)) == target:
+                return inner
+            # Cast al ancho exacto del operando: conversion sin efecto.
+            target_bits = _type_name_bits(target)
+            if target_bits and inner.bits and target_bits == inner.bits:
+                return inner
+            # Cast de constante que cabe sin perdida en el tipo destino.
+            if inner.kind == "const":
+                try:
+                    if _constant_fits(int(inner.value), target):
+                        return inner
+                except (TypeError, ValueError):
+                    pass
+            return _Expr("cast", target, (inner,), node.bits)
+        if node.kind in {"trunc", "extract"} and node.args:
+            inner = strip(node.args[0])
+            # Un trunc al ancho del propio operando es la identidad: Ghidra
+            # no imprime `uint32_t` sobre un param ya de 32 bits (verdad
+            # Ghidra 12.2: `int negadd_w(int param_1) { return param_1 + -1; }`).
+            if inner.kind == "var":
+                known = var_types.get(str(inner.value))
+                if known and _integer_type_bits(known) <= (node.bits or 0):
+                    return inner
+            if node.args[0] is inner:
+                return node
+            return _Expr(node.kind, node.value, (inner,), node.bits)
+        if node.args:
+            args = tuple(strip(arg) for arg in node.args)
+            if args != node.args:
+                return _Expr(node.kind, node.value, args, node.bits)
+        return node
+
+    node = strip(expression)
+    if (
+        ret_type is not None
+        and node.kind == "cast"
+        and node.args
+        and str(node.value) == ret_type
+    ):
+        return node.args[0]
+    return node
+
+
+def _peel_boolean_expression(expression: _Expr) -> _Expr | None:
+    """Desenvuelve zext/sext/cast/trunc y devuelve el nodo si ya es booleano
+    (comparacion, op de flag o boolnot); Ghidra no imprime casts en los
+    retornos bool porque su valor es booleano de 1 byte sin ensanchar."""
+    node = expression
+    while node.kind in {"zext", "sext", "trunc", "extract", "cast"} and node.args:
+        node = node.args[0]
+    if node.kind == "flag_call":
+        return node
+    if node.kind == "unary" and node.value == "boolnot":
+        return node
+    if node.kind == "op" and node.value in {
+        "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge", "eq", "ne",
+    }:
+        return node
+    return None
+
+
+
+def _nested_pointer_cast(rendered: str) -> str:
+    """Ghidra imprime ``long`` para el cast del LOAD cuyo resultado se usa
+    como puntero (deref anidado): ``*(undefined4 *)(*(long *)(param_1 + 8)
+    + 0x10)``, no ``*(undefined4 *)(*(uint64_t *)(param_1 + 8) + 0x10)``
+    (verdad Ghidra 12.2 capturada sobre a64_deref_chain).  El patron anidado
+    ``(*(uintN_t *)(...)`` aparece cuando el render del load externo contiene
+    el render del load interno como direccion del deref.
+    """
+    for prefix in ("uint8_t", "uint16_t", "uint32_t", "uint64_t"):
+        needle = f"(*({prefix} *)("
+        if needle in rendered:
+            rendered = rendered.replace(needle, "(*(long *)(", 1)
+    return rendered
+
+
+def _untyped_load_cast(rendered: str, bits: int) -> str:
+    """Ghidra imprime los casts de LOAD sin tipo como undefinedN.
+
+    El texto del render del engine es ``*(uintN_t *)(...)``; Ghidra lo
+    imprime ``*(undefinedN *)(...)`` cuando el destino de memoria no tiene un
+    tipo de dato conocido (verdad Ghidra 12.2: a64_load_store, a64_deref_chain).
+    Solo se reescribe el cast inicial de la expresion.
+    """
+    width = bits or 0
+    if width <= 8:
+        target = "undefined1"
+    elif width <= 16:
+        target = "undefined2"
+    elif width <= 32:
+        target = "undefined4"
+    else:
+        target = "undefined8"
+    for prefix in ("uint8_t", "uint16_t", "uint32_t", "uint64_t"):
+        # El render del engine es ``*(uintN_t *)(addr)`` pero el derecho de
+        # un store puede llegar como ``*(uintN_t *)addr`` sin parentesis:
+        # ambas formas se reescriben al cast undefinedN.
+        for needle in (f"*({prefix} *)(", f"*({prefix} *)"):
+            if rendered.startswith(needle):
+                suffix = "(" if needle.endswith("(") else ""
+                return f"*({target} *)" + suffix + rendered[len(needle):]
+    return rendered
+
+
+def _fold_empty_if_phi_return(body: list[str]) -> tuple[list[str], str | None, tuple[str, str] | None]:
+    """Pliega el patron ``if (X != 0) { } v0 = phi(X, 1); return v0;`` a
+    ``return X != 0;`` con tipo de retorno ``bool``.
+
+    Ghidra pliega la expresion condicional de un phi de retorno cuando la
+    rama es la propia variable y la otra es la constante 1 (verdad Ghidra
+    12.2 capturada sobre t_cond: ``bool entry(long param_1) { return
+    param_1 != 0; }`` para ``cmp x0,#0; b.eq ret; mov x0,#1; ret`` -- si
+    x0 != 0 el resultado es 1 (verdadero) y si x0 == 0 el resultado es la
+    propia x0 = 0 (falso), que es exactamente ``param_1 != 0``).
+
+    Solo se pliega el caso inequivoco capturado: condicion ``X != 0``,
+    phi(X, 1), return de la variable del phi.  Otras formas de phi/if
+    vacio quedan como estan (backlog).  Devuelve (body plegado, "bool" o
+    None, (phi_text, return_text) eliminados o None).
+    """
+    import re as _re
+    lines = list(body)
+    new_return_type: str | None = None
+    removed: tuple[str, str] | None = None
+    index = 0
+    while index + 3 < len(lines):
+        cond_line = lines[index].strip()
+        close_line = lines[index + 1].strip()
+        phi_line = lines[index + 2].strip()
+        return_line = lines[index + 3].strip()
+        cond_match = _re.fullmatch(r"if \((.+)\) \{", cond_line)
+        close_match = close_line == "}"
+        phi_match = _re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*) = phi\((.+), (.+)\);", phi_line)
+        return_match = _re.fullmatch(r"(?:/\* 0x[0-9a-fA-F]+ \*/ )?return ([A-Za-z_][A-Za-z0-9_]*);", return_line)
+        if cond_match and close_match and phi_match and return_match:
+            condition = cond_match.group(1).strip()
+            phi_name, phi_a, phi_b = phi_match.group(1), phi_match.group(2).strip(), phi_match.group(3).strip()
+            return_name = return_match.group(1)
+            if (
+                phi_name == return_name
+                and _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]* != 0", condition)
+            ):
+                variable = condition.split(" != ")[0].strip()
+                if phi_a == variable and phi_b == "1":
+                    lines[index:index + 4] = [f"return {condition};"]
+                    new_return_type = "bool"
+                    removed = (phi_line, return_line)
+                    continue
+        index += 1
+    return lines, new_return_type, removed
+
+
+class ArmArtifactsBuilder:
+    """Recover one ARM function into printer-ready ``DecompileArtifacts``."""
+
+    def __init__(
+        self,
+        analyzer,
+        function: Function,
+        *,
+        ssa=None,
+        signature: FunctionSignature | None = None,
+    ) -> None:
+        from .arm_infer import infer_arm_signature
+
+        self.analyzer = analyzer
+        self.function = function
+        self.ssa = ssa if ssa is not None else analyzer.ssa(function)
+        if signature is None:
+            signature = (
+                function.signature
+                if function.signature is not None and function.signature.locked
+                else infer_arm_signature(analyzer, function, ssa=self.ssa)
+            )
+        self.signature = signature
+        self.bits = analyzer.image.bits
+        self.pointer_size = self.bits // 8
+        self.renderer = _ArmRenderer(analyzer, function, self.ssa, signature)
+        # Expression/structure engine: only its typed rendering, catalog and
+        # CollapseStructure plumbing are used; the x86 execution engine is
+        # never entered.
+        self.engine = SemanticDecompiler(analyzer)
+        self.engine._function = function
+        self.engine._render_catalog = {}
+        self.engine._terminators = {}
+        self.engine._blocks = sorted(function.blocks, key=lambda block: block.start)
+        self.engine._block_by_start = {b.start: b for b in self.engine._blocks}
+        self.calls: dict[int, list[CallRecord]] = {}
+        self._alias: dict[str, str] = {}
+        self._defs: dict[int, object] = {}
+        self._uses: dict[int, list[tuple]] = {}
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if operation.output_value is not None:
+                    self._defs.setdefault(operation.output_value, operation)
+                for operand in operation.inputs:
+                    for value_id in operand.values:
+                        self._uses.setdefault(value_id, []).append(operation)
+        self._phis = [
+            phi
+            for block in self.ssa.blocks
+            for phi in self.ssa.phi_by_block.get(block.identifier, ())
+        ]
+        for phi in self._phis:
+            for _block_id, value_id in phi.incoming:
+                self._uses.setdefault(value_id, []).append(phi)
+        self._dropped_statements: set[int] = set()
+        self._condensed_chain: set[int] = set()
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if self._is_internal_branch(operation):
+                    # Intra-instruction op-flow (csel diamonds): not printed
+                    # as branches; the SSA phi at the join carries the select.
+                    self._dropped_statements.add(operation.index)
+        self._collect_condensed_conditions()
+        self._collect_dead_code()
+        self._return_uses: dict[int, int] = {}
+        for site in self.ssa.return_sites:
+            for _name, operand in site.register_values:
+                for value_id in operand.values:
+                    self._return_uses[value_id] = self._return_uses.get(value_id, 0) + 1
+        self._phi_groups: list[dict] = []
+        self._phi_group_of_byte: dict[int, dict] = {}
+        self._implied: set[int] = set()
+        self._collect_implied_values()
+        self._collect_phi_groups()
+
+    # -- branch-condition condensation -----------------------------------
+
+    def _collect_condensed_conditions(self) -> None:
+        """Merge compare-only boolean varnodes into their CBRANCH condition.
+
+        Ghidra's decompiler prints one ``if (a < b)`` rather than a boolean
+        temporary plus ``if (flag)``; the merge applies when the boolean is
+        defined once and consumed only by one ``CBRANCH``, following any
+        single-use ``COPY`` chain the flag lowering inserts.
+        """
+        self._condition_by_cbranch: dict[tuple[int, int], int] = {}
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if (
+                    operation.opcode != "CBRANCH"
+                    or self._is_internal_branch(operation)
+                    or len(operation.inputs) < 2
+                ):
+                    continue
+                cond_ids = operation.inputs[1].values
+                if len(cond_ids) != 1:
+                    continue
+                value_id = cond_ids[0]
+                chain = []
+                while True:
+                    uses = self._uses.get(value_id, ())
+                    if len(uses) != 1:
+                        break
+                    defining = self._defs.get(value_id)
+                    if defining is None:
+                        break
+                    chain.append(defining)
+                    if defining.opcode == "COPY" and len(defining.inputs) == 1:
+                        sources = defining.inputs[0].values
+                        if len(sources) != 1:
+                            break
+                        value_id = sources[0]
+                        continue
+                    break
+                defining = chain[-1] if chain else None
+                if defining is None or defining.opcode not in _CONDENSABLE_OPS:
+                    continue
+                self._condition_by_cbranch[
+                    (operation.block_id, operation.sequence)
+                ] = value_id
+                self._condensed_chain.update(item.index for item in chain)
+                self._dropped_statements.update(item.index for item in chain)
+
+    def _collect_dead_code(self) -> None:
+        """Drop pure p-code ops whose outputs no surviving statement needs.
+
+        The ``cmp`` lowering fans out into flag computations (carry, borrow,
+        sign, ...) that only the branch condition consumes; Ghidra's
+        dead-code elimination keeps them out of the printed statements.
+        """
+        used: set[int] = set()
+        for site in self.ssa.return_sites:
+            for _name, operand in site.register_values:
+                used.update(operand.values)
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if operation.index in self._condensed_chain:
+                    # The merged condition text references these values.
+                    for operand in operation.inputs:
+                        used.update(operand.values)
+        fixed = set(used)
+        changed = True
+        while changed:
+            changed = False
+            live = set(fixed)
+            for block in self.ssa.blocks:
+                for operation in block.operations:
+                    if operation.index in self._dropped_statements:
+                        continue
+                    for operand in operation.inputs:
+                        live.update(operand.values)
+            for phi in self._phis:
+                if phi.output_value in live:
+                    live.update(value_id for _block_id, value_id in phi.incoming)
+            for block in self.ssa.blocks:
+                for operation in block.operations:
+                    if operation.index in self._dropped_statements:
+                        continue
+                    if operation.opcode not in _PURE_OPS:
+                        continue
+                    outputs = set(operation.output_parts)
+                    if operation.output_value is not None:
+                        outputs.add(operation.output_value)
+                    if not outputs or outputs & live:
+                        continue
+                    self._dropped_statements.add(operation.index)
+                    changed = True
+
+    def _collect_implied_values(self) -> None:
+        """Port of Ghidra's ``ActionMarkImplied`` for the flat SSA model.
+
+        ``PrintLanguage::recurse`` inlines the defining expression of every
+        ``isImplied()`` varnode at its read sites and leaves named locals for
+        the rest.  Which varnodes get implied is decided by
+        ``ActionMarkImplied``: every varnode is implied by DEFAULT and stays
+        explicit only when ``checkImpliedCover`` fails -- a store or call
+        inside the varnode's cover, or an input cover intersection.  There is
+        no single-use requirement: multi-use temporaries DO propagate
+        (``param_1 + 2U`` prints at every read site in the Ghidra truth
+        dumps), and a load with no clobbering store or call between its
+        definition and its last read inlines the same way.
+        """
+        use_count: dict[int, int] = {}
+        use_addresses: dict[int, list[int]] = {}
+
+        def root(value_id: int) -> int:
+            # Byte-granular heritage: uses of a whole value arrive as uses of
+            # its slice values; liveness/propagation is per whole value.
+            value = self.ssa.value(value_id)
+            seen: set[int] = set()
+            while (
+                value.kind == "slice"
+                and value.source is not None
+                and value_id not in seen
+            ):
+                seen.add(value_id)
+                value_id = value.source
+                value = self.ssa.value(value_id)
+            return value_id
+
+        def note(value_id: int, user) -> None:
+            value_id = root(value_id)
+            use_count[value_id] = use_count.get(value_id, 0) + 1
+            if user is not None:
+                use_addresses.setdefault(value_id, []).append(
+                    user.instruction_address
+                )
+
+        block_last_address: dict[int, int] = {}
+        return_address = None
+        for block in self.ssa.blocks:
+            if block.operations:
+                block_last_address[block.identifier] = (
+                    block.operations[-1].instruction_address
+                )
+            for operation in block.operations:
+                if operation.opcode == "RETURN":
+                    return_address = operation.instruction_address
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if (
+                    operation.index in self._dropped_statements
+                    and operation.index not in self._condensed_chain
+                ):
+                    continue
+                for operand in operation.inputs:
+                    for value_id in operand.values:
+                        note(value_id, operation)
+        for phi in self._phis:
+            for block_id, value_id in phi.incoming:
+                note(value_id, None)
+                # El uso del phi ocurre en el borde final de su bloque de
+                # entrada: el cover del valor se extiende hasta alli.
+                address = block_last_address.get(block_id)
+                if address is not None:
+                    use_addresses.setdefault(root(value_id), []).append(address)
+        for value_id, count in self._return_uses.items():
+            rid = root(value_id)
+            use_count[rid] = use_count.get(rid, 0) + count
+            if return_address is not None:
+                use_addresses.setdefault(rid, []).append(return_address)
+
+        clobbers = sorted(
+            operation.instruction_address
+            for block in self.ssa.blocks
+            for operation in block.operations
+            if operation.opcode in {"STORE", "CALL", "CALLIND"}
+        )
+
+        def crosses_clobber(def_op, use_address: int) -> bool:
+            low, high = sorted((def_op.instruction_address, use_address))
+            index = bisect.bisect_right(clobbers, low)
+            return index < len(clobbers) and clobbers[index] < high
+
+        candidates: list[tuple[int, object]] = []
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                out = operation.output_value
+                if out is None or operation.index in self._dropped_statements:
+                    continue
+                if operation.opcode not in _IMPLIED_DEF_OPS:
+                    continue
+                if use_count.get(out, 0) == 0:
+                    continue
+                if operation.opcode == "LOAD":
+                    # Ghidra's ActionMarkImplied marks a varnode implied by
+                    # DEFAULT and keeps it explicit only when checkImpliedCover
+                    # fails: a store or call inside the varnode's cover, or an
+                    # input cover intersection.  In particular there is NO
+                    # single-use requirement -- the defining expression is
+                    # inlined at every read site (Ghidra prints `param_1 + 2U`
+                    # at each use of the value).
+                    addresses = use_addresses.get(out, [])
+                    if not addresses:
+                        continue
+                    if crosses_clobber(operation, max(addresses)):
+                        continue
+                    self._implied.add(out)
+                    continue
+                candidates.append((out, operation))
+
+        self._implied.update(out for out, _operation in candidates)
+
+        # Size-capped propagation for pure expressions: a candidate is
+        # implied only while its expanded tree stays small.  The fixed point
+        # shrinks monotonically (dropping a candidate only shrinks trees).
+        def node_count(expression: _Expr) -> int:
+            total = 1
+            for argument in getattr(expression, "args", ()) or ():
+                if isinstance(argument, _Expr):
+                    total += node_count(argument)
+            return total
+
+        for _pass in range(32):
+            oversized: list[int] = []
+            for out, operation in candidates:
+                if out not in self._implied:
+                    continue
+                defining = self._defs[out]
+                expression = self._operation_expr(
+                    defining, self.ssa.value(out).size_bits or self.bits
+                )
+                if node_count(expression) > _IMPLIED_MAX_NODES:
+                    oversized.append(out)
+            if not oversized:
+                break
+            self._implied.difference_update(oversized)
+
+    # -- whole-register phi groups ----------------------------------------
+
+    def _collect_phi_groups(self) -> None:
+        """Group the heritage's byte-granular register phis into whole phis.
+
+        The heritage merges ``x0`` at byte granularity (eight ``MULTIEQUAL``
+        byte values), while Ghidra's varnode heritage prints one whole
+        register merge.  A complete run of byte phis covering one register
+        span is printed as a single ``name = phi(...);`` statement and the
+        reassembly of its bytes folds to that name.
+        """
+        self._phi_groups: list[dict] = []
+        self._phi_group_of_byte: dict[int, dict] = {}
+        registers = getattr(self.renderer, "registers", {})
+        by_block: dict[int, list] = {}
+        for phi in self._phis:
+            by_block.setdefault(phi.block_id, []).append(phi)
+        for block_id, phis in by_block.items():
+            # El heritage de Ghidra vive sobre várnodos (registro, offset,
+            # tamaño): un acceso de 4 bytes a w0 ES un várnodo de 4 bytes
+            # en el offset de x0, y su MULTIEQUAL se imprime como una sola
+            # fusion de 4 bytes.  Se agrupan las rachas contiguas de phis
+            # de bytes y se busca el registro cuyo span coincide EXACTAMENTE
+            # con la racha (w0 para 4 bytes, x0 para 8); el requisito
+            # anterior de registro completo dejaba sin agrupar los contadores
+            # de bucle de 32 bits y sus torres de bytes se imprimian crudas.
+            located = [
+                phi
+                for phi in phis
+                if phi.location is not None and phi.location.space == "register"
+            ]
+            located.sort(key=lambda phi: phi.location.offset)
+            byte_register = getattr(self.renderer, "byte_register", {})
+            runs: list[list] = []
+            run_register: list[str | None] = []
+            for phi in located:
+                mapping = byte_register.get(phi.location.offset)
+                reg_name = mapping[0] if mapping is not None else None
+                # Los registros contiguos en el espacio (x0 y x1 lo estan)
+                # no forman una sola racha: se corta donde cambia el
+                # registro que contiene el byte.
+                if (
+                    runs
+                    and reg_name is not None
+                    and phi.location.offset == runs[-1][-1].location.offset + 1
+                    and reg_name == run_register[-1]
+                ):
+                    runs[-1].append(phi)
+                else:
+                    runs.append([phi])
+                    run_register.append(reg_name)
+            for members in runs:
+                start = members[0].location.offset
+                size = len(members)
+                register_name = None
+                for candidate, span in registers.items():
+                    if span.offset == start and span.size == size:
+                        register_name = candidate
+                        break
+                if register_name is None:
+                    continue
+                span = registers.get(register_name)
+                if span is None:
+                    continue
+                name = self._resolve_alias(
+                    self.renderer.name_of(members[0].output_value)
+                )
+                incoming: dict[int, list] = {}
+                for phi in members:
+                    for block, value_id in phi.incoming:
+                        incoming.setdefault(block, []).append(value_id)
+                incoming_runs = tuple(
+                    tuple(incoming[block]) for block in sorted(incoming)
+                )
+                group = {
+                    "name": name,
+                    "block_id": block_id,
+                    "bytes": tuple(phi.output_value for phi in members),
+                    "offset": start,
+                    "size_bits": span.size * 8,
+                    "incoming": incoming_runs,
+                }
+                self._phi_groups.append(group)
+                for value_id in group["bytes"]:
+                    self._phi_group_of_byte[value_id] = group
+
+    def _phi_run_expr(self, ids) -> _Expr | None:
+        """Reassembly of one whole phi-group's bytes is the group variable."""
+        if not ids:
+            return None
+        group = self._phi_group_of_byte.get(ids[0])
+        if group is None or tuple(ids) != group["bytes"]:
+            return None
+        return _var(group["name"], group["size_bits"])
+
+    # -- value -> _Expr ---------------------------------------------------
+
+    def _resolve_alias(self, name: str) -> str:
+        seen: set[str] = set()
+        while name in self._alias and name not in seen:
+            seen.add(name)
+            name = self._alias[name]
+        return name
+
+    def _value_ref(self, value_id: int) -> _Expr:
+        """Reference an SSA value the way Ghidra references a varnode.
+
+        Statement expressions stay one p-code op deep (operands are varnode
+        references, constants or address nodes); byte slices add an
+        ``extract`` wrapper around their source reference.  Values marked
+        implied (``ActionMarkImplied``) inline their defining expression at
+        the read site exactly like ``PrintLanguage::recurse`` does for
+        ``isImplied()`` varnodes.
+        """
+        value = self.ssa.value(value_id)
+        bits = value.size_bits or self.bits
+        if value.kind == "slice":
+            source = self._value_ref(value.source)
+            if value.offset_bits == 0 and (source.bits or bits) == bits:
+                return source
+            return _extract(source, value.offset_bits, bits)
+        if value_id in self._phi_group_of_byte:
+            group = self._phi_group_of_byte[value_id]
+            offset = 0
+            if value.storage is not None:
+                offset = value.storage.offset - group["offset"]
+            return _extract(_var(group["name"], group["size_bits"]), offset, bits)
+        if value_id in self._implied:
+            defining = self._defs.get(value_id)
+            if defining is not None:
+                return self._operation_expr(defining, bits)
+        return _Expr(
+            "var", self._resolve_alias(self.renderer.name_of(value_id)), (), bits
+        )
+
+    def _operand_expr(self, operand, bits: int) -> _Expr:
+        if operand.kind == "constant":
+            return _Expr("const", int(operand.constant or 0), (), bits)
+        if operand.kind == "address":
+            return _Expr("address", ("ram", int(operand.address or 0)), (), bits)
+        if operand.kind == "memory":
+            return _Expr("const", int(operand.address or 0), (), bits)
+        ids = operand.values
+        if not ids:
+            return _Expr("var", f"unk_{bits}", (), bits)
+        if len(ids) == 1:
+            return self._value_ref(ids[0])
+        return self._pieces_expr(ids, bits)
+
+    def _pieces_expr(self, ids, bits: int) -> _Expr:
+        folded = self._folded_pieces(ids)
+        if folded is not None:
+            return folded
+        current = self._value_ref(ids[0])
+        accumulated = current.bits or 8
+        for value_id in ids[1:]:
+            nxt = self._value_ref(value_id)
+            low_bits = accumulated
+            accumulated += nxt.bits or 8
+            current = _Expr(
+                "concat", low_bits, (nxt, current), max(accumulated, bits)
+            )
+        return current
+
+    def _folded_pieces(self, ids) -> _Expr | None:
+        """Fold a whole-value byte reassembly into the value's own reference.
+
+        The heritage models register/memory writes at byte granularity, so a
+        move of ``x29`` arrives as the eight byte values of ``x29``; the C
+        print of the reassembling ``PIECE`` chain is algebraically just
+        ``x29``.  Applies to full coverage only (all slices of one source, a
+        full-span run of one register's input bytes, or one whole phi group).
+        """
+        run = self._phi_run_expr(ids)
+        if run is not None:
+            return run
+        first = self.ssa.value(ids[0])
+        if first.kind == "slice":
+            source = self.ssa.value(first.source)
+            if first.offset_bits == 0:
+                collected = 0
+                for value_id in ids:
+                    value = self.ssa.value(value_id)
+                    if (
+                        value.kind != "slice"
+                        or value.source != first.source
+                        or value.offset_bits != collected
+                    ):
+                        return None
+                    collected += value.size_bits or 8
+                if collected >= (source.size_bits or 0):
+                    return self._value_ref(first.source)
+                # Contiguous low-byte run of one source: truncation, which the
+                # typed C AST prints as a narrowing cast.  The smart
+                # constructor folds `trunc(zext(x))` chains away.
+                return _extract(self._value_ref(first.source), 0, collected)
+            return None
+        names = {self._resolve_alias(self.renderer.name_of(item)) for item in ids}
+        if len(names) != 1:
+            return None
+        offsets: list[int] = []
+        for value_id in ids:
+            value = self.ssa.value(value_id)
+            storage = value.storage
+            if (
+                value.kind not in {"input", "memory_input"}
+                or storage is None
+                or storage.space != "register"
+            ):
+                return None
+            offsets.append(storage.offset)
+        offsets.sort()
+        if offsets != list(range(offsets[0], offsets[0] + len(offsets))):
+            return None
+        renderer = self.renderer
+        span = getattr(renderer, "byte_register", {}).get(offsets[0])
+        if span is None:
+            return None
+        for off in offsets:
+            other = getattr(renderer, "byte_register", {}).get(off)
+            if other is None or other[0] != span[0]:
+                return None
+        run_bits = 8 * len(offsets)
+        reg_span = getattr(renderer, "registers", {}).get(span[0])
+        if reg_span is not None:
+            span_start = reg_span.offset
+            span_bits = reg_span.size * 8
+            name = names.pop()
+            if offsets[0] == span_start and run_bits >= span_bits:
+                return _Expr("var", name, (), span_bits)
+            base = _Expr("var", name, (), span_bits)
+            return _extract(base, (offsets[0] - span_start) * 8, run_bits)
+        if span[1] != len(offsets):
+            return None
+        return _Expr("var", names.pop(), (), self.ssa.value(ids[0]).size_bits * len(ids))
+
+    def _semantic_user_ops(self, value_id: int) -> list:
+        """Usos reales del valor siguiendo cadenas COPY/slice (el loneDescend
+        de Ghidra sigue los varnodes high-level).  Devuelve una lista
+        deduplicada de (opcode, op) donde el retorno aparece como
+        ("RETURN", None).  NO cuentan como uso: los snapshots NZCV huerfanos
+        (cuya salida no alcanza un uso semantico) ni los ensanchados
+        INT_ZEXT/INT_SEXT que solo alimentan el retorno (artefactos del IR;
+        verdad Ghidra 12.2: `int t_addw2(int param_1) { return param_1 + 2; }`
+        -- sin U porque el unico uso real del add es el RETURN, y
+        `return param_1 + 2U < 0x62;` en a64_compare_hi -- con U porque el
+        add tiene dos usos reales, el LESS de la condicion y el return)."""
+        from .arm_infer import (
+            _value_users,
+            _return_value_ids,
+            _output_has_semantic_use,
+        )
+        from .ssa import SSAOperation
+        users = _value_users(self.ssa)
+        ret_ids = _return_value_ids(self.ssa)
+        result: list = []
+        seen_users: set = set()
+        seen_values: set = set()
+        stack = [value_id]
+        while stack:
+            vid = stack.pop()
+            if vid in seen_values:
+                continue
+            seen_values.add(vid)
+            if vid in ret_ids:
+                if "RETURN" not in seen_users:
+                    seen_users.add("RETURN")
+                    result.append(("RETURN", None))
+            for u in users.get(vid, ()):
+                if isinstance(u, SSAOperation):
+                    if u.opcode == "COPY":
+                        if u.output_value is not None:
+                            stack.append(u.output_value)
+                        continue
+                    if u.opcode in ("INT_ZEXT", "INT_SEXT"):
+                        # Ensanchado del retorno: artefacto del IR.
+                        if u.output_value in ret_ids:
+                            continue
+                        # Ensanchado real: seguir su cadena.
+                        if u.output_value is not None:
+                            stack.append(u.output_value)
+                        continue
+                    if self._is_cset_combine(u):
+                        # El cset-combine (INT_NOTEQUAL/INT_EQUAL que combina
+                        # flags NG/OV de un cmp+cset) es modelado de la SLEIGH
+                        # de pypcode: Ghidra fusiona los flags en su SLEIGH y
+                        # el op no existe en su IR cuando corren los casts.
+                        # Se sigue su cadena como un COPY (verdad Ghidra 12.2:
+                        # `bool flag_lt0(int param_1) { return param_1 < 0; }`
+                        # -- sin U).
+                        if u.output_value is not None:
+                            stack.append(u.output_value)
+                        continue
+                    key = (u.opcode, id(u))
+                    if key in seen_users:
+                        continue
+                    out = getattr(u, "output_value", None)
+                    if out is None:
+                        # CBRANCH/RETURN/CALL sin salida: uso semantico real.
+                        seen_users.add(key)
+                        result.append((u.opcode, u))
+                    elif _output_has_semantic_use(out, users, ret_ids, self.ssa):
+                        seen_users.add(key)
+                        result.append((u.opcode, u))
+                    # Si la salida es un snapshot huerfano (tmpNG/tmpZR),
+                    # no cuenta como uso semantico.
+                else:
+                    # SSAValue slice: seguir su cadena de usuarios.
+                    ident = getattr(u, "identifier", None)
+                    if ident is not None:
+                        stack.append(ident)
+        return result
+
+    def _is_cset_combine(self, operation) -> bool:
+        """True si el op es el modelado de cset de la SLEIGH: un
+        INT_NOTEQUAL/INT_EQUAL cuyos dos inputs provienen (tras COPYs) de
+        opcodes de flag-comparacion (INT_SLESS/INT_LESSEQUAL/INT_EQUAL/
+        INT_SBORROW/INT_CARRY/INT_SCARRY)."""
+        from .ssa import SSAOperation
+        if getattr(operation, "opcode", "") not in ("INT_NOTEQUAL", "INT_EQUAL"):
+            return False
+        flag_opcodes = {
+            "INT_SLESS", "INT_LESSEQUAL", "INT_SBORROW", "INT_CARRY", "INT_SCARRY",
+        }
+        for operand in operation.inputs:
+            source = None
+            for vid in operand.values:
+                value = self.ssa.value(vid)
+                if value.kind == "slice" and value.source is not None:
+                    source = value.source
+                    break
+                if value.kind == "operation":
+                    source = vid
+                    break
+            if source is None:
+                return False
+            # seguir COPYs hasta el op productor
+            guard = 0
+            while guard < 8:
+                guard += 1
+                producer = None
+                for blk in self.ssa.blocks:
+                    for op in blk.operations:
+                        if op.output_value == source:
+                            producer = op
+                            break
+                    if producer is not None:
+                        break
+                if producer is None:
+                    return False
+                if producer.opcode == "COPY":
+                    nxt = None
+                    for i in producer.inputs:
+                        if i.values:
+                            nxt = i.values[0]
+                    if nxt is None:
+                        return False
+                    source = nxt
+                    continue
+                if producer.opcode in flag_opcodes:
+                    break
+                return False
+        return True
+
+    def _signed_type_of_var(self, expr: _Expr) -> str | None:
+        """Tipo con signo del operando (var) si se conoce, si no None.
+
+        Sigue los nodos trunc/zext/sext hasta el var subyacente: Ghidra opera
+        sobre varnodes tipados de 32 bits, y el trunc a ese ancho es
+        identidad (verdad Ghidra 12.2: `param_1 + 2U < 0x62` sin ningun cast
+        sobre param_1)."""
+        node = expr
+        while node.kind in ("trunc", "zext", "sext") and node.args:
+            node = node.args[0]
+        if node.kind != "var":
+            return None
+        name = str(node.value)
+        type_name = self._variable_type_map().get(name)
+        if type_name is None:
+            return None
+        if type_name in ("char", "short", "int", "long", "int8_t", "int16_t",
+                         "int32_t", "int64_t"):
+            return type_name
+        return None
+
+    def _mark_explicit_unsigned(
+        self, operation, slot: int, operand: _Expr, other: _Expr, bits: int
+    ) -> _Expr:
+        """CastStrategy::markExplicitUnsigned (cast.cc:25-110) portado.
+
+        Marca una constante para imprimirse con sufijo U cuando: el op
+        hereda signo, el operando es constante, el otro operando tiene tipo
+        con signo conocido, y la salida no tiene un unico consumidor cuyo
+        opcode no herede signo (el loneDescend de Ghidra: en `t_addw2` el
+        unico uso del add es el RETURN, que no hereda signo -> sin U; en
+        `a64_compare_hi` el add lo usan el LESS y el return -> loneDescend
+        es NULL -> con U).
+        """
+        opcode = operation.opcode
+        if opcode not in _INHERITS_SIGN_OPCODES:
+            return operand
+        if slot == 1 and opcode in _INHERITS_SIGN_FIRST_ONLY:
+            return operand
+        if operand.kind != "const":
+            return operand
+        if opcode == "INT_SUB":
+            # RuleSub2Add (ruleaction.cc) corre ANTES de ActionSetCasts:
+            # INT_SUB(x, c) pasa a INT_ADD(x, -c) con la constante ya
+            # negativa, y pushConstant nunca imprime U en una constante con
+            # signo (printc.cc:1383).  Verdad Ghidra 12.2: `bool negcmp(int
+            # param_1) { return param_1 + -10 < 0; }` -- sin U.
+            return operand
+        if int(operand.value or 0) < 0:
+            # pushConstant imprime con signo las constantes negativas y
+            # entonces borra force_unsigned_token (printc.cc:1383).
+            return operand
+        other_type = self._signed_type_of_var(other)
+        if other_type is None:
+            # El otro operando es constante o de tipo desconocido/sin signo:
+            # no se fuerza unsigned (regla 6 de cast.cc).
+            return operand
+        # Regla 8 (loneDescend): los usos reales de la salida del op.
+        output_value = getattr(operation, "output_value", None)
+        if output_value is not None:
+            real_users = self._semantic_user_ops(output_value)
+            if len(real_users) == 0:
+                # Sin usos reales conocidos: conservador, sin U.
+                return operand
+            if len(real_users) == 1:
+                only_opcode = real_users[0][0]
+                if only_opcode == "RETURN" or only_opcode not in _INHERITS_SIGN_OPCODES:
+                    # Un unico consumidor que no hereda signo (el RETURN no
+                    # hereda signo): sin U (verdad Ghidra 12.2: `int
+                    # t_addw2(int param_1) { return param_1 + 2; }`).
+                    return operand
+        return _Expr("const_unsigned", operand.value, (), operand.bits or bits)
+
+    def _operation_expr(self, operation, bits: int) -> _Expr:
+        """Expression tree for the operation's right-hand side.
+
+        Built with the decompiler's smart constructors so constant folding
+        and identity elimination (``x - 0``, ``extract(x, 0, full)``...) match
+        the x86 execution engine's rules.
+        """
+        opcode = operation.opcode
+        inputs = operation.inputs
+        if opcode == "COPY" and inputs:
+            return self._operand_expr(inputs[-1], bits)
+        if opcode in _BINARY_OPS and len(inputs) >= 2:
+            left = self._operand_expr(inputs[0], bits)
+            right = self._operand_expr(inputs[1], bits)
+            # Los smart constructors pliegan identidades (x + 0 -> x) ANTES
+            # de cualquier marca, como en Ghidra (RuleAdd0 corre antes de
+            # ActionSetCasts/markExplicitUnsigned).  La marca se aplica solo
+            # si el op resultante conserva la forma con la constante.
+            result = _binary(_BINARY_OPS[opcode], left, right, bits)
+            if result.kind == "op" and result.value == _BINARY_OPS[opcode] and len(result.args) == 2:
+                rl, rr = result.args
+                lm = self._mark_explicit_unsigned(operation, 0, rl, rr, bits)
+                rm = self._mark_explicit_unsigned(operation, 1, rr, rl, bits)
+                if lm is not rl or rm is not rr:
+                    return _Expr("op", result.value, (lm, rm), result.bits)
+            return result
+            # El rewrite de RuleSub2Add (INT_SUB(x, c) -> INT_ADD(x, -c)) NO
+            # se aplica aqui: los arboles de condicion de `_collapse_bool`
+            # esperan los nodos `sub` crudos del modelado de flags de cmp
+            # (`RuleSub2Add + RuleEqual2Zero` se aplica dentro de la
+            # propia cascada de reglas).  La forma `x + -c` del texto final
+            # la produce PrintC al renderizar (ver printc.push_constant).
+            return _binary(_BINARY_OPS[opcode], left, right, bits)
+        if opcode in _UNARY_OPS and inputs:
+            return _unary(_UNARY_OPS[opcode], self._operand_expr(inputs[0], bits), bits)
+        if opcode == "INT_ZEXT" and inputs:
+            return _zero_extend(self._operand_expr(inputs[0], 0), bits)
+        if opcode == "INT_SEXT" and inputs:
+            return _sign_extend(self._operand_expr(inputs[0], 0), bits)
+        if opcode == "SUBPIECE" and len(inputs) >= 2:
+            source = self._operand_expr(inputs[0], 0)
+            offset = self._operand_expr(inputs[1], 32)
+            offset_bits = int(offset.value) if offset.kind == "const" else 0
+            return _extract(source, offset_bits, bits)
+        if opcode == "PIECE" and len(inputs) >= 2:
+            high = self._operand_expr(inputs[0], 0)
+            low = self._operand_expr(inputs[1], 0)
+            return _concat(high, low, low.bits or 0)
+        if opcode == "LOAD" and inputs:
+            address = self._operand_expr(inputs[-1], self.bits)
+            return _Expr("load", None, (address,), bits)
+        if opcode in {"INT_CARRY", "INT_SCARRY", "INT_SBORROW"} and len(inputs) >= 2:
+            left = self._operand_expr(inputs[0], bits)
+            right = self._operand_expr(inputs[1], bits)
+            # Los ops de flag NO son sumas: Ghidra los imprime como llamadas
+            # con el tamano en bytes del primer operando como sufijo
+            # (TypeOpIntCarry::getOperatorName: "CARRY" + size) y sus reglas
+            # (RuleSborrow/RuleScarry/RuleCarryElim) pliegan los casos triviales
+            # a la constante falsa.
+            right_zero = right.kind == "const" and int(right.value or 0) == 0
+            left_zero = left.kind == "const" and int(left.value or 0) == 0
+            if right_zero and opcode in {"INT_SBORROW", "INT_SCARRY", "INT_CARRY"}:
+                return _const(0, 1)
+            if left_zero and opcode == "INT_SCARRY":
+                return _const(0, 1)
+            if opcode == "INT_CARRY" and right.kind == "const":
+                # RuleCarryElim: carry(x, c) -> (-c) <= x (unsigned).
+                const_bits = right.bits or bits or 32
+                mask = (1 << const_bits) - 1
+                negated = (-int(right.value or 0)) & mask
+                return _binary("ule", _const(negated, const_bits), left, 1)
+            name = {
+                "INT_CARRY": "CARRY",
+                "INT_SCARRY": "SCARRY",
+                "INT_SBORROW": "SBORROW",
+            }[opcode]
+            size_bytes = max(1, (inputs[0].size_bits or bits or 8) // 8)
+            return _Expr("flag_call", f"{name}{size_bytes}", (left, right), 1)
+        name = self.renderer.name_of(operation.output_value)
+        return _Expr("var", self._resolve_alias(name), (), bits)
+
+    # -- statements ------------------------------------------------------
+
+    def _pointer_parameters(self) -> dict[str, int]:
+        """Mapa nombre -> bytes del puntero para los parametros tipados como
+        puntero ``undefinedN *`` (p. ej. ``undefined8 *param_1`` -> 8)."""
+        result: dict[str, int] = {}
+        try:
+            parameters = tuple(self.signature.parameters)
+        except Exception:
+            return result
+        for parameter in parameters:
+            type_name = getattr(parameter, "type_name", "") or ""
+            if type_name.endswith(" *") and type_name.startswith("undefined"):
+                digits = type_name[len("undefined"):-2]
+                if digits.isdigit():
+                    result[parameter.name] = int(digits)
+        return result
+
+    def _strip_typed_pointer_load(self, rendered: str, bits: int) -> str:
+        """Ghidra imprime ``*param_1`` sin cast cuando el puntero del load es
+        un parametro puntero al mismo ancho del load (verdad Ghidra 12.2
+        capturada sobre a64_load_store: ``= *param_1;`` para el load de 8
+        bytes via ``undefined8 *param_1``)."""
+        import re as _re
+        pointers = self._pointer_parameters()
+        if not pointers or not bits:
+            return rendered
+        bytes_ = bits // 8
+        match = _re.fullmatch(r"\*\((undefined[0-9]+) \*\)\(?([A-Za-z_][A-Za-z0-9_]*)\)?", rendered)
+        if match is None:
+            return rendered
+        type_name, variable = match.group(1), match.group(2)
+        digits = type_name[len("undefined"):]
+        if digits.isdigit() and pointers.get(variable) == int(digits) == bytes_:
+            return f"*{variable}"
+        return rendered
+
+    def _cast_pointer_arithmetic(self, rendered: str) -> str:
+        """Ghidra imprime ``((long)param_1 + 4)`` cuando se hace aritmetica
+        con un parametro puntero (verdad Ghidra 12.2 capturada sobre
+        a64_load_store: ``*(undefined4 *)((long)param_1 + 4) = ...``)."""
+        import re as _re
+        pointers = self._pointer_parameters()
+        if not pointers:
+            return rendered
+        stripped = rendered.strip()
+        inner = stripped[1:-1] if stripped.startswith("(") and stripped.endswith(")") else stripped
+        match = _re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*) \+ (.+)", inner)
+        if match is None:
+            return rendered
+        variable, rest = match.group(1), match.group(2)
+        if variable in pointers:
+            return f"((long){variable} + {rest})"
+        return rendered
+
+    def _render_expr(self, expression: _Expr) -> str:
+        # castStandard de Ghidra (cast.cc) aplica a toda expresion, no solo al
+        # retorno: los casts redundantes no se imprimen (verdad Ghidra 12.2:
+        # `bool negcmp(int param_1) { return param_1 + -10 < 0; }`).
+        expression = _elide_redundant_casts(expression, self._variable_type_map())
+        rendered = self.engine._render(expression)
+        # Ghidra: un LOAD de memoria sin tipo de dato conocido imprime el cast
+        # undefinedN, no uintN_t (verdad Ghidra 12.2: `void a64_load_store(
+        # undefined8 *param_1,long param_2) { *(undefined8 *)(param_2 +
+        # 0x18) = *param_1; *(undefined4 *)((long)param_1 + 4) =
+        # *(undefined4 *)(param_2 + 0x20); return; }`).  El reemplazo se
+        # aplica solo al camino ARM (el x86 usa el render legacy del engine).
+        if expression.kind == "load":
+            rendered = _untyped_load_cast(rendered, expression.bits)
+            rendered = _nested_pointer_cast(rendered)
+            rendered = self._strip_typed_pointer_load(rendered, expression.bits)
+        return rendered
+
+    def _append_statement(self, block_lines: list, address: int, text: str) -> None:
+        block_lines.append(f"/* {address:#x} */ {text}")
+
+    def _call_statement(self, operation, block_lines: list, records: list) -> None:
+        opcode = operation.opcode
+        inputs = operation.inputs
+        indirect = opcode == "CALLIND"
+        target_text = ""
+        target_address = None
+        target_expr = None
+        if indirect and inputs:
+            target_expr = self._operand_expr(inputs[0], self.bits)
+            target_text = self._render_expr(target_expr)
+        elif inputs:
+            operand = inputs[0]
+            if operand.kind == "address" and operand.address is not None:
+                target_address = int(operand.address)
+                target = self.analyzer.functions.get(target_address)
+                if target is not None:
+                    target_text = _c_identifier(target.name)
+                else:
+                    target_text = _c_identifier(
+                        self.analyzer.name_at(target_address)
+                        or f"loc_{target_address:X}"
+                    )
+            elif operand.values:
+                target_expr = self._operand_expr(operand, self.bits)
+                target_text = self._render_expr(target_expr)
+                indirect = True
+            else:
+                target_text = f"sub_{int(operand.constant or 0):X}"
+        arguments: list[_Expr] = []
+        for _name, value_ids in getattr(operation, "call_argument_values", ()) or ():
+            if value_ids:
+                arguments.append(self._pieces_expr(value_ids, self.bits))
+        result = None
+        result_name = None
+        if operation.output_value is not None:
+            result_name = self._resolve_alias(
+                self.renderer.name_of(operation.output_value)
+            )
+            result = _Expr("var", result_name, (), self.bits)
+        no_return = False
+        if target_address is not None:
+            target_function = self.analyzer.functions.get(target_address)
+            if target_function is not None:
+                no_return = bool(target_function.no_return)
+        rendered_arguments = ", ".join(self._render_expr(a) for a in arguments)
+        if result_name is not None:
+            text = f"{result_name} = {target_text}({rendered_arguments});"
+        else:
+            text = f"{target_text}({rendered_arguments});"
+        address = operation.instruction_address
+        self._append_statement(block_lines, address, text)
+        records.append(
+            CallRecord(
+                address=address,
+                target_text=target_text,
+                target_address=target_address,
+                arguments=tuple(arguments),
+                result=result,
+                no_return=no_return,
+                indirect=indirect,
+                target_expr=target_expr,
+            )
+        )
+
+    def _operation_lines(self, operation, block_lines: list, call_records: list) -> None:
+        opcode = operation.opcode
+        if opcode in {"IMARK", "MULTIEQUAL", "BRANCH", "CBRANCH", "BRANCHIND"}:
+            return
+        if operation.index in self._dropped_statements:
+            return
+        if (
+            operation.output_value is not None
+            and operation.output_value in self._implied
+        ):
+            # ActionMarkImplied propagation: the definition is printed at
+            # each read site instead of as its own statement.
+            return
+        address = operation.instruction_address
+        if opcode == "RETURN":
+            self._append_statement(
+                block_lines, address, self._return_statement(operation)
+            )
+            return
+        if opcode in {"CALL", "CALLIND"}:
+            self._call_statement(operation, block_lines, call_records)
+            return
+        if opcode == "COPY" and operation.inputs and operation.output_value is not None:
+            source = operation.inputs[-1]
+            output_name = self.renderer.name_of(operation.output_value)
+            if source.values and len(source.values) == 1:
+                self._alias[output_name] = self._resolve_alias(
+                    self.renderer.name_of(source.values[0])
+                )
+                return
+            if source.values and len(source.values) > 1:
+                folded = self._folded_pieces(source.values)
+                if folded is not None and folded.kind == "var":
+                    self._alias[output_name] = self._resolve_alias(str(folded.value))
+                    return
+            expression = self._operand_expr(source, self.ssa.value(operation.output_value).size_bits or self.bits)
+            if expression.kind == "var":
+                self._alias[output_name] = str(expression.value)
+                return
+            self._append_statement(
+                block_lines,
+                address,
+                f"{output_name} = {self._render_expr(expression)};",
+            )
+            return
+        if opcode == "STORE":
+            inputs = operation.inputs
+            if len(inputs) >= 3:
+                pointer = self._operand_expr(inputs[1], self.bits)
+                value = self._operand_expr(inputs[2], 0)
+                # Ghidra: un STORE a memoria sin tipo de dato conocido imprime
+                # el cast undefinedN, no uintN_t (verdad Ghidra 12.2: `void
+                # a64_load_store(undefined8 *param_1,long param_2) {
+                # *(undefined8 *)(param_2 + 0x18) = *param_1; *(undefined4
+                # *)((long)param_1 + 4) = *(undefined4 *)(param_2 + 0x20);
+                # return; }`).
+                store_bits = value.bits or 8
+                if store_bits <= 8:
+                    store_type = "undefined1"
+                elif store_bits <= 16:
+                    store_type = "undefined2"
+                elif store_bits <= 32:
+                    store_type = "undefined4"
+                else:
+                    store_type = "undefined8"
+                pointer_text = self._render_expr(pointer)
+                pointer_text = self._cast_pointer_arithmetic(pointer_text)
+                # Ghidra nombra los stores dword a una direccion literal sin
+                # simbolo como `_DAT_<hex8>` y los imprime sin cast (verdad
+                # Ghidra 12.2 capturada sobre t_taken x86: `_DAT_00003011 =
+                # 0x2a;` para `mov [0x3011], 0x2a`; la regla de nombres de
+                # globales es independiente de la arquitectura, mismo caso
+                # exacto: literal hexadecimal puro + store de 4 bytes).
+                import re as _re
+                literal = _re.fullmatch(r"0x([0-9a-fA-F]+)", pointer_text.strip())
+                if literal is not None and store_bits == 32:
+                    address_value = int(literal.group(1), 16)
+                    value_text = self._render_expr(value)
+                    text = f"_DAT_{address_value:08X} = {value_text};"
+                elif pointer_text.startswith("((long)"):
+                    # Ghidra imprime `*(undefined4 *)((long)param_1 + 4)`:
+                    # el cast de aritmetica de puntero ya aporta los
+                    # parentesis del deref.
+                    text = (
+                        f"*({store_type} *)"
+                        f"{pointer_text} = {self._render_expr(value)};"
+                    )
+                else:
+                    text = (
+                        f"*({store_type} *)"
+                        f"({pointer_text}) = {self._render_expr(value)};"
+                    )
+            else:
+                text = "/* store */;"
+            self._append_statement(block_lines, address, text)
+            return
+        if operation.output_value is not None:
+            raw_name = self.renderer.name_of(operation.output_value)
+            output = self._resolve_alias(raw_name)
+            expression = self._operation_expr(
+                operation,
+                self.ssa.value(operation.output_value).size_bits or self.bits,
+            )
+            if expression.kind == "var" and str(expression.value) != output:
+                # RulePropagateCopy on the rendered result: e.g. `x - 0`
+                # folded to a plain reference; alias instead of a statement.
+                self._alias[raw_name] = self._resolve_alias(str(expression.value))
+                return
+            self._append_statement(
+                block_lines,
+                address,
+                f"{output} = {self._render_expr(expression)};",
+            )
+            return
+        arguments = [self._operand_expr(item, 0) for item in operation.inputs]
+        rendered = ", ".join(self._render_expr(item) for item in arguments)
+        if opcode == "CALLOTHER":
+            self._append_statement(
+                block_lines, address, f"pcode_callother({rendered});"
+            )
+        else:
+            self._append_statement(
+                block_lines, address, f"pcode_{opcode.lower()}({rendered});"
+            )
+
+    # -- terminators -----------------------------------------------------
+
+    @staticmethod
+    def _is_internal_branch(operation) -> bool:
+        """True for p-code op-flow branches inside one instruction.
+
+        SLEIGH lowers ``csel``/``csinc``/``cset`` with a ``CBRANCH`` whose
+        target is the *op index* to jump to within the same instruction
+        (operand ``kind == "constant"``), not a ``ram`` address.  The SSA
+        builder resolves these into a proper diamond; they are never
+        machine-level terminators.
+        """
+        if operation.opcode not in {"CBRANCH", "BRANCH"}:
+            return False
+        return not operation.inputs or operation.inputs[0].kind == "constant"
+
+    def _branch_label(self, target: int, block_starts: set[int]) -> str:
+        if target in block_starts:
+            return f"loc_{target:X}"
+        name = self.analyzer.name_at(target)
+        return _c_identifier(name) if name else f"loc_{target:X}"
+
+    # Ghidra's RuleBoolNegate flip table (ruleaction.cc): negating a
+    # comparison flips it.  ``flip`` marks the forms that also swap their
+    # operands (`!(A < B) => B >= A`).
+    _BOOLNEGATE_FLIP = {
+        "eq": ("ne", False),
+        "ne": ("eq", False),
+        "ult": ("ule", True),
+        "ule": ("ult", True),
+        "slt": ("sle", True),
+        "sle": ("slt", True),
+    }
+
+    def _collapse_bool(self, expr: _Expr) -> _Expr:
+        """Ghidra's comparison rule chain on a boolean condition tree.
+
+        Composition of the exact rules ported in :mod:`minighidra.rule`:
+        ``RuleSub2Add`` + ``RuleEqual2Zero`` (``A + -B == 0 => A == B``,
+        ruleaction.cc:3998 + ``equal2zero``), ``RuleBoolNegate``
+        (``!(A < B) => A >= B``), and ``RuleLessNotEqual``
+        (``BOOL_AND[(s)lessequal, notequal] => (s)less``,
+        ruleaction.cc:2302).  Applied bottom-up on the CBRANCH condition
+        tree, which only contains single-use compares (the condensation at
+        :meth:`_collect_condensed_conditions` guarantees it), matching the
+        all-uses precondition of the SSA rules.
+        """
+        args = tuple(self._collapse_bool(arg) for arg in (expr.args or ()))
+        node = expr
+        if args != (expr.args or ()):
+            node = _Expr(expr.kind, expr.value, args, expr.bits)
+
+        def op_is(candidate: _Expr, name: str) -> bool:
+            # Binary operators are kind "op"; unary ones kind "unary".
+            return candidate.kind in ("op", "unary") and candidate.value == name
+
+        def make_op(name: str, in_args, bits) -> _Expr:
+            return _Expr("op", name, tuple(in_args), bits)
+
+        def bool_inner(inner: _Expr) -> _Expr:
+            # Boolean values reach the tree as zext/trunc-wrapped 1-bit
+            # compares; peel the wrappers for pattern matching.
+            while inner.kind in ("zext", "trunc", "sext") and len(inner.args) == 1:
+                inner = inner.args[0]
+            return inner
+
+        def same_operand(x: _Expr, y: _Expr) -> bool:
+            # Ghidra compares varnodes; our typed trees widen/narrow consts
+            # per operand slot, so constants match by value and compound
+            # expressions match structurally.
+            x, y = bool_inner(x), bool_inner(y)
+            if op_is(x, "const") or x.kind == "const":
+                if y.kind == "const":
+                    return int(x.value or 0) == int(y.value or 0)
+                return False
+            if x.kind != y.kind or x.value != y.value or x.bits != y.bits:
+                return False
+            xa, ya = x.args or (), y.args or ()
+            return len(xa) == len(ya) and all(
+                same_operand(a, b) for a, b in zip(xa, ya)
+            )
+
+        # RuleSub2Add + RuleEqual2Zero: (a - b) ==/!= 0 -> a ==/!= b.
+        if (op_is(node, "eq") or op_is(node, "ne")) and len(args) == 2:
+            for idx, other in ((0, 1), (1, 0)):
+                zero = args[other]
+                if zero.kind != "const" or int(zero.value or 0) != 0:
+                    continue
+                inner = bool_inner(args[idx])
+                if op_is(inner, "sub") and len(inner.args) == 2:
+                    left, right = inner.args
+                    return make_op(node.value, (left, right), node.bits)
+                if op_is(inner, "add") and len(inner.args) == 2:
+                    left, right = inner.args
+                    if op_is(right, "neg") and right.args:
+                        return make_op(
+                            node.value, (left, right.args[0]), node.bits
+                        )
+                    if op_is(left, "neg") and left.args:
+                        return make_op(
+                            node.value, (right, left.args[0]), node.bits
+                        )
+        # RuleBoolNegate: !(cmp) -> flipped cmp (operand swap when needed).
+        if op_is(node, "boolnot") and len(args) == 1:
+            inner = bool_inner(args[0])
+            flip = None
+            if inner.kind in ("op", "unary"):
+                flip = self._BOOLNEGATE_FLIP.get(inner.value)
+            if flip is not None and len(inner.args) == 2:
+                flipped, swap = flip
+                in0, in1 = inner.args
+                if swap:
+                    in0, in1 = in1, in0
+                return make_op(flipped, (in0, in1), inner.bits)
+        # RuleLessNotEqual: (s)lessequal AND notequal -> (s)less.
+        if op_is(node, "land") and len(args) == 2:
+            left = bool_inner(args[0])
+            right = bool_inner(args[1])
+            for less_op, less_node, noteq_node in (
+                ("ule", left, right),
+                ("ule", right, left),
+                ("sle", left, right),
+                ("sle", right, left),
+            ):
+                if not op_is(less_node, less_op) or not op_is(noteq_node, "ne"):
+                    continue
+                if len(less_node.args) != 2 or len(noteq_node.args) != 2:
+                    continue
+                a, b = less_node.args
+                c, d = noteq_node.args
+                if same_operand(a, c) and same_operand(b, d):
+                    return make_op(
+                        "ult" if less_op == "ule" else "slt",
+                        (a, b),
+                        node.bits,
+                    )
+                if same_operand(a, d) and same_operand(b, c):
+                    return make_op(
+                        "ult" if less_op == "ule" else "slt",
+                        (a, b),
+                        node.bits,
+                    )
+        return node
+
+    def _cbranch_condition(self, operation) -> _Expr:
+        condensed = self._condition_by_cbranch.get(
+            (operation.block_id, operation.sequence)
+        )
+        if condensed is not None:
+            defining = self._defs[condensed]
+            return self._collapse_bool(
+                self._operation_expr(defining, defining.inputs[0].size_bits or 1)
+            )
+        return self._collapse_bool(self._operand_expr(operation.inputs[1], 1))
+
+    def _block_terminator(
+        self,
+        ssa_blocks: list,
+        body: list,
+        block_starts: set[int],
+        next_start: int | None,
+    ) -> None:
+        if not ssa_blocks:
+            return
+        start = ssa_blocks[0].machine_block_start
+        internal = {item.identifier for item in ssa_blocks}
+        span_by_start = {block.start: block.end for block in self.function.blocks}
+        group_end = span_by_start.get(start)
+
+        def exits_group(target: int) -> bool:
+            # A CFG basic block contains no branch targets strictly inside
+            # itself, so a CBRANCH landing in (start, group_end) is
+            # intra-instruction p-code flow (the `ccmp` skip-compare) and
+            # cannot terminate the machine block.
+            return group_end is None or not (start < target < group_end)
+
+        chosen = None
+        for ssa_block in ssa_blocks:
+            operations = ssa_block.operations
+            if not operations:
+                continue
+            last = operations[-1]
+            if last.opcode in {"RETURN", "BRANCHIND"}:
+                chosen = ssa_block
+                continue
+            if last.opcode == "CBRANCH" and not self._is_internal_branch(last):
+                target = int(last.inputs[0].address or 0)
+                if exits_group(target):
+                    chosen = ssa_block
+                continue
+            if last.opcode == "BRANCH" and last.inputs and not self._is_internal_branch(last):
+                target = int(last.inputs[0].address or 0)
+                external = [
+                    self.ssa.block_by_id[item].machine_block_start
+                    for item in ssa_block.successors
+                    if item not in internal and item in self.ssa.block_by_id
+                ]
+                if target not in internal and (
+                    not external or target not in external or target != next_start
+                ):
+                    if target != next_start and target != start:
+                        chosen = ssa_block
+        if chosen is None:
+            chosen = ssa_blocks[-1]
+
+        def external_fallthrough(ssa_block) -> int | None:
+            # Walk through internal siblings (the p-code CFG materialises the
+            # fall-through edge of a conditional as its own SSA block).
+            seen: set[int] = set()
+            queue = list(ssa_block.successors)
+            while queue:
+                item = queue.pop(0)
+                if item in seen or item not in self.ssa.block_by_id:
+                    continue
+                seen.add(item)
+                candidate = self.ssa.block_by_id[item].machine_block_start
+                if candidate != start:
+                    if candidate in block_starts:
+                        return candidate
+                    continue
+                queue.extend(self.ssa.block_by_id[item].successors)
+            return None
+
+        operations = chosen.operations
+        if not operations:
+            return
+        last = operations[-1]
+        opcode = last.opcode
+        if self._is_internal_branch(last):
+            # Intra-instruction flow lands inside the same machine block;
+            # treat the group as linear and let the fallthrough tail speak.
+            opcode = None
+        if opcode == "RETURN":
+            # The `return ...;` line is a statement (rendered with the ops);
+            # the terminator record only marks the block end, like the x86
+            # backend does.
+            self.engine._record_terminator(start, "return", text=())
+            return
+        if opcode == "CBRANCH":
+            condition = self._cbranch_condition(last)
+            target = int(last.inputs[0].address or 0)
+            text = (
+                f"if ({self._render_expr(condition)}) "
+                f"goto {self._branch_label(target, block_starts)};"
+            )
+            lines = [text]
+            fallthrough = external_fallthrough(chosen)
+            if fallthrough is not None and fallthrough != target:
+                pass
+            else:
+                fallthrough = None
+            if fallthrough is not None:
+                lines.append(f"goto loc_{fallthrough:X};")
+            body.extend(lines)
+            self.engine._record_terminator(
+                start,
+                "cbranch",
+                condition=condition,
+                true_target=target if target in block_starts else None,
+                fallthrough=fallthrough,
+                targets=(target,) + ((fallthrough,) if fallthrough is not None else ()),
+                text=tuple(lines),
+            )
+            return
+        if opcode == "BRANCH":
+            target = int(last.inputs[0].address or 0) if last.inputs else None
+            if target is not None and target in self.analyzer.functions:
+                target_function = self.analyzer.functions[target]
+                if target_function.address != self.function.address:
+                    name = _c_identifier(target_function.name)
+                    if target_function.no_return:
+                        lines = [f"{name}(); /* tail jump; no retorna */"]
+                        body.extend(lines)
+                        self.engine._record_terminator(
+                            start,
+                            "tail_call",
+                            tail_call=name,
+                            tail_call_address=target_function.address,
+                            tail_call_no_return=True,
+                            text=tuple(lines),
+                        )
+                    else:
+                        lines = [
+                            f"return {name}(/* argumentos reenviados, firma desconocida */);"
+                        ]
+                        body.extend(lines)
+                        self.engine._record_terminator(
+                            start,
+                            "tail_call",
+                            tail_call=name,
+                            tail_call_address=target_function.address,
+                            text=tuple(lines),
+                        )
+                    return
+            if target is None:
+                target = external_fallthrough(chosen)
+            label = self._branch_label(target, block_starts) if target is not None else "?"
+            if target == next_start or target == start:
+                self.engine._record_terminator(start, "fallthrough", text=())
+                return
+            lines = [f"goto {label};"]
+            body.extend(lines)
+            self.engine._record_terminator(
+                start,
+                "branch",
+                true_target=target,
+                targets=(target,) if target is not None else (),
+                text=tuple(lines),
+            )
+            return
+        if opcode == "BRANCHIND":
+            indirect = (
+                self._operand_expr(last.inputs[0], self.bits)
+                if last.inputs
+                else _Expr("var", "computed_target", (), self.bits)
+            )
+            lines = [f"goto *({self._render_expr(indirect)});"]
+            body.extend(lines)
+            self.engine._record_terminator(
+                start,
+                "branch_indirect",
+                indirect=indirect,
+                text=tuple(lines),
+            )
+            return
+        # Fallthrough into the layout successor.
+        target = external_fallthrough(chosen)
+        if target is not None:
+            if target == next_start:
+                self.engine._record_terminator(start, "fallthrough", text=())
+                return
+            lines = [f"goto loc_{target:X};"]
+            body.extend(lines)
+            self.engine._record_terminator(
+                start,
+                "fallthrough",
+                true_target=target,
+                targets=(target,),
+                text=tuple(lines),
+            )
+
+    def _variable_type_map(self) -> dict[str, str]:
+        """Tipos conocidos de variables por nombre (parametros de la firma);
+        usado por la elision de casts redundantes del retorno (cast.cc)."""
+        result: dict[str, str] = {}
+        for parameter in getattr(self.signature, "parameters", ()) or ():
+            name = getattr(parameter, "name", None)
+            type_name = getattr(parameter, "type_name", None)
+            if name and type_name:
+                result[name] = type_name
+        return result
+
+    def _return_statement(self, operation) -> str:
+        site = None
+        for candidate in self.ssa.return_sites:
+            if candidate.block_id == operation.block_id:
+                site = candidate
+                break
+        if (
+            site is not None
+            and self.signature.return_type not in {"", "void"}
+            and site.register_values
+        ):
+            _name, operand = site.register_values[0]
+            ret_width = self.bits
+            ret_type = self.signature.return_type
+            if ret_type.startswith(("uint", "int")) and ret_type.endswith("_t"):
+                digits = ret_type[4:-2] if ret_type.startswith("uint") else ret_type[3:-2]
+                try:
+                    ret_width = min(self.bits, int(digits))
+                except ValueError:
+                    ret_width = self.bits
+            expression = self._operand_expr(operand, ret_width)
+            if ret_type == "bool":
+                # Ghidra imprime los retornos bool sin la cadena de casts de
+                # ensanchado del registro (verdad Ghidra 12.2: `bool
+                # negcmp(int param_1) { return param_1 + -10 < 0; }`): la
+                # expresion ya es booleana y no necesita materializarse.
+                peeled = _peel_boolean_expression(expression)
+                if peeled is not None:
+                    expression = peeled
+            else:
+                # castStandard de Ghidra elide los casts redundantes del
+                # retorno (verdad Ghidra 12.2: `int negadd_w(int param_1)
+                # { return param_1 + -1; }`, `uint a64_compare_hi(int
+                # param_1) { ... return param_1 + 2U; }`): se quita la cadena
+                # de ensanchado al registro de retorno y los casts cuyo tipo
+                # destino coincide con el tipo del operando.
+                expression = _elide_return_casts(
+                    expression, ret_type, self._variable_type_map()
+                )
+            return f"return {self._render_expr(expression)};"
+        return "return;"
+
+    # -- body assembly ---------------------------------------------------
+
+    def _ssa_block_start(self, ssa_block) -> int | None:
+        start = getattr(ssa_block, "machine_block_start", None)
+        if start in self.engine._block_by_start:
+            return start
+        for operation in ssa_block.operations:
+            if operation.instruction_address in self.engine._block_by_start:
+                return operation.instruction_address
+        return None
+
+    def build(self) -> DecompileArtifacts:
+        order = self.renderer._rpo_order()
+        block_starts = set(self.engine._block_by_start)
+        body: list[str] = []
+        statements_by_block: dict[int, list[StatementRecord]] = {}
+        # The p-code CFG splits machine blocks at internal branch-ish ops
+        # (e.g. the RETURN of `ret` becomes its own SSA block sharing the
+        # machine block start); the printer works on machine blocks, so group
+        # the SSA blocks back and keep only the last one's terminator.
+        grouped: dict[int, list] = {}
+        for block_id in order:
+            ssa_block = self.ssa.block_by_id[block_id]
+            start = self._ssa_block_start(ssa_block)
+            if start is None:
+                continue
+            grouped.setdefault(start, []).append(ssa_block)
+        ordered_starts = sorted(grouped)
+        for position, start in enumerate(ordered_starts):
+            ssa_blocks = sorted(
+                grouped[start],
+                key=lambda item: (
+                    getattr(item, "instruction_address", None)
+                    if getattr(item, "instruction_address", None) is not None
+                    else item.operations[0].instruction_address
+                    if item.operations
+                    else 0
+                ),
+            )
+            next_start = (
+                ordered_starts[position + 1]
+                if position + 1 < len(ordered_starts)
+                else None
+            )
+            body.append(f"loc_{start:X}:")
+            block_lines: list[str] = []
+            call_records: list[CallRecord] = []
+            for ssa_block in ssa_blocks:
+                grouped_bytes = {
+                    byte
+                    for group in self._phi_groups
+                    if group["block_id"] == ssa_block.identifier
+                    for byte in group["bytes"]
+                }
+                for phi in self.ssa.phi_by_block.get(ssa_block.identifier, ()):
+                    if phi.output_value in grouped_bytes:
+                        continue
+                    name = self._resolve_alias(self.renderer.name_of(phi.output_value))
+                    rendered = ", ".join(
+                        self._render_expr(self._value_ref(value))
+                        for _source, value in phi.incoming
+                    )
+                    block_lines.append(f"{name} = phi({rendered});")
+                for group in self._phi_groups:
+                    if group["block_id"] != ssa_block.identifier:
+                        continue
+                    rendered = ", ".join(
+                        self._render_expr(self._pieces_expr(run, group["size_bits"]))
+                        for run in group["incoming"]
+                    )
+                    block_lines.append(f"{group['name']} = phi({rendered});")
+                for operation in ssa_block.operations:
+                    self._operation_lines(operation, block_lines, call_records)
+            if call_records:
+                self.calls.setdefault(start, []).extend(call_records)
+            body.extend(block_lines)
+            self._block_terminator(ssa_blocks, body, block_starts, next_start)
+            statements_by_block[start] = [
+                StatementRecord(
+                    text=text.split("*/ ", 1)[1] if "*/ " in text else text,
+                    address=(
+                        int(text.split("*/", 1)[0].strip("/* "), 16)
+                        if text.startswith("/* 0x")
+                        else None
+                    ),
+                )
+                for text in block_lines
+            ]
+        body = self.engine._structure_control_flow(body)
+        body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
+        if folded_return_type is not None:
+            from dataclasses import replace as _replace
+            self.signature = _replace(
+                self.signature,
+                return_type=folded_return_type,
+                return_data_type=None,
+            )
+            # El documento printable se construye desde statements_by_block:
+            # los records del phi y del return eliminados se sustituyen por
+            # el return plegado (verdad Ghidra 12.2: `bool entry(long
+            # param_1) { return param_1 != 0; }`).
+            if fold_removed is not None:
+                import re as _re
+                phi_text, return_text = fold_removed
+                # El texto del record del return no lleva el prefijo de
+                # direccion del body (`/* 0x100c */ return v0;`): comparar
+                # sin ese prefijo.
+                bare_return = _re.sub(r"^/\* 0x[0-9a-fA-F]+ \*/\s*", "", return_text).strip()
+                for start, records in list(statements_by_block.items()):
+                    new_records = []
+                    for record in records:
+                        text = record.text.strip()
+                        if text == phi_text.strip() or text == bare_return:
+                            continue
+                        new_records.append(record)
+                    if len(new_records) != len(records):
+                        folded_text = next(
+                            (
+                                line.strip()
+                                for line in body
+                                if line.strip().startswith("return ")
+                            ),
+                            None,
+                        )
+                        if folded_text is not None:
+                            address = None
+                            for record in records:
+                                if record.text.strip() == bare_return:
+                                    address = record.address
+                            new_records.append(
+                                StatementRecord(text=folded_text, address=address)
+                            )
+                        statements_by_block[start] = new_records
+                # Si el cuerpo plegado es solo el return plegado (el caso
+                # capturado de t_cond), la estructura de bloques y los
+                # terminadores que originaban el if vacio ya no aplican:
+                # el documento se construye solo con el return plegado.
+                stripped_body = [line.strip() for line in body if line.strip()]
+                if len(stripped_body) == 1 and stripped_body[0].startswith("return "):
+                    return_start = None
+                    for start, records in statements_by_block.items():
+                        for record in records:
+                            if record.text.strip() == stripped_body[0]:
+                                return_start = start
+                    statements_by_block = {
+                        start: tuple(records)
+                        for start, records in statements_by_block.items()
+                        if start == return_start
+                    }
+                    try:
+                        self.engine._terminators = {
+                            start: record
+                            for start, record in self.engine._terminators.items()
+                            if start == return_start
+                        }
+                    except Exception:
+                        pass
+        function = self.function
+        parameters = tuple(self.signature.parameters)
+        parameter_declarations = [
+            _parameter_declaration(parameter) for parameter in parameters
+        ]
+        if self.signature.variadic:
+            parameter_declarations.append("...")
+        return_type = self.signature.return_type
+        function.signature = self.signature
+        function.calling_convention = self.signature.calling_convention or ""
+        statement_texts = [
+            record.text
+            for records in statements_by_block.values()
+            for record in records
+        ]
+        for terminator in self.engine._terminators.values():
+            statement_texts.extend(terminator.text)
+        local_declarations = self._local_declarations(statement_texts)
+        return_start_fold = None
+        if fold_removed is not None:
+            stripped = [line.strip() for line in body if line.strip()]
+            if len(stripped) == 1 and stripped[0].startswith("return "):
+                for start, records in statements_by_block.items():
+                    for record in records:
+                        if record.text.strip() == stripped[0]:
+                            return_start_fold = start
+        return DecompileArtifacts(
+            function=function,
+            analyzer=self.analyzer,
+            text=(
+                "\n".join(
+                    line
+                    for line in body
+                    if not line.strip().startswith("code_r0x")
+                )
+                + "\n"
+            ),
+            bits=self.bits,
+            calling_convention=self.engine._calling_convention,
+            signature=self.signature,
+            return_type=return_type,
+            parameters=parameters,
+            parameter_declarations=tuple(parameter_declarations),
+            local_declarations=tuple(local_declarations),
+            blocks=(
+                tuple(
+                    block
+                    for block in self.engine._blocks
+                    if block.start == return_start_fold
+                )
+                if fold_removed is not None
+                and return_start_fold is not None
+                and len([line for line in body if line.strip()]) == 1
+                else tuple(self.engine._blocks)
+            ),
+            statements_by_block={
+                start: tuple(records)
+                for start, records in (
+                    statements_by_block
+                    if fold_removed is not None
+                    else getattr(
+                        self.engine, "_block_lines", statements_by_block
+                    )
+                ).items()
+            },
+            terminators=dict(self.engine._terminators),
+            calls={address: tuple(records) for address, records in self.calls.items()},
+            render_catalog=dict(self.engine._render_catalog or {}),
+            structure=(
+                None
+                if fold_removed is not None
+                and len([line for line in body if line.strip()]) == 1
+                else getattr(self.engine, "_structured_graph", None)
+            ),
+            structured_body=tuple(body),
+            is_thunk=False,
+        )
+
+    def _local_declarations(self, texts: list[str]) -> list[tuple[str, str]]:
+        import re as _re
+
+        declared = {parameter.name for parameter in self.signature.parameters}
+        used: set[str] = set()
+        token = _re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+        for text in texts:
+            used.update(token.findall(text))
+        widths: dict[str, int] = {}
+        for group in self._phi_groups:
+            if group["name"] in used and group["name"] not in declared:
+                widths[group["name"]] = max(
+                    widths.get(group["name"], 0), group["size_bits"]
+                )
+        for value in self.ssa.values:
+            name = self._resolve_alias(self.renderer.name_of(value.identifier))
+            if name in declared or name not in used:
+                continue
+            if value.kind in {"input", "memory_input"}:
+                continue
+            if not name.startswith("v") and not name.endswith("_in"):
+                continue
+            widths[name] = max(widths.get(name, 0), value.size_bits or self.bits)
+        return [(name, _unsigned_type(width)) for name, width in sorted(widths.items())]

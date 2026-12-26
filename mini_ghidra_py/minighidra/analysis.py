@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from bisect import bisect_right
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -14,6 +15,7 @@ try:
         CS_GRP_CALL,
         CS_GRP_JUMP,
         CS_GRP_RET,
+        CS_MODE_16,
         CS_MODE_32,
         CS_MODE_64,
         Cs,
@@ -43,6 +45,170 @@ from .model import (
 from .noreturn import NoReturnCatalog
 from .ssa import SSAFunction, SSAHeritage
 from .typesys import TypeDatabase, TypeKind
+
+# Centinela: ``compiler_hint`` sin valor ⇒ detección automática.
+_COMPILER_HINT_UNSET: object = object()
+# Comparte las tuplas de grupos entre millones de instrucciones con la misma
+# combinación ("call", "jump"…) — cada tupla nueva gastaba ~100 bytes.
+_INTERNED_GROUPS: dict[tuple[str, ...], tuple[str, ...]] = {}
+_DECODE_CHUNK = 64 * 1024
+
+# ---- Port fiel de PeLoader.CompilerOpinion (Ghidra 12.2) ----------------
+# Constantes literales del loader PE de Ghidra: stub DOS, strings de error y
+# magia Go.  La selección de scope es por CABECERA/SECCIONES, nunca por
+# nombres de imports (al contrario que la heurística anterior, verificada
+# incorrecta con GXSCC: un PE windows clasificado como borlanddelphi).
+_ERR_STRING_BORLAND = b"This program must be run under Win32\r\n$"
+_ERR_STRING_GCC_VS = b"This program cannot be run in DOS mode.\r\r\n$"
+_ERR_STRING_CLANG = b"This program cannot be run in DOS mode.$"
+_ASM16_BORLAND = bytes.fromhex(
+    "ba 10 00 0e 1f b4 09 cd 21 b8 01 4c cd 21 90 90"
+)
+_ASM16_GCC_VS_CLANG = bytes.fromhex("0e 1f ba 0e 00 b4 09 cd 21 b8 01 4c cd 21")
+_GO_BUILDID_MAGIC = b"\xff Go build ID: \""
+_GO_BUILDINF_MAGIC = b"\xff Go buildinf:"
+
+# Familia (``CompilerEnum.family``) → scope de patternconstraints.xml.
+# borlandcpp carga x86win_patterns.xml; clangwindows/golang no cargan
+# ningún archivo de patrones (ningún sig coincide con ese scope).
+_PE_FAMILY_TO_PATTERN_SCOPE = {
+    "visualstudio": "windows",
+    "unknown": "windows",
+    "cli": "windows",
+    "gcc": "gcc",
+    "borlanddelphi": "borlanddelphi",
+    "borlandcpp": "windows",
+    "clang": "clangwindows",
+    "golang": "golang",
+}
+
+
+def _pe_compiler_family(path: str, section_names: Iterable[str] = ()) -> str:
+    """Replica ``PeLoader.CompilerOpinion.getOpinion`` y devuelve la familia.
+
+    Reglas exactas del loader PE de Ghidra 12.2 (en orden): CLI (.NET);
+    posición de e_lfanew (0x80 gcc|vs, 0x78 clang, 0x100 borland pascal,
+    0x200 borland cpp, >0x300 desconocido); Rich header "DanS" →
+    VisualStudio; stub DOS en 0x40 (asm16 y string de error); tabla de
+    símbolos COFF para desambiguar gcc; y por último los nombres de
+    sección ("CODE" → Delphi, ".bss" → gcc, sin ".idata" → VS, ".tls" →
+    Borland C++).
+    """
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return "unknown"
+
+    def u32(offset: int) -> int:
+        if offset + 4 > len(data):
+            return 0
+        return int.from_bytes(data[offset : offset + 4], "little")
+
+    # Check for managed code (.NET): data directory 14 (COM descriptor).
+    e_lfanew = u32(0x3C)
+    if e_lfanew + 24 <= len(data) and data[e_lfanew : e_lfanew + 4] == b"PE\0\0":
+        optional_magic = int.from_bytes(
+            data[e_lfanew + 24 : e_lfanew + 26], "little"
+        )
+        dir_start = e_lfanew + 24 + (96 if optional_magic == 0x10B else 112)
+        if u32(dir_start + 14 * 8) != 0:
+            return "cli"
+
+    offset_choice = "unknown"
+    if e_lfanew == 0x80:
+        offset_choice = "gcc_vs"
+    elif e_lfanew == 0x78:
+        offset_choice = "clang"
+    elif e_lfanew >= 0x80:
+        val1 = u32(0x80)
+        val2 = u32(0x84)
+        if val1 != 0 and val2 != 0 and (val1 ^ val2) == 0x536E6144:
+            # Rich Image Header ("DanS") → siempre VisualStudio.
+            return "visualstudio"
+        if e_lfanew == 0x100:
+            offset_choice = "borlanddelphi"
+        elif e_lfanew == 0x200:
+            offset_choice = "borlandcpp"
+        elif e_lfanew > 0x300:
+            return "unknown"
+
+    if 0x40 + 256 > len(data):
+        return "unknown"
+    stub = data[0x40 : 0x40 + 256]
+    asm_choice = "unknown"
+    if stub[: len(_ASM16_BORLAND)] == _ASM16_BORLAND:
+        asm_choice = "borlandunk"
+    elif stub[: len(_ASM16_GCC_VS_CLANG)] == _ASM16_GCC_VS_CLANG:
+        asm_choice = "gcc_vs_clang"
+
+    def stub_string_matches(at: int, want: bytes) -> bool:
+        # compareBytesToChars: match completo y estrictamente dentro del stub.
+        return at + len(want) < len(stub) and stub[at : at + len(want)] == want
+
+    err_choice = "unknown"
+    this_at = stub.find(b"This")
+    if this_at == -1:
+        asm_choice = "unknown"
+    elif stub_string_matches(this_at, _ERR_STRING_BORLAND):
+        if offset_choice in ("borlandcpp", "borlanddelphi"):
+            return offset_choice
+        err_choice = "borlandunk"
+    elif stub_string_matches(this_at, _ERR_STRING_GCC_VS):
+        err_choice = "gcc_vs"
+    elif stub_string_matches(this_at, _ERR_STRING_CLANG):
+        err_choice = "clang"
+
+    if err_choice == "gcc_vs" and asm_choice == "gcc_vs_clang" and e_lfanew == 0x80:
+        # gcc antiguo vs VS: primero Go, luego PointerToSymbolTable != 0.
+        names = list(section_names)
+        text = _pe_section_bytes(data, e_lfanew, ".text")
+        if text is not None and text.startswith(_GO_BUILDID_MAGIC):
+            return "golang"
+        data_sec = _pe_section_bytes(data, e_lfanew, ".data")
+        if data_sec is not None and _GO_BUILDINF_MAGIC in data_sec[:512]:
+            return "golang"
+        if u32(e_lfanew + 12) != 0:
+            return "gcc"
+    elif (offset_choice == "clang" or err_choice == "clang") and (
+        asm_choice == "gcc_vs_clang"
+    ):
+        return "clang"
+    elif err_choice == "unknown" or asm_choice == "unknown":
+        return "unknown"
+
+    if err_choice == "borlandunk" or asm_choice == "borlandunk":
+        return "borlandcpp"
+
+    names = set(section_names)
+    if "CODE" in names:
+        return "borlanddelphi"
+    if ".bss" in names:
+        return "gcc"
+    if ".idata" not in names:
+        return "visualstudio"
+    if ".tls" in names:
+        return "borlandcpp"
+    return "unknown"
+
+
+def _pe_section_bytes(data: bytes, e_lfanew: int, name: str) -> bytes | None:
+    """Devuelve los bytes crudos de una sección PE (para las magias Go)."""
+    if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\0\0":
+        return None
+    num_sections = int.from_bytes(data[e_lfanew + 6 : e_lfanew + 8], "little")
+    size_optional = int.from_bytes(data[e_lfanew + 20 : e_lfanew + 22], "little")
+    table = e_lfanew + 24 + size_optional
+    for index in range(num_sections):
+        entry = table + index * 40
+        if entry + 40 > len(data):
+            return None
+        raw_name = data[entry : entry + 8].split(b"\0", 1)[0].decode("latin-1")
+        if raw_name == name:
+            raw_size = int.from_bytes(data[entry + 16 : entry + 20], "little")
+            raw_ptr = int.from_bytes(data[entry + 20 : entry + 24], "little")
+            return data[raw_ptr : raw_ptr + raw_size]
+    return None
 
 _SCALAR_SENTINELS = frozenset(
     {
@@ -89,7 +255,9 @@ class Analyzer:
         *,
         noreturn_evidence_threshold: int = 3,
         analysis_ranges: Iterable[tuple[int, int]] | None = None,
+        compiler_hint: str | None | object = _COMPILER_HINT_UNSET,
     ) -> None:
+        self._compiler_hint = compiler_hint
         if (
             not isinstance(noreturn_evidence_threshold, int)
             or isinstance(noreturn_evidence_threshold, bool)
@@ -157,7 +325,14 @@ class Analyzer:
         self._scalar_reference_analysis_enabled = (
             image.format != "ELF" and minimum_address != 0
         )
-        self._md = Cs(CS_ARCH_X86, CS_MODE_32 if image.bits == 32 else CS_MODE_64)
+        self._md = Cs(
+            CS_ARCH_X86,
+            CS_MODE_16
+            if image.bits == 16
+            else CS_MODE_32
+            if image.bits == 32
+            else CS_MODE_64,
+        )
         self._md.detail = True
         self._md.skipdata = True
 
@@ -168,6 +343,7 @@ class Analyzer:
         self.xrefs_by_target: dict[int, list[Xref]] = defaultdict(list)
         self.xrefs_by_source: dict[int, list[Xref]] = defaultdict(list)
         self.function_seeds: dict[int, tuple[str, str]] = {}
+        self._placeholder_fixed: set[int] = set()
         self.functions: dict[int, Function] = {}
         self.function_start_candidates: list[FunctionStartCandidate] = []
         self.macho_function_start_candidates: list[int] = []
@@ -206,12 +382,21 @@ class Analyzer:
             self._recover_functions()
         if self._promote_data_pointer_targets():
             self._recover_functions()
+        # Subroutine References (FunctionAnalyzer, CODE_ANALYSIS.before()) +
+        # Shared Return Calls iterados hasta punto fijo: en Ghidra la creación
+        # de funciones por calls es TEMPRANA y la evidencia noreturn la ve.
+        self._promote_by_flow_fixpoint()
         self._infer_no_return_functions()
         # Las llamadas no retornantes cierran el cuerpo en el sitio de llamada;
         # lo que viene detrás puede ser la entrada real de una función que nadie
         # más nombra (bloque de `throw` de VC6 colocado antes del prólogo).
         if self._promote_noreturn_fallthroughs():
             self._recover_functions()
+        # Subroutine References (FunctionAnalyzer de Ghidra) + Shared Return
+        # Calls (SharedReturnAnalysisCmd, opciones por defecto) iterados hasta
+        # punto fijo: cada función nueva trae instrucciones cuyos calls y
+        # tail-jumps siembran más funciones (cadenas de funclets MSVC).
+        self._promote_by_flow_fixpoint()
         self._infer_stack_purge_sizes()
         self.instruction_addresses = sorted(self.instructions)
 
@@ -244,15 +429,29 @@ class Analyzer:
     def _disassemble_sections(self) -> None:
         for section in self.image.executable_sections:
             try:
-                decoded = self._md.disasm(section.data, section.start)
-                for raw_instruction in decoded:
-                    # Capstone's skip-data pseudo-instructions have id == 0.
-                    if not raw_instruction.id:
-                        continue
-                    instruction = self._make_instruction(raw_instruction)
-                    if instruction.address not in self.instructions:
-                        self.instructions[instruction.address] = instruction
-                        self._record_instruction_xrefs(instruction)
+                # capstone-python materializa todas las CsInsn de una llamada a
+                # disasm(); por secciones grandes el proceso moría OOM.  Por
+                # trozos alineados a instrucciones la memoria queda plana.
+                data = section.data
+                pos = 0
+                total = len(data)
+                while pos < total:
+                    piece = data[pos : pos + _DECODE_CHUNK]
+                    chunk_start = section.start + pos
+                    last_end = pos
+                    for raw_instruction in self._md.disasm(piece, chunk_start):
+                        last_end = (
+                            pos + (raw_instruction.address - chunk_start)
+                            + raw_instruction.size
+                        )
+                        # Capstone's skip-data pseudo-instructions have id == 0.
+                        if not raw_instruction.id:
+                            continue
+                        instruction = self._make_instruction(raw_instruction)
+                        if instruction.address not in self.instructions:
+                            self.instructions[instruction.address] = instruction
+                            self._record_instruction_xrefs(instruction)
+                    pos = last_end if last_end > pos else pos + _DECODE_CHUNK
             except Exception as exc:
                 raise RuntimeError(
                     f"Error desensamblando la sección {section.name} en {section.start:#x}: {exc}"
@@ -277,8 +476,11 @@ class Analyzer:
                 if operand.type == X86_OP_IMM:
                     value = int(operand.imm) & mask
                     if "call" in groups or "jump" in groups:
-                        if branch_target is None:
-                            branch_target = value
+                        # The branch target is the *last* immediate operand.
+                        # AArch64 `tbz`/`tbnz` (bit number first) and `cbz`/
+                        # `cbnz` (register compare) carry earlier immediates
+                        # that are not targets; x86 has a single immediate.
+                        branch_target = value
                     elif self._is_scalar_reference_candidate(value):
                         if value not in scalar_references:
                             scalar_references.append(value)
@@ -308,9 +510,11 @@ class Analyzer:
             address=int(raw_instruction.address),
             size=int(raw_instruction.size),
             raw=bytes(raw_instruction.bytes),
-            mnemonic=str(raw_instruction.mnemonic),
-            op_str=str(raw_instruction.op_str),
-            groups=tuple(groups),
+            mnemonic=sys.intern(str(raw_instruction.mnemonic)),
+            op_str=sys.intern(str(raw_instruction.op_str)),
+            groups=_INTERNED_GROUPS.setdefault(
+                tuple(groups), tuple(groups)
+            ),
             branch_target=branch_target,
             memory_references=tuple(memory_references),
             indexed_memory_references=tuple(indexed_memory_references),
@@ -418,15 +622,32 @@ class Analyzer:
         section = self.image.section_at(address, file_backed=True)
         if section is None or not section.executable:
             return
-        if name:
+        if name and source not in _ENTRY_SEED_SOURCES:
+            # Ghidra names the entry point ELF_ENTRY_FUNCTION_NAME -- the
+            # `entry` symbol the suite's fixtures define -- and only falls
+            # back to `entry` when the loader did not name the address.  The
+            # address map is keyed before any function heuristic runs, so the
+            # generic `entry` of the entry point must not occupy it: a
+            # recognised helper body at the base of a raw image keeps its
+            # pattern name (`switch8_r3`, `__gnu_thumb1_case_si`, ...).
             self._name_by_address.setdefault(address, name)
         existing = self.function_seeds.get(address)
         if existing is None or (not existing[0] and name):
+            self.function_seeds[address] = (name, source)
+        elif source == "symbol" and name and existing[1] in _ENTRY_SEED_SOURCES:
+            # The entrypoint seed is added before the symbols are walked, so a
+            # FUNC symbol at the very same address replaces the generic
+            # name/source.
             self.function_seeds[address] = (name, source)
 
     def _find_function_seeds(self) -> None:
         if self.image.entrypoint is not None:
             self._add_seed(self.image.entrypoint, "entry", "entrypoint")
+            if not self._name_by_address.get(self.image.entrypoint):
+                # The entry point was seeded before the symbols were walked;
+                # only give it the generic `entry` name when nothing named
+                # it (the symbol walk below overrides `setdefault`).
+                self._name_by_address.setdefault(self.image.entrypoint, "entry")
 
         for symbol in self.image.symbols:
             kind = symbol.kind.lower()
@@ -447,45 +668,35 @@ class Analyzer:
             name = self._name_by_address.get(address, f"tls_callback_{index}")
             self._add_seed(address, name, "PE TLS callback")
 
-        # Direct calls are a relatively reliable source of additional function
-        # boundaries. Data references into executable ranges are weaker clues,
-        # so they are kept only when the target is an instruction boundary.
-        for instruction in self.instructions.values():
-            target = instruction.branch_target
-            if instruction.is_call and target is not None:
-                # Ghidra's FunctionAnalyzer ignores call-next PC thunks: they
-                # capture the return address rather than call a new function.
-                if target == instruction.next_address:
-                    continue
-                self._add_seed(
-                    target, self._name_by_address.get(target, ""), "call target"
-                )
-        for instruction in self.instructions.values():
-            for target in instruction.memory_references:
-                if target in self.instructions:
-                    self._add_seed(
-                        target, self._name_by_address.get(target, ""), "code reference"
-                    )
+        # Los destinos de call NO se siembran aquí: el port de FunctionAnalyzer
+        # ("Subroutine References") lo hace por cuerpos de función en
+        # `_promote_subroutine_references`, como el análisis incremental de
+        # Ghidra.  Tampoco se siembran los destinos de punteros en código:
+        # OperandReferenceAnalyzer.createFunctions está comentado en Ghidra
+        # ("don't ever create functions from pointed to code").
 
         if not self.function_seeds and self.instructions:
             self._add_seed(min(self.instructions), "entry", "fallback")
 
     def _record_scalar_reference_xrefs(self) -> None:
-        """Record valid scalar address operands without treating data as code."""
+        """Record valid scalar address operands without treating data as code.
+
+        Ghidra NO crea funciones a partir de escalares sueltos en código
+        (verificado con GXSCC: 3/271 semillas escalares existían como
+        funciones en Ghidra); solo se registran los xrefs.
+        """
         for instruction in self.instructions.values():
             for target in instruction.scalar_references:
                 section = self.image.section_at(target)
                 if section is None:
                     continue
                 if section.executable:
-                    if (
-                        target not in self.function_seeds
-                        and target not in self._name_by_address
-                    ):
-                        # If it points to an instruction we disassembled (or can), it might be a function pointer
-                        if target in self.instructions or target > instruction.address:
-                            self._add_seed(target, "", "scalar")
-                        else:
+                    if target not in self._name_by_address:
+                        # If it points to an instruction we disassembled (or can),
+                        # keep the xref; stale backward scalars are dropped.
+                        if not (
+                            target in self.instructions or target > instruction.address
+                        ):
                             continue
                 self._record_xref(instruction.address, target, "scalar")
 
@@ -672,13 +883,12 @@ class Analyzer:
             if not instruction.is_jump:
                 continue
             # Un ``jmp`` incondicional cuyo destino empieza tras un ``ret`` es un
-            # salto de cola a otra función. Un salto **condicional** sólo se
-            # acepta con dos condiciones extra (si no, la regla parte bucles: en
-            # GXSCC.exe pasaba de 46 a 454 semillas y creaba 77 funciones que
-            # empiezan por ``call``, un prólogo imposible): que el destino no
-            # pertenezca ya a una función y que su primera instrucción sea un
-            # prólogo plausible.
-            exigente = instruction.is_conditional_jump
+            # salto de cola a otra función.  Los saltos **condicionales** NO
+            # crean función: en GXSCC medían 0 aciertos / 256 falsos (y los
+            # falsos partían los cuerpos, ocultando calls al cierre de
+            # Subroutine References); los incondicionales, 44/5.
+            if not instruction.is_jump or instruction.is_conditional_jump:
+                continue
             target = instruction.branch_target
             if (
                 target is None
@@ -695,12 +905,6 @@ class Analyzer:
             # tomarlo partiría bucles irreducibles y cuerpos con ``goto``.
             if not (previous.is_return or previous.is_trap):
                 continue
-            if exigente:
-                first = self.instructions.get(target)
-                if first is None or first.mnemonic in {"call", "ret", "jmp", "retn"}:
-                    continue
-                if target in owned:
-                    continue
             self._add_seed(
                 target,
                 self._name_by_address.get(target, ""),
@@ -760,29 +964,13 @@ class Analyzer:
         Sólo se promueven destinos que son inicio de instrucción, viven en una
         sección ejecutable y **no** pertenecen ya al cuerpo de otra función, para
         no fragmentar funciones bien recuperadas.
+
+        NOTA (GXSCC 2026-12-22): la promoción a FUNCIÓN está desactivada —
+        de 265 destinos de tablas de punteros, solo 1 existía como función en
+        Ghidra.  Las tablas siguen enlazándose para el flujo computado
+        (``_resolve_computed_jumps``); aquí no se siembra nada.
         """
-        owned: set[int] = set()
-        for function in self.functions.values():
-            for instruction in function.instructions:
-                owned.add(instruction.address)
-        added = False
-        for table in self.address_tables:
-            if table.jump_sources:
-                # Las tablas de salto ya las enlaza `_resolve_computed_jumps`.
-                continue
-            for target in table.targets:
-                if target in self.function_seeds or target in owned:
-                    continue
-                if target not in self.instructions:
-                    continue
-                section = self.image.section_at(target)
-                if section is None or not section.executable:
-                    continue
-                self._add_seed(
-                    target, self._name_by_address.get(target, ""), "pointer table"
-                )
-                added = True
-        return added
+        return False
 
     def _promote_data_pointer_targets(self) -> bool:
         """Crea función donde un puntero de datos apunta a código.
@@ -797,22 +985,53 @@ class Analyzer:
         Mismo criterio conservador que las tablas de punteros: el destino debe
         ser inicio de instrucción, vivir en una sección ejecutable y no
         pertenecer ya al cuerpo de otra función.
+
+        NOTA (GXSCC 2026-12-22): los destinos que pertenecen a una corrida de
+        punteros consecutivos (vtable reconocida por
+        ``_discover_address_tables``) NO se promueven: Ghidra no crea esas
+        funciones (las entradas de vtable acaban dentro de otras funciones o
+        sin crear).  Solo los punteros sueltos (mapas de mensajes MFC con
+        huecos) son entradas de función en Ghidra.
+
+        NOTA 2 (GXSCC, tarde): el destino NO puede empezar por `jmp`
+        (0 aciertos / 15 fallos — los que empiezan por `call` sí se
+        conservan: 2 reales).  Se probó además filtrar punteros en secciones
+        escribibles (`.data`: 3 aciertos/61 fallos) pero los 3 aciertos son
+        funciones reales (`0x43f7a7`, `0x43055e`…) y los huecos pesan más
+        que los extras: se mantiene el criterio amplio de sección.
         """
         owned: set[int] = set()
         for function in self.functions.values():
             for instruction in function.instructions:
                 owned.add(instruction.address)
+        table_targets: set[int] = set()
+        for table in self.address_tables:
+            table_targets.update(table.targets)
         added = False
+        pointer_slots: set[int] = set()
+        for xref in self.xrefs:
+            if xref.kind == "data":
+                pointer_slots.add(xref.source)
         for xref in self.xrefs:
             if xref.kind != "data":
                 continue
             target = xref.target
+            if target in table_targets:
+                continue
+            # Corridas de ≥2 punteros adyacentes = tabla implícita: Ghidra no
+            # crea funciones en sus entradas (GXSCC: 2 aciertos / 75 falsos);
+            # solo los punteros sueltos son entradas (239/113).
+            if (xref.source - 4 in pointer_slots) or (xref.source + 4 in pointer_slots):
+                continue
             if target in self.function_seeds or target in owned:
                 continue
             if target not in self.instructions:
                 continue
             section = self.image.section_at(target)
             if section is None or not section.executable:
+                continue
+            first = self.instructions.get(target)
+            if first is not None and first.mnemonic.startswith("jmp"):
                 continue
             self._add_seed(
                 target, self._name_by_address.get(target, ""), "data pointer"
@@ -1036,6 +1255,37 @@ class Analyzer:
         if added:
             self._recover_functions()
 
+    def _detect_compiler_hint(self) -> str | None:
+        """Compiler scope for the pattern-constraints filter.
+
+        Port fiel de la selección de compiler spec de los loaders de Ghidra
+        12.2: PE → ``PeLoader.CompilerOpinion`` (cabecera/stub/secciones,
+        NUNCA nombres de imports) → ``x86.opinion`` → scope de
+        ``patternconstraints.xml``; ELF → "gcc"; raw x86 → "windows" (cspec
+        por defecto del lenguaje, verificado: "Using Language/Compiler:
+        x86:LE:64:default:windows"); raw x86-16 → "default".  Un PE de clang
+        o golang devuelve "clangwindows"/"golang": cspecs sin archivos de
+        patrones, así que ningún signature coincide.  Un ``compiler_hint``
+        explícito anula todo (tests y llamadas que conocen el toolchain).
+        """
+        if self._compiler_hint is not _COMPILER_HINT_UNSET:
+            return self._compiler_hint
+        image_format = getattr(self.image, "format", "") or ""
+        if image_format == "PE":
+            family = _pe_compiler_family(
+                str(getattr(self.image, "path", "") or ""),
+                (section.name for section in self.image.sections),
+            )
+            return _PE_FAMILY_TO_PATTERN_SCOPE.get(family, "windows")
+        if image_format == "ELF":
+            return "gcc"
+        architecture = getattr(self.image, "architecture", "") or ""
+        if architecture.startswith("x86"):
+            return "default" if "16" in architecture else "windows"
+        # ARM/AARCH64 no tienen scope por compiler (patternconstraints.xml
+        # selecciona el archivo solo por lenguaje).
+        return None
+
     def _discover_pattern_function_starts(self) -> None:
         """Apply the conservative x86 signature subset after flow recovery.
 
@@ -1047,12 +1297,43 @@ class Analyzer:
             self.image,
             self.instructions,
             known_starts=self.function_seeds,
+            pointer_targets=(
+                target
+                for table in self.address_tables
+                if not table.jump_sources
+                for target in table.targets
+            ),
+            compiler_hint=self._detect_compiler_hint(),
+            function_bodies=(
+                (
+                    min(item.address for item in function.instructions),
+                    max(
+                        item.address + item.size - 1
+                        for item in function.instructions
+                    ),
+                )
+                for function in self.functions.values()
+                if function.instructions
+            ),
         )
-        owned_instructions = {
-            instruction.address
-            for function in self.functions.values()
-            for instruction in function.instructions
-        }
+        raw_image = str(getattr(self.image, "format", "") or "").upper() == "RAW"
+        owned_instructions = (
+            # Ghidra aplica los patrones sobre un listing VACÍO en raw (sin
+            # entry que desensamblar): ningún flujo reclama el código y el
+            # candidato crea la función aunque caiga dentro del flujo de la
+            # entrada (verificado: el diferencial a64 marca 0x1004 dentro del
+            # flujo del nop de entrada).  En formatos reales el listing ya
+            # está desensamblado y el cuerpo existente sí bloquea, como en
+            # Ghidra (``func != null`` → nada que hacer).
+            set()
+            if raw_image
+            else {
+                instruction.address
+                for entry, function in self.functions.items()
+                if self.function_seeds.get(entry, ("", ""))[1] != "fallback"
+                for instruction in function.instructions
+            }
+        )
         added = False
         for candidate in candidates:
             if candidate.address in owned_instructions:
@@ -1062,6 +1343,18 @@ class Analyzer:
             self._add_seed(
                 candidate.address, name, f"Ghidra pattern: {candidate.pattern}"
             )
+            # Pattern-declared noreturn (``noreturn="true"`` in the XML) and
+            # catalog matches for pattern labels seeded after the initial
+            # ``_mark_known_noreturns`` pass (Ghidra's FunctionStartAnalyzer
+            # feeds the same no-return bookkeeping).
+            if candidate.noreturn:
+                self.no_return_addresses.add(candidate.address)
+                self.no_return_matches.setdefault(candidate.address, name)
+            elif name and getattr(self, "noreturn_catalog", None) is not None:
+                match = self.noreturn_catalog.match(name)
+                if match is not None:
+                    self.no_return_addresses.add(candidate.address)
+                    self.no_return_matches.setdefault(candidate.address, name)
             added = True
         if added:
             self._recover_functions()
@@ -1245,6 +1538,195 @@ class Analyzer:
         if function is None or not function.instructions:
             return False
         return any(instruction.is_return for instruction in function.instructions)
+
+    def _could_have_fallthru_to(self, target: int) -> bool:
+        """Puerta ``checkIfCouldHaveFallThruTo`` de SharedReturnAnalysisCmd.
+
+        No crear función si el código alcanzable cae por flujo dentro de
+        ``target`` (el listing de Ghidra solo desensambla código alcanzable,
+        así que miramos las instrucciones de los cuerpos ya recuperados) o si
+        la instrucción en ``target`` es un terminal aislado.
+        """
+        instruction = self.instructions.get(target)
+        if instruction is None:
+            return True
+        if instruction.is_return or instruction.is_trap:
+            return True
+        if instruction.is_jump and not instruction.is_conditional_jump:
+            return True
+        for function in self.functions.values():
+            for other in function.instructions:
+                if other.next_address != target:
+                    continue
+                if other.is_return or other.is_trap:
+                    continue
+                if other.is_jump and not other.is_conditional_jump:
+                    continue
+                if self._call_is_noreturn(other):
+                    continue
+                return True
+        return False
+
+    def _promote_shared_return_targets(self) -> int:
+        """Port de SharedReturnAnalysisCmd (opciones por defecto de Ghidra).
+
+        Con "Assume Contiguous Functions Only", un salto incondicional cuyo
+        destino queda en o más allá del inicio de la siguiente función
+        (salto hacia delante) o antes del inicio de la función anterior
+        (salto hacia atrás) se trata como tail-call compartido: el destino se
+        promueve a función, salvo que tenga referencias condicionales
+        ("Allow Conditional Jumps" está inactivo), flujo por caída hacia él,
+        o sea un terminal aislado.
+        """
+        if not self.functions:
+            return 0
+        conditional_targets: set[int] = set()
+        for instruction in self.instructions.values():
+            if instruction.is_conditional_jump:
+                if instruction.branch_target is not None:
+                    conditional_targets.add(instruction.branch_target)
+                conditional_targets.update(instruction.computed_targets)
+        added = 0
+        for function in list(self.functions.values()):
+            for instruction in function.instructions:
+                if not instruction.is_jump or instruction.is_conditional_jump:
+                    continue
+                if instruction.branch_target is not None:
+                    targets = (instruction.branch_target,)
+                else:
+                    targets = instruction.computed_targets
+                for target in targets:
+                    if target in self.function_seeds:
+                        continue
+                    if target not in self.instructions:
+                        continue
+                    if target in conditional_targets:
+                        continue
+                    entries = sorted(self.functions)
+                    if instruction.address < target:
+                        after = [entry for entry in entries if entry > instruction.address]
+                        if not after or target < after[0]:
+                            continue
+                    else:
+                        before = [entry for entry in entries if entry < instruction.address]
+                        if not before or target >= before[-1]:
+                            continue
+                    if self._could_have_fallthru_to(target):
+                        continue
+                    self._add_seed(
+                        target,
+                        self._name_by_address.get(target, ""),
+                        "shared return jump",
+                    )
+                    added += 1
+        return added
+
+    def _promote_by_flow_fixpoint(self) -> None:
+        """Fija el punto de FunctionAnalyzer + SharedReturnAnalysisCmd."""
+        while True:
+            progressed = False
+            if self._promote_subroutine_references():
+                progressed = True
+            if self._promote_shared_return_targets():
+                progressed = True
+            if not progressed:
+                break
+            self._recover_functions()
+
+    def _promote_subroutine_references(self) -> int:
+        """Port de FunctionAnalyzer ("Subroutine References", Ghidra).
+
+        Ghidra crea funciones en los destinos de las referencias *call* de
+        cada instrucción de flujo call disensamblada.  Aquí el universo
+        equivalente al conjunto de instrucciones nuevas de Ghidra son los
+        cuerpos de las funciones ya recuperadas, y se itera hasta punto fijo
+        (cada función nueva trae instrucciones nuevas cuyos calls siembran
+        más funciones).  Guardas fieles al Java:
+
+        - sólo flujo *call* (los ``jmp`` no crean funciones aquí);
+        - se ignoran los call al siguiente PC (``fallthroughCall``);
+        - los destinos que ya son entrada de función no se recrean, salvo las
+          funciones placeholder de una sola instrucción no terminal.
+        """
+        if not self.functions:
+            return 0
+        added = 0
+        body_addresses: set[int] = set()
+        for function in self.functions.values():
+            for instruction in function.instructions:
+                body_addresses.add(instruction.address)
+        for function in list(self.functions.values()):
+            for instruction in function.instructions:
+                if not instruction.is_call:
+                    continue
+                if instruction.branch_target is not None:
+                    targets = (instruction.branch_target,)
+                else:
+                    targets = instruction.computed_targets
+                for target in targets:
+                    if target == instruction.next_address:
+                        continue
+                    if target not in self.instructions:
+                        continue
+                    if target in self.function_seeds:
+                        if (
+                            not self._is_placeholder_function(target)
+                            or target in self._placeholder_fixed
+                        ):
+                            continue
+                        self._placeholder_fixed.add(target)
+                    self._add_seed(
+                        target, self._name_by_address.get(target, ""), "call target"
+                    )
+                    added += 1
+        # Universo ampliado: en Ghidra, FunctionAnalyzer corre sobre TODAS las
+        # instrucciones disensambladas, no solo las de funciones.  El
+        # desensamblado de Ghidra alcanza regiones (prólogos posibles,
+        # funclets) que aquí solo cubre el barrido lineal y que quedan fuera
+        # de los cuerpos.  Para esos calls huérfanos se aplica la misma regla.
+        for instruction in self.instructions.values():
+            if instruction.address in body_addresses or not instruction.is_call:
+                continue
+            if instruction.branch_target is not None:
+                targets = (instruction.branch_target,)
+            else:
+                targets = instruction.computed_targets
+            for target in targets:
+                if target == instruction.next_address:
+                    continue
+                if target not in self.instructions:
+                    continue
+                if target in self.function_seeds:
+                    if (
+                        not self._is_placeholder_function(target)
+                        or target in self._placeholder_fixed
+                    ):
+                        continue
+                    self._placeholder_fixed.add(target)
+                self._add_seed(
+                    target, self._name_by_address.get(target, ""), "call target"
+                )
+                added += 1
+        return added
+
+    def _is_placeholder_function(self, address: int) -> bool:
+        """True para las funciones placeholder de una sola dirección.
+
+        Réplica de ``isPlaceHolderFunctionThatShouldBeFixed``: el cuerpo ocupa
+        una única dirección (una instrucción de 1 byte) que no es terminal —
+        placeholder candidata a ser recreada por un call posterior.
+        """
+        function = self.functions.get(address)
+        if function is None or len(function.instructions) != 1:
+            return False
+        instruction = function.instructions[0]
+        if instruction.size > 1:
+            return False
+        return not (
+            instruction.is_return
+            or instruction.is_trap
+            or (instruction.is_jump and not instruction.is_conditional_jump)
+        )
 
     def _promote_noreturn_fallthroughs(self) -> int:
         """Siembra función en el fall-through de una llamada no retornante.
@@ -1825,6 +2307,13 @@ class Analyzer:
             markers.append(
                 f"UNWIND_STACK={allocation}" if allocation is not None else "UNWIND"
             )
+        if function.arm_unwind_info is not None:
+            unwind = function.arm_unwind_info
+            markers.append(f"EHABI_STACK={unwind.stack_allocation_bytes}")
+            if unwind.saved_registers:
+                markers.append("EHABI_SAVES=" + ",".join(unwind.saved_registers))
+            if unwind.landing_pads:
+                markers.append(f"EHABI_LP={len(unwind.landing_pads)}")
         marker_text = f" [{' | '.join(markers)}]" if markers else ""
         lines = [
             f"{function.name} @ {function.address:#x}{marker_text}  "
@@ -1881,12 +2370,20 @@ class Analyzer:
                     if isinstance(calling_convention, str)
                     else signature.calling_convention
                 )
-                convention = arm_calling_convention(
-                    self.image.bits,
-                    architecture,
-                    name,
-                    floating_abi=getattr(self.image, "arm_float_abi", None),
-                )
+                if name in {"", "inferred"}:
+                    # Sin convencion explicita se conserva el modelo inferido
+                    # para la funcion, incluido el `processEntry` que
+                    # ElfProgramBuilder.processEntryPoints asigna a la funcion
+                    # de entrada (verdad Ghidra 12.2: el prototipo editado de
+                    # la entrada sigue imprimiendose `processEntry <nombre>`).
+                    convention = calling_convention_for(self, target)
+                else:
+                    convention = arm_calling_convention(
+                        self.image.bits,
+                        architecture,
+                        name,
+                        floating_abi=getattr(self.image, "arm_float_abi", None),
+                    )
         elif isinstance(calling_convention, CallingConvention):
             convention = calling_convention
         elif isinstance(calling_convention, str):
@@ -1975,6 +2472,18 @@ class Analyzer:
             raise KeyError(f"No existe función en {function:#x}")
         if target.signature is not None and target.signature.locked:
             return target.signature
+        if self.image.architecture in {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }:
+            from .arm_infer import infer_arm_signature
+
+            target.signature = infer_arm_signature(self, target)
+            return target.signature
         self.pseudocode(target)
         if target.signature is None:
             raise RuntimeError("No se pudo generar un candidato de prototipo")
@@ -1982,9 +2491,20 @@ class Analyzer:
 
     def pseudocode(self, function: Function) -> str:
         """Return experimental semantic pseudocode for a recovered function."""
+        if self.image.architecture in {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }:
+            from .arm_decompiler import decompile_arm
+
+            return decompile_arm(self, function)
         if self.image.architecture not in {"x86", "x86_64"}:
             raise NotImplementedError(
-                "El pseudocódigo ARM todavía no está portado; usa disasm/function para inspeccionar el flujo."
+                f"El pseudocódigo de {self.image.architecture} todavía no está portado."
             )
         from .decompiler import SemanticDecompiler
 
@@ -2025,9 +2545,18 @@ class Analyzer:
         ``PackedEncode`` (Ghidra's binary marshaling format) instead of XML and
         returns ``bytes``; it requires ``markup=True``.
         """
-        if self.image.architecture not in {"x86", "x86_64"}:
+        if self.image.architecture not in {
+            "x86",
+            "x86_64",
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }:
             raise NotImplementedError(
-                "La impresión de pseudocódigo ARM todavía no está portada."
+                f"La impresión de {self.image.architecture} todavía no está portada."
             )
         import io
 
@@ -2044,7 +2573,19 @@ class Analyzer:
                 "La salida empaquetada (PackedEncode) necesita markup=True"
             )
 
-        artifacts = SemanticDecompiler(self).decompile_artifacts(target)
+        if self.image.architecture in {
+            "arm",
+            "arm_be",
+            "arm_thumb",
+            "arm_thumb_be",
+            "aarch64",
+            "aarch64_be",
+        }:
+            from .arm_print import ArmArtifactsBuilder
+
+            artifacts = ArmArtifactsBuilder(self, target).build()
+        else:
+            artifacts = SemanticDecompiler(self).decompile_artifacts(target)
         printable = build_printable_function(artifacts)
 
         printer = PrintC(self)
@@ -2067,6 +2608,16 @@ class Analyzer:
             printer.set_brace_format_loop(style)
             printer.set_brace_format_switch(style)
         printer.set_flat(flat)
+        # El pliegue return-condense de arm_print (verdad Ghidra 12.2:
+        # `bool entry(long param_1) { return param_1 != 0; }`) deja un
+        # cuerpo de una sola linea de return: la etiqueta de bloque del
+        # unico bloque no se imprime (Ghidra no la emite).
+        if (
+            getattr(artifacts, "return_type", None) == "bool"
+            and len(getattr(artifacts, "structured_body", ()) or ()) == 1
+            and str((getattr(artifacts, "structured_body", ()) or ("",))[0]).strip().startswith("return ")
+        ):
+            labels = "none"
         printer.set_label_mode(labels)
         printer.set_analyze_for_loops(for_loops)
         printer.attach_document(printable)
@@ -2171,6 +2722,10 @@ class Analyzer:
             ),
             registers=translator.registers,
             implicit_return_uses=architecture in {"arm", "arm_thumb", "aarch64"},
+            nop_userops=translator.nop_userops,
+            entry_stack_pointer=_entry_stack_pointer_register(
+                self.image.bits, convention
+            ),
         ).build()
 
     def cfg_dot(self, function: Function) -> str:
@@ -2238,6 +2793,34 @@ class Analyzer:
             "xrefs": len(self.xrefs),
             "sha256": self.image.sha256,
         }
+
+
+# Seed sources that name a function only because it sits at the image entry
+# point (e_entry of an ELF, the base address of a raw dump).
+_ENTRY_SEED_SOURCES = frozenset({"entrypoint", "entry point"})
+
+# Registro puntero de pila de entrada por arquitectura (StackSpacebase de
+# Ghidra): el ``[rsp + k]``/``[esp + k]`` de entrada lee la ranura de entrada k.
+_ENTRY_STACK_POINTER_BY_ARCHITECTURE = {
+    "x86_64": "rsp",
+    "x86": "esp",
+    "aarch64": "sp",
+    "arm": "sp",
+    "arm_thumb": "sp",
+}
+
+
+def _entry_stack_pointer_register(bits: int, convention: Any) -> str | None:
+    """Nombre SLEIGH del puntero de pila de entrada, None si no procede.
+
+    ``sp``/``esp``/``rsp`` es la base del espacio de pila de entrada (el
+    ``[rsp + k]``/``[esp + k]`` de entrada lee la ranura de entrada k).  El
+    desbordamiento a traves de ``rbp``/``ebp`` se deja fuera: sin marco de
+    pila Ghidra lo imprime como ``unaff_retaddr`` (verdad Ghidra 12.2,
+    ``*(undefined4 *)(unaff_retaddr + -4) = 0x2a;``).
+    """
+    del convention
+    return "rsp" if bits == 64 else "esp"
 
 
 def _lower_bound(values: list[int], value: int) -> int:

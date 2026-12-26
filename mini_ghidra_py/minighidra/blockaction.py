@@ -41,9 +41,15 @@ class ActionFinalStructure(Action):
         super().__init__(group, "finalstructure")
 
     def apply(self, data: PcodeLikeGraph) -> int:
-        # Garantiza que data.structure exista; order_blocks()/scope_break()/
-        # mark_unstructured() siguen sin portar (ver PORTING_NOTES.md).
-        _get_block_graph(data)
+        # ``ActionFinalStructure::apply`` (blockaction.cc:2195): orden
+        # final, breaks y gotos.  ``finalizePrinting`` (block.cc:3680)
+        # requiere un JumpTable por caso (etiquetas numéricas) y sigue
+        # pendiente: los casos conservan su orden de aristas.
+        graph = _get_block_graph(data)
+        graph.order_blocks()
+        graph.scope_break(-1, -1)  # Poner los break
+        graph.mark_unstructured()  # Poner los goto
+        graph.mark_label_bump_up(False)
         self.count = 0
         return 0
 
@@ -182,6 +188,18 @@ class ActionSwitchNorm(Action):
                         # We recovered the switch target addresses natively!
                         for addr in jt.addresses:
                             analyzer._record_xref(op.address, addr, "switch")
+                        # Etiquetas de caso (JumpTable::buildLabels /
+                        # backup2Switch): destino -> valores del switch.
+                        label_map = getattr(analyzer, "_switch_label_by_target", None)
+                        if label_map is None:
+                            label_map = {}
+                            analyzer._switch_label_by_target = label_map
+                        by_target: dict[int, list[int]] = {}
+                        for addr, lbl in zip(jt.addresses, jt.label):
+                            if lbl is not None:
+                                by_target.setdefault(addr, []).append(lbl)
+                        if by_target:
+                            label_map[op.address] = by_target
                         if hasattr(data, 'structure'):
                             data.structure.clear()
                         count += 1

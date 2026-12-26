@@ -1,0 +1,62 @@
+{
+ "x64_movzx_byte_ptr": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0fb607c3",
+  "ghidra": "undefined1 processEntry entry(void) { undefined1 *in_RDI; return *in_RDI; }"
+ },
+ "x64_movsx_word_ptr": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0fbf07c3",
+  "ghidra": "int processEntry entry(void) { short *in_RDI; return (int)*in_RDI; }"
+ },
+ "x64_movzx_word_ptr": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0fb707c3",
+  "ghidra": "undefined2 processEntry entry(void) { undefined2 *in_RDI; return *in_RDI; }"
+ },
+ "x64_movsxd_dword_ptr": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "486307c3",
+  "ghidra": "long processEntry entry(void) { int *in_RDI; return (long)*in_RDI; }"
+ },
+ "x64_movsx_byte_ptr": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0fbe07c3",
+  "ghidra": "int processEntry entry(void) { char *in_RDI; return (int)*in_RDI; }"
+ },
+ "x64_store_eax_ptr": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "89f8c7072a000000c3",
+  "ghidra": "undefined4 processEntry entry(void) { undefined4 in_EDI; undefined4 in_register_0000003c; *(undefined4 *)CONCAT44(in_register_0000003c,in_EDI) = 0x2a; return in_EDI; }"
+ },
+ "x64_movsx_word_input": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0fbfc7c3",
+  "ghidra": "int processEntry entry(void) { short in_DI; return (int)in_DI; }"
+ },
+ "x64_movsxd_dword_input": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4863c7c3",
+  "ghidra": "long processEntry entry(void) { int in_EDI; return (long)in_EDI; }"
+ },
+ "x64_movsx_byte_subreg_BH": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0fbec7c3",
+  "ghidra": "int processEntry entry(void) { char in_BH; return (int)in_BH; }"
+ },
+ "x64_movzx_byte_subreg_BH": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0fb6c7c3",
+  "ghidra": "undefined1 processEntry entry(void) { undefined1 in_BH; return in_BH; }"
+ }
+}

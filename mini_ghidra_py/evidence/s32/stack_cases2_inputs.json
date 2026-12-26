@@ -1,0 +1,10 @@
+{"x32_slot1_then_edx_mov": ["x86", "8b44240489d0c3"],
+ "x32_edx_then_slot2_ret": ["x86", "89d08b442408c3"],
+ "x32_slot2_imul_edx": ["x86", "8b4424080fafc2c3"],
+ "x32_slot4_add_edx": ["x86", "8b44241001d0c3"],
+ "x32_slot2_slot1_no_edx": ["x86", "8b4424088b5c240401d8c3"],
+ "x64_slot2_add_rdx": ["x86_64", "488b4424104801d0c3"],
+ "x64_rdx_then_slot1_ret": ["x86_64", "4889d0488b442408c3"],
+ "x32_slot1_slot2_no_edx": ["x86", "8b4424048b442408c3"],
+ "x64_slot2_slot3_add": ["x86_64", "488b442410488b4424184801d0c3"],
+ "x32_slot2_test_edx": ["x86", "8b44240885d2c3"]}

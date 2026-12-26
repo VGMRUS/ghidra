@@ -1,0 +1,416 @@
+{
+ "x86_64_488d4701c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "488d4701c3",
+  "ghidra": "long processEntry entry(void){long in_RDI; return in_RDI + 1;}"
+ },
+ "x86_64_01f7c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "01f7c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_21f7c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "21f7c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_09f7c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "09f7c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_29f7c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "29f7c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_d1e7c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "d1e7c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_0faff7c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0faff7c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_4501c8c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4501c8c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_89d1c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "89d1c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_89d3c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "89d3c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_39f70f9cc0": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "39f70f9cc0c3",
+  "ghidra": "bool processEntry entry(void){int in_ESI; int in_EDI; return in_EDI < in_ESI;}"
+ },
+ "x86_64_39f70f92c0": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "39f70f92c0c3",
+  "ghidra": "bool processEntry entry(void){uint in_ESI; uint in_EDI; return in_EDI < in_ESI;}"
+ },
+ "x86_64_f7d8c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "f7d8c3",
+  "ghidra": "int processEntry entry(void){int in_EAX; return -in_EAX;}"
+ },
+ "x86_64_48c7c02a00": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "48c7c02a000000c3",
+  "ghidra": "undefined8 processEntry entry(void){return 0x2a;}"
+ },
+ "x86_64_b8ffffff7f": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "b8ffffff7fc3",
+  "ghidra": "undefined8 processEntry entry(void){return 0x7fffffff;}"
+ },
+ "x86_64_b8ffffffff": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "b8ffffffffc3",
+  "ghidra": "undefined8 processEntry entry(void){return 0xffffffff;}"
+ },
+ "x86_64_b02ac3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "b02ac3",
+  "ghidra": "undefined1 processEntry entry(void){return 0x2a;}"
+ },
+ "x86_64_8807c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "8807c3",
+  "ghidra": "void processEntry entry(void){undefined1 in_AL; undefined1 *in_RDI; *in_RDI = in_AL; return;}"
+ },
+ "x86_64_668907c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "668907c3",
+  "ghidra": "void processEntry entry(void){undefined2 in_AX; undefined2 *in_RDI; *in_RDI = in_AX; return;}"
+ },
+ "x86_64_488907c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "488907c3",
+  "ghidra": "void processEntry entry(void){undefined8 in_RAX; undefined8 *in_RDI; *in_RDI = in_RAX; return;}"
+ },
+ "x86_64_8a07c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "8a07c3",
+  "ghidra": "undefined1 processEntry entry(void){undefined1 *in_RDI; return *in_RDI;}"
+ },
+ "x86_64_0fb607c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0fb607c3",
+  "ghidra": "undefined1 processEntry entry(void){undefined1 *in_RDI; return *in_RDI;}"
+ },
+ "x86_64_0fbe07c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0fbe07c3",
+  "ghidra": "int processEntry entry(void){char *in_RDI; return (int)*in_RDI;}"
+ },
+ "x86_64_0fb707c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0fb707c3",
+  "ghidra": "undefined2 processEntry entry(void){undefined2 *in_RDI; return *in_RDI;}"
+ },
+ "x86_64_488b4708c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "488b4708c3",
+  "ghidra": "undefined8 processEntry entry(void){long in_RDI; return *(undefined8 *)(in_RDI + 8);}"
+ },
+ "x86_64_8937c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "8937c3",
+  "ghidra": "void processEntry entry(void){undefined4 in_ESI; undefined4 *in_RDI; *in_RDI = in_ESI; return;}"
+ },
+ "x86_64_c6072ac3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "c6072ac3",
+  "ghidra": "void processEntry entry(void){undefined1 *in_RDI; *in_RDI = 0x2a; return;}"
+ },
+ "x86_64_66c7072a00": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "66c7072a00c3",
+  "ghidra": "void processEntry entry(void){undefined2 *in_RDI; *in_RDI = 0x2a; return;}"
+ },
+ "x86_64_89d001f0c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "89d001f0c3",
+  "ghidra": "int processEntry entry(int param_1){int in_ESI; return param_1 + in_ESI;}"
+ },
+ "x86_64_8932c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "8932c3",
+  "ghidra": "void processEntry entry(undefined4 *param_1){undefined4 in_ESI; *param_1 = in_ESI; return;}"
+ },
+ "x86_64_8b078902c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "8b078902c3",
+  "ghidra": "void processEntry entry(undefined4 *param_1){undefined4 *in_RDI; *param_1 = *in_RDI; return;}"
+ },
+ "x86_64_01d0c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "01d0c3",
+  "ghidra": "int processEntry entry(int param_1){int in_EAX; return in_EAX + param_1;}"
+ },
+ "x86_64_4801d0c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4801d0c3",
+  "ghidra": "long processEntry entry(long param_1){long in_RAX; return in_RAX + param_1;}"
+ },
+ "x86_64_4889d0c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4889d0c3",
+  "ghidra": "undefined8 processEntry entry(undefined8 param_1){return param_1;}"
+ },
+ "x86_64_50c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "50c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_4883ec08c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "4883ec08c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_64_31ff89f8c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "31ff89f8c3",
+  "ghidra": "undefined8 processEntry entry(void){return 0;}"
+ },
+ "x86_64_0fafc2c3": {
+  "arch": "x86_64",
+  "symbol": "entry",
+  "hex": "0fafc2c3",
+  "ghidra": "int processEntry entry(int param_1){int in_EAX; return in_EAX * param_1;}"
+ },
+ "x86_89d8c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "89d8c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_97c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "97c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_01fa89f8c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "01fa89f8c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_037d08c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "037d08c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_09f8c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "09f8c3",
+  "ghidra": "uint processEntry entry(void){uint in_EAX; uint in_EDI; return in_EAX | in_EDI;}"
+ },
+ "x86_39f80f9cc0": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "39f80f9cc0c3",
+  "ghidra": "bool processEntry entry(void){int in_EAX; int in_EDI; return in_EAX < in_EDI;}"
+ },
+ "x86_b8ffffff7f": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "b8ffffff7fc3",
+  "ghidra": "undefined4 processEntry entry(void){return 0x7fffffff;}"
+ },
+ "x86_b8ffffffff": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "b8ffffffffc3",
+  "ghidra": "undefined4 processEntry entry(void){return 0xffffffff;}"
+ },
+ "x86_b02ac3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "b02ac3",
+  "ghidra": "undefined1 processEntry entry(void){return 0x2a;}"
+ },
+ "x86_0fb6c0c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "0fb6c0c3",
+  "ghidra": "undefined1 processEntry entry(void){undefined1 in_AL; return in_AL;}"
+ },
+ "x86_c74424082a": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "c74424082a000000c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_50c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "50c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_83ec08c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "83ec08c3",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_c20400": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "c20400",
+  "ghidra": "void processEntry entry(void){return;}"
+ },
+ "x86_8b44240cc3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b44240cc3",
+  "ghidra": "undefined4 processEntry entry(void){undefined4 in_stack_0000000c; return in_stack_0000000c;}"
+ },
+ "x86_8b042401d0": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b042401d0c3",
+  "ghidra": "int processEntry entry(int param_1,int param_2){return param_2 + param_1;}"
+ },
+ "x86_8d442404c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8d442404c3",
+  "ghidra": "undefined1 *processEntry entry(undefined4 param_1,undefined4 param_2,undefined1 param_3){return &param_3;}"
+ },
+ "x86_8b4504c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b4504c3",
+  "ghidra": "undefined4 processEntry entry(void){int unaff_retaddr; return *(undefined4 *)(unaff_retaddr + 4);}"
+ },
+ "x86_8b4508c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b4508c3",
+  "ghidra": "undefined4 processEntry entry(void){int unaff_retaddr; return *(undefined4 *)(unaff_retaddr + 8);}"
+ },
+ "x86_897dfcc3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "897dfcc3",
+  "ghidra": "void processEntry entry(void){int unaff_retaddr; undefined4 in_EDI; *(undefined4 *)(unaff_retaddr + -4) = in_EDI; return;}"
+ },
+ "x86_894508c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "894508c3",
+  "ghidra": "void processEntry entry(void){undefined4 in_EAX; int unaff_retaddr; *(undefined4 *)(unaff_retaddr + 8) = in_EAX; return;}"
+ },
+ "x86_8906c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8906c3",
+  "ghidra": "void processEntry entry(void){undefined4 in_EAX; undefined4 *in_ESI; *in_ESI = in_EAX; return;}"
+ },
+ "x86_bd2a000000": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "bd2a00000089e8c3",
+  "ghidra": "undefined4 processEntry entry(void){return 0x2a;}"
+ },
+ "x86_8b028902c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b028902c3",
+  "ghidra": "void processEntry entry(undefined4 *param_1){*param_1 = *param_1; return;}"
+ },
+ "x86_8d4201c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8d4201c3",
+  "ghidra": "int processEntry entry(int param_1){return param_1 + 1;}"
+ },
+ "x86_01f0c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "01f0c3",
+  "ghidra": "int processEntry entry(void){int in_EAX; int in_ESI; return in_EAX + in_ESI;}"
+ },
+ "x86_8b00c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b00c3",
+  "ghidra": "undefined4 processEntry entry(void){undefined4 *in_EAX; return *in_EAX;}"
+ },
+ "x86_8b01c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8b01c3",
+  "ghidra": "undefined4 processEntry entry(void){undefined4 *in_ECX; return *in_ECX;}"
+ },
+ "x86_8908c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8908c3",
+  "ghidra": "void processEntry entry(void){undefined4 *in_EAX; undefined4 in_ECX; *in_EAX = in_ECX; return;}"
+ },
+ "x86_8938c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8938c3",
+  "ghidra": "void processEntry entry(void){undefined4 *in_EAX; undefined4 in_EDI; *in_EAX = in_EDI; return;}"
+ },
+ "x86_8930c3": {
+  "arch": "x86",
+  "symbol": "entry",
+  "hex": "8930c3",
+  "ghidra": "void processEntry entry(void){undefined4 *in_EAX; undefined4 in_ESI; *in_EAX = in_ESI; return;}"
+ }
+}

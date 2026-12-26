@@ -1,0 +1,245 @@
+"""PrintC printing for ARM32/AArch64 (``minighidra.arm_print``).
+
+The Ghidra printing engine (``printdoc``/``PrintC``) is architecture-neutral;
+these fixtures exercise the ARM artifacts front-end that feeds it: one
+statement per p-code op with varnode references, ``COPY`` aliasing,
+compare-into-branch condensation, machine-block grouping of the split p-code
+CFG and AAPCS prototypes.
+"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from minighidra.analysis import Analyzer
+from minighidra.image import BinaryImage
+
+
+class ArmPrintC(unittest.TestCase):
+    def setUp(self) -> None:
+        self.path = Path(tempfile.mktemp())
+
+    def tearDown(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+    def analyze(self, code: bytes, architecture: str, base: int = 0x1000) -> Analyzer:
+        self.path.write_bytes(code)
+        return Analyzer(BinaryImage.load(self.path, raw_arch=architecture, base=base))
+
+    def test_mov_return_prints_prototype_and_return(self) -> None:
+        analyzer = self.analyze(bytes.fromhex("200080d2c0035fd6"), "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        # ActionMarkImplied + copy propagation: the const reaches the return
+        # site directly, exactly like Ghidra's `return 1;`.  Verdad Ghidra
+        # 12.2 sobre `mov x0,#1; ret`: `undefined8 tb_mov(void) { return
+        # 1; }` -- una constante pura no tipa el valor devuelto.
+        self.assertIn("undefined8 entry(void)", printed)
+        self.assertIn("return 1;", printed)
+        # The p-code CFG splits `ret` into its own SSA block: the grouping
+        # must not leak a self-goto into the output.
+        self.assertNotIn("goto code_r0x00001000", printed)
+
+    def test_conditional_branch_prints_condition(self) -> None:
+        # cmp x0, #0; b.eq L1; mov x0, #1; ret; L1: mov x0, #2; ret
+        # (el offset real de b.eq cae sobre el primer ret: el `mov x0, #2`
+        # es codigo muerto, verificado con Ghidra 12.2).
+        code = bytes.fromhex("1f0000f140000054200080d2c0035fd6400080d2c0035fd6")
+        analyzer = self.analyze(code, "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        # Verdad Ghidra 12.2 capturada sobre este blob (t_cond):
+        #   bool entry(long param_1) { return param_1 != 0; }
+        # El compare que alimenta la rama se condensa en la condicion
+        # (branch-condition merge de Ghidra) y el pliegue return-condense
+        # (phi->expresion-condicional + tipo de retorno bool) produce el
+        # return directo.
+        self.assertIn("bool entry(long param_1)", printed)
+        self.assertIn("return param_1 != 0;", printed)
+        self.assertNotIn("<= param_1", printed)
+        self.assertNotIn("goto code_r0x", printed)
+        self.assertNotIn("phi(", printed)
+        self.assertNotIn("return v0;", printed)
+        self.assertNotIn("if (", printed)
+        self.assertNotIn("<< 0x38", printed)
+
+    def test_stack_frame_stores_reference_parameters(self) -> None:
+        # sub sp, sp, #16; str x0, [sp]; ldr x1, [sp]; add sp, sp, #16; ret
+        code = bytes.fromhex("ff4300d1e00300f9e10340f9ff430091c0035fd6")
+        analyzer = self.analyze(code, "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        # Copy propagation inlines the frame address at each read site and
+        # the store keeps the x86-quoted pointer form `*(T *)(addr)`.
+        # Ghidra tipa los casts de STORE a memoria sin tipo como undefinedN
+        # (verdad Ghidra 12.2 sobre a64_load_store: `*(undefined8 *)
+        # (param_2 + 0x18) = *param_1; *(undefined4 *)((long)param_1 + 4)
+        # = *(undefined4 *)(param_2 + 0x20);`).  Nota: para este blob exacto
+        # Ghidra 12.2 imprime `void entry(void) { return; }` -- el store
+        # redundante al stack frame se elimina (delta de sobre-siembra
+        # documentado en DIFFERENTIAL.md, backlog); el assert conserva la
+        # forma del cast fiel.
+        self.assertIn("*(undefined8 *)(entry_sp - 0x10) = param_1;", printed)
+        self.assertIn("return", printed)
+
+    def test_arm32_prints_through_same_engine(self) -> None:
+        # mov r0, #1; bx lr — verdad Ghidra 12.2: `undefined4 processEntry
+        # tb_arm32(void) { return 1; }` (la constante pura deja el valor
+        # devuelto sin tipar, y en ARM32 el registro es de 4 bytes).
+        analyzer = self.analyze(bytes.fromhex("0100a0e31eff2fe1"), "arm")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn("undefined4", printed)
+        self.assertIn("return 1;", printed)
+
+    def test_copy_aliases_do_not_print_temporaries(self) -> None:
+        # mov x1, x0; mov x0, x1; ret — register-to-register copies alias away
+        # entirely; the return folds back to the parameter.
+        analyzer = self.analyze(bytes.fromhex("e10300aae00301aac0035fd6"), "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn("return param_1;", printed)
+        assignments = [
+            line for line in printed.splitlines() if " = " in line and "phi" not in line
+        ]
+        self.assertEqual(assignments, [])
+
+    def test_loop_counter_phis_group_as_32_bit_variables(self) -> None:
+        # a64_loop: mov w0,#0; cbz w1, ret; loop: add w0,w0,#1; sub w1,w1,#1;
+        # cbnz w1, loop; ret — the byte-granular heritage phis of the two
+        # w-register counters must regroup as whole 32-bit merges (Ghidra's
+        # varnode heritage: w0 IS a 4-byte varnode), not as per-byte locals
+        # with shift/or reassembly towers.
+        code = bytes.fromhex("00008052810000340004001121040051c1ffff35c0035fd6")
+        analyzer = self.analyze(code, "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn("v0 = phi(0,v0 + 1);", printed)
+        # Ghidra imprime las restas con constante como suma con negativo con
+        # signo (`param_2 = param_2 + -1`, verdad Ghidra 12.2 sobre a64_loop:
+        # pushConstant tipa como INT la constante de INT_ADD) y sin el cast
+        # (uint32_t) sobre el parametro, que ya es `int` con signo.
+        self.assertIn("v4 = phi(param_2,v4 + -1);", printed)
+        self.assertNotIn("<< 0x18", printed)
+        self.assertNotIn("uint8_t v8", printed)
+
+
+    def test_single_use_loads_inline_like_ghidra(self) -> None:
+        # a64_load_store: ldr x8,[x0]; str x8,[x1,#24]; ldr w9,[x1,#32];
+        # str w9,[x0,#4]; ret — Ghidra's ActionMarkImplied marks loads
+        # implied by default (no single-use requirement) when no store or
+        # call clobbers them inside the varnode's cover, so each load
+        # prints inline at its read site instead of as a named local.
+        code = bytes.fromhex("080040f9280c00f9292040b9090400b9c0035fd6")
+        analyzer = self.analyze(code, "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        # Verdad Ghidra 12.2 (capturada sobre este mismo blob como
+        # a64_load_store): `void a64_load_store(undefined8 *param_1,long
+        # param_2) { *(undefined8 *)(param_2 + 0x18) = *param_1;
+        # *(undefined4 *)((long)param_1 + 4) = *(undefined4 *)(param_2 +
+        # 0x20); return; }` -- los casts de STORE y de LOAD son undefinedN
+        # (memoria sin tipo de dato conocido), el load via el puntero
+        # tipado `undefined8 *param_1` se imprime sin cast (`*param_1`) y
+        # la aritmetica con el puntero lleva cast `((long)param_1 + 4)`.
+        self.assertIn("void entry(undefined8 *param_1,long param_2)", printed)
+        self.assertIn("*(undefined8 *)(param_2 + 0x18) = *param_1;", printed)
+        self.assertIn("*(undefined4 *)((long)param_1 + 4) = *(undefined4 *)(param_2 + 0x20);", printed)
+        self.assertNotIn("v18 =", printed)
+        self.assertNotIn("v54 =", printed)
+
+    def test_nested_deref_inlines_temporaries(self) -> None:
+        # a64_deref_chain: ldr x8,[x0,#8]; ldr w0,[x8,#16]; ret — both
+        # single-use loads inline into the nested expression exactly as
+        # Ghidra prints it: return *(T *)(*(T *)(param_1 + 8) + 0x10);
+        # Verdad Ghidra 12.2 (capturada sobre este mismo blob como
+        # a64_deref_chain): `undefined4 a64_deref_chain(long param_1) {
+        # return *(undefined4 *)(*(long *)(param_1 + 8) + 0x10); }` -- el
+        # cast del LOAD externo es undefined4 (memoria sin tipo) y el cast
+        # interno es `*(long *)` porque el valor del load interno se usa
+        # como puntero (deref anidado).  Ambos reproducidos exactamente.
+        code = bytes.fromhex("080440f9001140b9c0035fd6")
+        analyzer = self.analyze(code, "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn("undefined4 entry(long param_1)", printed)
+        self.assertIn("return *(undefined4 *)(*(long *)(param_1 + 8) + 0x10);", printed)
+        self.assertNotIn("v18 =", printed)
+        self.assertNotIn("v36 =", printed)
+
+
+class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
+    """Regresiones de la sesion 24: ops de flag, pliegues de comparacion,
+    retorno bool y elision de casts, contra la verdad Ghidra 12.2.
+
+    El hex esta derivado con tools/compare_fixtures.py::asm64, no a mano.
+    """
+
+    def setUp(self) -> None:
+        self.path = Path(tempfile.mktemp())
+
+    def tearDown(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+    def analyze(self, hexcode: str) -> str:
+        self.path.write_bytes(bytes.fromhex(hexcode))
+        analyzer = Analyzer(BinaryImage.load(self.path, raw_arch="aarch64", base=0x1000))
+        return analyzer.print_function(analyzer.functions[0x1000])
+
+    def test_carry_flag_op_prints_carry_call(self) -> None:
+        # adds x0,x0,x1; cset w0,cs; ret — Ghidra 12.2 imprime
+        # `bool flag_cs(ulong param_1,ulong param_2) { return
+        # CARRY8(param_1,param_2); }` (TypeOpFunc + getOperatorName,
+        # typeop.cc:1355-1397).  La version vieja lo renderizaba como una
+        # suma -- bug semantico -- y el retorno no era bool.
+        printed = self.analyze("000001abe0379f1ac0035fd6")
+        self.assertIn("bool entry(", printed)
+        self.assertIn("return CARRY8(param_1,param_2);", printed)
+        self.assertNotIn("CARRY8(param_1,param_2) +", printed)
+
+    def test_cset_gt_prints_ghidra_operand_direction(self) -> None:
+        # cmp x0,x1; cset w0,gt; ret — verdad Ghidra 12.2:
+        # `bool flag_gt(long,long) { return param_2 < param_1; }`.  Ghidra
+        # SIEMPRE imprime las relaciones "mayor" como "menor" con los
+        # operandos intercambiados, tambien en valores.  (Los casts
+        # (int64_t) desapareceran con el port de signosidad de parametros.)
+        printed = self.analyze("1f0001ebe0d79f1ac0035fd6")
+        self.assertIn("bool entry(", printed)
+        self.assertIn("bool entry(long param_1,long param_2)", printed)
+        self.assertIn("return param_2 < param_1;", printed)
+        self.assertNotIn("param_1 < param_2", printed)
+
+    def test_return_drops_widening_and_identity_casts(self) -> None:
+        # sub w0,w0,#1; ret — verdad Ghidra 12.2:
+        # `int negadd_w(int param_1) { return param_1 + -1; }`:
+        # castStandard no imprime la cadena de ensanchado ni el cast
+        # identidad sobre el propio tipo del parametro (cast.cc).
+        printed = self.analyze("00040051c0035fd6")
+        self.assertIn("return param_1 + -1;", printed)
+        self.assertNotIn("(uint32_t)param_1", printed)
+        self.assertNotIn("(uint64_t)(uint32_t)", printed)
+
+    def test_shift2mult_in_arithmetic_context(self) -> None:
+        # lsl x0,x0,#3; add x0,x0,#-24; ret — verdad Ghidra 12.2:
+        # `long negshl(long param_1) { return param_1 * 8 + -0x18; }`.
+        # RuleShift2Mult (ruleaction.cc): un shift constante < 32 consumido
+        # por ADD/SUB/MULT se reescribe como multiplicacion, y la constante
+        # sale por most_natural_base (8 decimal; 16 -> 0x10 hex).
+        # Hex derivado con tools/compare_fixtures.py::asm64.
+        printed = self.analyze("00f87fd3006000d1c0035fd6")  # lsl #1 + add
+        self.assertIn("return param_1 * 2 + -0x18;", printed)
+        printed = self.analyze("00ec7cd3006000d1c0035fd6")  # lsl #4 + add
+        self.assertIn("return param_1 * 0x10 + -0x18;", printed)
+        printed = self.analyze("00ec7cd3c0035fd6")  # lsl #4 suelto
+        self.assertIn("return param_1 << 4;", printed)
+
+    def test_cset_lt_bool_return_no_widening_casts(self) -> None:
+        # cmp x0,#0; cset w0,lt; ret — verdad Ghidra 12.2:
+        # `bool flag_lt0(int param_1) { return param_1 < 0; }`.  El tipo de
+        # retorno es bool (DataTypeAnalysis: ops con booloutput) y el
+        # retorno no lleva la cadena (uint64_t)(uint8_t) de ensanchado.
+        printed = self.analyze("1f0000f1e0a79f1ac0035fd6")
+        self.assertIn("bool entry(", printed)
+        self.assertIn("bool entry(long param_1)", printed)
+        # Verdad Ghidra 12.2: `bool tb_lt0(long param_1) { return param_1 <
+        # 0; }` -- exacto byte a byte, sin ningun cast.
+        self.assertIn("return param_1 < 0;", printed)
+        self.assertNotIn("(uint64_t)(uint8_t)", printed)
+
+
+if __name__ == "__main__":
+    unittest.main()

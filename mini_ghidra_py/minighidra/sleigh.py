@@ -104,6 +104,9 @@ class SleighTranslator:
         self.bits = bits
         self.architecture = architecture
         self.big_endian = big_endian
+        # CALLOTHER ids removed by the Ghidra cspec callotherfixups (NOP):
+        # ARM's setISAMode (userop 62 in the ARM sla) updates TMode only.
+        self.nop_userops = frozenset({62}) if architecture == "arm" else frozenset()
         self._arm_thumb_context = architecture == "arm"
         self._arm_thumb_default = thumb_default
         if architecture in {"arm", "aarch64"}:
@@ -115,8 +118,10 @@ class SleighTranslator:
                 raise ValueError(
                     f"SLEIGH {architecture} no admite {bits} bits"
                 ) from exc
-            language = pypcode.ArchLanguage.from_id(self.language_id)
-            self._context = pypcode.Context(language)
+            self._context, _registers = _cached_context(
+                self.language_id,
+                lambda: pypcode.Context(pypcode.ArchLanguage.from_id(self.language_id)),
+            )
         else:
             try:
                 self.language_id, slafile, processorspec = self._LANGUAGES[
@@ -142,21 +147,31 @@ class SleighTranslator:
                     "processorspec": processorspec,
                 },
             )
-            language = pypcode.ArchLanguage(str(specs_dir), language_definition)
-            self._context = pypcode.Context(language)
-        self.registers: dict[str, SleighVarnode] = {
-            name.lower(): SleighVarnode(
-                "register",
-                int(varnode.offset),
-                int(varnode.size),
-                name,
+            self._context, _registers = _cached_context(
+                self.language_id,
+                lambda: pypcode.Context(
+                    pypcode.ArchLanguage(str(specs_dir), language_definition)
+                ),
             )
-            for name, varnode in getattr(self._context, "registers", {}).items()
-            if varnode.space.name == "register"
-        }
+        # Mapa convertido cacheado por lenguaje (SleighVarnode es inmutable);
+        # cada instancia recibe su propia copia superficial del diccionario.
+        with _CONTEXT_LOCK:
+            converted = _REGISTER_CACHE.get(self.language_id)
+            if converted is None:
+                converted = {
+                    name.lower(): SleighVarnode(
+                        "register",
+                        int(varnode.offset),
+                        int(varnode.size),
+                        name,
+                    )
+                    for name, varnode in _registers.items()
+                }
+                _REGISTER_CACHE[self.language_id] = converted
+        self.registers: dict[str, SleighVarnode] = dict(converted)
         # pypcode contexts carry translation state; serialize use in case an
         # Analyzer is shared by concurrent Python callers.
-        self._lock = RLock()
+        self._lock = _CONTEXT_LOCK
 
     def translate_instruction(
         self,
@@ -264,6 +279,30 @@ class SleighTranslator:
             )
             for instruction in sorted(instructions, key=lambda item: item.address)
         )
+
+
+# Cache de contextos pypcode por lenguaje (perfilado: la construccion de
+# pypcode.Context costaba ~57 ms por instancia y dominaba el analisis). El
+# unico estado mutable es TMode (ARM), que se fija antes de cada traduccion,
+# asi que compartir el contexto es seguro si el bloqueo tambien se comparte.
+_CONTEXT_CACHE: dict[str, tuple] = {}
+_CONTEXT_LOCK = RLock()
+_REGISTER_CACHE: dict[str, dict] = {}
+
+
+def _cached_context(key: str, factory):
+    with _CONTEXT_LOCK:
+        entry = _CONTEXT_CACHE.get(key)
+        if entry is None:
+            context = factory()
+            registers = {
+                name: varnode
+                for name, varnode in getattr(context, "registers", {}).items()
+                if varnode.space.name == "register"
+            }
+            entry = (context, registers)
+            _CONTEXT_CACHE[key] = entry
+        return entry
 
 
 def _convert_varnode(varnode: pypcode.Varnode) -> SleighVarnode:
