@@ -603,3 +603,13 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Resultado: total 303→304/403 (v79 13→14/25). Resto igual. Suite 24/626 idéntica. Specs s30/s31/s32 iguales.
 - Probado y descartado: aceptar par `rdx` sin llamadores (`is not False` en el ramo de 128 bits): regresión 303→191 (`rdx` se escribe en muchas funciones que no son de 128 bits). Revertido.
 - Investigado sin regla: `bool` por `phi` con `and` de flag 1-bit y datos (xdrmem_*, v11): depende de flags, no es regla barata.
+
+## 18:06 UTC (2026-12-26) — prueba fuera de muestra v82 (gcc, n=60) y pares rdx:rax
+
+- Muestra `s33_v82_gcc60.json`: 60 hojas nuevas de libgcc/libquadmath/libatomic/libbacktrace (no solapan s33 ni v81). Validada contra el oráculo vivo (60/60).
+- **Resultado clave: v82 da ret 27/60 tanto con el código de `5c9c5db0` (inicio de sesión) como con el actual.** Las mejoras de la sesión no se transfieren a una población nueva.
+- Fallos principales en v82: `undefined1 [16]` vs `long`/`ulong` (8 casos: pares rdx:rax copiados de entradas, p. ej. `mov rax,rdi; mov rdx,rsi; ret`), `uint`/`void`, `ushort`/`int`, `byte`/`int`.
+- Probados y revertidos (todos regresan o no mueven nada):
+  - par rdx:rax sin llamadores si la función usa adc/sbb/shld/shrd/mul: total 304→298.
+  - par rdx:rax sin llamadores si ambos registros son copias de entradas: total 304→125 (demasiado amplio).
+  - ternario con rama de 64 bits → `ulong`: sin efecto.
