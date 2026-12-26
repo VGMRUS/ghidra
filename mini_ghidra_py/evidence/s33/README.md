@@ -566,3 +566,12 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Resultado HEAD = commit `07eafa1c`: retorno 12/21, nº params 20/21 — idéntico a HEAD previo al cambio xmm0. Sin regresión, sin mejora: la muestra no contiene retornos `double`/`float`.
 - Fallos restantes de retorno: `bool` vs `undefined8` (4: xdrmem_*, xdrrec; el valor de retorno no es un phi de 0/1 con comparación, requiere flujo de datos), `ushort`/`uint`, `void` vs `uint`/`int`.
 - Probado y descartado: retorno `undefined1` para retornos de 8 bits con valor variable: sin efecto en v79/libm/v78/corpus120 (revertido).
+
+## 17:30 UTC (2026-12-26) — censo de fallos de retorno y regla ushort/uint
+
+- Censo de fallos de retorno en todas las muestras s33: los mayores pares son `uint`→`ushort` (16), `ulong`→`int` (8), `void`→`uint` (8), `void`→`undefined8` (8).
+- Hallazgo de muestra: `s33_v78_valid` tiene 31 hex distintos de 40 y **16 casos de `wcfuncs_l.o`** (`__isw*_l`, aliases de locale con cuerpos casi idénticos; el oráculo da el mismo texto, no es contaminación). Sesgo de familia: tamaño efectivo de v78 ≈ 24. Las mejoras medidas en v78 deben leerse con esto.
+- Causa del `ushort`: la regla `and` con operando de 16 bits (línea ~5732) se aplicaba en la rama `else` de una función cuya otra rama ya fijaba `uint`. Ghidra unifica en `uint`.
+- Cambio: no fijar `ushort` si un retorno anterior ya fijó `uint/int/ulong/long`.
+- Resultado vs HEAD `5c9c5db0`: v78 **18→34/40** (todo en la familia wcfuncs: fuera de ella 18/24 antes y después); sin cambio en v79 (11/25), libm40 (21/40), v80 (12/21), corpus120 (102/120), holdout34 (29/40), pool37 (29/37), fresh40 (31/40). Sin regresiones en ninguna muestra.
+- Suite: 24 fallidos / 626 pasados, mismo conjunto que HEAD. Specs s31_ret 24/25, s32 7/10, 12/12, 10/10, 5/5, s30_reg_entry 95/97: iguales.

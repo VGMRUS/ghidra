@@ -5729,7 +5729,10 @@ class SemanticDecompiler:
                         ):
                             # Verdad Ghidra 12.2 (corpus libc, s33): `movzx eax,
                             # word [..]; and eax,0x800; ret` -> `ushort fn(...)`.
-                            self._return_type = "ushort"
+                            # Si otro retorno ya fijo un tipo de 32 bits, Ghidra
+                            # unifica en `uint` (libm/wcfuncs_l: `uint fn(...)`).
+                            if str(getattr(self, "_return_type", "") or "") not in {"uint", "int", "ulong", "long"}:
+                                self._return_type = "ushort"
                         elif (
                             ret_bits == 64
                             and not getattr(self, "_x86_process_entry", False)
