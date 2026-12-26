@@ -624,3 +624,10 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 
 - Regla: la rama genérica de 32 bits (`int`) no sobrescribe un `uint` ya fijado por otra ruta de retorno de la misma función (inet_netof: `uint` por bitops + `return param_1;`).
 - Resultado: total 304→305/403. fresh40 31→32/40; el resto igual (v82 27/60 sin cambio). Suite 24/626 idéntica. Specs iguales.
+
+## 18:15 UTC (2026-12-26) — balance de la sesión (censo de retornos, 10 muestras, 463 casos)
+
+- Inicio de sesión (`b49998a5`): 300/463. Actual (`4b6f2bd3`): 332/463 (+32).
+- Desglose del +32: v78 +16 (familia wcfuncs_l), libm40 +7, v79 +6, corpus120 +1, holdout34 +1, fresh40 +1.
+- Poblaciones nuevas fuera de muestra (v80 n=21, v81 gcc n=40, v82 gcc n=60): **0** de mejora.
+- Lectura: las mejoras son reales en las familias donde se diagnosticaron, pero no se transfieren a objetos nuevos. Para generalizar hay que medir en poblaciones nuevas antes de fijar cada regla.
