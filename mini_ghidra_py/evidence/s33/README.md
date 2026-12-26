@@ -619,3 +619,8 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Regla probada: en funciones con `lock`, retorno de 32 bits con operando `lock` de 8/16 bits → `undefined1/undefined2`. Mide v82 27→25 y v81 25→24. Revertida.
 - Causa: los atómicos no se pueden tipar por ancho. Ghidra da `int`, `uint`, `void`, `ulong`, `byte`, `char`, `undefined1` según la operación (`fetch_*` vs `*_fetch`, `store` sin retorno, `cas` → bool) y la signedness. Con la muestra de 60 casos la regla correcta necesita modelar la operación del `lock`, no su ancho.
 - Helper de detección: en capstone el prefijo aparece en el mnemónico (`lock cmpxchg`), no en `op_str`.
+
+## 18:12 UTC (2026-12-26) — uint no se sobrescribe por int en rutas multi-retorno
+
+- Regla: la rama genérica de 32 bits (`int`) no sobrescribe un `uint` ya fijado por otra ruta de retorno de la misma función (inet_netof: `uint` por bitops + `return param_1;`).
+- Resultado: total 304→305/403. fresh40 31→32/40; el resto igual (v82 27/60 sin cambio). Suite 24/626 idéntica. Specs iguales.

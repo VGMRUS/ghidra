@@ -5884,7 +5884,13 @@ class SemanticDecompiler:
                             if not keep_prior_return_type:
                                 self._return_type = f"undefined{self.pointer_size}"
                         elif ret_bits in (8, 16, 32) and ret_bits < self.bits:
-                            self._return_type = "int" if ret_bits == 32 else f"int{ret_bits}_t"
+                            # Otra ruta de retorno ya fijo `uint` (bitops): Ghidra
+                            # unifica en `uint`, no `int` (inet_netof).
+                            if not (
+                                ret_bits == 32
+                                and str(getattr(self, "_return_type", "") or "") == "uint"
+                            ):
+                                self._return_type = "int" if ret_bits == 32 else f"int{ret_bits}_t"
                         elif write_bits == 64:
                             self._return_type = "long"
                         else:
