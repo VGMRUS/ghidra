@@ -668,3 +668,9 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Artefactos `s33_*.mini.txt`/`.cmp.txt` regenerados con el código actual (regla rdx incluida). Los comprometidos antes eran de la versión sin regla.
 - Suite 24/626 idéntica.
 - **Oráculo agrupado (`tools/live_fn_multi.py` + `tools/live_probe_batch.py`)**: una sola sesión headless de Ghidra 12.2 por arquitectura para todo el lote (en vez de una JVM por función). v85 (40 casos): 31 s frente a ~6 min; resultados 40/40 idénticos al oráculo por función. Este sí es el multicore útil del oráculo.
+
+## 19:22 UTC (2026-12-26) — multicore del censo
+
+- `tools/census_s33.py`: muestras en paralelo (`CENSUS_JOBS`, por defecto 2), cada una con `mini_spec_run --jobs 1`. Resultado idéntico: 394/543.
+- Tiempo: 38 s → 36 s. Uso de CPU ~1.9 de 2 núcleos: el flujo ya está limitado por CPU. Más mejora requeriría más núcleos o caché de resultados por hash de código (no implementada).
+- Para el oráculo, el multicore útil es el agrupado (`live_fn_multi.py`, ver entrada anterior).
