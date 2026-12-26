@@ -1,6 +1,10 @@
 """Compare mini's processEntry output with the live Ghidra 12.2 truth in a spec.
 
-Usage: python tools/mini_spec_run.py <spec.json> [--only a,b] [--show]
+Usage: python tools/mini_spec_run.py <spec.json> [--only a,b] [--show] [--jobs N]
+
+`--jobs N` reparte los casos entre N procesos (multicore). Por defecto usa
+todos los nucleos disponibles (`--jobs 1` fuerza ejecucion en serie). El
+orden de salida y los artefactos son identicos en ambos modos.
 
 Each spec entry carries `arch`, `hex` (function body, one function at 0x1000,
 symbol `entry`) and `ghidra` (the one-line Ghidra 12.2 output captured live).
@@ -10,9 +14,11 @@ Writes `<spec>.mini.txt` and `<spec>.cmp.txt` next to the spec.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import tempfile
+from multiprocessing import Pool
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,21 +93,40 @@ def mini_output(arch: str, hex_bytes: str, symbol: str, stub: bool = False) -> s
         Path(path).unlink(missing_ok=True)
 
 
+def _run_case(item: tuple[str, dict]) -> tuple[str, dict, str]:
+    name, case = item
+    mini = mini_output(case["arch"], case["hex"], case.get("symbol", "entry"), stub=bool(case.get("stub")))
+    return name, case, mini
+
+
+def default_jobs() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:  # pragma: no cover - plataformas sin affinity
+        return max(1, os.cpu_count() or 1)
+
+
 def main(argv: list[str]) -> int:
     spec_path = Path(argv[0])
     only = None
     if "--only" in argv:
         only = set(argv[argv.index("--only") + 1].split(","))
+    jobs = default_jobs()
+    if "--jobs" in argv:
+        jobs = max(1, int(argv[argv.index("--jobs") + 1]))
     show = "--show" in argv
     spec = json.loads(spec_path.read_text())
     mini_lines, cmp_lines = [], []
     identical = 0
     total = 0
-    for name, case in spec.items():
-        if only and name not in only:
-            continue
+    items = [(name, case) for name, case in spec.items() if not (only and name not in only)]
+    if jobs > 1 and len(items) > 1:
+        with Pool(min(jobs, len(items))) as pool:
+            results = pool.map(_run_case, items, chunksize=1)
+    else:
+        results = [_run_case(item) for item in items]
+    for name, case, mini in results:
         total += 1
-        mini = mini_output(case["arch"], case["hex"], case.get("symbol", "entry"), stub=bool(case.get("stub")))
         truth = one_line(case["ghidra"])
         same = one_line(mini) == truth
         shown_mini = pretty(mini) if not mini.startswith("EXCEPCION") else mini

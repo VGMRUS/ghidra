@@ -659,3 +659,11 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - v85 (gcc, n=40, hojas nuevas del pool sobrante, sin ajuste): retorno 24/40 sin la regla rdx, **25/40 con ella**. Sin pérdidas.
 - Blind combinado v84+v85 (80 casos, regla de 531e9ae1): ~27 fallos de retorno. Principales: `undefined1 [16]`→`long` (5; la señal rdx no los cubre), `ulong`→`int` (3), `long`→`void` (3), `undefined4`→`int` (2), `ulong`→`void` (2).
 - Próximo paso: el caso `undefined1 [16]`→`long` sin señal rdx y los `ulong`→`int`, con validación en pool nuevo.
+
+## 19:00 UTC (2026-12-26) — soporte multicore
+
+- `tools/mini_spec_run.py`: nuevo `--jobs N` (por defecto, núcleos disponibles; `--jobs 1` en serie). Salida y artefactos idénticos en ambos modos (verificado byte a byte). libm40: 5.6 s → 2.8 s.
+- Censo completo (12 muestras): 70 s → 38.6 s, mismo resultado (394/543).
+- Oráculo Ghidra (`live_fn_batch.py --jobs N`, con directorio de proyecto por worker): sin mejora práctica (4 casos: 32 s serie vs 30.6 s con 2 workers). Cada JVM ya usa ~1.5 núcleos y el coste dominante es el arranque de Ghidra por función. Para acelerar el oráculo haría falta agrupar varias funciones en una sola sesión headless.
+- Artefactos `s33_*.mini.txt`/`.cmp.txt` regenerados con el código actual (regla rdx incluida). Los comprometidos antes eran de la versión sin regla.
+- Suite 24/626 idéntica.
