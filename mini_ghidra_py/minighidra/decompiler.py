@@ -370,6 +370,43 @@ def _function_uses_x87(instructions) -> bool:
     return False
 
 
+_IMPLICIT_RAX_WRITERS = {
+    "call", "mul", "imul", "div", "idiv", "cqo", "cdq", "cwd", "cdqe", "cbw",
+    "cwde", "cmpxchg", "cmpxchg8b", "cmpxchg16b", "xadd", "xchg", "syscall",
+    "lods", "lodsb", "lodsw", "lodsd", "lodsq", "in", "rdtsc", "cpuid",
+    "lahf", "pop",
+}
+_NO_DEST_MNEMONICS = {"cmp", "test", "push", "ret", "nop", "jmp", "ucomiss", "ucomisd",
+    "comiss", "comisd", "bt", "fld", "fst", "fstp", "fucomi", "fucomip", "fcomi", "fcomip",
+    "fnstsw", "fistp", "fist", "fnstcw", "fldcw", "fnclex", "fwait", "endbr64"}
+_RAX_FAMILY = {"rax", "eax", "ax", "al", "ah"}
+
+
+def _function_writes_register_family(instructions, family: str) -> bool:
+    """True si alguna instruccion escribe la familia `family` de forma explicita
+    o implicita. Sin instrucciones: conservador (True)."""
+    names = _RAX_FAMILY if family in _RAX_FAMILY else {family}
+    items = list(instructions or ())
+    if not items:
+        return True
+    for instruction in items:
+        mnemonic = str(getattr(instruction, "mnemonic", "") or "").lower()
+        if mnemonic in _IMPLICIT_RAX_WRITERS:
+            return True
+        if mnemonic.startswith("j") or mnemonic in _NO_DEST_MNEMONICS:
+            continue
+        op_str = str(getattr(instruction, "op_str", "") or "").strip().lower()
+        if not op_str:
+            continue
+        first = op_str.split(",")[0].strip()
+        if "[" in first or not first:
+            continue
+        if first in names:
+            return True
+    return False
+
+
+
 def _strip_casts(expression: _Expr) -> _Expr:
     """Quita zext/sext/cast exteriores sin tocar la operacion interna."""
     node = expression
@@ -5683,6 +5720,9 @@ class SemanticDecompiler:
                 and not (
                     _mentions_initial_rax(result)
                     and _function_uses_x87(getattr(self._function, "instructions", None))
+                )
+                and _function_writes_register_family(
+                    getattr(self._function, "instructions", None), return_family
                 )
             ):
                 # Verdad Ghidra 12.2 (libm, x87): una funcion con x87 cuyo

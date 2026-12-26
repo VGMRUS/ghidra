@@ -590,3 +590,9 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Resultado: `c3d2e441` = `e614ca04` = `5c9c5db0`: retorno **25/40**, exacto 9/40, nº params 33/40, tipos 23/70, firmas 13/40. Ninguno de los tres cambios de la hora mueve esta muestra.
 - Fallos de retorno (15): operaciones atómicas (bucles `lock cmpxchg` con retorno por phi de bucle: excluido en el histórico; `fetch_or/xor/and`, `cas` → `bool`), `undefined1 [16]` (int128: 4), `void` vs valor de rax. Los de bucle CAS no son reglas baratas.
 - Lectura general: las mejoras de la hora sobre v78 (familia wcfuncs) y libm (x87 redondeo) no se transfieren a libgcc/atómicas; el error real en población nueva está en retornos de bucle y de 128 bits.
+
+## 17:50 UTC (2026-12-26) — retorno void si la función nunca escribe rax
+
+- Regla: en un `ret` con valor de rax (sin llamada), si ninguna instrucción de la función escribe la familia de rax (ni explícita ni implícita: call, mul/div, cmpxchg, xchg, xadd, pop…), el retorno es void. Se añade como cláusula a la regla x87.
+- Resultado: total de retornos 302→303/403 (libm40 26→27/40; el resto igual, incl. v81 gcc 25/40). Suite 24/626 idéntica. Specs s31/s30/s32 iguales.
+- Censo global de retornos (9 muestras, 403 casos): 303 OK. Clases principales de fallo: ulong/uint→int (signo), void→undefined8/long, undefined1[16] (128 bits).
