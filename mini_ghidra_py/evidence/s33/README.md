@@ -575,3 +575,11 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Cambio: no fijar `ushort` si un retorno anterior ya fijó `uint/int/ulong/long`.
 - Resultado vs HEAD `5c9c5db0`: v78 **18→34/40** (todo en la familia wcfuncs: fuera de ella 18/24 antes y después); sin cambio en v79 (11/25), libm40 (21/40), v80 (12/21), corpus120 (102/120), holdout34 (29/40), pool37 (29/37), fresh40 (31/40). Sin regresiones en ninguna muestra.
 - Suite: 24 fallidos / 626 pasados, mismo conjunto que HEAD. Specs s31_ret 24/25, s32 7/10, 12/12, 10/10, 5/5, s30_reg_entry 95/97: iguales.
+
+## 17:33 UTC (2026-12-26) — retorno void en funciones x87 que solo leen in_RAX
+
+- Censo: 28 casos con Ghidra `void` y mini no-void; 12 con `in_RAX` en el retorno de mini. Son funciones libm de redondeo x87 (`nearbyintl`, `truncl`, `ceill`, `roundf`…) cuyas escrituras parciales de `ax` (tras `fnstsw`) no llegan al retorno.
+- Cambio (`decompiler.py`): en un `ret` con valor de rax, si el árbol contiene `in_RAX`/`in_EAX` y la función usa alguna instrucción x87 (`f*`), se emite `return;` (void).
+- Resultado vs HEAD `e614ca04`: libm40 21→26/40; v79 11→13/25; holdout34 29→30/40. Sin cambio en v78 (34/40), v80 (12/21), corpus120 (102/120), pool37 (29/37), fresh40 (31/40). Sin regresiones.
+- Caveat: la mejora libm procede de una sola familia de funciones de redondeo x87 (s_trunc/s_ceil/s_round*); la regla es estructural (x87 + in_RAX), pero conviene una muestra fuera de familia.
+- Suite: 24 fallidos / 626 pasados, mismo conjunto. Specs s30_sig 68/69, s31_ret 24/25, s32 iguales, s30_reg_entry 95/97.

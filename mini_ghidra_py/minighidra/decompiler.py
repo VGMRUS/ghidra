@@ -350,6 +350,26 @@ def _contains_unsigned_bitop(expression: _Expr) -> bool:
     return False
 
 
+def _mentions_initial_rax(expression: _Expr) -> bool:
+    """True si el arbol lee la entrada `in_RAX`/`in_EAX` del registro de retorno."""
+    stack = [expression]
+    while stack:
+        node = stack.pop()
+        if node.kind == "var" and str(node.value).lower() in {"in_rax", "in_eax"}:
+            return True
+        stack.extend(arg for arg in node.args if isinstance(arg, _Expr))
+    return False
+
+
+def _function_uses_x87(instructions) -> bool:
+    """True si alguna instruccion es x87 (mnemonico `f...`)."""
+    for instruction in instructions or ():
+        mnemonic = str(getattr(instruction, "mnemonic", "") or "").lower()
+        if mnemonic.startswith("f") and mnemonic not in {"fxch"}:
+            return True
+    return False
+
+
 def _strip_casts(expression: _Expr) -> _Expr:
     """Quita zext/sext/cast exteriores sin tocar la operacion interna."""
     node = expression
@@ -5657,7 +5677,17 @@ class SemanticDecompiler:
                 if collect:
                     self._saw_value_return = True
                     self._return_type = wide_type
-            elif result != initial_result and not call_result:
+            elif (
+                result != initial_result
+                and not call_result
+                and not (
+                    _mentions_initial_rax(result)
+                    and _function_uses_x87(getattr(self._function, "instructions", None))
+                )
+            ):
+                # Verdad Ghidra 12.2 (libm, x87): una funcion con x87 cuyo
+                # registro de retorno solo contiene la entrada `in_RAX` (escrituras
+                # parciales de ax tras fnstsw) no devuelve valor: `void fn(void)`.
                 self._record_pcode_register_read(
                     return_family, result, max(1, result.bits), instruction
                 )
