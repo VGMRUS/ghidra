@@ -667,3 +667,4 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Oráculo Ghidra (`live_fn_batch.py --jobs N`, con directorio de proyecto por worker): sin mejora práctica (4 casos: 32 s serie vs 30.6 s con 2 workers). Cada JVM ya usa ~1.5 núcleos y el coste dominante es el arranque de Ghidra por función. Para acelerar el oráculo haría falta agrupar varias funciones en una sola sesión headless.
 - Artefactos `s33_*.mini.txt`/`.cmp.txt` regenerados con el código actual (regla rdx incluida). Los comprometidos antes eran de la versión sin regla.
 - Suite 24/626 idéntica.
+- **Oráculo agrupado (`tools/live_fn_multi.py` + `tools/live_probe_batch.py`)**: una sola sesión headless de Ghidra 12.2 por arquitectura para todo el lote (en vez de una JVM por función). v85 (40 casos): 31 s frente a ~6 min; resultados 40/40 idénticos al oráculo por función. Este sí es el multicore útil del oráculo.
