@@ -382,6 +382,22 @@ _NO_DEST_MNEMONICS = {"cmp", "test", "push", "ret", "nop", "jmp", "ucomiss", "uc
 _RAX_FAMILY = {"rax", "eax", "ax", "al", "ah"}
 
 
+def _function_last_rdx_is_reg_copy(instructions) -> bool:
+    """Senal de retorno de 128 bits: la ultima escritura a `rdx` (sin `call`
+    intermedio) es `mov rdx, <registro>`. Medida: 19/28 `undefined1 [16]`
+    frente a 8/477 sin senal (11 muestras, incl. v84 ciega 2/2)."""
+    last = None
+    for instruction in list(instructions or ()):
+        mnemonic = str(getattr(instruction, "mnemonic", "") or "").lower()
+        op_str = str(getattr(instruction, "op_str", "") or "").lower()
+        first = op_str.split(",")[0].strip()
+        if mnemonic in ("mov", "xor", "lea", "movzx", "add", "sub", "or", "and") and first in ("rdx", "edx"):
+            last = f"{mnemonic} {op_str}"
+        elif mnemonic == "call" or first in ("rdx", "edx"):
+            last = None
+    return bool(last and last.startswith("mov rdx, r"))
+
+
 def _function_writes_register_family(instructions, family: str) -> bool:
     """True si alguna instruccion escribe la familia `family` de forma explicita
     o implicita. Sin instrucciones: conservador (True)."""
@@ -1146,6 +1162,17 @@ class SemanticDecompiler:
                 if self._saw_value_return
                 else "void"
             )
+            if (
+                self._declared_signature is None
+                and self._saw_value_return
+                and return_type in {"long", "ulong"}
+                and _function_last_rdx_is_reg_copy(
+                    getattr(self._function, "instructions", None)
+                )
+            ):
+                # Senal rdx (ver _function_last_rdx_is_reg_copy): Ghidra usa
+                # el par rdx:rax de 128 bits.
+                return_type = "undefined1 [16]"
             signature = FunctionSignature(
                 return_type, tuple(parameters), self._calling_convention.name
             )

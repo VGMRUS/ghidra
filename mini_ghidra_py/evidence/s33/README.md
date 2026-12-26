@@ -643,3 +643,13 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Señal medida en 11 muestras (503 funciones): cuando el último escrito a `rdx` es `mov rdx, <reg>` → 17/26 son `undefined1 [16]` (65 %). Sin esa señal → 8/477.
 - Descartado como regla: 9 de 26 no son de 128 bits, y la señal no dice el tipo base (`long`/`ulong`/`undefined8`). Falta un criterio de par `rdx:rax` que sí sea preciso (ver experimentos previos: 125–298 regresiones).
 - Próximo paso sugerido: validar la señal en pool nuevo de gcc (102 hojas sin usar) antes de tocar `decompiler.py`.
+
+## 18:36 UTC (2026-12-26) — retorno `undefined1 [16]` por señal rdx (regla acotada)
+
+- Regla: si el tipo inferido es `long` o `ulong`, no hay signature declarada, y la última escritura a `rdx` (sin `call` intermedio) es `mov rdx, <reg>` → `undefined1 [16]` (`_function_last_rdx_is_reg_copy`).
+- Medición (censo 12 muestras, 543 retornos), HEAD → regla: 377 → 394 (+17). Ninguna muestra empeora.
+  - v81_gcc40 25→27, v82_gcc60 27→34, v83_gcc40b 19→25, v84_gcc40c 26→28, fresh40 32→32, libm40 27→27, v80_fresh21 12→12.
+- Honestidad sobre la generalización: la señal se derivó de datos que incluyen v82 y v83, así que solo **v84 es ciega** (+2, sin pérdidas). Las ganancias grandes de v82/v83 son en parte dentro de muestra.
+- Variante con `undefined8` en el tipo de origen: descartada. Causó -2 en libm40 (`setpayloadsig`) y su saldo neto es ~0.
+- Suite 24/626 idéntica (sin fallos nuevos). Specs s30/s31/s32 idénticas.
+- Pendiente: validar con pool nuevo de gcc (quedan ~92 hojas del pool de 142) antes de considerar la regla estable.
