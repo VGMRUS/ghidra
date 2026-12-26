@@ -674,3 +674,12 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - `tools/census_s33.py`: muestras en paralelo (`CENSUS_JOBS`, por defecto 2), cada una con `mini_spec_run --jobs 1`. Resultado idéntico: 394/543.
 - Tiempo: 38 s → 36 s. Uso de CPU ~1.9 de 2 núcleos: el flujo ya está limitado por CPU. Más mejora requeriría más núcleos o caché de resultados por hash de código (no implementada).
 - Para el oráculo, el multicore útil es el agrupado (`live_fn_multi.py`, ver entrada anterior).
+
+## 19:27 UTC (2026-12-26) — profiling y optimización
+
+Perfil (cProfile, libm40, 40 casos) antes de optimizar: 7.3 s. Lo más caro era `pypcode.Context.__init__` (2.27 s, 57 ms por caso): cada `Sleigh` creaba un contexto SLEIGH nuevo.
+
+- **Optimizado (commit de sleigh.py)**: caché de contexto pypcode y del mapa de registros por lenguaje (`_CONTEXT_CACHE`, `_REGISTER_CACHE`, lock compartido). El único estado mutable es `TMode` (ARM), que se fija antes de cada traducción; comprobado con ARM/Thumb intercalados, AArch64 BE y x86: traducciones idénticas.
+  - libm40 en tiempo real: 4.7 s → 2.2 s. Censo: 38 s → 12 s. Resultado 394/543 idéntico; artefactos `.mini.txt` sin cambios; suite 24/626 con los mismos fallos.
+- **Probado y descartado**: caché del índice use-def en `paramid._walk_forward` (identidad de ops). Más lento en tiempo real (2.04 s frente a 1.96 s): la comparación en Python cuesta lo que se ahorra. Revertido.
+- **Restante**: el coste está repartido en análisis real (SSA `_rename`, `paramid.from_ssa`, `_walk_forward`), sin un único punto caliente.
