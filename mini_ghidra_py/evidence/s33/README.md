@@ -549,3 +549,13 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Reproducción de métricas con HEAD `fee7058d`: `s33_corpus120` → retorno 101/120, tipos 110/179, firmas 64/120 (idéntico). `s33_v78_valid` → retorno 18/40, nº params 39/40, tipos 36/88, firmas 5/40 (idéntico).
 - Revalidación de v78 contra el oráculo vivo (40 casos, re-ejecutados): las métricas con la salida viva normalizada (quitando el prefijo `firma; `) coinciden con la referencia guardada.
 - `s33_v79_40.json` estaba vacío (`{}`): no generado. Pendiente.
+
+## 17:20 UTC (2026-12-26) — hora de trabajo: retorno xmm0 para hojas sin llamadores
+
+- Muestra nueva `s33_v79_40.json`: libm-2.36.a, ≤300 bytes, seed 79, excluyendo hex ya usados en s33. El pool de hojas que pasa `leaf_ok` se agota en **25 casos únicos** (no 40): se documenta n=25. Validada contra el oráculo vivo (25/25 con salida). Campo `stub: true`, `symbol: fn` (layout del oráculo; sin esto mini trata la función como entrada ELF y añade `processEntry`, falso fallo de retorno).
+- Línea base HEAD `b49998a5` en v79: retorno 8/25, nº params 23/25, tipos 7/29, firmas 10/25.
+- Cambio (`decompiler.py`, retorno xmm0): cuando `_callers_use_register_before_write` devuelve `None` (sin llamadores conocidos) se acepta xmm0 solo si el ancho es 32/64 y rax no fue escrito. Sin esta última guarda, dos tests SSE (`scalar_sse_double_conversion`, `sse_integer_float_conversions`) fallan.
+- Versión descartada: aceptar `None` para cualquier ancho → v79 +4, pero libm 20→17, v78 18→14, corpus120 101→94 (regresión neta).
+- Resultado final vs HEAD: v79 8→11/25; libm40 20→21/40; v78 18→18/40; corpus120 101→102/120; holdout34, pool37, fresh40 sin cambio (29, 29, 31). Specs: s30_sig 68/69, s31_ret 24/25, s32 7/10, 12/12, 10/10, 5/5, s30_reg_entry 95/97 (iguales).
+- Suite: 24 fallidos / 626 pasados, mismo conjunto de fallos que HEAD en este entorno.
+- Pendiente: x87 (`long double`) y retornos `undefined1 [16]`; no tocados.

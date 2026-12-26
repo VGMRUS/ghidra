@@ -5574,8 +5574,16 @@ class SemanticDecompiler:
                         xmm_value.kind == "var"
                         and str(xmm_value.value).startswith("after_call_")
                     )
-                    and self._callers_use_register_before_write(self._function, "xmm0")
-                    is True
+                    and (
+                        self._callers_use_register_before_write(self._function, "xmm0")
+                        is True
+                        or (
+                            self._callers_use_register_before_write(self._function, "xmm0")
+                            is None
+                            and result == initial_result
+                            and state.xmm_widths.get("xmm0", 128) in {32, 64}
+                        )
+                    )
                 ):
                     xmm_width = state.xmm_widths.get("xmm0", 128)
                     if xmm_width in {32, 64}:
