@@ -559,3 +559,10 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Resultado final vs HEAD: v79 8→11/25; libm40 20→21/40; v78 18→18/40; corpus120 101→102/120; holdout34, pool37, fresh40 sin cambio (29, 29, 31). Specs: s30_sig 68/69, s31_ret 24/25, s32 7/10, 12/12, 10/10, 5/5, s30_reg_entry 95/97 (iguales).
 - Suite: 24 fallidos / 626 pasados, mismo conjunto de fallos que HEAD en este entorno.
 - Pendiente: x87 (`long double`) y retornos `undefined1 [16]`; no tocados.
+
+## 17:25 UTC (2026-12-26) — prueba fuera de muestra (v80, n=21)
+
+- Muestra `s33_v80_fresh21.json`: objetos de libmvec, libpthread, libdl, librt, libresolv, libutil, libcrypt, libtirpc, libanl, libnsl, libc_nonshared (no usados en s33 ni v79); ≤300 bytes, `leaf_ok`. Solo 21 de 571 pasan el filtro. Validada contra el oráculo vivo (21/21).
+- Resultado HEAD = commit `07eafa1c`: retorno 12/21, nº params 20/21 — idéntico a HEAD previo al cambio xmm0. Sin regresión, sin mejora: la muestra no contiene retornos `double`/`float`.
+- Fallos restantes de retorno: `bool` vs `undefined8` (4: xdrmem_*, xdrrec; el valor de retorno no es un phi de 0/1 con comparación, requiere flujo de datos), `ushort`/`uint`, `void` vs `uint`/`int`.
+- Probado y descartado: retorno `undefined1` para retornos de 8 bits con valor variable: sin efecto en v79/libm/v78/corpus120 (revertido).
