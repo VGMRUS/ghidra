@@ -583,3 +583,10 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Resultado vs HEAD `e614ca04`: libm40 21→26/40; v79 11→13/25; holdout34 29→30/40. Sin cambio en v78 (34/40), v80 (12/21), corpus120 (102/120), pool37 (29/37), fresh40 (31/40). Sin regresiones.
 - Caveat: la mejora libm procede de una sola familia de funciones de redondeo x87 (s_trunc/s_ceil/s_round*); la regla es estructural (x87 + in_RAX), pero conviene una muestra fuera de familia.
 - Suite: 24 fallidos / 626 pasados, mismo conjunto. Specs s30_sig 68/69, s31_ret 24/25, s32 iguales, s30_reg_entry 95/97.
+
+## 17:40 UTC (2026-12-26) — prueba fuera de familia (v81, gcc, n=40)
+
+- Muestra `s33_v81_gcc40.json`: objetos de libgcc, libgcc_eh, libquadmath, libatomic, libbacktrace (no usados en s33 ni v79/v80). ≤300 bytes, `leaf_ok`, excluidos hex ya usados. Validada contra el oráculo vivo (40/40 con salida, layout stub/fn).
+- Resultado: `c3d2e441` = `e614ca04` = `5c9c5db0`: retorno **25/40**, exacto 9/40, nº params 33/40, tipos 23/70, firmas 13/40. Ninguno de los tres cambios de la hora mueve esta muestra.
+- Fallos de retorno (15): operaciones atómicas (bucles `lock cmpxchg` con retorno por phi de bucle: excluido en el histórico; `fetch_or/xor/and`, `cas` → `bool`), `undefined1 [16]` (int128: 4), `void` vs valor de rax. Los de bucle CAS no son reglas baratas.
+- Lectura general: las mejoras de la hora sobre v78 (familia wcfuncs) y libm (x87 redondeo) no se transfieren a libgcc/atómicas; el error real en población nueva está en retornos de bucle y de 128 bits.
