@@ -653,3 +653,9 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Variante con `undefined8` en el tipo de origen: descartada. Causó -2 en libm40 (`setpayloadsig`) y su saldo neto es ~0.
 - Suite 24/626 idéntica (sin fallos nuevos). Specs s30/s31/s32 idénticas.
 - Pendiente: validar con pool nuevo de gcc (quedan ~92 hojas del pool de 142) antes de considerar la regla estable.
+
+## 18:42 UTC (2026-12-26) — validación ciega v85 y mapa de errores
+
+- v85 (gcc, n=40, hojas nuevas del pool sobrante, sin ajuste): retorno 24/40 sin la regla rdx, **25/40 con ella**. Sin pérdidas.
+- Blind combinado v84+v85 (80 casos, regla de 531e9ae1): ~27 fallos de retorno. Principales: `undefined1 [16]`→`long` (5; la señal rdx no los cubre), `ulong`→`int` (3), `long`→`void` (3), `undefined4`→`int` (2), `ulong`→`void` (2).
+- Próximo paso: el caso `undefined1 [16]`→`long` sin señal rdx y los `ulong`→`int`, con validación en pool nuevo.
