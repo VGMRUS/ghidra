@@ -7,18 +7,18 @@ m01	DIFIERE	x86_64	488b442410488b54240889c648c1ea206681e6ff7f7411b80100000085d27
 m02	DIFIERE	x86_64	488b4c24108d8101c0ffff6683f83d0f878e000000488b4424080fbfd1be3e40000029d64989c149c1e92083fe1f7f5041b8ffffffff89f141d3e041f7d04185c075608d8ae2bfffff4489cad3e289f141d3e9d3e84489c909c281c900000080b8ff7f0000894c24ec66894424f031c0895424e8db6c24e8db3fc30f1f44000085c0751fb91e400000b8ffffffff29d14489cad3e0d3eab900000080f7d04485c874bd48c74424e80000000031d2b80100000066895424f0db6c24e8db3fc3
   ghidra: undefined8 fn(unkuint10 *param_1) { byte bVar1; uint uVar2; uint uVar3; uint uVar4; undefined8 in_stack_00000008; short in_stack_00000010; if ((ushort)(in_stack_00000010 + 0xc001U) < 0x3e) { uVar2 = (uint)in_stack_00000008; uVar4 = (uint)((ulong)in_stack_00000008 >> 0x20); if (0x403e - in_stack_00000010 < 0x20) { bVar1 = (byte)(0x403e - in_stack_00000010); if ((~(-1 << (bVar1 & 0x1f)) & uVar2) == 0) { uVar3 = uVar4 << ((char)in_stack_00000010 - 0x1eU & 0x1f) | uVar2 >> (bVar1 & 0x1f); uVar2 = uVar4 >> (bVar1 & 0x1f) | 0x80000000; LAB_00001070: *param_1 = CONCAT28(0x7fff,CONCAT44(uVar2,uVar3)); return 0; } } else if (uVar2 == 0) { bVar1 = 0x1e - (char)in_stack_00000010; uVar3 = uVar4 >> (bVar1 & 0x1f); uVar2 = 0x80000000; if ((~(-1 << (bVar1 & 0x1f)) & uVar4) == 0) goto LAB_00001070; } } *param_1 = (unkuint10)0; return 1; }
   mini  : undefined8 entry(long double *param_1, uint64_t param_2, uint64_t param_3, uint64_t param_4, uint64_t param_5, uint64_t param_6, ulong param_7, uint64_t param_8) { long double unknown_x87_stack_18_1084; long double unknown_x87_stack_18_10C8; if ((ushort)(ulong)(uint)((uint)param_8 + -0x3fff) < 0x3e) { if (0x1f < 0x403e - (int)(short)(ushort)param_8) { if ((~(0xffffffff << (uint)(uchar)(uchar)(ulong)(uint)(0x401e - (int)(short)(ushort)param_8)) & (uint)(param_7 >> 0x20)) != 0) goto loc_10B3; } else { if ((~(0xffffffff << (uint)(uchar)(uchar)(ulong)(uint)(0x403e - (int)(short)(ushort)param_8)) & (uint)param_7) != 0) goto loc_10B3; } *(long double *)(param_1) = (long double)unknown_x87_stack_18_1084; return 0; } else { *(long double *)(param_1) = (long double)unknown_x87_stack_18_10C8; return 1; } }
-m03	EXCEPCION	x86_64	f30f1006660f7ec0350000400025ffffff7f3d0000c07f7604f30f58c0f30f110731c0c3
+m03	DIFIERE	x86_64	f30f1006660f7ec0350000400025ffffff7f3d0000c07f7604f30f58c0f30f110731c0c3
   ghidra: undefined8 fn(float *param_1,float *param_2) { float fVar1; fVar1 = *param_2; if (0x7fc00000 < (((uint)fVar1 ^ 0x400000) & 0x7fffffff)) { fVar1 = fVar1 + fVar1; } *param_1 = fVar1; return 0; }
-  mini  : EXCEPCION AttributeError: 'NoneType' object has no attribute 'kind'
+  mini  : undefined8 entry(undefined4 *param_1, uint *param_2) { __uint128_t phi_xmm0_loc_102D; phi_xmm0_loc_102D = phi((ulong)*(undefined4 *)param_2,((__uint128_t)(ulong)*(undefined4 *)param_2 >> 32) << 32 | (__uint128_t)((union { uint32_t i; float f; }){ .f = (float)((((union { uint32_t i; float f; }){ .i = (uint32_t)(*(undefined4 *)(param_2)) }).f + ((union { uint32_t i; float f; }){ .i = (uint32_t)(*(undefined4 *)(param_2)) }).f)) }).i); *(undefined4 *)param_1 = (uint)phi_xmm0_loc_102D; return 0; }
 m04	DIFIERE	x86_64	488b07488b0e489948d1ea4831c24889c848c1f83f48d1e84831c84839c20f9ec00fb6c0c3
   ghidra: bool fn(ulong *param_1,ulong *param_2) { return (long)((ulong)((long)*param_1 >> 0x3f) >> 1 ^ *param_1) <= (long)((ulong)((long)*param_2 >> 0x3f) >> 1 ^ *param_2); }
   mini  : bool entry(undefined8 *param_1, undefined8 *param_2) { return ((*(undefined8 *)param_1 < 0 ? 0xffffffffffffffff : 0) >> 1 ^ *(undefined8 *)param_1) <= ((*(undefined8 *)param_2 >> 0x3f) >> 1 ^ *(undefined8 *)param_2); }
-m05	EXCEPCION	x86_64	f20f114c24e0dd4424e0f20f115424e8dc4424e8f20f114424f085ff7e42dd4424f031c0d9eed9e80f1f840000000000894424e0db4424e083c001d8c4d8fbd9c2d8c2dec9dec239c775e5ddd8ddd9ddd9dd5c24e0f20f104424e0c30f1f4000ddd8660fefc0c3
+m05	DIFIERE	x86_64	f20f114c24e0dd4424e0f20f115424e8dc4424e8f20f114424f085ff7e42dd4424f031c0d9eed9e80f1f840000000000894424e0db4424e083c001d8c4d8fbd9c2d8c2dec9dec239c775e5ddd8ddd9ddd9dd5c24e0f20f104424e0c30f1f4000ddd8660fefc0c3
   ghidra: double fn(double param_1,double param_2,double param_3,int param_4) { double dVar1; double dVar2; int iVar3; if (param_4 < 1) { return 0.0; } iVar3 = 0; dVar1 = 0.0; do { dVar2 = (double)iVar3; iVar3 = iVar3 + 1; dVar1 = (dVar1 + 1.0) * (param_1 / (dVar2 + param_2 + param_3)) + dVar1; } while (param_4 != iVar3); return dVar1; }
-  mini  : EXCEPCION AttributeError: 'NoneType' object has no attribute 'kind'
-m06	EXCEPCION	x86_64	660f7ec0350000400025ffffff7f3d0000c07f0f97c00fb6c0c3
+  mini  : int entry(int param_1, double float_param_1, double float_param_2, double float_param_3) { uint64_t phi_rax_loc_1040; long double phi_x87_st1_loc_1040; long double unknown_x87_stack_10_102E; long double unknown_x87_stack_18_1020; long double unknown_x87_stack_20_1016; double fpu_st0_1020 = unknown_x87_stack_20_1016 + unknown_x87_stack_18_1020; if (param_1 == 0 || param_1 < 0) { double fpu_st1_102E = unknown_x87_stack_20_1016 + unknown_x87_stack_18_1020; double fpu_st0_1034 = 0.0L; double fpu_st0_1036 = 1.0L; do { phi_rax_loc_1040 = phi(0,(ulong)(uint)((uint)phi_rax_loc_1040 + 1)); phi_x87_st1_loc_1040 = phi(0.0L,phi_x87_st1_loc_1040 + (unknown_x87_stack_10_102E / (long double)(int32_t)(uint)phi_rax_loc_1040 + unknown_x87_stack_20_1016 + unknown_x87_stack_18_1020) * (phi_x87_st1_loc_1040 + 1.0L)); double fpu_st0_1044 = (long double)(int32_t)(uint)phi_rax_loc_1040; double fpu_st1_1044 = 1.0L; double fpu_st4_1044 = unknown_x87_stack_20_1016 + unknown_x87_stack_18_1020; double fpu_st0_104B = fpu_st0_1044 + fpu_st4_1044; double fpu_st0_104D = unknown_x87_stack_10_102E / fpu_st0_104B; double fpu_st0_1051 = phi_x87_st1_loc_1040 + fpu_st1_1044; double fpu_st0_1053 = fpu_st0_104D * fpu_st0_1051; double fpu_st1_1055 = phi_x87_st1_loc_1040 + fpu_st0_1053; } while (param_1 != (uint)phi_rax_loc_1040 + 1); double fpu_st0_105B = phi_x87_st1_loc_1040 + (unknown_x87_stack_10_102E / (long double)(int32_t)(uint)phi_rax_loc_1040 + unknown_x87_stack_20_1016 + unknown_x87_stack_18_1020) * (phi_x87_st1_loc_1040 + 1.0L); double fpu_st2_105B = unknown_x87_stack_20_1016 + unknown_x87_stack_18_1020; return (uint)phi_rax_loc_1040 + 1; } else { return; } }
+m06	DIFIERE	x86_64	660f7ec0350000400025ffffff7f3d0000c07f0f97c00fb6c0c3
   ghidra: bool fn(uint param_1) { return 0x7fc00000 < ((param_1 ^ 0x400000) & 0x7fffffff); }
-  mini  : EXCEPCION AttributeError: 'NoneType' object has no attribute 'kind'
+  mini  : bool entry(__m128 float_param_1) { return 0x7fc00000 < (((uint)float_param_1 ^ 0x400000) & 0x7fffffff); }
 m07	DIFIERE	x86_64	4889f0488b378b7f08448b48084c8b00b8010000004889f94c89ca6681e1ff7f6681e2ff7f6639d17207b8000000007407c3660f1f4400004889f14c89c2b80100000048c1e92048c1ea2039d172e20f94c231c04139f00f93c021d0c3
   ghidra: bool fn(undefined8 *param_1,undefined8 *param_2) { bool bVar1; ushort uVar2; uint uVar3; ushort uVar4; uint uVar5; bVar1 = true; uVar2 = (ushort)*(undefined4 *)(param_1 + 1) & 0x7fff; uVar4 = (ushort)*(undefined4 *)(param_2 + 1) & 0x7fff; if ((uVar4 <= uVar2) && (bVar1 = false, uVar2 == uVar4)) { bVar1 = true; uVar3 = (uint)((ulong)*param_1 >> 0x20); uVar5 = (uint)((ulong)*param_2 >> 0x20); if (uVar5 <= uVar3) { return (uint)*param_1 <= (uint)*param_2 && uVar3 == uVar5; } } return bVar1; }
   mini  : uint entry(undefined8 *param_1, undefined8 *param_2) { uint64_t phi_rax_loc_1041; if ((uint)(*(undefined8 *)param_2 >> 0x20) <= (uint)(*(undefined8 *)param_1 >> 0x20)) { return (uint)(uchar)(uchar)(uchar)((uint)*(undefined8 *)param_1 <= (uint)*(undefined8 *)param_2) & ((uint)((*(undefined8 *)param_2 >> 0x20) >> 8 & 0xffffff) << 8 | (uchar)(uchar)((uint)(*(undefined8 *)param_1 >> 0x20) == (uint)(*(undefined8 *)param_2 >> 0x20))); } else { phi_rax_loc_1041 = phi(1,0,1); return phi_rax_loc_1041; } }
@@ -37,9 +37,9 @@ m11	DIFIERE	x86_64	660f7ec089c189c2c1f9170fb6c983e97f83f9167f4a85c97826beffff7f0
 m12	DIFIERE	x86_64	db6c2408d97424e4ba000c00000b5424e4895424e0d96c24e0d9fcdfe083e001094424e8d96424e4c3
   ghidra: void fn(void) { return; }
   mini  : void entry(void) { double fpu_st0_1010 = *(long double *)&param_7; double fpu_st0_1029 = nearbyintl(fpu_st0_1010); return; }
-m13	EXCEPCION	x86_64	31c0d937d9270fae5f1cc3
+m13	DIFIERE	x86_64	31c0d937d9270fae5f1cc3
   ghidra: undefined8 fn(undefined2 *param_1) { undefined2 in_FPUControlWord; undefined2 in_FPUStatusWord; undefined2 in_FPUTagWord; undefined2 in_FPULastInstructionOpcode; undefined8 in_FPUDataPointer; undefined8 in_FPUInstructionPointer; *param_1 = in_FPUControlWord; param_1[2] = in_FPUStatusWord; param_1[4] = in_FPUTagWord; *(undefined8 *)(param_1 + 10) = in_FPUDataPointer; *(undefined8 *)(param_1 + 6) = in_FPUInstructionPointer; param_1[9] = in_FPULastInstructionOpcode; *(undefined4 *)(param_1 + 0xe) = MXCSR; return 0; }
-  mini  : EXCEPCION AttributeError: 'NoneType' object has no attribute 'kind'
+  mini  : undefined8 entry(long param_1) { uint64_t in_mxcsr; *(undefined4 *)(param_1 + 0x1c) = in_mxcsr; return 0; }
 m14	DIFIERE	x86_64	660fd64424f8f30f104424f8c3
   ghidra: undefined4 fn(undefined4 param_1) { return param_1; }
   mini  : float entry(__m128 float_param_1) { return ((union { uint32_t i; float f; }){ .i = (uint32_t)((uint)((ulong)(float_param_1))) }).f; }
@@ -58,9 +58,9 @@ m18	DIFIERE	x86_64	db6c2408d97424e4ba000c00000b5424e4895424e0d96c24e0d9fcdfe083e
 m19	DIFIERE	x86_64	660fd64424f8f30f104424f8c3
   ghidra: undefined4 fn(undefined4 param_1) { return param_1; }
   mini  : float entry(__m128 float_param_1) { return ((union { uint32_t i; float f; }){ .i = (uint32_t)((uint)((ulong)(float_param_1))) }).f; }
-m20	EXCEPCION	x86_64	db6c2408df7c24f89b488b4424f8c3
+m20	DIFIERE	x86_64	db6c2408df7c24f89b488b4424f8c3
   ghidra: long fn(void) { longdouble in_stack_00000008; return (long)ROUND(in_stack_00000008); }
-  mini  : EXCEPCION AttributeError: 'NoneType' object has no attribute 'kind'
+  mini  : long entry(void) { double fpu_st0_1010 = *(long double *)&param_7; return (int64_t)nearbyintl(fpu_st0_1010); }
 m21	DIFIERE	x86_64	db6c2418d9e0db6c2408c3
   ghidra: void fn(void) { return; }
   mini  : void entry(void) { double fpu_st0_1010 = *(long double *)&param_9; double fpu_st0_1014 = -fpu_st0_1010; double fpu_st0_1016 = *(long double *)&param_7; return; }
@@ -91,9 +91,9 @@ m29	DIFIERE	x86_64	66480f7ec04889fa4889c648c1ee348d8e01fcffff83f932774eb93304000
 m30	DIFIERE	x86_64	db6c2408d9e8d9f3c3
   ghidra: void fn(void) { unkbyte10 in_stack_00000008; fpatan(in_stack_00000008,(longdouble)1); return; }
   mini  : void entry(void) { double fpu_st0_1010 = *(long double *)&param_7; double fpu_st0_1014 = 1.0L; double fpu_st0_1016 = atan2l(fpu_st0_1010,fpu_st0_1014); return; }
-m31	EXCEPCION	x86_64	db6c2418db6c2408d9f59bdfe0a90004000075f4ddd9c3
+m31	DIFIERE	x86_64	db6c2418db6c2408d9f59bdfe0a90004000075f4ddd9c3
   ghidra: void fn(void) { ushort in_FPUStatusWord; do { } while ((in_FPUStatusWord & 0x400) != 0); return; }
-  mini  : EXCEPCION AttributeError: 'NoneType' object has no attribute 'kind'
+  mini  : void entry(void) { uint64_t in_RAX; uint64_t phi_rax_loc_1018; long double phi_x87_st0_loc_1018; uint16_t x87_status_101B; double fpu_st0_1010 = *(long double *)&param_9; double fpu_st0_1014 = *(long double *)&param_7; do { phi_rax_loc_1018 = phi(in_RAX,phi_rax_loc_1018 & ~0xffff | (x87_status_101B & 0xffff) << 0); phi_x87_st0_loc_1018 = phi(*(long double *)&param_7,remainderl(phi_x87_st0_loc_1018,*(long double *)&param_9)); double fpu_st0_1018 = remainderl(phi_x87_st0_loc_1018,*(long double *)&param_9); double fpu_st1_1018 = *(long double *)&param_9; } while ((((uint)(phi_rax_loc_1018 >> 0x10 & 0xffff) << 16 | x87_status_101B) & 0x400) != 0); double fpu_st0_1024 = remainderl(phi_x87_st0_loc_1018,*(long double *)&param_9); return; }
 m32	DIFIERE	x86_64	48b8ffffffffffffff7f488b174821c24823064839d00f93c00fb6c0c3
   ghidra: bool fn(ulong *param_1,ulong *param_2) { return (*param_1 & 0x7fffffffffffffff) <= (*param_2 & 0x7fffffffffffffff); }
   mini  : bool entry(undefined8 *param_1, undefined8 *param_2) { return (*(undefined8 *)param_1 & 0x7fffffffffffffff) <= (0x7fffffffffffffff & *(undefined8 *)param_2); }
@@ -106,9 +106,9 @@ m34	DIFIERE	x86_64	8b5708488b074889d16681e1ff7f6681f9ff7f75334889c248c1ea2089d18
 m35	DIFIERE	x86_64	db6c2408d9e8d9f3c3
   ghidra: void fn(void) { unkbyte10 in_stack_00000008; fpatan(in_stack_00000008,(longdouble)1); return; }
   mini  : void entry(void) { double fpu_st0_1010 = *(long double *)&param_7; double fpu_st0_1014 = 1.0L; double fpu_st0_1016 = atan2l(fpu_st0_1010,fpu_st0_1014); return; }
-m36	EXCEPCION	x86_64	db6c2408df7c24f89b488b4424f8c3
+m36	DIFIERE	x86_64	db6c2408df7c24f89b488b4424f8c3
   ghidra: long fn(void) { longdouble in_stack_00000008; return (long)ROUND(in_stack_00000008); }
-  mini  : EXCEPCION AttributeError: 'NoneType' object has no attribute 'kind'
+  mini  : long entry(void) { double fpu_st0_1010 = *(long double *)&param_7; return (int64_t)nearbyintl(fpu_st0_1010); }
 m37	DIFIERE	x86_64	8b078b1625ffffff7f81e2ffffff7f39c20f93c00fb6c0c3
   ghidra: bool fn(uint *param_1,uint *param_2) { return (*param_1 & 0x7fffffff) <= (*param_2 & 0x7fffffff); }
   mini  : bool entry(uint *param_1, uint *param_2) { return (*(undefined4 *)param_1 & 0x7fffffff) <= (*(undefined4 *)param_2 & 0x7fffffff); }

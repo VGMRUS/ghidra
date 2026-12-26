@@ -613,3 +613,9 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
   - par rdx:rax sin llamadores si la función usa adc/sbb/shld/shrd/mul: total 304→298.
   - par rdx:rax sin llamadores si ambos registros son copias de entradas: total 304→125 (demasiado amplio).
   - ternario con rama de 64 bits → `ulong`: sin efecto.
+
+## 18:11 UTC (2026-12-26) — atómicos (`lock`) por ancho del operando: descartado
+
+- Regla probada: en funciones con `lock`, retorno de 32 bits con operando `lock` de 8/16 bits → `undefined1/undefined2`. Mide v82 27→25 y v81 25→24. Revertida.
+- Causa: los atómicos no se pueden tipar por ancho. Ghidra da `int`, `uint`, `void`, `ulong`, `byte`, `char`, `undefined1` según la operación (`fetch_*` vs `*_fetch`, `store` sin retorno, `cas` → bool) y la signedness. Con la muestra de 60 casos la regla correcta necesita modelar la operación del `lock`, no su ancho.
+- Helper de detección: en capstone el prefijo aparece en el mnemónico (`lock cmpxchg`), no en `op_str`.
