@@ -631,3 +631,9 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Desglose del +32: v78 +16 (familia wcfuncs_l), libm40 +7, v79 +6, corpus120 +1, holdout34 +1, fresh40 +1.
 - Poblaciones nuevas fuera de muestra (v80 n=21, v81 gcc n=40, v82 gcc n=60): **0** de mejora.
 - Lectura: las mejoras son reales en las familias donde se diagnosticaron, pero no se transfieren a objetos nuevos. Para generalizar hay que medir en poblaciones nuevas antes de fijar cada regla.
+
+## 18:21 UTC (2026-12-26) — validación ciega v83 (gcc, n=40, sin ajuste)
+
+- Muestra `s33_v83_gcc40b.json`: 40 hojas de libgcc/libquadmath/libatomic/libbacktrace no usadas en ninguna muestra previa (de 142 disponibles). Validada contra Ghidra 12.2 vivo (40/40).
+- Resultado: retorno **19/40** en el inicio de sesión (`b49998a5`) y en HEAD (`6b3a0727`). Cero transferencia de las mejoras de la sesión.
+- Pool restante de gcc: 102 hojas sin usar (para futuras validaciones).
