@@ -637,3 +637,9 @@ PRIORIDAD para la siguiente hora: modelar retorno en xmm0 (`double`/`float`) y p
 - Muestra `s33_v83_gcc40b.json`: 40 hojas de libgcc/libquadmath/libatomic/libbacktrace no usadas en ninguna muestra previa (de 142 disponibles). Validada contra Ghidra 12.2 vivo (40/40).
 - Resultado: retorno **19/40** en el inicio de sesión (`b49998a5`) y en HEAD (`6b3a0727`). Cero transferencia de las mejoras de la sesión.
 - Pool restante de gcc: 102 hojas sin usar (para futuras validaciones).
+
+## 18:22 UTC (2026-12-26) — caracterización de retornos de 128 bits (sin regla)
+
+- Señal medida en 11 muestras (503 funciones): cuando el último escrito a `rdx` es `mov rdx, <reg>` → 17/26 son `undefined1 [16]` (65 %). Sin esa señal → 8/477.
+- Descartado como regla: 9 de 26 no son de 128 bits, y la señal no dice el tipo base (`long`/`ulong`/`undefined8`). Falta un criterio de par `rdx:rax` que sí sea preciso (ver experimentos previos: 125–298 regresiones).
+- Próximo paso sugerido: validar la señal en pool nuevo de gcc (102 hojas sin usar) antes de tocar `decompiler.py`.
