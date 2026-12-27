@@ -2160,6 +2160,7 @@ class PrintC(PrintLanguage):
         if not self.is_set(Modifier.comma_separate.value) and stmt.kind not in (
             "comment",
             "label",
+            "if_block",
         ):
             self.emit.print(self.SEMICOLON)
 

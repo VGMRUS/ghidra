@@ -1724,6 +1724,10 @@ _IF_GOTO_RE = re.compile(
 )
 _GOTO_RE = re.compile(r"^goto (?P<label>.+);$")
 _PHI_RE = re.compile(r"^(?P<dst>[A-Za-z_][A-Za-z0-9_]*) = phi\((?P<args>.*)\);$")
+# Bloque `if` de una linea ya compuesto (`if (cond) { x = ...; }`, el
+# default+if de los phis de diamante del builder ARM): es un statement
+# compuesto y nunca lleva `;` terminador (Ghidra no imprime `};`).
+_IF_BLOCK_RE = re.compile(r"^if \(.*\) \{ .*; \}$")
 _DECL_RE = re.compile(
     r"^(?P<type>[A-Za-z_][A-Za-z0-9_]*(?:\s*\*)*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?)\s+"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*) = (?P<rhs>.+);$"
@@ -2002,6 +2006,9 @@ class DocumentBuilder:
                 out_name=name,
                 expression=self._expr_from_text(assignment.group("rhs"), op),
             )
+
+        if _IF_BLOCK_RE.match(text):
+            return PrintStatement(kind="if_block", op=op, text=text)
 
         return PrintStatement(kind="raw", op=op, text=text.rstrip().removesuffix(";"))
 
