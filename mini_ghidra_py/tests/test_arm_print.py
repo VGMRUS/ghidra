@@ -400,6 +400,24 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertIn("uVar1 = (ulong)(0 < param_1);", printed)
         self.assertNotIn("(uint8_t)(0 <", printed)
 
+    def test_loop_phi_carried_parameter_is_unsigned(self) -> None:
+        # popcnt del corpus: el parametro entra al phi del contador del
+        # bucle y sus consumidores reales (and/lsr) cuelgan de la salida
+        # del phi — verdad Ghidra 12.2: `int popcnt(uint param_1)`.
+        printed = self.analyze(
+            "e8031f2aa000003409000012007c01530801090ba0ffff35e003082ac0035fd6"
+        )
+        self.assertIn("int entry(uint param_1)", printed)
+
+    def test_untyped_phi_return_is_undefined8(self) -> None:
+        # early_ret del corpus (`if (!a) return 0; return *p;`): el phi
+        # de retorno mezcla una constante y un LOAD sin tipo — verdad
+        # Ghidra 12.2: `undefined8 early_ret(long,undefined8 *)`, y el
+        # local se declara tambien `undefined8`.
+        printed = self.analyze("400000b4200040f9c0035fd6")
+        self.assertIn("undefined8 entry(long param_1,undefined8 *param_2)", printed)
+        self.assertIn("undefined8 uVar1;", printed)
+
 
 if __name__ == "__main__":
     unittest.main()

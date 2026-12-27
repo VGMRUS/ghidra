@@ -2223,3 +2223,16 @@ Segunda mitad de la hora, sobre el cierre anterior (10/47):
 Cierre: exactas 17/47, firma 27/47, cuerpo 18/47; batches 1-8 sin
 regresiones (batch8 4/6); suite completa idéntica a base (el
 conjunto de fallos no se ha movido en toda la hora).
+### Sesión 21 (hora ARM 4, cierre de firmas): unsigned por phi de bucle y retorno `undefined8`
+- `_value_is_unsigned` cruza los phis con arista de retroceso al
+  buscar consumidores uint: la entrada del bucle y la salida del phi
+  son el mismo varnode (popcnt firma `uint param_1`).  Los phis de
+  diamante no cruzan (clampi conserva `int`).
+- El phi de retorno solo tipa si alguna entrada (tras slices/COPYs)
+  produce con op tipado o es otro phi; mezcla de constante+LOAD es
+  `undefined8` (early_ret), y el local sin signo adopta el
+  `undefinedN` del retorno en su declaración.
+- `fsel` queda diagnosticado: el SSA linealiza los brazos del
+  `fcsel` sin phis (infraestructura compartida con x86).
+Cierre hora 4: exactas 17/47, firma 30/47, cuerpo 18/47; batch8
+4/6; suite idéntica a base en todos los incrementos.
