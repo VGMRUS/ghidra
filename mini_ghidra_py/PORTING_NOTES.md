@@ -2153,3 +2153,40 @@ erróneos y se rehizo):
   `divconst`/`bitmask`/`clz2` (ancho de parámetro por uso),
   retorno de `early_ret` (`undefined8` desde LOAD) y el `;` tras
   `}` de los if diamante (viene de `c_ast`, compartido).
+### Sesión 21 (hora ARM 4, s34): familia float completa y censo 10/47
+Cinco incrementos sobre la hora 3:
+(1) Retorno float/double desde el snapshot `arm_vec0` truncado a
+4/8 bytes (antes `return x0_in`); `param_by_byte` resuelve los
+alias `vN`->`qN/dN/sN/zN` del registro SLEIGH acotando por
+`location.size` (los inputs vectoriales se llaman `param_N` sin
+casts) y fold de un solo uso `vN = EXPR; return vN;` ->
+`return EXPR;` en `block_lines`. `fadd_s` exacto.
+(2) Fold float de segundo orden consciente de precedencias
+(sustituye `vN` de un solo uso dentro del `return`, reiniciando
+el escaneo tras cada pliegue) y remapeo del par `fmadd`: pypcode
+expande el FMA como MULT+ADD con los operandos desplazados
+respecto a la SLEIGH de Ghidra (cuyo FLOAT_FMA imprime
+`Ra + Rm * Rn`); `_fmadd_sibling` reconoce el par exigiendo uso
+exclusivo del MULT y suprime su statement. `fmuladdf` exacto.
+(3) Conversiones FP como casts explícitos: `FLOAT_FLOAT2FLOAT`/
+`FLOAT_INT2FLOAT`/`FLOAT_TRUNC` -> `_Expr("cast", destino, ...)`
+(`return (float)param_1;`, `return (int)param_1;`); el engine
+compartido gana el caso `cast` en `_expression_ast` (CCast con el
+tipo destino; antes `unknown_expr_cast`); `_strip_redundant_casts`
+no elide conversiones entre familias int/float (ni por tipo de
+retorno, ancho ni el unwrap final); las conversiones entran en
+`_PURE_OPS` (implied) y `_folded_pieces` pliega un run completo
+de slices seguido de bytes cero (`fcvtzs` de 32 bits en el x0 de
+64 del snapshot). `d2f`/`i2f`/`f2i` exactos.
+(4) Distribución `x - c*x` -> `x*(1-c)` (y simétrica) en
+`_operation_expr`, aceptando `INT_MULT` por constante e
+`INT_LEFT` por constante (llega como `shl`). `submix` exacto.
+(5) Supresión de auto-asignaciones `vN = vN;` de los COPY de
+snapshot (Ghidra nunca las imprime).
+Descartado tras diagnóstico: llamadas (`call_ext`/`call_fp`/
+`tail_wrap`) difieren por quirks de prototipos de Ghidra
+(`ext_fn()` sin args en el vivo estando definido con 1; `tail_wrap`
+inlina el cuerpo del callee), no por contenido; joins de pointee
+para `strchr2`/`atomic_add` demasiado frágiles. Cierre: exactas
+10/47, firma 27/47, cuerpo 11/47; batches 1-8 sin regresiones
+(73/79 utiles, batch8 2/6); suite completa identica a base.
