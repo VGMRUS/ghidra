@@ -29,6 +29,7 @@ and the ``printdoc``/``PrintC`` emission engine.
 from __future__ import annotations
 
 import bisect
+import re
 
 from .arm_decompiler import _ArmRenderer
 from .decompiler import (
@@ -445,6 +446,64 @@ def _fold_empty_if_phi_return(body: list[str]) -> tuple[list[str], str | None, t
                     lines[index:index + 4] = [f"return {condition};"]
                     new_return_type = "bool"
                     removed = (phi_line, return_line)
+                    continue
+        index += 1
+    # Forma diamante ya estructurada por `_diamond_phi_lines`:
+    #   [if (X != 0) { }]  (if vacio opcional del terminator)
+    #   v0 = X;
+    #   if (X != 0) { v0 = 1; }
+    #   return v0;
+    # pliega a `return X != 0;` con tipo bool (mismo caso que arriba
+    # pero tras el fold diamante, que sustituye al phi crudo).
+    index = 0
+    while index < len(lines):
+        start = index
+        cond_opt: str | None = None
+        empty_match = _re.fullmatch(
+            r"if \((.+)\) \{", lines[index].strip()
+        )
+        if (
+            empty_match
+            and index + 1 < len(lines)
+            and lines[index + 1].strip() == "}"
+        ):
+            head = empty_match.group(1).strip()
+            var_match = _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]* != 0", head)
+            if var_match:
+                cond_opt = head
+                index += 2
+        if index + 2 >= len(lines):
+            break
+        assign_match = _re.fullmatch(
+            r"([A-Za-z_][A-Za-z0-9_]*) = (.+);", lines[index].strip()
+        )
+        if_match = _re.fullmatch(
+            r"if \((.+)\) \{ ([A-Za-z_][A-Za-z0-9_]*) = (.+); \}",
+            lines[index + 1].strip(),
+        )
+        return_match = _re.fullmatch(
+            r"(?:/\* 0x[0-9a-fA-F]+ \*/ )?return ([A-Za-z_][A-Za-z0-9_]*);",
+            lines[index + 2].strip(),
+        )
+        if assign_match and if_match and return_match:
+            condition = if_match.group(1).strip()
+            phi_name, phi_a = assign_match.group(1), assign_match.group(2).strip()
+            inner_name = if_match.group(2)
+            phi_b = if_match.group(3).strip()
+            return_name = return_match.group(1)
+            if (
+                phi_name == inner_name == return_name
+                and (cond_opt is None or cond_opt == condition)
+                and _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]* != 0", condition)
+            ):
+                variable = condition.split(" != ")[0].strip()
+                if phi_a == variable and phi_b == "1":
+                    removed = tuple(
+                        line.strip() for line in lines[start:index + 3]
+                    )
+                    lines[start:index + 3] = [f"return {condition};"]
+                    new_return_type = "bool"
+                    index = start
                     continue
         index += 1
     return lines, new_return_type, removed
@@ -1155,11 +1214,7 @@ class ArmArtifactsBuilder:
         self._condition_by_cbranch: dict[tuple[int, int], int] = {}
         for block in self.ssa.blocks:
             for operation in block.operations:
-                if (
-                    operation.opcode != "CBRANCH"
-                    or self._is_internal_branch(operation)
-                    or len(operation.inputs) < 2
-                ):
+                if operation.opcode != "CBRANCH" or len(operation.inputs) < 2:
                     continue
                 cond_ids = operation.inputs[1].values
                 if len(cond_ids) != 1:
@@ -1449,11 +1504,11 @@ class ArmArtifactsBuilder:
                 # incoming puede traer bloque None (entrante desde la
                 # entrada aun sin colocar en bucles de semanticas de
                 # atomicos): se omite en vez de romper el sorted.
+                incoming_blocks = tuple(
+                    sorted(b for b in incoming if b is not None)
+                )
                 incoming_runs = tuple(
-                    tuple(incoming[block])
-                    for block in sorted(
-                        (b for b in incoming if b is not None)
-                    )
+                    tuple(incoming[block]) for block in incoming_blocks
                 )
                 group = {
                     "name": name,
@@ -1462,6 +1517,7 @@ class ArmArtifactsBuilder:
                     "offset": start,
                     "size_bits": span.size * 8,
                     "incoming": incoming_runs,
+                    "incoming_blocks": incoming_blocks,
                 }
                 self._phi_groups.append(group)
                 for value_id in group["bytes"]:
@@ -1503,11 +1559,11 @@ class ArmArtifactsBuilder:
                 for phi in members:
                     for block, value_id in phi.incoming:
                         incoming_u.setdefault(block, []).append(value_id)
+                incoming_blocks_u = tuple(
+                    sorted(b for b in incoming_u if b is not None)
+                )
                 incoming_runs_u = tuple(
-                    tuple(incoming_u[block])
-                    for block in sorted(
-                        (b for b in incoming_u if b is not None)
-                    )
+                    tuple(incoming_u[block]) for block in incoming_blocks_u
                 )
                 group = {
                     "name": name,
@@ -1516,10 +1572,79 @@ class ArmArtifactsBuilder:
                     "offset": members[0].location.offset,
                     "size_bits": len(members) * 8,
                     "incoming": incoming_runs_u,
+                    "incoming_blocks": incoming_blocks_u,
                 }
                 self._phi_groups.append(group)
                 for value_id in group["bytes"]:
                     self._phi_group_of_byte[value_id] = group
+
+    def _diamond_phi_lines(self, group, rendered: list[str]) -> list[str] | None:
+        """Estructura un phi de diamante como ``default + if`` (estilo Ghidra).
+
+        Patron: bloque guard A termina en CBRANCH con sucesores {B, J};
+        J es el join del phi (2 predecesores = los 2 entrantes) y B cae
+        en J.  Ghidra imprime el entrante de A primero y el de B bajo el
+        ``if`` de la condicion que lleva A->B (p. ej. el guard de
+        division ``iVar1 = 0; if (p2 != 0) { iVar1 = p1 / p2; }`` o el
+        ``csel`` de una instruccion).  La polaridad se resuelve por el
+        sucesor fallthrough (primer op = ultimo op de A + 1) y la
+        negacion reutiliza la tabla RuleBoolNegate via `_collapse_bool`.
+        """
+        blocks = group.get("incoming_blocks") or ()
+        if len(blocks) != 2 or len(rendered) != 2:
+            return None
+        join_id = group["block_id"]
+        by_id = self.ssa.block_by_id
+        join_block = by_id.get(join_id)
+        if join_block is None or set(join_block.predecessors) != set(blocks):
+            return None
+        for pos_a, a_id in enumerate(blocks):
+            b_id = blocks[1 - pos_a]
+            a_block = by_id.get(a_id)
+            b_block = by_id.get(b_id)
+            if a_block is None or b_block is None:
+                continue
+            if set(a_block.successors) != {join_id, b_id}:
+                continue
+            if join_id not in b_block.successors:
+                continue
+            if not a_block.operations:
+                continue
+            cbranch = a_block.operations[-1]
+            if cbranch.opcode != "CBRANCH":
+                continue
+            # Fallthrough = sucesor cuyo primer op sigue al CBRANCH.
+            fallthrough = None
+            for succ_id in a_block.successors:
+                succ = by_id.get(succ_id)
+                if succ is not None and succ.operations:
+                    if succ.operations[0].index == cbranch.index + 1:
+                        fallthrough = succ_id
+                        break
+            if fallthrough is None:
+                continue
+            condition = self._cbranch_condition(cbranch)
+            if fallthrough == b_id:
+                # A->B es fallthrough: condicion negada.
+                condition = self._collapse_bool(
+                    _Expr("unary", "boolnot", (condition,), condition.bits)
+                )
+            cond_text = self._render_expr(condition)
+            if "!(" in cond_text:
+                continue
+            # La negacion conserva el ancho del INT_EQUAL original y
+            # el renderer viste el cero con cast (`(ulong)0`); Ghidra
+            # imprime el cero pelado en estas condiciones.
+            cond_text = re.sub(
+                r"\((?:ulong|long|uint|int)\)0(?![\d(])", "0", cond_text
+            )
+            default_text = rendered[pos_a]
+            branch_text = rendered[1 - pos_a]
+            return [
+                f"{group['name']} = {default_text};",
+                f"if ({cond_text}) {{ {group['name']} = {branch_text}; }}",
+            ]
+        return None
 
     def _phi_run_expr(self, ids) -> _Expr | None:
         """Reassembly of one whole phi-group's bytes is the group variable."""
@@ -2757,11 +2882,16 @@ class ArmArtifactsBuilder:
                 for group in self._phi_groups:
                     if group["block_id"] != ssa_block.identifier:
                         continue
-                    rendered = ", ".join(
+                    rendered_list = [
                         self._render_expr(self._pieces_expr(run, group["size_bits"]))
                         for run in group["incoming"]
-                    )
-                    block_lines.append(f"{group['name']} = phi({rendered});")
+                    ]
+                    diamond = self._diamond_phi_lines(group, rendered_list)
+                    if diamond is not None:
+                        block_lines.extend(diamond)
+                    else:
+                        rendered = ", ".join(rendered_list)
+                        block_lines.append(f"{group['name']} = phi({rendered});")
                 for operation in ssa_block.operations:
                     self._operation_lines(operation, block_lines, call_records)
             if call_records:
@@ -2794,16 +2924,24 @@ class ArmArtifactsBuilder:
             # param_1) { return param_1 != 0; }`).
             if fold_removed is not None:
                 import re as _re
-                phi_text, return_text = fold_removed
+                # `fold_removed` son los textos de linea eliminados por
+                # el pliegue (phi/if/assign y el return original).
+                removed_texts = {t.strip() for t in fold_removed}
+                bare_texts = {
+                    _re.sub(r"^/\* 0x[0-9a-fA-F]+ \*/\s*", "", t).strip()
+                    for t in removed_texts
+                }
                 # El texto del record del return no lleva el prefijo de
                 # direccion del body (`/* 0x100c */ return v0;`): comparar
                 # sin ese prefijo.
-                bare_return = _re.sub(r"^/\* 0x[0-9a-fA-F]+ \*/\s*", "", return_text).strip()
+                bare_return = _re.sub(
+                    r"^/\* 0x[0-9a-fA-F]+ \*/\s*", "", fold_removed[-1]
+                ).strip()
                 for start, records in list(statements_by_block.items()):
                     new_records = []
                     for record in records:
                         text = record.text.strip()
-                        if text == phi_text.strip() or text == bare_return:
+                        if text in removed_texts or text in bare_texts:
                             continue
                         new_records.append(record)
                     if len(new_records) != len(records):
