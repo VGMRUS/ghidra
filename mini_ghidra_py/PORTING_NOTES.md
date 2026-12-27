@@ -2327,11 +2327,18 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   bytes no escritos de un operando colapsan a un termino, como un
   varnode del original; un operando constante de mini cuenta un
   termino); los candidatos COPY de snapshot quedan exentos.
-  Desviaciones deliberadas: ni la remocion dura de `baseExplicit`
-  ni `multipleInteraction` (coreaction.cc:3148/3236): la
-  condensacion textual de condiciones de mini consume esos valores
-  como implicitos y aplicarlas regresaba signum/sdivf/udivf/umodf/
-  early_ret (verificado y revertido durante la hora).
+  Desviaciones deliberadas: la remocion dura de `baseExplicit`
+  (coreaction.cc:3148) NO se aplica. Se probo dos veces en la hora
+  (con el conteo de descendientes sin deduplicar, y despues ya
+  deduplicado por valor entero e incluso excluyendo BOOL_NEGATE del
+  conteo): ambas regresan 14 tests ARM rompiendo
+  signum/sdivf/udivf/umodf/early_ret/clampi, porque el SSA de mini
+  materializa mas ops intermedias por semantica que el pcode de
+  Ghidra y la condensacion textual de condiciones consume esos
+  valores como implicitos. `multipleInteraction` (3236) SI se
+  porto en el inc. 10 sin regresiones. Tambien queda sin portar el
+  test de interseccion de covers de `checkImpliedCover`
+  (ActionMarkImplied, coreaction.cc:3518).
   Efecto medible: `bswap32` materializa el intermedio de doble uso.
 - Censo ARM al inc. 8: 19/47 exactas, 32/47 firmas, 22/47 cuerpos
   (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
@@ -2340,8 +2347,10 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   storefields). Suite completa identica a la baseline (23F) en cada
   incremento; ARM: 143 passed. El censo x86 (425/543) no se rehizo:
   la evidencia de no-regresion es la suite identica por incremento.
-- Backlog con referencia al original: (a) fases restantes de
-  ActionMarkExplicit + la fusion de varnodes (union) que en Ghidra
+- Backlog con referencia al original: (a) la remocion dura de
+  `baseExplicit` (descartada con evidencia en el inc. 8), el test
+  de covers de `checkImpliedCover` y la fusion de varnodes (union)
+  que en Ghidra
   coalesce el phi de `clampi` con `param_2` y da el retorno `int`
   de `switchv`; (b) el `if (C) { }` vacio de `early_ret` en el
   documento (lo regenera el terminador cbranch del guard; en el
