@@ -379,7 +379,7 @@ class TypeDatabase:
         # cast `(uchar)` en el printer de texto.
         add("byte", TypeKind.INTEGER, 1, signed=False)
         add("uchar", TypeKind.INTEGER, 1, signed=False)
-        for width in range(1, 9):
+        for width in (*range(1, 9), 16):
             add(f"undefined{width}", TypeKind.UNKNOWN, width, signed=False)
         # 128-bit integers are known unconditionally: helper signatures
         # (e.g. __aeabi_ldivmod's r0-r3 pair) reference them on 32-bit too.

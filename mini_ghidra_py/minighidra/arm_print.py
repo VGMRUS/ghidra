@@ -1446,8 +1446,14 @@ class ArmArtifactsBuilder:
                 for phi in members:
                     for block, value_id in phi.incoming:
                         incoming.setdefault(block, []).append(value_id)
+                # incoming puede traer bloque None (entrante desde la
+                # entrada aun sin colocar en bucles de semanticas de
+                # atomicos): se omite en vez de romper el sorted.
                 incoming_runs = tuple(
-                    tuple(incoming[block]) for block in sorted(incoming)
+                    tuple(incoming[block])
+                    for block in sorted(
+                        (b for b in incoming if b is not None)
+                    )
                 )
                 group = {
                     "name": name,
@@ -1456,6 +1462,60 @@ class ArmArtifactsBuilder:
                     "offset": start,
                     "size_bits": span.size * 8,
                     "incoming": incoming_runs,
+                }
+                self._phi_groups.append(group)
+                for value_id in group["bytes"]:
+                    self._phi_group_of_byte[value_id] = group
+            # Temporales unique de semánticas con rama interna (`csel`):
+            # el phi del temporal compartido (``temp = Xn`` en un brazo,
+            # ``temp = Xm`` en el otro) se agrupa igual que un registro
+            # para imprimir una sola fusión y plegar su reensamblado.
+            unique_located = [
+                phi
+                for phi in phis
+                if phi.location is not None and phi.location.space == "unique"
+            ]
+            unique_located.sort(
+                key=lambda phi: (
+                    phi.location.scope_address or 0,
+                    phi.location.offset,
+                )
+            )
+            unique_runs: list[list] = []
+            for phi in unique_located:
+                if (
+                    unique_runs
+                    and phi.location.scope_address
+                    == unique_runs[-1][-1].location.scope_address
+                    and phi.location.offset
+                    == unique_runs[-1][-1].location.offset + 1
+                ):
+                    unique_runs[-1].append(phi)
+                else:
+                    unique_runs.append([phi])
+            for members in unique_runs:
+                if len(members) < 2:
+                    continue
+                name = self._resolve_alias(
+                    self.renderer.name_of(members[0].output_value)
+                )
+                incoming_u: dict[int, list] = {}
+                for phi in members:
+                    for block, value_id in phi.incoming:
+                        incoming_u.setdefault(block, []).append(value_id)
+                incoming_runs_u = tuple(
+                    tuple(incoming_u[block])
+                    for block in sorted(
+                        (b for b in incoming_u if b is not None)
+                    )
+                )
+                group = {
+                    "name": name,
+                    "block_id": block_id,
+                    "bytes": tuple(phi.output_value for phi in members),
+                    "offset": members[0].location.offset,
+                    "size_bits": len(members) * 8,
+                    "incoming": incoming_runs_u,
                 }
                 self._phi_groups.append(group)
                 for value_id in group["bytes"]:

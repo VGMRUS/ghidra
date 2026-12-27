@@ -985,6 +985,23 @@ class SSAHeritage:
             and instruction.address in self._no_return_calls
         ):
             return
+        # Fallthrough intra-instruccion: si este micro-bloque no es el
+        # ultimo segmento de su instruccion, el sucesor es el segmento
+        # siguiente dentro de la misma instruccion. Sin esto, el
+        # segmento fallthrough de un `csel` (``temp = Xm``) saltaba a
+        # la siguiente instruccion perdiendo el join `x0 = temp` y el
+        # phi del temporal compartido (el destino del CBRANCH).
+        pcode = (
+            item.sleigh.ops
+            if item.sleigh is not None and not item.sleigh.error
+            else ()
+        )
+        if instruction is not None and item.operation_end < len(pcode):
+            self._add_edge(
+                item.identifier,
+                self._op_to_block.get((instruction.address, item.operation_end)),
+            )
+            return
         if instruction is not None:
             next_instruction = self._instruction_next.get(instruction.address)
             if next_instruction is not None:
