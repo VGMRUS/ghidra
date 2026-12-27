@@ -2391,29 +2391,25 @@ class ArmArtifactsBuilder:
                     total &= (1 << bits) - 1
                 left = left.args[0]
                 right = _const(total, bits)
-            if opcode == "INT_SUB":
-                # `x - 4*x` -> `x * -3` (y `4*x - x` -> `3*x`): Ghidra
-                # distribuye la resta sobre el producto de factor
-                # constante con el mismo operando (verdad Ghidra 12.2:
-                # `a - b * 3` se imprime `param_2 * -3 + param_1`).
+            if opcode in {"INT_SUB", "INT_ADD"}:
+                # `x - 4*x` -> `x * -3`, `x + 2*x` -> `x * 3` (y los casos
+                # simetricos): Ghidra distribuye suma/resta sobre el
+                # producto de factor constante con el mismo operando
+                # (verdad Ghidra 12.2: `a - b * 3` -> `param_2 * -3 +
+                # param_1`; `param_1 * 3 + 1` para `x + x * 2 + 1`).
                 def _base_var(node):
                     while node.kind in {"trunc", "zext", "sext"} and node.args:
                         node = node.args[0]
                     return node if node.kind == "var" else None
 
-                def _same_var(node):
-                    base = _base_var(node)
-                    left_base = _base_var(left)
-                    return (
-                        base is not None
-                        and left_base is not None
-                        and str(base.value) == str(left_base.value)
-                    )
-
-                def _const_factor(mul_node):
+                def _const_factor_of(mul_node, target_node):
                     # Factor constante de `x * c` o de `x << k` (el shift
                     # por constante llega como shl y Ghidra lo trata como
-                    # multiplicacion por 2^k al distribuir).
+                    # multiplicacion por 2^k al distribuir), con x el
+                    # mismo varnode que target_node.
+                    target_base = _base_var(target_node)
+                    if target_base is None:
+                        return None
                     if mul_node.kind != "op" or len(mul_node.args) != 2:
                         return None
                     if mul_node.value == _BINARY_OPS["INT_MULT"]:
@@ -2425,33 +2421,33 @@ class ArmArtifactsBuilder:
                     else:
                         return None
                     a0, a1 = mul_node.args
-                    if _base_var(a0) is not None and _same_var(a0) and a1.kind in {"const", "const_unsigned"}:
-                        return fac(int(a1.value or 0))
-                    if _base_var(a1) is not None and _same_var(a1) and a0.kind in {"const", "const_unsigned"}:
-                        return fac(int(a0.value or 0))
+                    for var_arg, const_arg in ((a0, a1), (a1, a0)):
+                        var_base = _base_var(var_arg)
+                        if (
+                            var_base is not None
+                            and str(var_base.value) == str(target_base.value)
+                            and const_arg.kind in {"const", "const_unsigned"}
+                        ):
+                            return fac(int(const_arg.value or 0))
                     return None
 
-                factor = _const_factor(right)
-                if factor is not None and _base_var(left) is not None:
+                sign = 1 if opcode == "INT_ADD" else -1
+                factor = _const_factor_of(right, left)
+                if factor is not None:
                     return _binary(
-                        _BINARY_OPS["INT_MULT"], left, _const(1 - factor, bits), bits
+                        _BINARY_OPS["INT_MULT"],
+                        left,
+                        _const(1 + sign * factor, bits),
+                        bits,
                     )
-                if left.kind == "op":
-                    factor = _const_factor(left)
-                    if factor is not None and _base_var(right) is not None:
-                        mul_var = next(
-                            (a for a in left.args if _base_var(a) is not None),
-                            None,
-                        )
-                        if mul_var is not None and str(
-                            _base_var(mul_var).value
-                        ) == str(_base_var(right).value):
-                            return _binary(
-                                _BINARY_OPS["INT_MULT"],
-                                right,
-                                _const(factor - 1, bits),
-                                bits,
-                            )
+                factor = _const_factor_of(left, right)
+                if factor is not None:
+                    return _binary(
+                        _BINARY_OPS["INT_MULT"],
+                        right,
+                        _const(factor + sign, bits),
+                        bits,
+                    )
             # Los smart constructors pliegan identidades (x + 0 -> x) ANTES
             # de cualquier marca, como en Ghidra (RuleAdd0 corre antes de
             # ActionSetCasts/markExplicitUnsigned).  La marca se aplica solo
@@ -3375,7 +3371,12 @@ class ArmArtifactsBuilder:
             if call_records:
                 self.calls.setdefault(start, []).extend(call_records)
             block_lines = [self._symbolize_globals(line) for line in block_lines]
-            if self.signature.return_type in {"float", "double"}:
+            if self.signature.return_type not in {"", "void"}:
+                # Un local de un solo uso que solo alimenta el return se
+                # inlinea tambien en retornos enteros (el ADD final de
+                # nested_if): Ghidra lo marca implied y no lo materializa
+                # (`return param_3 + lVar2;`), aunque su uso llegue por
+                # el COPY del snapshot y no cuente para ActionMarkImplied.
                 block_lines = _fold_float_single_use_return(block_lines)
             body.extend(block_lines)
             self._block_terminator(ssa_blocks, body, block_starts, next_start)
