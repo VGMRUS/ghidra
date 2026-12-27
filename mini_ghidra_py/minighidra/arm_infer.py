@@ -1158,6 +1158,7 @@ def _integer_register_parameters(
                 if ssa is not None
                 else None
             )
+            forwarded_typed = False
             if forwarded_semantic and forwarded_semantic <= {
                 "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "COPY", "SUBPIECE",
             }:
@@ -1179,7 +1180,8 @@ def _integer_register_parameters(
                 if store_width is not None:
                     effective = min(effective, store_width)
                 slot_type = _signed_type_name(effective, not folded_unsigned)
-            if store_width is not None:
+                forwarded_typed = True
+            if store_width is not None and not forwarded_typed:
                 # Recorte al ancho del store (ver _store_only_width).
                 slot_type = f"undefined{store_width}"
             sext_width = (
