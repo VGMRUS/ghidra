@@ -1899,6 +1899,7 @@ def _output_has_semantic_use(
     return_value_ids: set[int],
     ssa: SSAFunction,
     seen: set[int] | None = None,
+    _phi_users: dict[int, list[int]] | None = None,
 ) -> bool:
     """Ghidra 12.2 funde los flags en su SLEIGH (el p-code va directo a
     INT_SLESS/INT_LESS), mientras que el IR del mini emite ops de flag para
@@ -1908,11 +1909,26 @@ def _output_has_semantic_use(
     `long,long` aunque el INT_LESSEQUAL del flag C exista en el IR)."""
     if seen is None:
         seen = set()
+    if _phi_users is None:
+        # Aristas inversas de phis (entrante -> salida del phi): sin
+        # ellas, la cadena se corta en un phi de diamante (p. ej. el
+        # resultado de INT_SDIV alimenta el phi del guard y de ahi un
+        # INT_ZEXT; el uso semantico no se alcanzaba y el parametro
+        # dividendo se tipaba undefined8).
+        _phi_users = {}
+        for phi in getattr(ssa, "phis", ()) or ():
+            for _blk, inc in phi.incoming:
+                _phi_users.setdefault(inc, []).append(phi.output_value)
     if value_id in seen:
         return False
     seen.add(value_id)
     if value_id in return_value_ids:
         return True
+    for out_id in _phi_users.get(value_id, ()):
+        if _output_has_semantic_use(
+            out_id, users, return_value_ids, ssa, seen, _phi_users
+        ):
+            return True
     value = ssa.value(value_id)
     if value is not None and value.source is not None and value_id in return_value_ids:
         return True
@@ -1925,13 +1941,13 @@ def _output_has_semantic_use(
             if user.opcode != "COPY":
                 return True
             if user.output_value is not None and _output_has_semantic_use(
-                user.output_value, users, return_value_ids, ssa, seen
+                user.output_value, users, return_value_ids, ssa, seen, _phi_users
             ):
                 return True
         else:
             # slice: sigue hacia arriba.
             if _output_has_semantic_use(
-                user.identifier, users, return_value_ids, ssa, seen
+                user.identifier, users, return_value_ids, ssa, seen, _phi_users
             ):
                 return True
     return False
@@ -1956,8 +1972,19 @@ def _user_opcodes(
     excluded_ops = excluded_ops or set()
     seen: set[int] = set(value_ids)
     frontier: list[int] = list(value_ids)
+    # Aristas inversas de phis: el valor fluye a traves del phi hasta
+    # sus consumidores (p. ej. el INT_UDIV del guard alimenta el phi
+    # del retorno; sin cruzar el phi su metatype uint se perdia).
+    phi_outs: dict[int, list[int]] = {}
+    for phi in getattr(ssa, "phis", ()) or ():
+        for _blk, inc in phi.incoming:
+            phi_outs.setdefault(inc, []).append(phi.output_value)
     while frontier:
         value_id = frontier.pop()
+        for out_id in phi_outs.get(value_id, ()):
+            if out_id not in seen:
+                seen.add(out_id)
+                frontier.append(out_id)
         for user in users.get(value_id, ()):
             if isinstance(user, int):
                 continue
@@ -2007,9 +2034,38 @@ def _value_is_unsigned(
         _UINT_INPUT_OPCODES
     ):
         return True
-    for value_id in value_ids:
-        node = defs_by_output.get(value_id)
-        if node is None or node.opcode not in _UINT_OUTPUT_OPCODES:
+    # Productor mas cercano hacia atras por slices y phis, atravesando
+    # ops transparentes (COPY/ZEXT/SEXT/SUBPIECE conservan el tipo): el
+    # snapshot de retorno de udivf son slices de un phi cuyo entrante
+    # produce INT_UDIV (metatypeOut uint) -> `uint`; en popcnt el
+    # productor cercano es un INT_ADD con signo -> `int` (un AND mas
+    # lejos en la cadena no debe imponer unsigned).
+    phi_incoming: dict[int, list[int]] = {}
+    for phi in getattr(ssa, "phis", ()) or ():
+        for _blk, inc in phi.incoming:
+            phi_incoming.setdefault(phi.output_value, []).append(inc)
+    producers = []
+    seen_ids: set[int] = set()
+    frontier = list(value_ids)
+    while frontier:
+        vid = frontier.pop()
+        if vid in seen_ids:
+            continue
+        seen_ids.add(vid)
+        val = ssa.value(vid)
+        if val is not None and val.source is not None:
+            frontier.append(val.source)
+        frontier.extend(phi_incoming.get(vid, ()))
+        node = defs_by_output.get(vid)
+        if node is None:
+            continue
+        if node.opcode in {"COPY", "INT_ZEXT", "INT_SEXT", "SUBPIECE"}:
+            for inp in node.inputs or ():
+                frontier.extend(inp.values)
+            continue
+        producers.append(node)
+    for node in producers:
+        if node.opcode not in _UINT_OUTPUT_OPCODES:
             continue
         if node.output_value is not None and excluded_ops and (
             node.output_value in excluded_ops
