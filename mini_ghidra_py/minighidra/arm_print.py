@@ -2842,8 +2842,24 @@ class ArmArtifactsBuilder:
                     store_type = "undefined4"
                 else:
                     store_type = "undefined8"
-                pointer_text = self._render_expr(pointer)
-                pointer_text = self._cast_pointer_arithmetic(pointer_text)
+                if self._expr_is_signed(value):
+                    # Valor con signo (p.ej. trunc de un `int`): Ghidra
+                    # tipa el destino con el nombre con signo
+                    # (`*(short *)(param_1 + 4) = (short)param_2 + 1`,
+                    # verdad Ghidra 12.2 sobre storefields), no
+                    # undefinedN; el cast del valor se empuja al
+                    # operando en un ADD con constante.
+                    store_type = {
+                        8: "char",
+                        16: "short",
+                        32: "int",
+                        64: "long",
+                    }.get(store_bits, store_type)
+                    value = self._store_signed_cast(value, store_bits)
+                pointer_text = self._scale_store_pointer(pointer)
+                if pointer_text is None:
+                    pointer_text = self._render_expr(pointer)
+                    pointer_text = self._cast_pointer_arithmetic(pointer_text)
                 # Ghidra nombra los stores dword a una direccion literal sin
                 # simbolo como `_DAT_<hex8>` y los imprime sin cast (verdad
                 # Ghidra 12.2 capturada sobre t_taken x86: `_DAT_00003011 =
@@ -2921,6 +2937,105 @@ class ArmArtifactsBuilder:
             self._append_statement(
                 block_lines, address, f"pcode_{opcode.lower()}({rendered});"
             )
+
+    def _expr_is_signed(self, expression: _Expr) -> bool:
+        """True si el primer var del arbol esta tipado con signo.
+
+        No se desciende a los args de un `load` (la direccion no tipa
+        el valor cargado: `*(undefined4 *)… = *(undefined4 *)(param_2
+        + 0x20)` lleva cast undefined aunque param_2 sea `long`).
+        """
+        type_map = self._variable_type_map()
+        stack = [expression]
+        while stack:
+            expr = stack.pop()
+            if expr is None or expr.kind == "load":
+                continue
+            if expr.kind == "var":
+                return type_map.get(str(expr.value)) in {
+                    "int",
+                    "long",
+                    "short",
+                    "char",
+                }
+            stack.extend(expr.args or ())
+        return False
+
+    def _store_signed_cast(self, value: _Expr, store_bits: int) -> _Expr:
+        """Cast con signo del valor almacenado, empujado a traves de un
+        ADD con constante (`(short)param_2 + 1` en vez de
+        `(short)(param_2 + 1)`, verdad Ghidra 12.2)."""
+        target = {8: "char", 16: "short"}.get(store_bits)
+        if target is None:
+            return value
+
+        def peel(expr):
+            while (
+                expr is not None
+                and expr.kind in {"cast", "trunc", "sext", "zext"}
+                and expr.args
+            ):
+                expr = expr.args[0]
+            return expr
+
+        inner = peel(value)
+        if inner is None:
+            return value
+        if (
+            inner.kind == "op"
+            and inner.value == "add"
+            and len(inner.args) == 2
+        ):
+            first, second = inner.args
+            first_const = first.kind in {"const", "const_unsigned"}
+            second_const = second.kind in {"const", "const_unsigned"}
+            if first_const != second_const:
+                casted = _Expr(
+                    "cast", target, (peel(second if first_const else first),), store_bits
+                )
+                # _Expr crudo, sin la armonizacion de _binary (que
+                # reanade casts (uint)(ushort) sobre el operando).
+                if first_const:
+                    return _Expr("op", "add", (first, casted), inner.bits)
+                return _Expr("op", "add", (casted, second), inner.bits)
+        return _Expr("cast", target, (inner,), store_bits)
+
+    def _scale_store_pointer(self, pointer: _Expr) -> str | None:
+        """Offset escalado por el pointee: `param_1 + 4` para
+        `(long)param_1 + 0x10` con `param_1: undefined4 *` (verdad
+        Ghidra 12.2 sobre storefields)."""
+        expr = pointer
+        while (
+            expr is not None
+            and expr.kind in {"cast", "trunc", "sext", "zext"}
+            and expr.args
+        ):
+            expr = expr.args[0]
+        if (
+            expr is None
+            or expr.kind != "op"
+            or expr.value != "add"
+            or len(expr.args) != 2
+        ):
+            return None
+        base, offset = expr.args
+        while (
+            base is not None
+            and base.kind in {"cast", "trunc", "sext", "zext"}
+            and base.args
+        ):
+            base = base.args[0]
+        if base is None or base.kind != "var":
+            return None
+        if offset.kind not in {"const", "const_unsigned"}:
+            return None
+        pointee = self._pointer_parameters().get(str(base.value))
+        off = int(offset.value or 0)
+        if not pointee or off == 0 or off % pointee != 0:
+            return None
+        index = off // pointee
+        index_text = str(index) if index < 10 else hex(index)
+        return f"{self._render_expr(base)} + {index_text}"
 
     # -- terminators -----------------------------------------------------
 
