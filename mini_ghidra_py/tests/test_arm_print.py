@@ -240,6 +240,42 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertIn("return param_1 < 0;", printed)
         self.assertNotIn("(uint64_t)(uint8_t)", printed)
 
+    def test_pair_load_typed_pointer_and_subscript(self) -> None:
+        # ldr x8,[x0]; ldr x9,[x0,#8]; add x0,x8,x9; ret — verdad
+        # Ghidra 12.2: `long fn(long *param_1) { return *param_1 +
+        # param_1[1]; }` (pointee resuelto a `long` por el uso
+        # aritmetico; subindice solo con puntero tipado).
+        printed = self.analyze("020c40a94000038bc0035fd6")
+        self.assertIn("long *param_1", printed)
+        self.assertIn("return *param_1 + param_1[1];", printed)
+
+    def test_entry_stack_byte_load_is_in_stack_local(self) -> None:
+        # ldrb w0,[sp]; ret — verdad Ghidra 12.2: `undefined1 fn(void)
+        # { undefined1 in_stack_00000000; return
+        # in_stack_00000000; }` (slot local AAPCS64, sin parametros).
+        printed = self.analyze("e0034039c0035fd6")
+        self.assertIn("undefined1 in_stack_00000000;", printed)
+        self.assertIn("return in_stack_00000000;", printed)
+        self.assertNotIn("param_1", printed)
+
+    def test_byte_load_compare_char_pointer_and_char_literal(self) -> None:
+        # ldrb w0,[x0]; cmp w0,#0; cset w0,eq; ret — verdad Ghidra
+        # 12.2: `bool fn(char *param_1) { return *param_1 == '\0'; }`
+        # (pointee `char` por la comparacion; extension implicita sin
+        # cast; literal de caracter para la constante).
+        printed = self.analyze("000040391f000071e0179f1ac0035fd6")
+        self.assertIn("char *param_1", printed)
+        self.assertIn(r"return *param_1 == '\0';", printed)
+
+    def test_store_only_parameter_narrows_to_store_width(self) -> None:
+        # strb w1,[x0,#3]; ret — verdad Ghidra 12.2: `void fn(long
+        # param_1,undefined1 param_2) { *(undefined1 *)(param_1 + 3) =
+        # param_2; return; }` (el parametro se recorta al ancho del
+        # store destino).
+        printed = self.analyze("010c0039c0035fd6")
+        self.assertIn("undefined1 param_2", printed)
+        self.assertIn("*(undefined1 *)(param_1 + 3) = param_2;", printed)
+
 
 if __name__ == "__main__":
     unittest.main()

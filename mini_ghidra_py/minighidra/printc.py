@@ -1391,7 +1391,17 @@ class PrintC(PrintLanguage):
                 widths.append(arg_type.size * 8)
             else:
                 widths.append(arg.bits or 0)
-        width = max(widths + [node.bits, 32])
+        all_typed = all(
+            getattr(arg, "ctype", None) is not None
+            and getattr(arg.ctype, "size", None)
+            for arg in args
+        )
+        # Con ambos operandos ya tipados manda su ancho real (sin el suelo
+        # de 32 bits): `char` contra constante `char` no lleva cast
+        # (verdad Ghidra 12.2: `ldrsb x0,[x0]; cmp x0,#0; cset w0,lt` ->
+        # `return *param_1 < '\0';`). El suelo de 32 solo cubre operandos
+        # sin tipo declarado.
+        width = max(widths + [node.bits, 8 if all_typed else 32])
         signed = node.name in self._SIGNED_COMPARISONS
         if resolver is None or not signed and node.name not in self._UNSIGNED_COMPARISONS:
             self.op_binary_token(token, node, op)
@@ -1407,7 +1417,14 @@ class PrintC(PrintLanguage):
         # so that args[0] is printed first, exactly like Ghidra's opBinary.
         for arg in reversed(args):
             arg_type = getattr(arg, "ctype", None)
-            if arg_type is not None and getattr(arg_type, "name", None) == ctype.name:
+            if arg_type is not None and (
+                getattr(arg_type, "name", None) == ctype.name
+                or (
+                    arg_type.size == ctype.size
+                    and bool(getattr(arg_type, "signed", False))
+                    == bool(getattr(ctype, "signed", False))
+                )
+            ):
                 self.push_node(arg, node, self.mods)
             elif arg.kind in ("const", "int", "integer") and _constant_fits_print(
                 arg, ctype
