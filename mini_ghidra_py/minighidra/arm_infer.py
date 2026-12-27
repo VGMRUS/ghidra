@@ -2063,7 +2063,7 @@ def _value_is_unsigned(
                 check_ids.add(out_id)
                 frontier.append(out_id)
     if _user_opcodes(ssa, value_ids, excluded_ops=excluded_ops).intersection(
-        _UINT_INPUT_OPCODES
+        _UINT_INPUT_OPCODES - {"INT_ZEXT"}
     ):
         return True
     # El ensanchado del propio valor del bucle (INT_ZEXT w->x para un
