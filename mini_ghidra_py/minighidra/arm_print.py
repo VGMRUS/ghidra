@@ -217,6 +217,12 @@ def _constant_fits(value: int, type_name: str) -> bool:
     return -limit <= value < limit
 
 
+_IMPLIED_EXTENSION_TEXT_OPS = frozenset(
+    {"add", "sub", "mul", "udiv", "and", "or", "xor", "eq", "ne",
+     "ult", "ule", "slt", "sle"}
+)
+
+
 def _elide_redundant_casts(
     expression: _Expr, var_types: dict[str, str]
 ) -> _Expr:
@@ -283,6 +289,34 @@ def _strip_redundant_casts(
             return _Expr(node.kind, node.value, (inner,), node.bits)
         if node.args:
             args = tuple(strip(arg) for arg in node.args)
+            # Extension implicita (cast.cc::isExtensionCastImplied) en la
+            # ruta de texto: cadena zext/sext/trunc sobre un LOAD (incluido
+            # un slot in_stack_*) alimentando un op binario junto a una
+            # constante o variable se imprime sin cast (verdad Ghidra
+            # 12.2: slot byte + 1 -> `in_stack_00000000 + 1`).
+            if (
+                node.kind == "op"
+                and str(node.value) in _IMPLIED_EXTENSION_TEXT_OPS
+                and len(args) == 2
+            ):
+                unwrapped = []
+                for position, arg in enumerate(args):
+                    other = args[1 - position]
+                    base = arg
+                    while base.kind in {"zext", "sext", "trunc"} and base.args:
+                        base = base.args[0]
+                    if (
+                        base.kind == "load"
+                        and base is not arg
+                        and other.kind in {"const", "var"}
+                        and arg.bits
+                        and base.bits
+                        and arg.bits > base.bits
+                    ):
+                        unwrapped.append(base)
+                    else:
+                        unwrapped.append(arg)
+                args = tuple(unwrapped)
             if args != node.args:
                 return _Expr(node.kind, node.value, args, node.bits)
         return node
@@ -556,6 +590,7 @@ class ArmArtifactsBuilder:
         (``pushPartialSymbol``/``unnamedField`` de printc.cc).
         """
         accesses: list[tuple[int, int]] = []
+        load_outputs: dict[int, list[int]] = {}
         for operation in self.ssa.operations:
             if operation.opcode == "LOAD" and len(operation.inputs) >= 2:
                 address = (
@@ -569,6 +604,10 @@ class ArmArtifactsBuilder:
                     width = (self.ssa.value(operation.output_value).size_bits or 0) // 8
                 if offset is not None and width > 0:
                     accesses.append((offset, width))
+                    if operation.output_value is not None:
+                        load_outputs.setdefault(offset, []).append(
+                            operation.output_value
+                        )
             elif operation.opcode == "STORE":
                 offset = self._trace_stack_offset(operation.memory_write_address)
                 width = (operation.memory_write_bits or 0) // 8
@@ -588,12 +627,92 @@ class ArmArtifactsBuilder:
                 var_bytes = max(width for _off, width in slot_accesses)
             var_name = f"in_stack_{slot & 0xFFFFFFFF:08x}"
             self._stack_var_types[var_name] = f"undefined{var_bytes}"
+            # Tipo declarado resuelto por uso (misma DataTypeAnalysis que
+            # el pointee de parametro): comparacion o sext -> signo del
+            # ancho (`char in_stack_...`); zext+aritmetica -> `byte`/
+            # `ushort`. Solo si el slot se lee entero (sin campos
+            # parciales). Verdad Ghidra 12.2: `ldrb w0,[sp]; add w0,w0,#1`
+            # -> `byte in_stack_00000000`; `ldrsb x0,[sp]; ret` ->
+            # `char in_stack_00000000`.
+            if all(off == slot and width == var_bytes for off, width in slot_accesses):
+                loads = [
+                    out
+                    for off, _w in slot_accesses
+                    for out in load_outputs.get(off, ())
+                ]
+                resolved = self._resolve_slot_type(loads, var_bytes)
+                if resolved is not None:
+                    self._stack_var_types[var_name] = resolved
             for off, width in slot_accesses:
                 if off == slot and width == var_bytes:
                     use = var_name
                 else:
                     use = f"{var_name}._{off - slot}_{width}_"
                 self._stack_uses[(off, width)] = use
+
+    def _resolve_slot_type(self, load_outputs, var_bytes: int) -> str | None:
+        """Tipo C del slot segun el uso de sus cargas (ver _collect_stack_slots)."""
+        signed_names = {1: "char", 2: "short", 4: "int", 8: "long"}
+        unsigned_names = {1: "byte", 2: "ushort", 4: "uint", 8: "ulong"}
+        if var_bytes not in signed_names or not load_outputs:
+            return None
+        comparisons = {
+            "INT_EQUAL", "INT_NOTEQUAL", "INT_LESS", "INT_LESSEQUAL",
+            "INT_GREATER", "INT_GREATEREQUAL", "INT_SLESS", "INT_SLESSEQUAL",
+            "INT_SGREATER", "INT_SGREATEREQUAL",
+        }
+        arithmetic = {
+            "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "INT_2COMP",
+            "INT_AND", "INT_OR", "INT_XOR", "INT_LEFT", "INT_RIGHT",
+            "INT_SRIGHT", "INT_DIV", "INT_SDIV", "INT_REM", "INT_SREM",
+        }
+        seeds = set(load_outputs)
+        slice_children: dict[int, list[int]] = {}
+        for value in self.ssa.values:
+            if value.kind == "slice" and value.source is not None:
+                slice_children.setdefault(value.source, []).append(value.identifier)
+        frontier = list(seeds)
+        while frontier:
+            current = frontier.pop()
+            for child in slice_children.get(current, ()):
+                if child not in seeds:
+                    seeds.add(child)
+                    frontier.append(child)
+        has_zext = has_sext = False
+        terminals: set[str] = set()
+        walk = list(seeds)
+        seen: set[int] = set()
+        while walk:
+            value_id = walk.pop()
+            if value_id in seen:
+                continue
+            seen.add(value_id)
+            # Los consumidores referencian los slices por bytes del valor.
+            walk.extend(slice_children.get(value_id, ()))
+            for user in self._uses.get(value_id, ()):
+                opcode = getattr(user, "opcode", None)
+                if opcode is None:
+                    continue
+                if opcode == "INT_ZEXT":
+                    has_zext = True
+                    if user.output_value is not None:
+                        walk.append(user.output_value)
+                elif opcode == "INT_SEXT":
+                    has_sext = True
+                    if user.output_value is not None:
+                        walk.append(user.output_value)
+                elif opcode in {"COPY", "SUBPIECE"}:
+                    if user.output_value is not None:
+                        walk.append(user.output_value)
+                else:
+                    terminals.add(opcode)
+        if terminals & comparisons:
+            return signed_names[var_bytes]
+        if has_sext:
+            return signed_names[var_bytes]
+        if has_zext and terminals & arithmetic and var_bytes < 8:
+            return unsigned_names[var_bytes]
+        return None
 
     def _stack_use_for_expr(self, address, width_bytes: int) -> str | None:
         """Texto ``in_stack_*`` si la direccion deriva de ``entry_sp``."""
@@ -2322,8 +2441,15 @@ class ArmArtifactsBuilder:
         declarations = [
             (name, _unsigned_type(width)) for name, width in sorted(widths.items())
         ]
+        # La ruta de texto del builder solo nombra el slot en un LOAD
+        # directo (el ADD anidado imprime el deref de entry_sp), pero el
+        # conversor PrintC renderiza in_stack_* en todo acceso: la
+        # declaracion sale de la tabla de accesos, no de los tokens.
+        stack_names = {use.split(".")[0] for use in self._stack_uses.values()}
         for var_name, type_name in sorted(self._stack_var_types.items()):
-            if var_name in used and var_name not in declared:
+            if (var_name in used or var_name in stack_names) and (
+                var_name not in declared
+            ):
                 declarations.append((var_name, type_name))
         declarations.sort(key=lambda item: item[0])
         return declarations

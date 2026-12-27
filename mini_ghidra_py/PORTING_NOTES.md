@@ -2008,11 +2008,25 @@ erróneos y se rehizo):
   ops binarios con constante o variable explícita del mismo metatipo
   (sin cast); constante comparada con load `char` se tipa `char` y
   printc la imprime `'\0'`/`'\x05'`.
-- Medidas (verdad viva Ghidra 12.2, 32 sondas Keystone nuevas en
-  `armbatch2`/`armbatch3`): batch2 17/20 exactos (sig 19/20), batch3
-  10/12 exactos (sig 11/12). Restos: `loop_sum` (estructuración for),
-  `fp_local` (offsets negativos → `unaff_x30`), `stack_store_load`
-  (plegado store→load), `ldrsb_lt0` (cast `(int32_t)` residual del
-  printer) y `ldrb_lt0` (vivo pliega a `return 0`). Suite mini:
-  conjunto de fallos idéntico al HEAD padre (23F/638P medidos en ambos;
+- Medidas (verdad viva Ghidra 12.2, 38 sondas Keystone en
+  `armbatch`/`armbatch2`/`armbatch3`): batch1 4/6 exactos, batch2
+  17/20 exactos (sig 19/20), batch3 11/12 exactos (sig 11/12).
+  Suite mini: conjunto de fallos idéntico al HEAD padre (23F/643P;
   el 24F/637P previo cambió por conteo de subtests, no por esta hora).
+- Segunda pasada (misma hora): `op_comparison` sin suelo de 32 bits
+  para operandos tipados y equivalencia tamaño/signo (batch3 11/12:
+  solo queda `ldrb_lt0`, que el vivo pliega a constante); tipo
+  declarado del slot `in_stack_*` resuelto por uso de sus cargas
+  (comparación/sext → `char`, zext+aritmética → `byte`; paseo con
+  expansión de slices, porque los consumidores referencian los slices
+  por bytes del valor intermedio) y declaración del slot desde la
+  tabla de accesos (la ruta de texto solo nombra el slot en LOAD
+  directo; el conversor lo renderiza en todo acceso).
+- Restos abiertos documentados (sin regla por estrecho): `loop_sum`
+  (estructuración `for`), `fp_local` (offsets negativos tras ajustar
+  `sp` → `unaff_x30`), `stack_store_load`/`strb_ret` (plegado
+  store→load y eliminación de store muerto: el vivo devuelve el
+  parámetro y hasta elimina el parámetro si su único uso es el store
+  muerto), `ldrsb_ret` de stack (inferencia de retorno: el sext a
+  64 bits es `long` vivo, el mini lo trata como filler zext y devuelve
+  `undefined1` sin el cast `(long)`).

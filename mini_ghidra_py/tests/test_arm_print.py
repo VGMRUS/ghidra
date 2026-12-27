@@ -267,6 +267,15 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertIn("char *param_1", printed)
         self.assertIn(r"return *param_1 == '\0';", printed)
 
+    def test_stack_slot_type_resolves_by_use(self) -> None:
+        # ldrb w0,[sp]; add w0,w0,#1; ret — verdad Ghidra 12.2:
+        # `int fn(void) { byte in_stack_00000000; return
+        # in_stack_00000000 + 1; }` (tipo del slot resuelto por el uso:
+        # zext+aritmetica -> byte; extension implicita sin cast).
+        printed = self.analyze("e003403900040011c0035fd6")
+        self.assertIn("byte in_stack_00000000;", printed)
+        self.assertIn("return in_stack_00000000 + 1;", printed)
+
     def test_store_only_parameter_narrows_to_store_width(self) -> None:
         # strb w1,[x0,#3]; ret — verdad Ghidra 12.2: `void fn(long
         # param_1,undefined1 param_2) { *(undefined1 *)(param_1 + 3) =
