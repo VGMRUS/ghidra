@@ -518,6 +518,81 @@ def _fold_float_single_use_return(body: list[str]) -> list[str]:
     return.  Solo el patron adyacente con nombre usado exactamente
     en esas dos lineas; el resto de formas queda intacto.
     """
+    prec_table = [
+        (("||",), 1), (("&&",), 2), (("|",), 3), (("^",), 4), (("&",), 5),
+        (("==", "!="), 6), (("<=", ">=", "<", ">"), 7), (("<<", ">>"), 8),
+        (("+", "-"), 9), (("*", "/", "%"), 10),
+    ]
+
+    def _top_precedence(expr_text: str) -> int:
+        depth = 0
+        best = 11
+        i = 0
+        while i < len(expr_text):
+            ch = expr_text[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif depth == 0:
+                two = expr_text[i:i + 2]
+                if two in ("||", "&&", "==", "!=", "<=", ">=", "<<", ">>"):
+                    hit = next(p for ops, p in prec_table if two in ops)
+                    best = min(best, hit)
+                    i += 2
+                    continue
+                if ch in "|^&<>+-*/%":
+                    hit = next(p for ops, p in prec_table if ch in ops)
+                    best = min(best, hit)
+            i += 1
+        return best
+
+    def _context_precedence(expr_text: str, pos: int) -> int:
+        # Precedencia del operador que rodea al uso en pos (mismo nivel).
+        depth = 0
+        left = 0
+        i = pos - 1
+        while i >= 0:
+            ch = expr_text[i]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and ch in "|^&<>+-*/%":
+                two = expr_text[max(0, i - 1):i + 1]
+                if two in ("||", "&&", "==", "!=", "<=", ">=", "<<", ">>"):
+                    left = next(p for ops, p in prec_table if two in ops)
+                else:
+                    left = next(p for ops, p in prec_table if ch in ops)
+                break
+            i -= 1
+        depth = 0
+        right = 0
+        i = pos
+        while i < len(expr_text) and not (
+            expr_text[i].isalnum() or expr_text[i] == "_"
+        ):
+            i += 1
+        while i < len(expr_text):
+            ch = expr_text[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and ch in "|^&<>+-*/%":
+                two = expr_text[i:i + 2]
+                if two in ("||", "&&", "==", "!=", "<=", ">=", "<<", ">>"):
+                    right = next(p for ops, p in prec_table if two in ops)
+                else:
+                    right = next(p for ops, p in prec_table if ch in ops)
+                break
+            i += 1
+        return max(left, right)
+
     lines = list(body)
     index = 0
     while index + 1 < len(lines):
@@ -543,6 +618,37 @@ def _fold_float_single_use_return(body: list[str]) -> list[str]:
             ):
                 prefix = return_match.group(1) or ""
                 lines[index:index + 2] = [f"{prefix}return {expr};"]
+                index = 0
+                continue
+        # Segundo orden: `vN = EXPR; return <expr con vN>;` con vN de
+        # un solo uso: sustituir en el return (con parentesis si la
+        # precedencia del contexto lo exige).
+        return_expr_match = re.fullmatch(
+            r"(/\* 0x[0-9a-fA-F]+ \*/ )?return (.+);", lines[index + 1].strip()
+        )
+        if assign_match and return_expr_match:
+            name = assign_match.group(1)
+            expr = assign_match.group(2).strip()
+            ret_expr = return_expr_match.group(2).strip()
+            uses = sum(
+                len(re.findall(rf"\b{re.escape(name)}\b", line)) for line in lines
+            )
+            if (
+                uses == 2
+                and not re.search(rf"\b{re.escape(name)}\b", expr)
+                and re.search(rf"\b{re.escape(name)}\b", ret_expr)
+            ):
+                use = re.search(rf"\b{re.escape(name)}\b", ret_expr)
+                ctx = _context_precedence(ret_expr, use.start())
+                replacement = expr
+                if _top_precedence(expr) <= ctx:
+                    replacement = f"({expr})"
+                new_ret = (
+                    ret_expr[:use.start()] + replacement + ret_expr[use.end():]
+                )
+                prefix = return_expr_match.group(1) or ""
+                lines[index:index + 2] = [f"{prefix}return {new_ret};"]
+                index = 0
                 continue
         index += 1
     return lines
@@ -616,6 +722,14 @@ class ArmArtifactsBuilder:
                     self._dropped_statements.add(operation.index)
         self._collect_condensed_conditions()
         self._collect_dead_code()
+        # Pares `fmadd` de la expansion SLEIGH de pypcode: el FLOAT_MULT
+        # hermano se suprime como statement (su expresion la compone el
+        # FLOAT_ADD remapeado en `_operation_expr`).
+        for _block in self.ssa.blocks:
+            for _operation in _block.operations:
+                _sib = self._fmadd_sibling(_operation)
+                if _sib is not None:
+                    self._dropped_statements.add(_sib[0].index)
         self._return_uses: dict[int, int] = {}
         for site in self.ssa.return_sites:
             for _name, operand in site.register_values:
@@ -2052,6 +2166,50 @@ class ArmArtifactsBuilder:
                 return operand
         return _Expr("const_unsigned", operand.value, (), operand.bits or bits)
 
+    def _fmadd_sibling(self, operation):
+        """Par (FLOAT_MULT, FLOAT_ADD) de un mismo `fmadd` o None.
+
+        pypcode expande `fmadd Rd,Rn,Rm,Ra` como MULT(Rm',Ra') +
+        ADD(Rn',prod) con los campos desplazados respecto a la SLEIGH
+        de Ghidra, cuyo FLOAT_FMA se imprime `Ra + Rm * Rn`.  Se
+        reconoce el par exigiendo uso exclusivo del MULT por el ADD.
+        Devuelve (mult_op, indice_del_input_producto) o None.
+        """
+        if (
+            operation.opcode != "FLOAT_ADD"
+            or getattr(operation, "instruction_mnemonic", None) != "fmadd"
+            or len(operation.inputs) < 2
+        ):
+            return None
+        for idx, inp in enumerate(operation.inputs):
+            for vid in inp.values:
+                value = self.ssa.value(vid)
+                src = (
+                    value.source
+                    if value is not None and value.kind == "slice"
+                    else vid
+                )
+                if src is None:
+                    continue
+                defin = self._defs.get(src)
+                if (
+                    defin is None
+                    or defin.opcode != "FLOAT_MULT"
+                    or defin.instruction_address != operation.instruction_address
+                    or len(defin.inputs) < 2
+                ):
+                    continue
+                parts = [defin.output_value] if defin.output_value is not None else []
+                parts.extend(defin.output_parts or ())
+                exclusive = all(
+                    user is operation
+                    for part in parts
+                    for user in self._uses.get(part, ())
+                )
+                if exclusive and parts:
+                    return (defin, idx)
+        return None
+
     def _operation_expr(self, operation, bits: int) -> _Expr:
         """Expression tree for the operation's right-hand side.
 
@@ -2063,6 +2221,21 @@ class ArmArtifactsBuilder:
         inputs = operation.inputs
         if opcode == "COPY" and inputs:
             return self._operand_expr(inputs[-1], bits)
+        if opcode == "FLOAT_ADD" and len(inputs) >= 2:
+            sibling = self._fmadd_sibling(operation)
+            if sibling is not None:
+                mult_op, prod_idx = sibling
+                # Orden de impresion FMA de Ghidra: Ra + Rm * Rn con
+                # Ra=MULT.in[1], Rm=MULT.in[0], Rn=ADD.in[no producto].
+                ra = self._operand_expr(mult_op.inputs[1], bits)
+                rm = self._operand_expr(mult_op.inputs[0], bits)
+                rn = self._operand_expr(inputs[1 - prod_idx], bits)
+                return _binary(
+                    _BINARY_OPS["FLOAT_ADD"],
+                    ra,
+                    _binary(_BINARY_OPS["FLOAT_MULT"], rm, rn, bits),
+                    bits,
+                )
         if opcode in _BINARY_OPS and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
