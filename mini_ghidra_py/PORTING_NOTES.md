@@ -2232,6 +2232,10 @@ conjunto de fallos no se ha movido en toda la hora).
   produce con op tipado o es otro phi; mezcla de constante+LOAD es
   `undefined8` (early_ret), y el local sin signo adopta el
   `undefinedN` del retorno en su declaración.
+- El `INT_ZEXT` como consumidor directo tampoco tipa uint (el
+  ensanchado w->x que alimenta un cmp con signo es neutro: fib
+  firma `int param_1`); el productor mas cercano sigue
+  atravesandolo como transparente.
 - `fsel` queda diagnosticado: el SSA linealiza los brazos del
   `fcsel` sin phis (infraestructura compartida con x86).
 Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
