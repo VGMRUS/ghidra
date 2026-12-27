@@ -2062,9 +2062,17 @@ def _value_is_unsigned(
             if out_id not in check_ids:
                 check_ids.add(out_id)
                 frontier.append(out_id)
-    if _user_opcodes(ssa, check_ids, excluded_ops=excluded_ops).intersection(
+    if _user_opcodes(ssa, value_ids, excluded_ops=excluded_ops).intersection(
         _UINT_INPUT_OPCODES
     ):
+        return True
+    # El ensanchado del propio valor del bucle (INT_ZEXT w->x para un
+    # cmp con signo, fib) no tipa uint a traves del phi: solo cuentan
+    # los consumidores uint directos de la salida del phi.
+    extra_ids = check_ids - set(value_ids)
+    if extra_ids and _user_opcodes(
+        ssa, extra_ids, excluded_ops=excluded_ops
+    ).intersection(_UINT_INPUT_OPCODES - {"INT_ZEXT"}):
         return True
     # Productor mas cercano hacia atras por slices y phis, atravesando
     # ops transparentes (COPY/ZEXT/SEXT/SUBPIECE conservan el tipo): el
