@@ -1568,10 +1568,15 @@ class PrintC(PrintLanguage):
         _arch = (
             getattr(getattr(resolver, "database", None), "architecture", "") or ""
         )
+        # Un operando booleano (comparacion de 1 bit) tampoco lleva cast
+        # interno: Ghidra imprime un solo cast (`(ulong)(0 < param_1)`,
+        # verdad Ghidra 12.2 en signum), no `(ulong)(uint8_t)(...)`.
+        bool_operand = (operand.bits or 0) <= 1
         if (
             _arch.startswith(("arm", "aarch64"))
             and (
-                getattr(operand, "kind", None) in {"var", "load"}
+                bool_operand
+                or getattr(operand, "kind", None) in {"var", "load"}
                 or (
                     getattr(operand, "kind", None) == "opaque"
                     and str(getattr(operand, "text", "") or "").startswith(

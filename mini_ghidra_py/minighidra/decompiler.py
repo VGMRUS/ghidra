@@ -8877,10 +8877,14 @@ class SemanticDecompiler:
                     if kind == "sext"
                     else _ghidra_unsigned_type(source_bits, self.bits)
                 )
-                if source.kind != "load" and not (
-                    getattr(self, "_x86_process_entry", False)
-                    and source.kind == "var"
-                    and str(source.value) in getattr(self, "_signed_value_inputs", {})
+                if (
+                    source_bits > 1
+                    and source.kind != "load"
+                    and not (
+                        getattr(self, "_x86_process_entry", False)
+                        and source.kind == "var"
+                        and str(source.value) in getattr(self, "_signed_value_inputs", {})
+                    )
                 ):
                     # Verdad Ghidra 12.2: `0fbe07c3` -> `int processEntry
                     # entry(void){char *in_RDI; return (int)*in_RDI;}` -- un
