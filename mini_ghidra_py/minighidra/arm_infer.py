@@ -2392,11 +2392,42 @@ def _infer_return_type(
                 typed = True
                 break
             if value is not None and value.kind == "phi":
-                # Un valor devuelto por un phi de bucle esta tipado por sus
+                # Un valor devuelto por un phi esta tipado por sus
                 # entradas (verdad Ghidra 12.2: `int tb_loop(undefined8
-                # param_1,int param_2)`).
-                typed = True
-                break
+                # param_1,int param_2)`), pero solo si alguna produce
+                # con un op tipado: un phi de constante-y-LOAD pelados
+                # es `undefined8` (early_ret: `if (!a) return 0; return
+                # *p;` declara `undefined8`, no `long`).
+                phi_typed = False
+                inc_stack = [inc for _blk, inc in value.incoming]
+                inc_seen: set[int] = set()
+                while inc_stack and not phi_typed:
+                    inc = inc_stack.pop()
+                    if inc in inc_seen:
+                        continue
+                    inc_seen.add(inc)
+                    inc_value = ssa.value(inc)
+                    if inc_value is None:
+                        continue
+                    if inc_value.kind == "phi":
+                        phi_typed = True
+                        break
+                    if inc_value.source is not None:
+                        inc_stack.append(inc_value.source)
+                        continue
+                    inc_node = defs_by_output.get(inc)
+                    if inc_node is None:
+                        continue
+                    if inc_node.opcode == "COPY":
+                        if inc_node.inputs:
+                            inc_stack.extend(inc_node.inputs[0].values)
+                        continue
+                    if inc_node.opcode != "LOAD":
+                        phi_typed = True
+                if phi_typed:
+                    typed = True
+                    break
+                continue
             if _user_opcodes(
                 ssa, {value_id}, _value_users(ssa), _return_value_ids(ssa)
             ):
