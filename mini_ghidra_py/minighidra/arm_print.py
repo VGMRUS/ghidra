@@ -818,6 +818,7 @@ class ArmArtifactsBuilder:
         self._collect_implied_values()
         self._collect_phi_groups()
         self._rename_phi_groups()
+        self._collect_cover_explicit_values()
 
     # -- branch-condition condensation -----------------------------------
 
@@ -1872,6 +1873,202 @@ class ArmArtifactsBuilder:
                 reverse=True,
             )
             self._implied.discard(oversized[0][1])
+
+    def _collect_cover_explicit_values(self) -> None:
+        """Puerto adaptado del test de interseccion de covers de
+        ``ActionMarkImplied::checkImpliedCover`` (coreaction.cc:3518) con
+        ``Merge::inflateTest`` (merge.cc:1649): un varnode no puede quedar
+        implied si el cover de alguno de sus inputs intersecta en rango
+        (``intersect == 2``) el cover de su propio high.
+
+        Mini no tiene HighVariables: la interseccion observable en el SSA
+        plano es un valor ``vn`` que (a) consume un parametro no escrito
+        cuya familia (cerrada por cadenas COPY) muere en la propia
+        definicion -- ultimo uso no COPY en la op que define ``vn`` y
+        ningun uso phi -- y (b) esta vivo a traves de un guard de
+        diamante: la condicion del guard se deriva de ``vn`` y ambos
+        entrantes del phi del join se derivan de ``vn`` (cadenas
+        COPY/INT_2COMP).  En el original el cover del parametro se
+        extiende por la instancia de su registro en el phi del join y
+        solapa en rango el de ``vn``: ``absdiff`` imprime
+        ``param_1 = param_1 - param_2;`` y usa ``param_1`` en el NEG y
+        en la condicion, no la expresion inline.  Explícito, el valor
+        adopta el nombre del parametro (su high en el original).
+        """
+        ssa = self.ssa
+        param_names = {parameter.name for parameter in self.signature.parameters}
+        if not param_names or not self._phi_groups:
+            return
+
+        def root(value_id: int) -> int:
+            value = ssa.value(value_id)
+            seen: set[int] = set()
+            while (
+                value.kind == "slice"
+                and value.source is not None
+                and value_id not in seen
+            ):
+                seen.add(value_id)
+                value_id = value.source
+                value = ssa.value(value_id)
+            return value_id
+
+        def operand_roots(operand) -> set[int]:
+            return {root(value_id) for value_id in operand.values}
+
+        def derived_from(value_id: int, target: int, seen=frozenset()) -> bool:
+            current = root(value_id)
+            if current == target:
+                return True
+            if current in seen:
+                return False
+            defining = self._defs.get(current)
+            if defining is None or defining.opcode not in (
+                "COPY",
+                "INT_2COMP",
+                "INT_NEGATE",
+            ):
+                return False
+            if not defining.inputs:
+                return False
+            seen = seen | {current}
+            return any(
+                derived_from(child, target, seen)
+                for child in defining.inputs[0].values
+            )
+
+        family_cache: dict[frozenset, set[int]] = {}
+
+        def family_of(roots: set[int]) -> set[int]:
+            key = frozenset(roots)
+            cached = family_cache.get(key)
+            if cached is not None:
+                return cached
+            family = set(roots)
+            changed = True
+            while changed:
+                changed = False
+                for block in ssa.blocks:
+                    for operation in block.operations:
+                        if operation.opcode != "COPY" or not operation.inputs:
+                            continue
+                        out = operation.output_value
+                        if out is None:
+                            continue
+                        out_root = root(out)
+                        if out_root in family:
+                            continue
+                        in_roots = operand_roots(operation.inputs[0])
+                        if in_roots and in_roots <= family:
+                            family.add(out_root)
+                            changed = True
+            family_cache[key] = family
+            return family
+
+        def family_dies_at(family: set[int], def_index: int) -> bool:
+            for block in ssa.blocks:
+                for operation in block.operations:
+                    if operation.opcode == "COPY" or operation.index <= def_index:
+                        continue
+                    for operand in operation.inputs:
+                        if family & operand_roots(operand):
+                            return False
+            for phi in self._phis:
+                for _block_id, value_id in phi.incoming:
+                    if root(value_id) in family:
+                        return False
+            return True
+
+        def condition_derived_from(block_id: int, target: int) -> bool:
+            block = ssa.block_by_id.get(block_id)
+            if block is None or not block.operations:
+                return False
+            last = block.operations[-1]
+            if last.opcode != "CBRANCH" or len(last.inputs) < 2:
+                return False
+            for value_id in last.inputs[1].values:
+                current = root(value_id)
+                if current == target:
+                    return True
+                seen: set[int] = set()
+                while current not in seen:
+                    seen.add(current)
+                    defining = self._defs.get(current)
+                    if (
+                        defining is None
+                        or defining.opcode != "COPY"
+                        or not defining.inputs
+                    ):
+                        break
+                    in_roots = operand_roots(defining.inputs[0])
+                    if len(in_roots) != 1:
+                        break
+                    current = next(iter(in_roots))
+                    if current == target:
+                        return True
+                defining = self._defs.get(current)
+                if defining is None:
+                    continue
+                for operand in defining.inputs:
+                    if any(
+                        derived_from(child, target) for child in operand.values
+                    ):
+                        return True
+            return False
+
+        for vid in list(self._implied):
+            defining = self._defs.get(vid)
+            if defining is None or not defining.inputs:
+                continue
+            if defining.opcode in _BOOL_OUTPUT_OPS or defining.opcode in {
+                "COPY",
+                "LOAD",
+                "CALL",
+                "CALLIND",
+            }:
+                continue
+            param_name: str | None = None
+            for operand in defining.inputs:
+                if not operand.values:
+                    continue
+                roots = operand_roots(operand)
+                if any(item in self._defs for item in roots):
+                    continue
+                names = {
+                    self._resolve_alias(self.renderer.name_of(item))
+                    for item in operand.values
+                }
+                if len(names) != 1:
+                    continue
+                candidate_name = next(iter(names))
+                if candidate_name not in param_names:
+                    continue
+                if family_dies_at(family_of(roots), defining.index):
+                    param_name = candidate_name
+                    break
+            if param_name is None:
+                continue
+            diamond_ok = False
+            for group in self._phi_groups:
+                if len(group["incoming_blocks"]) != 2:
+                    continue
+                if not all(
+                    any(derived_from(item, vid) for item in run)
+                    for run in group["incoming"]
+                ):
+                    continue
+                if any(
+                    condition_derived_from(block_id, vid)
+                    for block_id in group["incoming_blocks"]
+                ):
+                    diamond_ok = True
+                    break
+            if not diamond_ok:
+                continue
+            self._implied.discard(vid)
+            raw_name = self.renderer.name_of(vid)
+            if raw_name not in param_names:
+                self._alias[raw_name] = param_name
 
     # -- whole-register phi groups ----------------------------------------
 
@@ -3491,7 +3688,11 @@ class ArmArtifactsBuilder:
         ruleaction.cc:3998 + ``equal2zero``), ``RuleBoolNegate``
         (``!(A < B) => A >= B``), and ``RuleLessNotEqual``
         (``BOOL_AND[(s)lessequal, notequal] => (s)less``,
-        ruleaction.cc:2302).  Applied bottom-up on the CBRANCH condition
+        ruleaction.cc:2302), and ``RuleIntLessEqual``
+        (``replaceLessequal``: ``c <= x`` -> ``c-1 < x``,
+        funcdata_op.cc:997; el caso constante a la izquierda que
+        ``minighidra.rule.RuleIntLessEqual`` no cubre).  Applied
+        bottom-up on the CBRANCH condition
         tree, which only contains single-use compares (the condensation at
         :meth:`_collect_condensed_conditions` guarantees it), matching the
         all-uses precondition of the SSA rules.
@@ -3531,6 +3732,54 @@ class ArmArtifactsBuilder:
                 same_operand(a, b) for a, b in zip(xa, ya)
             )
 
+        def lessequal_to_less(candidate: _Expr) -> _Expr:
+            # RuleIntLessEqual (ruleaction.cc:604) via
+            # Funcdata::replaceLessequal (funcdata_op.cc:997):
+            # ``c <= x`` -> ``c-1 < x`` y ``x <= c`` -> ``x < c+1``,
+            # con los checks de overflow del original (unsigned con
+            # c==0 a la izquierda no se toca; signed: ni int_min a la
+            # izquierda ni int_max a la derecha).  La negacion de un
+            # ``x < 0`` llega como ``0 <= x`` y sale ``-1 < x``
+            # (absdiff); ``4 <= x`` unsigned sale ``3 < x`` (switchv).
+            if candidate.value not in ("sle", "ule") or len(candidate.args or ()) != 2:
+                return candidate
+            signed = candidate.value == "sle"
+            pair = candidate.args
+            for const_pos in (0, 1):
+                inner = bool_inner(pair[const_pos])
+                if inner.kind not in ("const", "const_unsigned"):
+                    continue
+                bits = inner.bits or 64
+                mask = (1 << bits) - 1
+                raw = int(inner.value or 0) & mask
+                if const_pos == 0:
+                    if signed:
+                        if raw == 1 << (bits - 1):
+                            return candidate
+                    elif raw == 0:
+                        return candidate
+                    new_raw = (raw - 1) & mask
+                else:
+                    if signed:
+                        if raw == (1 << (bits - 1)) - 1:
+                            return candidate
+                    elif raw == mask:
+                        return candidate
+                    new_raw = (raw + 1) & mask
+                if signed and new_raw >= 1 << (bits - 1):
+                    new_value = new_raw - (1 << bits)
+                else:
+                    new_value = new_raw
+                new_const = _Expr(inner.kind, new_value, (), bits)
+                other_inner = bool_inner(pair[1 - const_pos])
+                new_args = (
+                    (new_const, other_inner)
+                    if const_pos == 0
+                    else (other_inner, new_const)
+                )
+                return make_op("slt" if signed else "ult", new_args, candidate.bits)
+            return candidate
+
         # RuleSub2Add + RuleEqual2Zero: (a - b) ==/!= 0 -> a ==/!= b.
         if (op_is(node, "eq") or op_is(node, "ne")) and len(args) == 2:
             for idx, other in ((0, 1), (1, 0)):
@@ -3562,7 +3811,9 @@ class ArmArtifactsBuilder:
                 in0, in1 = inner.args
                 if swap:
                     in0, in1 = in1, in0
-                return make_op(flipped, (in0, in1), inner.bits)
+                return lessequal_to_less(
+                    make_op(flipped, (in0, in1), inner.bits)
+                )
         # SBORROW/SCARRY de cmp: `(a - b < 0) != sborrow(a, b)` es
         # `a < b` con signo (y el-analogo unsigned con carry):
         # la condicion del latch de loop_sum es ese patron.
@@ -3630,7 +3881,7 @@ class ArmArtifactsBuilder:
                         (a, b),
                         node.bits,
                     )
-        return node
+        return lessequal_to_less(node)
 
     def _cbranch_condition(self, operation) -> _Expr:
         condensed = self._condition_by_cbranch.get(
