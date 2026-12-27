@@ -2234,7 +2234,7 @@ conjunto de fallos no se ha movido en toda la hora).
   `undefinedN` del retorno en su declaración.
 - `fsel` queda diagnosticado: el SSA linealiza los brazos del
   `fcsel` sin phis (infraestructura compartida con x86).
-Cierre hora 4: exactas 17/47, firma 30/47, cuerpo 18/47; batch8
+Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
 4/6; suite idéntica a base en todos los incrementos.
 - `LZCOUNT`/`POPCOUNT` (clz2) ya no se descartan en el builder ARM:
   puros + `pcode_builtin` (baja a `__builtin_clzll`); Ghidra imprime
