@@ -4390,6 +4390,85 @@ class ArmArtifactsBuilder:
                 plan["singles"][phi.output_value] = {"exit_only": True}
         return plan
 
+    def _redistribute_empty_diamond_ifs(self) -> None:
+        """Redistribuye el diamante del join entre cond/cuerpo/join.
+
+        Adaptacion al modelo de mini: el diamante del phi se emite como
+        texto en el bloque de union (``_diamond_phi_lines``), asi que el
+        bloque clausula del guard queda sin statements en
+        ``engine._block_lines`` y el ``BlockIf`` que ``CollapseStructure``
+        creo sobre el (``ruleBlockIfNoExit``, blockaction.cc:1478) se
+        imprime como ``if (C) { }`` en la ruta documento, duplicando el
+        diamante del join.  En el original el cuerpo contiene la op real
+        (el ``ldr`` de ``early_ret``) y el MULTIEQUAL del join no se
+        imprime (``PrintC::opMultiequal`` vacio, printc.hh:334): la
+        asignacion por defecto va en el bloque de la condicion y la de
+        la rama en el cuerpo.  Si cond y cuerpo son hojas sin statements
+        y el hermano siguiente es el join cuyo texto empieza con el
+        diamante (``VAR = DEF;`` + ``if (C) { VAR = ALT; }``), se mueve
+        el default al cond, la asignacion de rama al cuerpo y se retira
+        el diamante del join.
+        """
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        if graph is None or not block_lines:
+            return
+        from .block import BlockBasic, BlockIf, BlockList
+
+        def empty_leaf(node) -> bool:
+            return isinstance(node, BlockBasic) and not block_lines.get(
+                getattr(node, "start_addr", None)
+            )
+
+        default_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = (.+);$")
+        branch_re = re.compile(
+            r"^if \((.+)\) \{ ([A-Za-z_][A-Za-z0-9_]*) = (.+); \}$"
+        )
+
+        def visit(node) -> None:
+            children = getattr(node, "blocks", None)
+            if not children:
+                return
+            for child in list(children):
+                visit(child)
+            if not isinstance(node, BlockList):
+                return
+            for index, child in enumerate(node.blocks[:-1]):
+                if (
+                    not isinstance(child, BlockIf)
+                    or child.block_type != "if"
+                    or len(child.blocks) != 2
+                    or not empty_leaf(child.blocks[0])
+                    or not empty_leaf(child.blocks[1])
+                ):
+                    continue
+                join = node.blocks[index + 1]
+                if not isinstance(join, BlockBasic):
+                    continue
+                join_lines = list(block_lines.get(join.start_addr, ()))
+                if len(join_lines) < 2:
+                    continue
+                default_match = default_re.match(join_lines[0].text.strip())
+                branch_match = branch_re.match(join_lines[1].text.strip())
+                if default_match is None or branch_match is None:
+                    continue
+                if branch_match.group(2) != default_match.group(1):
+                    continue
+                variable = default_match.group(1)
+                cond_block, body_block = child.blocks
+                block_lines[cond_block.start_addr] = (join_lines[0],)
+                block_lines[body_block.start_addr] = (
+                    StatementRecord(
+                        text=f"{variable} = {branch_match.group(3)};",
+                        address=join_lines[1].address,
+                    ),
+                )
+                block_lines[join.start_addr] = tuple(join_lines[2:])
+
+        root = graph.get_block(0) if hasattr(graph, "get_block") else None
+        if root is not None:
+            visit(root)
+
     def build(self) -> DecompileArtifacts:
         order = self.renderer._rpo_order()
         block_starts = set(self.engine._block_by_start)
@@ -4511,6 +4590,7 @@ class ArmArtifactsBuilder:
                 for text in block_lines
             ]
         body = self.engine._structure_control_flow(body)
+        self._redistribute_empty_diamond_ifs()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
         if folded_return_type is not None:
             from dataclasses import replace as _replace
