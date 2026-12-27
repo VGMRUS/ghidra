@@ -1149,6 +1149,15 @@ def _integer_register_parameters(
                 if forwarded_ids
                 else unsigned
             )
+            # Ancho del store calculado antes de los bloques que lo
+            # consultan (el bloque forwarded de abajo lo recorta; antes
+            # se asignaba despues de su uso y petaba con
+            # UnboundLocalError cuando la rama forwarded se tomaba).
+            store_width = (
+                _store_only_width(ssa, span, input_bytes, ssa_users)
+                if ssa is not None
+                else None
+            )
             if forwarded_semantic and forwarded_semantic <= {
                 "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "COPY", "SUBPIECE",
             }:
@@ -1170,11 +1179,6 @@ def _integer_register_parameters(
                 if store_width is not None:
                     effective = min(effective, store_width)
                 slot_type = _signed_type_name(effective, not folded_unsigned)
-            store_width = (
-                _store_only_width(ssa, span, input_bytes, ssa_users)
-                if ssa is not None
-                else None
-            )
             if store_width is not None:
                 # Recorte al ancho del store (ver _store_only_width).
                 slot_type = f"undefined{store_width}"
