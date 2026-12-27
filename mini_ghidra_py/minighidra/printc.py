@@ -1559,8 +1559,33 @@ class PrintC(PrintLanguage):
         self.push_op(PrintC.typecast, node)
         self.push_type(outer)
         # El cast interno lleva la SEMÁNTICA de la extensión (p.ej.
-        # ``(int64_t)(int32_t)a``): siempre se materializa.
-        self.push_type_cast(inner, operand, node, force=True)
+        # ``(int64_t)(int32_t)a``): siempre se materializa. Excepcion: un
+        # operando var/load que ya lleva su tipo semantico declarado se
+        # imprime con un solo cast al tipo salida (Ghidra opTypeCast;
+        # verdad Ghidra 12.2: `return (long)*param_1;` para el sext de un
+        # load `char`, `return (long)param_1;` para `sxtw` de un `int`).
+        operand_ct = getattr(operand, "ctype", None)
+        _arch = (
+            getattr(getattr(resolver, "database", None), "architecture", "") or ""
+        )
+        if (
+            _arch.startswith(("arm", "aarch64"))
+            and (
+                getattr(operand, "kind", None) in {"var", "load"}
+                or (
+                    getattr(operand, "kind", None) == "opaque"
+                    and str(getattr(operand, "text", "") or "").startswith(
+                        "in_stack_"
+                    )
+                )
+            )
+            and operand_ct is not None
+            and operand_ct.size
+            and operand_ct.size * 8 != outer.size * 8
+        ):
+            self.push_node(operand, node, self.mods)
+        else:
+            self.push_type_cast(inner, operand, node, force=True)
 
     def op_subpiece(self, node: PrintExpr, op: Any) -> None:
         """SUBPIECE/truncation: the backend prints it as an unsigned cast."""

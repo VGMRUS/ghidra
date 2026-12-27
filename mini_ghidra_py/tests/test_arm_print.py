@@ -78,7 +78,9 @@ class ArmPrintC(unittest.TestCase):
         # redundante al stack frame se elimina (delta de sobre-siembra
         # documentado en DIFFERENTIAL.md, backlog); el assert conserva la
         # forma del cast fiel.
-        self.assertIn("*(undefined8 *)(entry_sp - 0x10) = param_1;", printed)
+        # El slot de frame se imprime con su nombre `local_10` (offset
+        # neto -0x10 en hex de Ghidra), no como deref de entry_sp.
+        self.assertIn("local_10 = param_1;", printed)
         self.assertIn("return", printed)
 
     def test_arm32_prints_through_same_engine(self) -> None:
@@ -275,6 +277,29 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         printed = self.analyze("e003403900040011c0035fd6")
         self.assertIn("byte in_stack_00000000;", printed)
         self.assertIn("return in_stack_00000000 + 1;", printed)
+
+    def test_sext_return_is_signed_wide_with_cast(self) -> None:
+        # ldrsb x0,[x0]; ret — verdad Ghidra 12.2: `long fn(char
+        # *param_1) { return (long)*param_1; }` (el sext de retorno no
+        # es filler de ensanchado: tipo firmado del ancho del sext).
+        printed = self.analyze("00008039c0035fd6")
+        self.assertIn("long fn(char *param_1)", printed)
+        self.assertIn("return (long)*param_1;", printed)
+        # sxtb x0,w0; ret — `long fn(char param_1) { return
+        # (long)param_1; }` (parametro estrechado al ancho del sext).
+        printed = self.analyze("001c4093c0035fd6")
+        self.assertIn("long fn(char param_1)", printed)
+        self.assertIn("return (long)param_1;", printed)
+
+    def test_frame_saved_register_slot_is_unaff(self) -> None:
+        # sub sp,sp,#32; str x30,[sp,#24]; ldr x0,[sp,#24];
+        # add sp,sp,#32; ret — verdad Ghidra 12.2: `undefined8 fn(void)
+        # { undefined8 unaff_x30; return unaff_x30; }` (el store del
+        # registro salvado no se imprime).
+        printed = self.analyze("ff8300d1fe0f00f9e00f40f9ff830091c0035fd6")
+        self.assertIn("undefined8 unaff_x30;", printed)
+        self.assertIn("return unaff_x30;", printed)
+        self.assertNotIn("x30_in", printed)
 
     def test_store_only_parameter_narrows_to_store_width(self) -> None:
         # strb w1,[x0,#3]; ret — verdad Ghidra 12.2: `void fn(long

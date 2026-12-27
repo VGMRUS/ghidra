@@ -1010,38 +1010,51 @@ class ExpressionConverter:
     def _stack_slot_use(
         self, pointer: Optional[PrintExpr], bits: int
     ) -> Optional[str]:
-        """Texto ``in_stack_*`` si la direccion es ``entry_sp[+off]``.
+        """Texto ``in_stack_*``/``local_*``/``unaff_*`` si la direccion
+        deriva de ``entry_sp`` por una cadena add/sub de constantes.
 
         Espejo conversor de ``ArmArtifactsBuilder._stack_use_for_expr``
         (el builder ya reescribe su texto, pero el camino PrintC
-        re-renderiza desde el arbol y perderia la regla).
+        re-renderiza desde el arbol y perderia la regla). La clave es
+        el offset neto desde la entrada (negativo = frame local).
         """
         if not self.stack_slots or pointer is None:
             return None
-        offset: Optional[int] = None
-        if pointer.kind == "var" and pointer.name == "entry_sp":
-            offset = 0
-        elif (
-            pointer.kind == "op"
-            and pointer.name == "add"
-            and len(pointer.args) == 2
-        ):
-            first, second = pointer.args
-            if (
-                first.kind == "var"
-                and first.name == "entry_sp"
-                and second.kind == "const"
-            ):
-                offset = int(second.int_value or 0)
-            elif (
-                second.kind == "var"
-                and second.name == "entry_sp"
-                and first.kind == "const"
-            ):
-                offset = int(first.int_value or 0)
-        if offset is None or offset < 0:
+        offset = self._expr_stack_net(pointer)
+        if offset is None:
             return None
         return self.stack_slots.get((offset, (bits or 0) // 8))
+
+    @staticmethod
+    def _expr_stack_net(expression: Optional[PrintExpr]) -> Optional[int]:
+        if expression is None:
+            return None
+        if expression.kind == "var" and expression.name == "entry_sp":
+            return 0
+        if (
+            expression.kind == "op"
+            and expression.name in {"add", "sub"}
+            and len(expression.args) == 2
+        ):
+            first, second = expression.args
+
+            def signed_const(node: PrintExpr) -> int:
+                value = int(node.int_value or 0)
+                # Las constantes del catalogo pueden venir sin signar.
+                return value - (1 << 64) if value >= (1 << 63) else value
+
+            if second.kind == "const":
+                base = ExpressionConverter._expr_stack_net(first)
+                if base is None:
+                    return None
+                const = signed_const(second)
+                return base + const if expression.name == "add" else base - const
+            if expression.name == "add" and first.kind == "const":
+                base = ExpressionConverter._expr_stack_net(second)
+                if base is None:
+                    return None
+                return base + signed_const(first)
+        return None
 
     def _mark_nested_load_pointer(self, pointer: Optional[PrintExpr]) -> None:
         """Un LOAD cuyo resultado es la direccion de otro LOAD se imprime
@@ -1240,10 +1253,23 @@ class ExpressionConverter:
                 )
                 if operand_bits and operand_bits == bits:
                     return operand
+            ext_bits = bits or self.bits
+            ext_ctype = self.resolver.integer(ext_bits, signed)
+            if self.undefined_loads and kind in {"zext", "sext"}:
+                # ARM imprime los casts deextension con los nombres de
+                # Ghidra (`(long)`, `(int)`, `(ulong)`), no int64_t
+                # (verdad Ghidra 12.2: `return (long)*param_1;` para
+                # `ldrsb x0,[x0]; ret`; `(int)param_1` para `sxth`).
+                arm_name = {
+                    (32, True): "int", (32, False): "uint",
+                    (64, True): "long", (64, False): "ulong",
+                }.get((ext_bits, signed))
+                if arm_name is not None:
+                    ext_ctype = self.resolver.from_spec(arm_name)
             return PrintExpr(
                 kind=kind,
                 args=(operand,) if operand is not None else (),
-                ctype=self.resolver.integer(bits or self.bits, signed),
+                ctype=ext_ctype,
                 signed=signed,
                 **common,
             )

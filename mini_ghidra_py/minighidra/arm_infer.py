@@ -680,6 +680,56 @@ def _store_only_width(ssa, span, input_bytes, users) -> int | None:
     return max(widths) if widths else None
 
 
+def _sext_only_width(ssa, span, input_bytes, users) -> int | None:
+    """Ancho de entrada del INT_SEXT si todo byte leido del registro termina
+    alimentando un único INT_SEXT (tras COPYs/slices/SUBPIECE), o None.
+
+    Verdad Ghidra 12.2: `sxtb x0, w0; ret` -> `long fn(char param_1)`
+    (el parametro se estrecha al ancho de entrada del sext, no a los 4
+    bytes del registro w0 leido); `sxth w0, w0; ret` -> `short param_1`.
+    """
+    if span is None or ssa is None:
+        return None
+    byte_ids = [
+        value.identifier
+        for value in ssa.values
+        if value.kind == "input"
+        and value.storage is not None
+        and value.storage.space == "register"
+        and span.offset <= value.storage.offset < span.offset + span.size
+        and value.storage.offset in input_bytes
+    ]
+    if not byte_ids:
+        return None
+    widths: set[int] = set()
+    for start in byte_ids:
+        stack = [start]
+        seen: set[int] = set()
+        reached = False
+        while stack:
+            value_id = stack.pop()
+            if value_id in seen:
+                continue
+            seen.add(value_id)
+            for user in users.get(value_id, ()):
+                if hasattr(user, "source") and hasattr(user, "identifier"):
+                    stack.append(user.identifier)
+                elif getattr(user, "opcode", None) == "INT_SEXT":
+                    if not user.inputs or value_id not in user.inputs[0].values:
+                        return None
+                    widths.add(max(1, (user.inputs[0].size_bits or 8) // 8))
+                    reached = True
+                elif getattr(user, "opcode", None) in {"COPY", "SUBPIECE"} and (
+                    user.output_value is not None
+                ):
+                    stack.append(user.output_value)
+                else:
+                    return None
+        if not reached:
+            return None
+    return max(widths) if widths else None
+
+
 def _integer_register_parameters(
     registers: dict[str, SleighVarnode],
     input_bytes: set[int],
@@ -764,6 +814,15 @@ def _integer_register_parameters(
             if store_width is not None:
                 # Recorte al ancho del store (ver _store_only_width).
                 slot_type = f"undefined{store_width}"
+            sext_width = (
+                _sext_only_width(ssa, span, input_bytes, ssa_users)
+                if ssa is not None
+                else None
+            )
+            if sext_width is not None:
+                # Estrechado al ancho de entrada del sext (ver
+                # _sext_only_width): `sxtb x0,w0` -> `char param_1`.
+                slot_type = _signed_type_name(sext_width, True)
             # Ghidra tipa un parametro usado como puntero directo de un LOAD
             # (sin aritmetica previa: solo COPYs de por medio, que es lo que
             # _value_users sigue) como puntero al tipo del ancho del load
@@ -1721,15 +1780,31 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
         semantic_ids: set[int] = set()
         widening_ops: set[int] = set()
         widening_input_ids: set[int] = set()
+        sext_widths: set[int] = set()
         for value_id in returned_ids:
             current = value_id
             seen: set[int] = set()
             while current not in seen:
                 seen.add(current)
                 node = defs_by_output.get(current)
+                if node is not None and node.opcode == "INT_SEXT":
+                    # Un INT_SEXT en la cadena de retorno NO es artefacto de
+                    # ensanchado de registro: produce el valor firmado que
+                    # Ghidra devuelve tal cual (`ldrsb x0,[x0]; ret` ->
+                    # `long fn(char *param_1) { return (long)*param_1; }`;
+                    # `sxth w0,w0; ret` -> `int fn(short param_1)`;
+                    # `sxtb x0,w0; ret` -> `long fn(char param_1)`).
+                    out_value = (
+                        ssa.value(node.output_value)
+                        if node.output_value is not None
+                        else ssa.value(current)
+                    )
+                    if out_value is not None and out_value.size_bits:
+                        sext_widths.add(out_value.size_bits // 8)
+                    break
                 if (
                     node is not None
-                    and node.opcode in {"INT_ZEXT", "INT_SEXT", "COPY"}
+                    and node.opcode in {"INT_ZEXT", "COPY"}
                     and node.inputs
                     and node.inputs[0].values
                 ):
@@ -1786,6 +1861,12 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
             ):
                 typed = True
                 break
+        if sext_widths:
+            # Retorno producido por un sext: tipo firmado del ancho de
+            # salida del sext (verdad Ghidra 12.2 en el comentario del
+            # paseo semantico).
+            evidence.add("return-value-sext")
+            return _signed_type_name(max(sext_widths), True), confidence, evidence
         if not typed and not load_only:
             evidence.add("return-value-untyped")
             return f"undefined{8 if primary.startswith('x') else 4}", confidence, evidence
@@ -1806,9 +1887,13 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
             width = 4
         else:
             width = 8
-        if load_only:
+        if load_only and not typed:
             # Ghidra: un retorno de LOAD sin tipo conocido es undefinedN con
-            # el ancho semantico del LOAD, no el int/long por defecto.
+            # el ancho semantico del LOAD, no el int/long por defecto. Si
+            # otro valor del retorno si esta tipado (p.ej. un ADD de dos
+            # cargas cuyo destino temporal x1 tambien aparece en el
+            # snapshot del return), manda el tipado (verdad Ghidra 12.2:
+            # `long fn(void) { return unaff_x30 + unaff_x19; }`).
             evidence.add("return-value-untyped-load")
             if width in (1, 2, 4):
                 return f"undefined{width}", confidence, evidence
