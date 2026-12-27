@@ -283,12 +283,12 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         # *param_1) { return (long)*param_1; }` (el sext de retorno no
         # es filler de ensanchado: tipo firmado del ancho del sext).
         printed = self.analyze("00008039c0035fd6")
-        self.assertIn("long fn(char *param_1)", printed)
+        self.assertIn("long entry(char *param_1)", printed)
         self.assertIn("return (long)*param_1;", printed)
         # sxtb x0,w0; ret — `long fn(char param_1) { return
         # (long)param_1; }` (parametro estrechado al ancho del sext).
         printed = self.analyze("001c4093c0035fd6")
-        self.assertIn("long fn(char param_1)", printed)
+        self.assertIn("long entry(char param_1)", printed)
         self.assertIn("return (long)param_1;", printed)
 
     def test_frame_saved_register_slot_is_unaff(self) -> None:
