@@ -2329,6 +2329,67 @@ class ArmArtifactsBuilder:
                     total &= (1 << bits) - 1
                 left = left.args[0]
                 right = _const(total, bits)
+            if opcode == "INT_SUB":
+                # `x - 4*x` -> `x * -3` (y `4*x - x` -> `3*x`): Ghidra
+                # distribuye la resta sobre el producto de factor
+                # constante con el mismo operando (verdad Ghidra 12.2:
+                # `a - b * 3` se imprime `param_2 * -3 + param_1`).
+                def _base_var(node):
+                    while node.kind in {"trunc", "zext", "sext"} and node.args:
+                        node = node.args[0]
+                    return node if node.kind == "var" else None
+
+                def _same_var(node):
+                    base = _base_var(node)
+                    left_base = _base_var(left)
+                    return (
+                        base is not None
+                        and left_base is not None
+                        and str(base.value) == str(left_base.value)
+                    )
+
+                def _const_factor(mul_node):
+                    # Factor constante de `x * c` o de `x << k` (el shift
+                    # por constante llega como shl y Ghidra lo trata como
+                    # multiplicacion por 2^k al distribuir).
+                    if mul_node.kind != "op" or len(mul_node.args) != 2:
+                        return None
+                    if mul_node.value == _BINARY_OPS["INT_MULT"]:
+                        def fac(c):
+                            return c
+                    elif mul_node.value in {"shl", "<<"}:
+                        def fac(c):
+                            return 1 << c
+                    else:
+                        return None
+                    a0, a1 = mul_node.args
+                    if _base_var(a0) is not None and _same_var(a0) and a1.kind in {"const", "const_unsigned"}:
+                        return fac(int(a1.value or 0))
+                    if _base_var(a1) is not None and _same_var(a1) and a0.kind in {"const", "const_unsigned"}:
+                        return fac(int(a0.value or 0))
+                    return None
+
+                factor = _const_factor(right)
+                if factor is not None and _base_var(left) is not None:
+                    return _binary(
+                        _BINARY_OPS["INT_MULT"], left, _const(1 - factor, bits), bits
+                    )
+                if left.kind == "op":
+                    factor = _const_factor(left)
+                    if factor is not None and _base_var(right) is not None:
+                        mul_var = next(
+                            (a for a in left.args if _base_var(a) is not None),
+                            None,
+                        )
+                        if mul_var is not None and str(
+                            _base_var(mul_var).value
+                        ) == str(_base_var(right).value):
+                            return _binary(
+                                _BINARY_OPS["INT_MULT"],
+                                right,
+                                _const(factor - 1, bits),
+                                bits,
+                            )
             # Los smart constructors pliegan identidades (x + 0 -> x) ANTES
             # de cualquier marca, como en Ghidra (RuleAdd0 corre antes de
             # ActionSetCasts/markExplicitUnsigned).  La marca se aplica solo
