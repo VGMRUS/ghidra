@@ -708,3 +708,15 @@ Línea base reproducida en entorno nuevo: suite 24F/626P, censo 394/543.
   `a64_load_store` idéntico.
 - Nota de entorno: `s32_holdout2` da 3/6 con HEAD y con s34 en este
   entorno (artefacto comprometido decía 4/6): deriva preexistente.
+
+### s34 ronda 2 (misma sesión)
+
+- Par rdx:rax vivo-a-la-salida (`_function_rdx_pair_liveout`) sustituye
+  a la señal estrecha `mov rdx,<reg>`; `div` mata el par; copia pelada
+  desde registro intacto → `undefined8/4`; cociente `div` → unsigned.
+  Todo con probes vivos (Keystone) y condición «fuente intacta» medida
+  en censo (sin ella: −2 netos; con ella: +3).
+- Censo retorno: **417 → 425/543**. Suite: 24F/635P.
+- Blind v89 (`s33_v89_blind20.json`, 20, semilla 89): 12/20 en pre-s34
+  y en s34 (sin casos de los patrones nuevos en la población).
+- Sondas sintéticas x86: 60/63 tipos correctos; `a_movret` cerrado.

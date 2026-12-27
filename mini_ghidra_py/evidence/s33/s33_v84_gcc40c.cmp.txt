@@ -42,7 +42,7 @@ y13	IDENTICO	x86_64	4c8b7e904c8b76984c8b6ea04c8b66a8488b6eb0488b5eb8488b7ec0c578
   mini  : void fn(void) { return; }
 y14	DIFIERE	x86_64	f30f1efa4889d04889ca4801f84811f20f8000000000c3
   ghidra: undefined1 [16] fn(ulong param_1,long param_2,ulong param_3,long param_4) { undefined1 auVar1 [16]; auVar1._0_8_ = param_3 + param_1; auVar1._8_8_ = param_4 + param_2 + (ulong)CARRY8(param_3,param_1); return auVar1; }
-  mini  : long fn(long param_1, long param_2, long param_3, long param_4) { if (!(param_4 >> 0x3f & 0x1 ^ param_2 >> 0x3f & 0x1) & (param_4 >> 0x3f & 0x1 ^ param_4 + param_2 + (ulong)(uchar)((ulong)(ulong)param_3 + (ulong)(ulong)param_1 >> 0x40 & 0x1) >> 0x3f & 0x1)) goto loc_1026; return param_3 + param_1; }
+  mini  : undefined1 [16] fn(long param_1, long param_2, long param_3, long param_4) { if (!(param_4 >> 0x3f & 0x1 ^ param_2 >> 0x3f & 0x1) & (param_4 >> 0x3f & 0x1 ^ param_4 + param_2 + (ulong)(uchar)((ulong)(ulong)param_3 + (ulong)(ulong)param_1 >> 0x40 & 0x1) >> 0x3f & 0x1)) goto loc_1026; return param_3 + param_1; }
 y15	IDENTICO	x86_64	488b7ec0c578287ed0c5782876e0c578286ef0c5782826c578285e10c578285620c578284e30c578284640c5f8287e50c5f8287660488b76c84c89d4c3
   ghidra: void fn(void) { return; }
   mini  : void fn(void) { return; }

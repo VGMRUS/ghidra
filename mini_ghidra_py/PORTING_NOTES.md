@@ -1920,3 +1920,45 @@ Descartado con datos (sin cambio): retorno phi de bucle → void
 (14 nonvoid selfref vs 1 void; 75 vs 12 en plain-phi: no separa).
 Los 19 probes sintéticos x86 quedan 18 OK (solo difiere el tipo de la
 copia pelada `mov rax,rdx; ret`: mini `long`, Ghidra `undefined8`).
+
+## Sesión 21 (continuación s34): par rdx:rax vivo-a-la-salida, copia pelada y cociente unsigned
+
+Segunda ronda de la misma sesión, con sondas vivas nuevas (Keystone para
+ensamblar; la primera tanda con hex a mano salió con varios encodings
+erróneos y se rehizo):
+
+- **Par 128 bits**: la señal estrecha de s33 («último write a rdx es
+  `mov rdx,<reg>`») se sustituye por `_function_rdx_pair_liveout`: último
+  write explícito a la familia rdx (cualquier mnemónico: `movabs imm`,
+  `mov edx,5`, loads, `or/adc/btr/lea`) o `mul/imul` de un operando, sin
+  lectura de la familia después ni `call` intermedio; `div/idiv` mata el
+  par. Vivos: `mov rax,rdi; movabs rdx,imm; ret` → `[16]`,
+  `mov rax,rdi; mul rsi; ret` → `[16]` (incluso con `mov rax,rcx`
+  posterior), `mov rdx,rsi; add rax,rdx; ret` → `long`,
+  `xor edx,edx; div rcx; ret` → `ulong`.
+- **Copia pelada**: `mov rax,<reg>; ret` con la fuente sin reescribir
+  antes en el cuerpo → `undefined8` (32 bits: `undefined4`), incluidos
+  `add rsi,1` o `cmp rax,0` posteriores (no consumen). Sin la condición
+  «fuente intacta» la rama restaba 2 netos en el censo (v78 −3): se
+  midió, se refinó, y quedó +3. De paso cierra el caso sonda histórico
+  `a_movret` (`4889d0c3`: mini `long` → `undefined8` ≡ vivo).
+- **Cociente**: op `div/udiv` → `ulong/uint` (si el dividendo no es el
+  `in_RAX` inicial); `idiv/sdiv` sigue signed.
+- **Incidente de proceso**: dos ediciones en paralelo sobre
+  `decompiler.py` entrelazaron el fichero (corrupción en 4 zonas ajenas
+  a los anchors). Detectado por `py_compile` antes de ejecutar nada;
+  restaurado desde HEAD y reaplicado en secuencial. Lección: nunca dos
+  escrituras simultáneas al mismo fichero.
+- Medidas: censo retorno **417 → 425/543** (sobre round-1; +31 neto
+  desde el baseline 394 de la sesión). Suite 24F/635P (+2 tests
+  `DedicatedReturnCopyTests`; la expectativa de
+  `test_..._edx_eax_wide_return` pasa a `undefined1 [16]` acorde a la
+  verdad viva). Sondas sintéticas x86 vivas: 60/63 tipos OK (restos:
+  `div` con rax sin inicializar y dos encodings enrevesados de la
+  primera tanda). Blind v89 nueva (20, libstdc++/sanitizers semilla 89,
+  603 hex excluidos): 12/20 idéntico en pre-s34 y en s34 — la población
+  no contiene los patrones; ni daño ni transferencia medida ahí.
+- Descartado con datos (sin cambio): x87 con valor derivado de rax →
+  void (m34/c129 de s33): la sonda `mov rax,[rdi]; fld [rdi]; ret` →
+  `undefined8` vivo muestra que el `fld` final por sí solo no anula; el
+  mecanismo de m34 (valor rax→stack→fild) queda sin regla por estrecho.

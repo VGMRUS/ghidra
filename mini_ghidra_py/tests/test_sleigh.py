@@ -1078,6 +1078,28 @@ class DedicatedReturnCopyTests(unittest.TestCase):
         self.assertEqual(self._mini_signature("480fb6c7c3"), "undefined1")
         self.assertEqual(self._mini_signature("0fb7c7c3"), "undefined2")
 
+    def test_rdx_pair_liveout_is_128bit_return(self) -> None:
+        # Vivo (s34): rdx escrito y vivo a la salida -> par rdx:rax.
+        # `mov rax,rdi; mov edx,5; ret` y `mov rax,rdi; mul rsi; ret`
+        # -> `undefined1 [16]`; si rdx se lee tras el write
+        # (`mov rax,rdi; mov rdx,rsi; add rax,rdx; ret`) -> `long`.
+        self.assertEqual(
+            self._mini_signature("4889f8ba05000000c3"), "undefined1 [16]"
+        )
+        self.assertEqual(
+            self._mini_signature("4889f848f7e6c3"), "undefined1 [16]"
+        )
+        self.assertEqual(
+            self._mini_signature("4889f84889f24801d0c3"), "long"
+        )
+
+    def test_bare_copy_is_undefined_and_div_is_unsigned(self) -> None:
+        # Vivo (s34): `mov rax,rsi; ret` -> `undefined8` (copia pelada
+        # desde el valor de entrada); el cociente de `div` ->
+        # `ulong` (`xor edx,edx; mov rax,rdi; div rcx; ret`).
+        self.assertEqual(self._mini_signature("4889f0c3"), "undefined8")
+        self.assertEqual(self._mini_signature("31d24889f848f7f1c3"), "ulong")
+
     def test_bitnot_return_is_unsigned(self) -> None:
         # mov eax,edi; not eax; ret -> uint (vivo).
         self.assertEqual(self._mini_signature("89f8f7d0c3"), "uint")

@@ -382,20 +382,65 @@ _NO_DEST_MNEMONICS = {"cmp", "test", "push", "ret", "nop", "jmp", "ucomiss", "uc
 _RAX_FAMILY = {"rax", "eax", "ax", "al", "ah"}
 
 
-def _function_last_rdx_is_reg_copy(instructions) -> bool:
-    """Senal de retorno de 128 bits: la ultima escritura a `rdx` (sin `call`
-    intermedio) es `mov rdx, <registro>`. Medida: 19/28 `undefined1 [16]`
-    frente a 8/477 sin senal (11 muestras, incl. v84 ciega 2/2)."""
-    last = None
-    for instruction in list(instructions or ()):
-        mnemonic = str(getattr(instruction, "mnemonic", "") or "").lower()
+def _function_rdx_pair_liveout(instructions) -> bool:
+    """Senal de par rdx:rax de 128 bits (vivo, s34): rdx queda escrito y
+    vivo a la salida.
+
+    Ultimo write explicito a la familia `rdx` (o `mul/imul` de un
+    operando, que escribe el par rdx:rax) sin lectura de la familia como
+    fuente despues ni `call` intermedio.
+
+    Verdad Ghidra 12.2 (vivo): `mov rax,rdi; movabs rdx,imm; ret` ->
+    `[16]`; `mov rax,rdi; mov edx,5; ret` -> `[16]`; `mov rax,rdi;
+    mul rsi; ret` -> `[16]` incluso con una copia posterior sobre rax
+    (`mul; mov rax,rcx; ret` tambien `[16]`); `mov rdx,rsi; add rax,rdx;
+    ret` -> `long` (rdx se lee: no es mitad alta); `div rcx; ret` ->
+    `ulong` (el cociente: `div` no cuenta como write del par y lo mata).
+    La forma estrecha anterior (ultimo write = `mov rdx,<reg>`) era el
+    caso frecuente en s33 (19/28 `[16]`); los 9 restantes de s33_v81/
+    v82/v84/v85 tenian `or/adc/btr/lea/movabs/load` como ultimo write.
+    """
+    items = list(instructions or ())
+    rdx_family = {"rdx", "edx", "dx", "dl", "dh"}
+    last_write = None
+    for index, instruction in enumerate(items):
+        mnemonic = str(
+            getattr(instruction, "_mnemonic", None)
+            or getattr(instruction, "mnemonic", "")
+            or ""
+        ).lower()
+        token = mnemonic.split()[-1] if mnemonic.split() else ""
         op_str = str(getattr(instruction, "op_str", "") or "").lower()
-        first = op_str.split(",")[0].strip()
-        if mnemonic in ("mov", "xor", "lea", "movzx", "add", "sub", "or", "and") and first in ("rdx", "edx"):
-            last = f"{mnemonic} {op_str}"
-        elif mnemonic == "call" or first in ("rdx", "edx"):
-            last = None
-    return bool(last and last.startswith("mov rdx, r"))
+        ops = [part.strip() for part in op_str.split(",") if part.strip()]
+        if token in ("div", "idiv"):
+            # `xor edx,edx; div rcx; ret` -> `ulong` (el cociente): el
+            # par muere en el div aunque rdx se escribiera antes.
+            return False
+        if token in ("mul", "imul") and len(ops) == 1:
+            last_write = index
+            continue
+        if (
+            ops
+            and ops[0] in rdx_family
+            and not token.startswith("j")
+            and token not in {"push", "cmp", "test", "call"}
+        ):
+            last_write = index
+    if last_write is None:
+        return False
+    for instruction in items[last_write + 1 :]:
+        mnemonic = str(
+            getattr(instruction, "_mnemonic", None)
+            or getattr(instruction, "mnemonic", "")
+            or ""
+        ).lower()
+        token = mnemonic.split()[-1] if mnemonic.split() else ""
+        if token == "call" or token.startswith("call"):
+            return False
+        op_str = str(getattr(instruction, "op_str", "") or "").lower()
+        if op_str and re.search(r"\b(rdx|edx|dx|dl|dh)\b", op_str):
+            return False
+    return True
 
 
 def _function_writes_register_family(instructions, family: str) -> bool:
@@ -1165,7 +1210,7 @@ class SemanticDecompiler:
             if (
                 self._declared_signature is None
                 and self._saw_value_return
-                and return_type in {"long", "ulong"}
+                and return_type in {"long", "ulong", "uint64_t", "int64_t"}
                 and not any(
                     (
                         str(
@@ -1180,7 +1225,7 @@ class SemanticDecompiler:
                         getattr(self._function, "instructions", None) or ()
                     )
                 )
-                and _function_last_rdx_is_reg_copy(
+                and _function_rdx_pair_liveout(
                     getattr(self._function, "instructions", None)
                 )
             ):
@@ -5897,6 +5942,20 @@ class SemanticDecompiler:
                             # `int` (gemelo de 64 bits arriba).
                             self._return_type = "uint"
                         elif (
+                            return_tree.kind == "op"
+                            and return_tree.value in {"div", "udiv"}
+                            and ret_bits in (32, 64)
+                            and not getattr(self, "_x86_process_entry", False)
+                            and not _mentions_initial_rax(return_tree)
+                        ):
+                            # Verdad Ghidra 12.2 (vivo, s34): el cociente
+                            # de `div` es unsigned (`xor edx,edx; mov
+                            # rax,rdi; div rcx; ret` -> `ulong`); el
+                            # gemelo `sdiv`/`idiv` sigue signed.
+                            self._return_type = (
+                                "ulong" if ret_bits == 64 else "uint"
+                            )
+                        elif (
                             return_tree.kind == "load"
                             and ret_bits in (32, 64)
                             and not getattr(self, "_x86_process_entry", False)
@@ -5925,6 +5984,22 @@ class SemanticDecompiler:
                             self._return_type = _ghidra_undefined_type(
                                 self._movzx_return_source_bits()
                             )
+                        elif (
+                            return_tree.kind == "var"
+                            and ret_bits in (32, 64)
+                            and not getattr(self, "_x86_process_entry", False)
+                            and self._bare_mov_copy_return()
+                            and not _function_rdx_pair_liveout(
+                                getattr(self._function, "instructions", None)
+                                or ()
+                            )
+                        ):
+                            # Verdad Ghidra 12.2 (vivo, s34): una copia
+                            # pelada `mov rax,<reg>; ret` devuelve el
+                            # registro sin tipo (`undefined8`/`undefined4`),
+                            # aunque el registro fuente se use despues
+                            # (`add rsi,1`, `cmp rax,0` no consumen).
+                            self._return_type = _ghidra_undefined_type(ret_bits)
                         elif (
                             return_tree.kind == "load"
                             and return_tree.bits in (8, 16, 32, 64)
@@ -11091,6 +11166,125 @@ class SemanticDecompiler:
                     return 16
                 return 0
         return 0
+
+    def _bare_mov_copy_return(self) -> bool:
+        """True si el ultimo write a la familia de retorno antes de un
+        ``ret`` es un ``mov/movabs`` pelado desde un registro ajeno y no
+        hay ``mul/div/xadd/cmpxchg`` en la funcion (esas familias tipan
+        por sus propias ramas: par 128, cociente, CAS).
+
+        Verdad Ghidra 12.2 (vivo, s34): `mov rax,rsi; ret`,
+        `mov rax,rsi; add rsi,1; ret` y `mov rax,rsi; cmp rax,0; ret`
+        -> `undefined8` (32 bits: `mov eax,esi; ret` -> `undefined4`).
+        Con aritmetica sobre la familia tras la copia (`mov rax,rdx;
+        add rax,1; ret` -> `long`) la copia ya no es el ultimo write y
+        esta funcion no entra.
+        """
+        function = getattr(self, "_function", None)
+        instructions = list(getattr(function, "instructions", ()) or ())
+        if not instructions:
+            return False
+        return_family = self._calling_convention.integer_return_registers[0]
+        family = (
+            {"rax", "eax", "ax", "al", "ah"}
+            if self.bits == 64
+            else {"eax", "ax", "al", "ah"}
+        )
+        if return_family not in family:
+            return False
+        register_names = set(family)
+        for base in ("bx", "cx", "dx", "si", "di", "bp", "sp"):
+            register_names.update({base, "e" + base, "r" + base, base + "l"})
+        register_names.update(
+            {"ah", "bh", "ch", "dh", "sil", "dil", "bpl", "spl"}
+        )
+        for index in range(8, 16):
+            register_names.update(
+                {f"r{index}", f"r{index}d", f"r{index}w", f"r{index}b"}
+            )
+        ordered = sorted(instructions, key=lambda item: item.address)
+        for ret in ordered:
+            mnemonic = str(getattr(ret, "_mnemonic", "") or ret.mnemonic).lower()
+            if not (ret.is_return or mnemonic.startswith("ret")):
+                continue
+            preceding = [item for item in ordered if item.address < ret.address]
+            for item in preceding:
+                token = (
+                    str(getattr(item, "_mnemonic", "") or item.mnemonic)
+                    .lower()
+                    .split()
+                )
+                word = token[-1] if token else ""
+                if word in {"mul", "imul", "div", "idiv", "xadd"} or "cmpxchg" in word:
+                    return False
+            for item in reversed(preceding):
+                ops = [
+                    part.strip().lower()
+                    for part in str(getattr(item, "op_str", "") or "").split(",")
+                    if part.strip()
+                ]
+                if not ops or ops[0] not in family:
+                    continue
+                last_mnemonic = str(
+                    getattr(item, "_mnemonic", "") or item.mnemonic
+                ).lower()
+                word = last_mnemonic.split()[-1] if last_mnemonic.split() else ""
+                if word in _NO_DEST_MNEMONICS or word.startswith("j"):
+                    # `cmp rax,0` / `test rax,rax` leen pero no escriben:
+                    # la copia pelada sigue siendo el ultimo write
+                    # (vivo, s34: `mov rax,rsi; cmp rax,0; ret` -> undefined8).
+                    continue
+                if word not in {"mov", "movabs"} or len(ops) != 2:
+                    return False
+                if ops[1] not in register_names - family:
+                    return False
+                # La fuente debe ser el valor de entrada del registro:
+                # si el cuerpo lo reescribio antes de la copia, Ghidra
+                # tipa el parametro por ese uso (`long`) y la copia
+                # devuelve `long`, no `undefined8` (medido s34: sin esta
+                # condicion la rama restaba 2 netos en el censo).
+                families = [
+                    {"rax", "eax", "ax", "al", "ah"},
+                    {"rbx", "ebx", "bx", "bl", "bh"},
+                    {"rcx", "ecx", "cx", "cl", "ch"},
+                    {"rdx", "edx", "dx", "dl", "dh"},
+                    {"rsi", "esi", "si", "sil"},
+                    {"rdi", "edi", "di", "dil"},
+                    {"rbp", "ebp", "bp", "bpl"},
+                    {"rsp", "esp", "sp", "spl"},
+                ] + [
+                    {f"r{i}", f"r{i}d", f"r{i}w", f"r{i}b"}
+                    for i in range(8, 16)
+                ]
+                source_family = next(
+                    (fam for fam in families if ops[1] in fam), set()
+                )
+                copy_index = preceding.index(item)
+                for earlier in preceding[:copy_index]:
+                    earlier_ops = [
+                        part.strip().lower()
+                        for part in str(
+                            getattr(earlier, "op_str", "") or ""
+                        ).split(",")
+                        if part.strip()
+                    ]
+                    if not earlier_ops or earlier_ops[0] not in source_family:
+                        continue
+                    earlier_word = (
+                        str(getattr(earlier, "_mnemonic", "") or earlier.mnemonic)
+                        .lower()
+                        .split()
+                    )
+                    earlier_token = (
+                        earlier_word[-1] if earlier_word else ""
+                    )
+                    if earlier_token in _NO_DEST_MNEMONICS or (
+                        earlier_token.startswith("j")
+                    ):
+                        continue
+                    return False
+                return True
+        return False
 
     def _return_register_dedicated_final_copy(self) -> bool:
         """True si el ultimo write al registro de retorno antes de un

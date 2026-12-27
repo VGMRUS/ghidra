@@ -126,10 +126,10 @@ u41	DIFIERE	x86_64	f30f1efa8b0789c231f2f00fb11775f689d0c3
   mini  : uint fn(undefined4 *param_1, uint64_t param_2) { uint32_t pcode_load_32_101A_0; do { LOCK(); pcode_load_32_101A_0 = *(undefined4 *)param_1; if (*(undefined4 *)param_1 == pcode_load_32_101A_0) *(undefined4 *)param_1 = *(undefined4 *)param_1 ^ param_2; UNLOCK(); } while (!(uchar)(uchar)(*(undefined4 *)param_1 == pcode_load_32_101A_0)); return *(undefined4 *)param_1 ^ param_2; }
 u42	DIFIERE	x86_64	f30f1efa4989f04889f84889d6480faff94c0fafc648f7e24801d74a8d1407c3
   ghidra: undefined1 [16] fn(ulong param_1,long param_2,ulong param_3,long param_4) { undefined1 auVar1 [16]; undefined1 auVar2 [16]; undefined1 auVar3 [16]; auVar1._8_8_ = 0; auVar1._0_8_ = param_1; auVar2._8_8_ = 0; auVar2._0_8_ = param_3; auVar3._0_8_ = SUB168(auVar1 * auVar2,0); auVar3._8_8_ = param_1 * param_4 + SUB168(auVar1 * auVar2,8) + param_2 * param_3; return auVar3; }
-  mini  : long fn(long param_1, uint64_t param_2, uint64_t param_3) { return (ulong)((ulong)(ulong)param_1 * (ulong)(ulong)param_3); }
+  mini  : undefined1 [16] fn(long param_1, uint64_t param_2, uint64_t param_3) { return (ulong)((ulong)(ulong)param_1 * (ulong)(ulong)param_3); }
 u43	DIFIERE	x86_64	f30f1efa4889f8c3
   ghidra: undefined8 fn(undefined8 param_1) { return param_1; }
-  mini  : long fn(uint64_t param_1) { return param_1; }
+  mini  : undefined8 fn(uint64_t param_1) { return param_1; }
 u44	DIFIERE	x86_64	f30f1efa8b0789c189c221f1f00fb10f75f489d0c3
   ghidra: uint fn(uint *param_1,uint param_2) { uint uVar1; uint uVar2; uint uVar3; uVar3 = *param_1; do { uVar2 = uVar3; LOCK(); uVar1 = *param_1; if (uVar2 == uVar1) { *param_1 = uVar2 & param_2; uVar3 = uVar2; } else { uVar3 = uVar1; } UNLOCK(); } while (uVar2 != uVar1); return uVar2; }
   mini  : uint fn(uint *param_1, uint param_2) { uint32_t pcode_load_32_101C_0; do { LOCK(); pcode_load_32_101C_0 = *(undefined4 *)param_1; if (*(undefined4 *)param_1 == pcode_load_32_101C_0) *(undefined4 *)param_1 = *(undefined4 *)param_1 & param_2; UNLOCK(); } while (!(uchar)(uchar)(*(undefined4 *)param_1 == pcode_load_32_101C_0)); return *(undefined4 *)(param_1); }
