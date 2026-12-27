@@ -452,6 +452,29 @@ def _fold_empty_if_phi_return(body: list[str]) -> tuple[list[str], str | None, t
     lines = list(body)
     new_return_type: str | None = None
     removed: tuple[str, str] | None = None
+    # `if (C) { }` vacio del terminator del guard cuando el diamante
+    # ya estructura la rama en el join: patron
+    #   if (C) { }  VAR = DEF;  if (C) { VAR = ALT; }
+    # -> se suprime el if vacio (early_ret) en el texto plano.  El
+    # documento estructurado lo regenera desde el terminator cbranch
+    # del guard (backlog: colapso de ifs vacios en el estructurador).
+    index = 0
+    while index + 3 < len(lines):
+        empty_match = _re.fullmatch(r"if \((.+)\) \{", lines[index].strip())
+        if (
+            empty_match
+            and lines[index + 1].strip() == "}"
+            and _re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]* = .+;", lines[index + 2].strip()
+            )
+            and _re.fullmatch(
+                r"if \(" + _re.escape(empty_match.group(1).strip()) + r"\) \{ .+ \}",
+                lines[index + 3].strip(),
+            )
+        ):
+            del lines[index:index + 2]
+            continue
+        index += 1
     index = 0
     while index + 3 < len(lines):
         cond_line = lines[index].strip()
@@ -526,7 +549,10 @@ def _fold_empty_if_phi_return(body: list[str]) -> tuple[list[str], str | None, t
                 and _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]* != 0", condition)
             ):
                 variable = condition.split(" != ")[0].strip()
-                if phi_a == variable and phi_b == "1":
+                # Default `0` (borde falso de `X != 0` ya materializado
+                # como constante por `_diamond_phi_lines`) o la propia
+                # variable equivalen: falso->0, verdadero->1.
+                if (phi_a == variable or phi_a == "0") and phi_b == "1":
                     removed = tuple(
                         line.strip() for line in lines[start:index + 3]
                     )
@@ -1851,6 +1877,13 @@ class ArmArtifactsBuilder:
             )
             default_text = rendered[pos_a]
             branch_text = rendered[1 - pos_a]
+            # En el borde por defecto la condicion es falsa: si es
+            # `VAR != 0` y el entrante es la propia VAR, su valor en
+            # ese borde es el cero (early_ret: `uVar1 = 0;`, no
+            # `uVar1 = param_1;`).
+            zero_match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*) != 0", cond_text)
+            if zero_match is not None and default_text == zero_match.group(1):
+                default_text = "0"
             return [
                 f"{group['name']} = {default_text};",
                 f"if ({cond_text}) {{ {group['name']} = {branch_text}; }}",
