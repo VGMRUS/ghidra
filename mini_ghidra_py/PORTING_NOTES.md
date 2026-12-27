@@ -2249,3 +2249,21 @@ Cierre hora 4: exactas 17/47, firma 30/47, cuerpo 18/47; batch8
 - Descartado al cierre: parametro <=4B sin evidencia de signo ->
   `undefinedN` (probarlo rompe storefields al reves: exactas
   17->15; el `int` por defecto manda en el resto del corpus).
+### Cierre hora ARM 4 — evidencia final (2026-12-27 21:19 UTC, HEAD 0cd75c8a)
+- Censo ARM: 17/47 exactas, 30/47 firmas, 18/47 cuerpos
+  (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
+  i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
+  signum; cuerpo OK adicional: mkpair).
+- Sondas vivas: batch1 6/6, batch2 19/20, batch3 11/12, batch4
+  15/15, batch5 10/10, batch6 6/6, batch7 5/5, batch8 4/6.
+- Suite completa identica a la baseline preexistente (23F) en
+  cada incremento; ARM: 143 passed.
+- Firmas restantes (19): arrmax (pointee ulong por union),
+  atomic_add/cas (prototipos), bitmask/divconst/clz2 (anchos y
+  division por constante magica), call_ext/call_fp/tail_wrap
+  (quirks de prototipos del vivo), clampi (cuerpo; firma int ya
+  OK en rondas previas), fib (param uint vs int en el vivo),
+  fsum/memset_fwd (bucles NEON), glob_inc (retorno fantasma),
+  mkpair (firma min `void mkpair(long)` vs vivo `void mkpair(void)`),
+  popcnt (cuerpo de bucle), storefields (param undefined4 +
+  casts cortos), strchr2, switchv (retorno int del vivo).
