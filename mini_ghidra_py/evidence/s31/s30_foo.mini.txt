@@ -1,0 +1,24 @@
+x86_64_c3	x86_64	c3	void processEntry foo(void) { return; }
+x86_64_b82a000000	x86_64	b82a000000c3	undefined8 processEntry foo(void) { return 0x2a; }
+x86_64_89f8c3	x86_64	89f8c3	undefined4 processEntry foo(void) { undefined4 in_EDI; return in_EDI; }
+x86_64_89d0c3	x86_64	89d0c3	undefined4 processEntry foo(undefined4 param_1) { return param_1; }
+x86_64_4801f8c3	x86_64	4801f8c3	long processEntry foo(void) { long in_RAX; long in_RDI; return in_RAX + in_RDI; }
+x86_64_4801d0c3	x86_64	4801d0c3	long processEntry foo(long param_1) { long in_RAX; return in_RAX + param_1; }
+x86_64_8937c3	x86_64	8937c3	void processEntry foo(void) { undefined4 in_ESI; undefined4 *in_RDI; *in_RDI = in_ESI; return; }
+x86_c3	x86	c3	void processEntry foo(void) { return; }
+x86_89c8c3	x86	89c8c3	void processEntry foo(void) { return; }
+x86_89f8c3	x86	89f8c3	void processEntry foo(void) { return; }
+x86_b82a000000	x86	b82a000000c3	undefined4 processEntry foo(void) { return 0x2a; }
+x86_89d0c3	x86	89d0c3	undefined4 processEntry foo(undefined4 param_1) { return param_1; }
+x86_01c8c3	x86	01c8c3	int processEntry foo(void) { int in_EAX; int in_ECX; return in_EAX + in_ECX; }
+x86_83c002c3	x86	83c002c3	int processEntry foo(void) { int in_EAX; return in_EAX + 2; }
+x86_8908c3	x86	8908c3	void processEntry foo(void) { undefined4 *in_EAX; undefined4 in_ECX; *in_EAX = in_ECX; return; }
+arm_0100a0e31e	arm	0100a0e31eff2fe1	undefined4 processEntry foo(void) { code_b0: // 0x1000: mov v0 = 1 >> 0x1f; v5 = 0 == 0; v7 = v5 && cy_in; v8 = 0 != 0; v9 = subpiece(v0, 0); v10 = v8 && v9; v11 = v7 || v10; v12 = 1; v17 = v12 < 0; v18 = v12 == 0; v19 = v11; v21 = ov_in; code_b1: // 0x1004: bx v26 = lr_in & 1; v31 = v26 != 0; v32 = v31; v33 = lr_in & 0xfffffffe; return v12; }
+arm_010080e01e	arm	010080e01eff2fe1	int processEntry foo(int param_1) { code_b0: // 0x1000: add v1 = cy_in; v10 = carry(param_1, r1_in); v11 = scarry(param_1, r1_in); v12 = param_1 + r1_in; v17 = v12 < 0; v18 = v12 == 0; code_b1: // 0x1004: bx v23 = lr_in & 1; v28 = v23 != 0; v29 = v28; v30 = lr_in & 0xfffffffe; return v12; }
+thumb_01207047	thumb	01207047	undefined4 processEntry foo(void) { code_b0: // 0x1000: movs v0 = 1; v5 = v0 < 0; v6 = v0 == 0; v7 = v6; v8 = v5; code_b1: // 0x1002: bx v13 = lr_in & 1; v18 = v13 != 0; v19 = v18; v20 = lr_in & 0xfffffffe; return v0; }
+thumb_08407047	thumb	08407047	uint processEntry foo(uint param_1) { code_b0: // 0x1000: ands v8 = param_1 & r1_in; v13 = v8 < 0; v14 = v8 == 0; v15 = v14; v16 = v13; code_b1: // 0x1002: bx v21 = lr_in & 1; v26 = v21 != 0; v27 = v26; v28 = lr_in & 0xfffffffe; return v8; }
+aarch64_200080d2c0	aarch64	200080d2c0035fd6	undefined8 foo(void) { code_b0: // 0x1000: mov v0 = 1; code_b1: // 0x1004: ret v17 = x30_in; return v0; }
+aarch64_200000f9c0	aarch64	200000f9c0035fd6	void foo(long param_1, long param_2) { code_b0: // 0x1000: str v8 = param_2; *(uint64_t *)v8 = param_1; code_b1: // 0x1004: ret v35 = x30_in; return; }
+aarch64_200040f9c0	aarch64	200040f9c0035fd6	undefined8 foo(undefined8 param_1, undefined8 * param_2) { code_b0: // 0x1000: ldr v8 = param_2; v18 = *(uint64_t *)v8; code_b1: // 0x1004: ret v35 = x30_in; return v18; }
+x86_entry_ecx	x86	89c8c3	void processEntry entry(void) { return; }
+x86_entry_add_eax_ecx	x86	01c8c3	int processEntry entry(void) { int in_EAX; int in_ECX; return in_EAX + in_ECX; }

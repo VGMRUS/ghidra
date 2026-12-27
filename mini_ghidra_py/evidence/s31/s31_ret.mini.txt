@@ -1,0 +1,25 @@
+x64_mov_rax_rdi	x86_64	4889f8c3	void processEntry entry(void) { return; }
+x64_mov_rax_rsi	x86_64	4889f0c3	void processEntry entry(void) { return; }
+x64_mov_rax_rdx	x86_64	4889d0c3	undefined8 processEntry entry(undefined8 param_1) { return param_1; }
+x64_mov_eax_edi	x86_64	89f8c3	undefined4 processEntry entry(void) { undefined4 in_EDI; return in_EDI; }
+x64_mov_ecx_edi	x86_64	89f9c3	void processEntry entry(void) { return; }
+x64_mov_rcx_rdi	x86_64	4889f9c3	void processEntry entry(void) { return; }
+x64_lea_rax_rdi1	x86_64	488d4701c3	long processEntry entry(void) { long in_RDI; return in_RDI + 1; }
+x64_mov_rax_r8	x86_64	4c89c0c3	void processEntry entry(void) { return; }
+x64_mov_eax_r8d	x86_64	4489c0c3	undefined4 processEntry entry(void) { undefined4 in_R8D; return in_R8D; }
+x64_mov_rax_rbx	x86_64	4889d8c3	void processEntry entry(void) { return; }
+x64_mov_rdi_rdx_rax_rdi	x86_64	4889d74889f8c3	undefined8 processEntry entry(undefined8 param_1) { return param_1; }
+x64_xchg_rax_rdi	x86_64	4887f8c3	void processEntry entry(void) { return; }
+x64_mov_eax_edi_nop	x86_64	89f890c3	undefined4 processEntry entry(void) { undefined4 in_EDI; return in_EDI; }
+x64_mov_ax_di	x86_64	6689f8c3	void processEntry entry(void) { return; }
+x64_mov_al_dil	x86_64	4088f8c3	void processEntry entry(void) { return; }
+x64_mov_rax_imm_rdi_add	x86_64	4889f84801f0c3	long processEntry entry(void) { long in_RSI; long in_RDI; return in_RDI + in_RSI; }
+x32_mov_eax_edi	x86	89f8c3	void processEntry entry(void) { return; }
+x32_mov_edi_eax	x86	89c7c3	void processEntry entry(void) { return; }
+x32_mov_eax_ecx	x86	89c8c3	void processEntry entry(void) { return; }
+x32_mov_eax_ebx	x86	89d8c3	void processEntry entry(void) { return; }
+x32_lea_eax_edi1	x86	8d4701c3	int processEntry entry(void) { int in_EDI; return in_EDI + 1; }
+x32_mov_eax_ebp	x86	89e8c3	void processEntry entry(void) { return; }
+x32_push_ebp_mov_ebp_esp_mov_eax_edi	x86	5589e589f85dc3	void processEntry entry(void) { return; }
+x64_mov_rax_rsp	x86_64	4889e0c3	void processEntry entry(void) { return; }
+x64_mov_eax_esp	x86_64	89e0c3	undefined8 processEntry entry(void) { undefined8 in_rsp; return (uint)in_rsp; }

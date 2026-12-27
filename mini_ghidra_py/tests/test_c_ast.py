@@ -249,8 +249,13 @@ class CEmitterTests(unittest.TestCase):
         )
         loaded = renderer._expression_ast(load)
         self.assertIsInstance(loaded, CUnary)
+        # Verdad Ghidra 12.2: los loads de tipo desconocido se imprimen
+        # `*(undefinedN *)(...)`, nunca `*(uint64_t *)(...)` (sonda viva x64:
+        # `488b07c3` -> `undefined8 processEntry entry(void){undefined8
+        # *in_RDI; return *in_RDI;}` y `488b4708c3` -> `... return
+        # *(undefined8 *)(in_RDI + 8);`).
         self.assertEqual(
-            renderer._c_emitter.emit_expression(loaded), "*(uint64_t *)(0x1000)"
+            renderer._c_emitter.emit_expression(loaded), "*(undefined8 *)(0x1000)"
         )
 
         extract = _Expr(
@@ -809,3 +814,18 @@ int add(int a, int b) { return a + b; }
 
 if __name__ == "__main__":
     unittest.main()
+
+class BuiltinGhidraIntegerCastTests(unittest.TestCase):
+    """Verdad Ghidra 12.2 (corpus libc, s33): `*param_2 = (uint)*param_1;`.
+
+    The parser must read `(uint)` as a cast, not as a parenthesized name times
+    a dereference.
+    """
+
+    def test_ghidra_builtin_integer_names_parse_as_casts(self) -> None:
+        for name in ("uint", "ulong", "ushort", "uchar", "longlong", "ulonglong"):
+            with self.subTest(name=name):
+                block = parse_c_statements([f"x = ({name})*p;"])
+                assignment = block.statements[0]
+                self.assertIsInstance(assignment.value, CCast)
+                self.assertEqual(assignment.value.type_name, name)

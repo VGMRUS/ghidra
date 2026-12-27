@@ -2322,6 +2322,15 @@ _C_TYPE_KEYWORDS = frozenset(
         "word",
         "dword",
         "qword",
+        # Built-in integer names Ghidra prints (BuiltInDataTypeManager). Without
+        # them `(uint)*p` parses as `(uint) * p` (multiplication): verdad Ghidra
+        # 12.2 libc corpus, `*param_2 = (uint)*param_1;` (s33).
+        "uchar",
+        "ushort",
+        "uint",
+        "ulong",
+        "longlong",
+        "ulonglong",
     }
 )
 

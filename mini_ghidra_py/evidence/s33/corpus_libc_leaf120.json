@@ -1,0 +1,602 @@
+{
+ "c000": {
+  "arch": "x86_64",
+  "hex": "660f7ec289d1c1fa1e81e1ffffff7f81f10000807f89c8f7d809c8c1f81ff7d021d0c3",
+  "origin": "s_isinff.o:isinff"
+ },
+ "c001": {
+  "arch": "x86_64",
+  "hex": "b81600000083fe027606c30f1f440000834f084031c0897704c3",
+  "origin": "pthread_attr_setschedpolicy.o:pthread_attr_setschedpolicy"
+ },
+ "c002": {
+  "arch": "x86_64",
+  "hex": "48b8000000000000f07f66480f7ec24889d148c1fa3e480fbaf13f4831c14889c848f7d84809c848c1f83ff7d021d0c3",
+  "origin": "s_isinf.o:__isinf"
+ },
+ "c003": {
+  "arch": "x86_64",
+  "hex": "8b07c1e81f890631c0c3",
+  "origin": "pthread_mutexattr_getpshared.o:pthread_mutexattr_getpshared"
+ },
+ "c004": {
+  "arch": "x86_64",
+  "hex": "488b742408488b5424104889f00fbfd289d148c1e8200500000080f7d1c1fa0e09f081e1ff7f000083e20209c189c8f7d809c8b901000000c1f81f29d1f7d021c8c3",
+  "origin": "s_isinfl.o:__isinfl"
+ },
+ "c005": {
+  "arch": "x86_64",
+  "hex": "8b4710a84074118b07c1e813890631c0c30f1f8000000000b816000000c3",
+  "origin": "pthread_mutex_getprioceiling.o:pthread_mutex_getprioceiling"
+ },
+ "c006": {
+  "arch": "x86_64",
+  "hex": "660f7ec0250000807f2d0000807fc1e81fc3",
+  "origin": "s_finitef.o:__finitef"
+ },
+ "c007": {
+  "arch": "x86_64",
+  "hex": "4885f67433488b5658488b4250488b52584839d07213eb200f1f8400000000004883c0484839d0730f4839780875f1488b4030c30f1f400031c0c3",
+  "origin": "argp-parse.o:__argp_input"
+ },
+ "c008": {
+  "arch": "x86_64",
+  "hex": "4889f8400fb6d748c1e80c30c009d0c3",
+  "origin": "makedev.o:gnu_dev_minor"
+ },
+ "c009": {
+  "arch": "x86_64",
+  "hex": "b8ba0000000f05c3",
+  "origin": "gettid.o:gettid"
+ },
+ "c010": {
+  "arch": "x86_64",
+  "hex": "4189cab8dd0000000f0589c2f7da3d00f0ffffb8000000000f47c2c3",
+  "origin": "posix_fadvise64.o:__posix_fadvise64_l64"
+ },
+ "c011": {
+  "arch": "x86_64",
+  "hex": "4889f84889f948f7e64889c70f90c04809f148c1e9200fb6c074054885f67508e9000000000f1f004885c074f331c0c3",
+  "origin": "dl-minimal-malloc.o:__minimal_calloc"
+ },
+ "c012": {
+  "arch": "x86_64",
+  "hex": "488b471048890631c0c3",
+  "origin": "pthread_attr_getguardsize.o:pthread_attr_getguardsize"
+ },
+ "c013": {
+  "arch": "x86_64",
+  "hex": "48b8000000000000f07f66480f7ec24889d148c1fa3e480fbaf13f4831c14889c848f7d84809c848c1f83ff7d021d0c3",
+  "origin": "s_isinf.o:isinf"
+ },
+ "c014": {
+  "arch": "x86_64",
+  "hex": "488b07890631c0c3",
+  "origin": "sem_getvalue.o:sem_getvalue"
+ },
+ "c015": {
+  "arch": "x86_64",
+  "hex": "4889f8400fb6d748c1e80c30c009d0c3",
+  "origin": "makedev.o:__gnu_dev_minor"
+ },
+ "c016": {
+  "arch": "x86_64",
+  "hex": "488b3f4885ff7408e9000000000f1f0031c0c3",
+  "origin": "nsswitch.o:__nss_lookup_function"
+ },
+ "c017": {
+  "arch": "x86_64",
+  "hex": "b8680000000f05c3",
+  "origin": "getgid.o:__getgid"
+ },
+ "c018": {
+  "arch": "x86_64",
+  "hex": "8b4704890631c0c3",
+  "origin": "pthread_rwlockattr_getpshared.o:__pthread_rwlockattr_getpshared"
+ },
+ "c019": {
+  "arch": "x86_64",
+  "hex": "f7d74989f0b8e500000031f68d3cfd020000000f0589c285c07415f7da83f8eab8030000000f44d089d0c30f1f44000041893889d0c3",
+  "origin": "clock_getcpuclockid.o:clock_getcpuclockid"
+ },
+ "c020": {
+  "arch": "x86_64",
+  "hex": "8b1731c085d278088b4708250f100000c3",
+  "origin": "speed.o:cfgetispeed"
+ },
+ "c021": {
+  "arch": "x86_64",
+  "hex": "488b97a0000000488b4208488b4a204839c8480f42c1482b421048c1f802c3",
+  "origin": "wstrops.o:_IO_wstr_count"
+ },
+ "c022": {
+  "arch": "x86_64",
+  "hex": "b86f0000000f05c3",
+  "origin": "getpgrp.o:getpgrp"
+ },
+ "c023": {
+  "arch": "x86_64",
+  "hex": "488b46684863ff0fb704782500080000c3",
+  "origin": "ctype_l.o:isdigit_l"
+ },
+ "c024": {
+  "arch": "x86_64",
+  "hex": "89f8f7d80f48c7c3",
+  "origin": "abs.o:abs"
+ },
+ "c025": {
+  "arch": "x86_64",
+  "hex": "64488b04259806000048c1e802ba000001004883e801483dffff0000771d64488b0425980600004889c248c1ea024883f803b800000400480f46d031c04839fa0f93c0c3",
+  "origin": "alloca_cutoff.o:__libc_alloca_cutoff"
+ },
+ "c026": {
+  "arch": "x86_64",
+  "hex": "b81600000083fe0177158b470889c283e0fd83ca0285f60f45c289470831c0c3",
+  "origin": "pthread_attr_setinheritsched.o:pthread_attr_setinheritsched"
+ },
+ "c027": {
+  "arch": "x86_64",
+  "hex": "89f083fe0177118b3783e6fe09c631c08937c30f1f440000b816000000c3",
+  "origin": "pthread_condattr_setpshared.o:pthread_condattr_setpshared"
+ },
+ "c028": {
+  "arch": "x86_64",
+  "hex": "488b57604889f0482b47184885d2741348634a10488b124839c8480f4fc14885d275edc3",
+  "origin": "genops.o:_IO_least_marker"
+ },
+ "c029": {
+  "arch": "x86_64",
+  "hex": "b81600000083fe01770d8b0701f683e0fd09f0890731c0c3",
+  "origin": "pthread_condattr_setclock.o:pthread_condattr_setclock"
+ },
+ "c030": {
+  "arch": "x86_64",
+  "hex": "8b4710a84074118b07c1e813890631c0c30f1f8000000000b816000000c3",
+  "origin": "pthread_mutex_getprioceiling.o:__pthread_mutex_getprioceiling"
+ },
+ "c031": {
+  "arch": "x86_64",
+  "hex": "488b46684863ff0fb704782500040000c3",
+  "origin": "ctype_l.o:isalpha_l"
+ },
+ "c032": {
+  "arch": "x86_64",
+  "hex": "b8270000000f05c3",
+  "origin": "getpid.o:__getpid"
+ },
+ "c033": {
+  "arch": "x86_64",
+  "hex": "488b46684863ff0fb704782500010000c3",
+  "origin": "ctype_l.o:__isupper_l"
+ },
+ "c034": {
+  "arch": "x86_64",
+  "hex": "8b4704890631c0c3",
+  "origin": "pthread_rwlockattr_getpshared.o:pthread_rwlockattr_getpshared"
+ },
+ "c035": {
+  "arch": "x86_64",
+  "hex": "4885ff741b8b87d002000085c07e11f7d08d04c506000000890631c0c30f1f00b803000000c3",
+  "origin": "pthread_getcpuclockid.o:pthread_getcpuclockid"
+ },
+ "c036": {
+  "arch": "x86_64",
+  "hex": "64488b042510000000c3",
+  "origin": "thrd_current.o:thrd_current"
+ },
+ "c037": {
+  "arch": "x86_64",
+  "hex": "8b0725ff0d000f890631c0c3",
+  "origin": "pthread_mutexattr_gettype.o:__pthread_mutexattr_gettype"
+ },
+ "c038": {
+  "arch": "x86_64",
+  "hex": "8b5710b81600000083e2107416817f08ffffff7f750d648b0425d002000089470831c0c3",
+  "origin": "pthread_mutex_consistent.o:pthread_mutex_consistent"
+ },
+ "c039": {
+  "arch": "x86_64",
+  "hex": "488b47186448890425f802000085f6740f488b5708488b074889d7ffe00f1f00c3",
+  "origin": "cleanup_compat.o:_pthread_cleanup_pop"
+ },
+ "c040": {
+  "arch": "x86_64",
+  "hex": "8b07c1f81c83e003890631c0c3",
+  "origin": "pthread_mutexattr_getprotocol.o:pthread_mutexattr_getprotocol"
+ },
+ "c041": {
+  "arch": "x86_64",
+  "hex": "48c7070000000031c0c3",
+  "origin": "pthread_rwlockattr_init.o:pthread_rwlockattr_init"
+ },
+ "c042": {
+  "arch": "x86_64",
+  "hex": "807f020075120fb64701c1e00348c1e80483e07fc30f1f00b8ffffffffc3",
+  "origin": "inet6_rth.o:inet6_rth_segments"
+ },
+ "c043": {
+  "arch": "x86_64",
+  "hex": "48b8000000000000f07f66480f7ec2480fbaf23f4829d048c1e83fc3",
+  "origin": "s_isnan.o:__isnan"
+ },
+ "c044": {
+  "arch": "x86_64",
+  "hex": "83fe01741385f6751f8b470883e0fe89470831c0c30f1f008b470883c80189470831c0c30f1f4000b816000000c3",
+  "origin": "pthread_attr_setdetachstate.o:__pthread_attr_setdetachstate"
+ },
+ "c045": {
+  "arch": "x86_64",
+  "hex": "b8ffffffff480fbcc7ffc0c3",
+  "origin": "ffsll.o:ffsl"
+ },
+ "c046": {
+  "arch": "x86_64",
+  "hex": "488b46684863ff0fb704782500020000c3",
+  "origin": "ctype_l.o:__islower_l"
+ },
+ "c047": {
+  "arch": "x86_64",
+  "hex": "f30f6f0631c00f114708f30f6f4e100f114f18f30f6f56200f115728f30f6f5e300f115f38f30f6f66400f116748f30f6f6e500f116f58f30f6f76600f117768f30f6f7e700f117f78c3",
+  "origin": "spawnattr_setdefault.o:posix_spawnattr_setsigdefault"
+ },
+ "c048": {
+  "arch": "x86_64",
+  "hex": "488b1689f88b8ac8000000488b54ca388b0ad3ef89f93b7a04732183c1058b348a85f674178b4a0889c7d3ef89f9234a0c488d0c8a8b0c3185c97504c30f1f0089c6237210488d14b203040ac3",
+  "origin": "wcfuncs_l.o:towupper_l"
+ },
+ "c049": {
+  "arch": "x86_64",
+  "hex": "b86c0000000f05c3",
+  "origin": "getegid.o:__getegid"
+ },
+ "c050": {
+  "arch": "x86_64",
+  "hex": "4531d2ba01000000be81000000b8ca0000000f05c3",
+  "origin": "lowlevellock.o:__lll_lock_wake_private"
+ },
+ "c051": {
+  "arch": "x86_64",
+  "hex": "89f083fe0177118b3783e6fe09c631c08937c30f1f440000b816000000c3",
+  "origin": "pthread_condattr_setpshared.o:__pthread_condattr_setpshared"
+ },
+ "c052": {
+  "arch": "x86_64",
+  "hex": "660f7ec2b80000807f81e2ffffff7f29d0c1e81fc3",
+  "origin": "s_isnanf.o:__isnanf"
+ },
+ "c053": {
+  "arch": "x86_64",
+  "hex": "8b07c1e80583e001c3",
+  "origin": "ferror_u.o:__ferror_unlocked"
+ },
+ "c054": {
+  "arch": "x86_64",
+  "hex": "64488b0c2510000000488b978800000048394a08742a31c0be01000000f00fb132752d488b878800000048894808c740040100000031c0c30f1f8400000000008342040131c0c3660f1f840000000000b810000000c3",
+  "origin": "ftrylockfile.o:ftrylockfile"
+ },
+ "c055": {
+  "arch": "x86_64",
+  "hex": "8b4708d1f883e001890631c0c3",
+  "origin": "pthread_attr_getinheritsched.o:pthread_attr_getinheritsched"
+ },
+ "c056": {
+  "arch": "x86_64",
+  "hex": "b8160000004881faff3f00007702c3904801d6834f080831c04889572048897718c3",
+  "origin": "pthread_attr_setstack.o:__pthread_attr_setstack"
+ },
+ "c057": {
+  "arch": "x86_64",
+  "hex": "488b47186448890425f802000085f6740f488b5708488b074889d7ffe00f1f00c3",
+  "origin": "cleanup_compat.o:__pthread_cleanup_pop"
+ },
+ "c058": {
+  "arch": "x86_64",
+  "hex": "834f080831c048897718c3",
+  "origin": "pthread_attr_setstackaddr.o:__pthread_attr_setstackaddr"
+ },
+ "c059": {
+  "arch": "x86_64",
+  "hex": "488b0e488b47204889ca48f7da83e2074883c2104883f90f7626480347284829f04839d0721a4829d04839c872124883c1074883e1f8488d040ec30f1f44000031c0c3",
+  "origin": "cmsg_nxthdr.o:__cmsg_nxthdr"
+ },
+ "c060": {
+  "arch": "x86_64",
+  "hex": "4889f8489948f7fec3",
+  "origin": "lldiv.o:lldiv"
+ },
+ "c061": {
+  "arch": "x86_64",
+  "hex": "4889f231c04885f674478b0e89fed3ee89f13b7204733a83c1058b348a85f674308b4a084189f841d3e84489c1234a0c488d0c8a8b0c3185c9741689f8c1e805234210488d04828b040889f9d3e883e001c3",
+  "origin": "iswctype_l.o:iswctype_l"
+ },
+ "c062": {
+  "arch": "x86_64",
+  "hex": "488b46684863ff0fb704782500200000c3",
+  "origin": "ctype_l.o:isspace_l"
+ },
+ "c063": {
+  "arch": "x86_64",
+  "hex": "4883e2fe4883fa017e1f660f1f4400000fb64c17ffb8000000004883ea0288c88a24176689041675e7c3",
+  "origin": "swab.o:swab"
+ },
+ "c064": {
+  "arch": "x86_64",
+  "hex": "48897c24f0df6c24f048897424f0df6c24f0dee9dd5c24f0f20f104424f0c3",
+  "origin": "difftime.o:difftime"
+ },
+ "c065": {
+  "arch": "x86_64",
+  "hex": "baffffffff0fbcc70f44c283c001c3",
+  "origin": "ffs.o:__ffs"
+ },
+ "c066": {
+  "arch": "x86_64",
+  "hex": "48c707000000004889f9488d7f0831c048c78740010000000000004883e7f84829f981c150010000c1e903f348abc3",
+  "origin": "spawnattr_init.o:__posix_spawnattr_init"
+ },
+ "c067": {
+  "arch": "x86_64",
+  "hex": "b8640000000f05483d00f0ffff76064883f8f2740b31d24883f8ff480f44c2c34885ff741e488b07488907488b470848894708488b471048894710488b47184889471848c7c0f2ffffffc3",
+  "origin": "times.o:__times"
+ },
+ "c068": {
+  "arch": "x86_64",
+  "hex": "83fe02771b8b07c1e61c25ffffffcf09f0890731c0c3662e0f1f840000000000b816000000c3",
+  "origin": "pthread_mutexattr_setprotocol.o:pthread_mutexattr_setprotocol"
+ },
+ "c069": {
+  "arch": "x86_64",
+  "hex": "83fe01770b893731c0c3660f1f440000b816000000c3",
+  "origin": "pthread_barrierattr_setpshared.o:__pthread_barrierattr_setpshared"
+ },
+ "c070": {
+  "arch": "x86_64",
+  "hex": "660f7ec289d1c1fa1e81e1ffffff7f81f10000807f89c8f7d809c8c1f81ff7d021d0c3",
+  "origin": "s_isinff.o:__isinff"
+ },
+ "c071": {
+  "arch": "x86_64",
+  "hex": "85f6741483fe01751f8b070d00000040890731c0c30f1f008b0725ffffffbf890731c0c30f1f4000b816000000c3",
+  "origin": "pthread_mutexattr_setrobust.o:__pthread_mutexattr_setrobust"
+ },
+ "c072": {
+  "arch": "x86_64",
+  "hex": "4889f84885d274154889d14839f7720b740b488d140e4839d77203f3a4c3488d7c0fff488d740efffdf3a4fcc3",
+  "origin": "memmove-erms.o:__memcpy_erms"
+ },
+ "c073": {
+  "arch": "x86_64",
+  "hex": "400fb6c64084f6baffffffff0f48c2c3",
+  "origin": "gconv_simple.o:__gconv_btwoc_ascii"
+ },
+ "c074": {
+  "arch": "x86_64",
+  "hex": "64488b0c2510000000488b978800000048394a08742a31c0be01000000f00fb132752d488b878800000048894808c740040100000031c0c30f1f8400000000008342040131c0c3660f1f840000000000b810000000c3",
+  "origin": "ftrylockfile.o:_IO_ftrylockfile"
+ },
+ "c075": {
+  "arch": "x86_64",
+  "hex": "48c7c0ffffffffc3",
+  "origin": "genops.o:_IO_default_read"
+ },
+ "c076": {
+  "arch": "x86_64",
+  "hex": "488b4f08488b560831c04839ca0f92c04839d183d80085c07514488b0f488b1631c04839ca0f92c04839d183d800c3",
+  "origin": "ftw.o:object_compare"
+ },
+ "c077": {
+  "arch": "x86_64",
+  "hex": "660fefc031c00f11070f1147100f1147200f1147300f114740c3",
+  "origin": "spawn_faction_init.o:__posix_spawn_file_actions_init"
+ },
+ "c078": {
+  "arch": "x86_64",
+  "hex": "83fe01770b893731c0c3660f1f440000b816000000c3",
+  "origin": "pthread_barrierattr_setpshared.o:pthread_barrierattr_setpshared"
+ },
+ "c079": {
+  "arch": "x86_64",
+  "hex": "8d42ff3dfdffff7f772e31c04885f6740c8b0e31c085c90f95c0c1e00789470c31c0c747100000000089570848c70700000000c30f1f4000b816000000c3",
+  "origin": "pthread_barrier_init.o:__pthread_barrier_init"
+ },
+ "c080": {
+  "arch": "x86_64",
+  "hex": "660f7ec0250000807f2d0000807fc1e81fc3",
+  "origin": "s_finitef.o:finitef"
+ },
+ "c081": {
+  "arch": "x86_64",
+  "hex": "488b3f488b364839f774154885ff74184885f67419e900000000660f1f44000031c0c30f1f440000b801000000c3b8ffffffffc3",
+  "origin": "glob-lstat-compat.o:collated_compare"
+ },
+ "c082": {
+  "arch": "x86_64",
+  "hex": "488b542408488b4424104889d101c048c1e92025feff000089cef7d181e6ffffff7f09d689f2f7da09f2c1ea1f09c2f7d821c8b9feff000029d1c1e81fc1e91009c8c3",
+  "origin": "s_isnanl.o:__isnanl"
+ },
+ "c083": {
+  "arch": "x86_64",
+  "hex": "b8660000000f05c3",
+  "origin": "getuid.o:getuid"
+ },
+ "c084": {
+  "arch": "x86_64",
+  "hex": "660fefc031c00f11070f1147100f1147200f1147300f114740c3",
+  "origin": "spawn_faction_init.o:posix_spawn_file_actions_init"
+ },
+ "c085": {
+  "arch": "x86_64",
+  "hex": "8b471085c07411488b5708488b074889d7ffe00f1f440000c3",
+  "origin": "cleanup_routine.o:___pthread_cleanup_routine"
+ },
+ "c086": {
+  "arch": "x86_64",
+  "hex": "488b07488b0a483948187404c30f1f0048894208c3",
+  "origin": "sem_routines.o:walker"
+ },
+ "c087": {
+  "arch": "x86_64",
+  "hex": "8b87c000000085c07e16488b97a0000000488b4238482b423048c1f802c36690488b4740482b4738c3",
+  "origin": "__fbufsize.o:__fbufsize"
+ },
+ "c088": {
+  "arch": "x86_64",
+  "hex": "4989fa4839f774384885d27433488b797031c9eb110f1f004584c974254883c1014839ca741c410fb6040a440fb6040e4989c18b0487422b048774dcc30f1f0031c0c3",
+  "origin": "strncase_l-nonascii.o:__strncasecmp_l_nonascii"
+ },
+ "c089": {
+  "arch": "x86_64",
+  "hex": "48ba000000000000ff7f0f294424e8488b4424f04821d04829d048c1e83fc3",
+  "origin": "s_finitef128.o:__finitef128"
+ },
+ "c090": {
+  "arch": "x86_64",
+  "hex": "488b4710488b57284839d0480f42c2482b4718c3",
+  "origin": "strops.o:_IO_str_count"
+ },
+ "c091": {
+  "arch": "x86_64",
+  "hex": "8bbfd0020000b8cb0000000f0589c2f7da3d00f0ffffb8000000000f47c2c3",
+  "origin": "pthread_setaffinity.o:__pthread_setaffinity_new"
+ },
+ "c092": {
+  "arch": "x86_64",
+  "hex": "4889f84885d274154889d14839f7720b740b488d140e4839d77203f3a4c3488d7c0fff488d740efffdf3a4fcc3",
+  "origin": "memmove-erms.o:__memmove_erms"
+ },
+ "c093": {
+  "arch": "x86_64",
+  "hex": "48c1ef0374344c8d04fe31ff0f1f4000488b064885c0741631c9660f1f440000488d50ff83c1014821d075f401cf4883c6084c39c675d989f8c331ff89f8c3",
+  "origin": "sched_cpucount.o:__sched_cpucount"
+ },
+ "c094": {
+  "arch": "x86_64",
+  "hex": "8b072504080000c3",
+  "origin": "__fwriting.o:__fwriting"
+ },
+ "c095": {
+  "arch": "x86_64",
+  "hex": "85f6750c8b0725ffffff7f890731c0c383fe01740bb816000000c30f1f4400008b070d00000080890731c0c3",
+  "origin": "pthread_mutexattr_setpshared.o:pthread_mutexattr_setpshared"
+ },
+ "c096": {
+  "arch": "x86_64",
+  "hex": "8b07c1e80583e001c3",
+  "origin": "ferror_u.o:ferror_unlocked"
+ },
+ "c097": {
+  "arch": "x86_64",
+  "hex": "f30f6f0631c00f114708f30f6f4e100f114f18f30f6f56200f115728f30f6f5e300f115f38f30f6f66400f116748f30f6f6e500f116f58f30f6f76600f117768f30f6f7e700f117f78c3",
+  "origin": "spawnattr_setdefault.o:__posix_spawnattr_setsigdefault"
+ },
+ "c098": {
+  "arch": "x86_64",
+  "hex": "83ff7f7713c1e71881e6ffffff0089f809f00fc8c30f1f0081ffffff00007710c1e7100fb7c609f80fc8c30f1f44000089f809f081ffffffff0077d6c1e708400fb6c609f80fc8c3",
+  "origin": "inet_mkadr.o:__inet_makeaddr"
+ },
+ "c099": {
+  "arch": "x86_64",
+  "hex": "488b46684863ff0fb7047883e004c3",
+  "origin": "ctype_l.o:__ispunct_l"
+ },
+ "c100": {
+  "arch": "x86_64",
+  "hex": "488b46684863ff0fb704782500200000c3",
+  "origin": "ctype_l.o:__isspace_l"
+ },
+ "c101": {
+  "arch": "x86_64",
+  "hex": "4889fa4889f848c1ea0848c1e82081e2ff0f00002500f0ffff09d0c3",
+  "origin": "makedev.o:__gnu_dev_major"
+ },
+ "c102": {
+  "arch": "x86_64",
+  "hex": "897c24fcdb4424fcdb6c2408d9fdddd9c3",
+  "origin": "s_scalbnl.o:__scalbnl"
+ },
+ "c103": {
+  "arch": "x86_64",
+  "hex": "488b0783c67fc1e21f400fb6f6c1e61725ffff7f0009c609d6660f6ec6c3",
+  "origin": "mpn2flt.o:__mpn_construct_float"
+ },
+ "c104": {
+  "arch": "x86_64",
+  "hex": "660fd7c02580000000c3",
+  "origin": "s_signbit.o:__signbit"
+ },
+ "c105": {
+  "arch": "x86_64",
+  "hex": "488b174889f84889f1488916488b9778010000488d7e084883e7f84829f9488996780100004829c881c1800100004889c6c1e903f348a5c3",
+  "origin": "getutmp.o:getutmp"
+ },
+ "c106": {
+  "arch": "x86_64",
+  "hex": "488b1689f88b8ac800000083c101488b54ca388b0ad3ef89f93b7a04732183c1058b348a85f674178b4a0889c7d3ef89f9234a0c488d0c8a8b0c3185c97501c389c6237210488d14b203040ac3",
+  "origin": "wcfuncs_l.o:__towlower_l"
+ },
+ "c107": {
+  "arch": "x86_64",
+  "hex": "48837a30084889d075544c8b42284983f80c764a488b17be0c000000480350104829d6eb230f1f008b4a044883c0134883e0f8488d4408074883e0f84801c2488d04324c39c073168b0283f80475d9837a080575d3817a0c474e550075cac3",
+  "origin": "dl-load.o:_dl_process_pt_gnu_property"
+ },
+ "c108": {
+  "arch": "x86_64",
+  "hex": "f60708740583feff7506e90000000090b8ffffffffc3",
+  "origin": "wstrops.o:_IO_wstr_pbackfail"
+ },
+ "c109": {
+  "arch": "x86_64",
+  "hex": "8b07d1f883e001890631c0c3",
+  "origin": "pthread_condattr_getclock.o:pthread_condattr_getclock"
+ },
+ "c110": {
+  "arch": "x86_64",
+  "hex": "b8160000004881faff3f00007702c3904801d6834f080831c04889572048897718c3",
+  "origin": "pthread_attr_setstack.o:pthread_attr_setstack"
+ },
+ "c111": {
+  "arch": "x86_64",
+  "hex": "8b0783e001890631c0c3",
+  "origin": "pthread_condattr_getpshared.o:__pthread_condattr_getpshared"
+ },
+ "c112": {
+  "arch": "x86_64",
+  "hex": "488b87a00000008127fffefffff30f6f4038488b5008f30f6f5048660f6fc848895050488b5010660f6dca0f174010488950400f1108c3",
+  "origin": "wgenops.o:_IO_switch_to_main_wget_area"
+ },
+ "c113": {
+  "arch": "x86_64",
+  "hex": "488b4710f30f6f4750488b5748810f0001000048894758488b4718660f6dc048895718488947480f114708c3",
+  "origin": "genops.o:_IO_switch_to_backup_area"
+ },
+ "c114": {
+  "arch": "x86_64",
+  "hex": "b8010000000f05c3",
+  "origin": "dl-write.o:_dl_write"
+ },
+ "c115": {
+  "arch": "x86_64",
+  "hex": "488b17488b47084885d27404488942084885c07403488910c3",
+  "origin": "insremque.o:remque"
+ },
+ "c116": {
+  "arch": "x86_64",
+  "hex": "85d2741c0fb6473883e0f983c802884738891648894e084c894610c30f1f4000660fefc0806738f9c706000000000f114608c3",
+  "origin": "regex.o:__re_set_registers"
+ },
+ "c117": {
+  "arch": "x86_64",
+  "hex": "85f6741483fe01751f8b070d00000040890731c0c30f1f008b0725ffffffbf890731c0c30f1f4000b816000000c3",
+  "origin": "pthread_mutexattr_setrobust.o:pthread_mutexattr_setrobust"
+ },
+ "c118": {
+  "arch": "x86_64",
+  "hex": "4863c24801f04889c1eb0e0f1f4400004883e90180390a740f4839ce72f28d043ac3660f1f4400004829c883e801c3",
+  "origin": "genops.o:_IO_adjust_column"
+ },
+ "c119": {
+  "arch": "x86_64",
+  "hex": "0f294424e8488b4424e84889c248f7da4809c2488b4424f048c1ea3f480fbaf03f4809c248b8000000000000ff7f4829d048c1e83fc3",
+  "origin": "s_isnanf128.o:__isnanf128_impl"
+ }
+}

@@ -93,6 +93,8 @@ from .printlanguage import (
     PrintLanguageCapability,
     ReversePolish,
     TagType,
+    constant_value,
+    is_constant,
 )
 
 # Ghidra's FlowBlock goto types (block.hh).
@@ -115,6 +117,78 @@ class CastStrategyC:
 
     def set_type_factory(self, resolver: TypeResolver) -> None:
         self.resolver = resolver
+
+    @staticmethod
+    def cast_standard(reqtype: Optional[PrintType], curtype: Optional[PrintType],
+                      care_uint_int: bool = False,
+                      care_ptr_uint: bool = False) -> Optional[PrintType]:
+        """``CastStrategyC::castStandard`` (cast.cc:300): devuelve el tipo con
+        el que castear o ``None`` si no hace falta cast.  La regla C clave:
+        entre enteros del mismo tamaño, int↔uint NO lleva cast salvo que el
+        contexto lo exija (``care_uint_int``)."""
+        if reqtype is None or curtype is None:
+            return reqtype
+        if curtype == reqtype:
+            return None
+        if curtype.metatype == METATYPE_VOID:
+            return reqtype
+        reqbase = reqtype
+        curbase = curtype
+        isptr = False
+        while reqbase.metatype == METATYPE_PTR and curbase.metatype == METATYPE_PTR:
+            if reqbase.size != curbase.size:
+                return reqtype
+            req_next = reqbase.pointer_to
+            cur_next = curbase.pointer_to
+            if req_next is None or cur_next is None:
+                break
+            reqbase = req_next
+            curbase = cur_next
+            care_uint_int = True
+            isptr = True
+        if curbase == reqbase:
+            return None
+        if reqbase.metatype == METATYPE_VOID or curbase.metatype == METATYPE_VOID:
+            return None
+        if reqbase.size != curbase.size:
+            return reqtype
+        meta = reqbase.metatype
+        cur_meta = curbase.metatype
+        # (Mini no modela partial structs/unions: se tratan por sus nombres de
+        # metatipo como en cast.cc.)
+        partial = {"partialstruct", "partialunion"}
+        intish = {
+            METATYPE_UNKNOWN,
+            METATYPE_INT,
+            METATYPE_UINT,
+            METATYPE_BOOL,
+        } | partial
+        if meta == METATYPE_UNKNOWN or meta in partial:
+            return None
+        if meta == METATYPE_UINT:
+            if not care_uint_int:
+                if cur_meta in intish:
+                    return None
+            else:
+                if cur_meta in (METATYPE_UINT, METATYPE_BOOL):
+                    return None
+                if isptr and cur_meta in (partial | {METATYPE_UNKNOWN}):
+                    return None
+            if not care_ptr_uint and cur_meta == METATYPE_PTR:
+                return None
+        elif meta == METATYPE_INT:
+            if not care_uint_int:
+                if cur_meta in intish:
+                    return None
+            else:
+                if cur_meta in (METATYPE_INT, METATYPE_BOOL):
+                    return None
+                if isptr and cur_meta in (partial | {METATYPE_UNKNOWN}):
+                    return None
+        elif meta == METATYPE_CODE:
+            if cur_meta == METATYPE_CODE:
+                return None
+        return reqtype
 
     @staticmethod
     def is_zext_cast(outtype: Optional[PrintType], intype: Optional[PrintType]) -> bool:
@@ -802,7 +876,9 @@ class PrintC(PrintLanguage):
     ) -> None:
         """Push an integer constant, choosing hex/dec/oct/char/bin as Ghidra does."""
         print_negsign = False
-        force_unsigned_token = False
+        # Ghidra's pushConstant: force_unsigned_token = vn->isUnsignedPrint()
+        # (printc.cc:1373); una constante impresa con signo nunca lleva U.
+        force_unsigned_token = bool(getattr(vn, "unsigned_print", False)) if vn is not None else False
         force_sized_token = False
         symbol = getattr(vn, "symbol", None) if vn is not None else None
         if symbol is not None:
@@ -813,10 +889,18 @@ class PrintC(PrintLanguage):
                 display_format = symbol.display_format
         if sign and display_format != DisplayFormat.force_char.value:
             mask = _calc_mask(sz)
-            flip = (val ^ mask) & mask
-            print_negsign = flip < val
-            if print_negsign:
-                val = (flip + 1) & mask
+            if val < 0:
+                # Ya llega con signo (el pipeline x86): la magnitud se
+                # transforma ANTES de elegir la base, como hace Ghidra
+                # (push_integer recibe un uintb y flip<val produce la
+                # magnitud positiva; la base se elige sobre la magnitud).
+                print_negsign = True
+                val = -val
+            else:
+                flip = (val ^ mask) & mask
+                print_negsign = flip < val
+                if print_negsign:
+                    val = (flip + 1) & mask
             force_unsigned_token = False
 
         if display_format != 0:
@@ -1051,6 +1135,21 @@ class PrintC(PrintLanguage):
         if ct is None and resolver is not None:
             ct = resolver.integer(4, False)
         metatype = ct.metatype if ct is not None else METATYPE_UNKNOWN
+        if metatype in (METATYPE_UINT, METATYPE_UNKNOWN):
+            # Ghidra: INT_ADD inherits sign from its operands, so a constant
+            # input with the sign bit set is typed INT and pushConstant prints
+            # it as a signed negative (`param_1 + -0x10`, verified against
+            # Ghidra 12.2 on A64 and x86; AND/OR/CMP contexts keep the same
+            # constant unsigned).
+            parent_name = getattr(op, "name", "") if op is not None else ""
+            size_bits = (ct.size if ct is not None else 0) * 8
+            if (
+                parent_name == "add"
+                and size_bits > 0
+                and (val >> (size_bits - 1)) & 1
+            ):
+                self.push_integer(val, ct.size, True, tag, vn, op, display_format)
+                return
         if metatype in (METATYPE_UINT, METATYPE_INT):
             if ct.char_print:
                 self.push_char_constant(val, ct, tag, vn, op)
@@ -1250,15 +1349,49 @@ class PrintC(PrintLanguage):
         self.push_node(node.args[0], node, self.mods)
 
     def op_arithmetic(self, node: PrintExpr, op: Any) -> None:
-        token = getattr(PrintC, self._BINARY_TOKENS[node.name])
+        name = node.name
+        token = getattr(PrintC, self._BINARY_TOKENS[name])
+        if (
+            name == "sub"
+            and len(node.args) == 2
+            and is_constant(node.args[1])
+        ):
+            # Ghidra's RuleSub2Add + RuleCollapseConstants: INT_SUB(x, c) with
+            # a constant c is printed as INT_ADD(x, -c); the add inherits sign
+            # from the constant, so push_constant prints it as a signed
+            # negative (`param_1 + -0x10`, verified against Ghidra 12.2).
+            constant = node.args[1]
+            size_bits = constant.bits or node.bits or 32
+            mask = (1 << size_bits) - 1
+            negated = (-int(constant_value(constant))) & mask
+            token = PrintC.binary_plus
+            node = PrintExpr(
+                kind="op",
+                name="add",
+                args=(node.args[0], _negated_constant_node(constant, negated, size_bits)),
+                bits=node.bits,
+                ctype=node.ctype,
+                op=node.op,
+            )
         self.op_binary_token(token, node, op)
 
     def op_comparison(self, node: PrintExpr, op: Any) -> None:
-        """Signed/unsigned comparisons keep the backend's explicit casts."""
+        """Ghidra's opBinary/castStandard: el ancho de la comparacion sale del
+        tipo real de los operandos (varnodes tipados), y un operando cuyo tipo
+        ya es el esperado no lleva cast explicito (cast.cc; verdad Ghidra
+        12.2: `bool flag_lt(int param_1,int param_2) { return param_1 <
+        param_2; }`, `bool tb_lt0(long param_1) { return param_1 < 0; }`)."""
         token = getattr(PrintC, self._BINARY_TOKENS[node.name])
         resolver = self.resolver
         args = node.args
-        width = max([arg.bits for arg in args] + [node.bits, 32])
+        widths: list[int] = []
+        for arg in args:
+            arg_type = getattr(arg, "ctype", None)
+            if arg_type is not None and getattr(arg_type, "size", None):
+                widths.append(arg_type.size * 8)
+            else:
+                widths.append(arg.bits or 0)
+        width = max(widths + [node.bits, 32])
         signed = node.name in self._SIGNED_COMPARISONS
         if resolver is None or not signed and node.name not in self._UNSIGNED_COMPARISONS:
             self.op_binary_token(token, node, op)
@@ -1272,8 +1405,19 @@ class PrintC(PrintLanguage):
         self.push_op(token, node)
         # Implied nodes are queued in reverse order (see PrintLanguage.push_node)
         # so that args[0] is printed first, exactly like Ghidra's opBinary.
-        self.push_node(_cast_node(ctype, args[1], node), node, self.mods)
-        self.push_node(_cast_node(ctype, args[0], node), node, self.mods)
+        for arg in reversed(args):
+            arg_type = getattr(arg, "ctype", None)
+            if arg_type is not None and getattr(arg_type, "name", None) == ctype.name:
+                self.push_node(arg, node, self.mods)
+            elif arg.kind in ("const", "int", "integer") and _constant_fits_print(
+                arg, ctype
+            ):
+                # Una constante que cabe en el tipo de la comparacion no
+                # lleva cast explicito (cast.cc; verdad Ghidra 12.2: `bool
+                # tb_lt0(long param_1) { return param_1 < 0; }`).
+                self.push_node(arg, node, self.mods)
+            else:
+                self.push_node(_cast_node(ctype, arg, node), node, self.mods)
 
     def op_unary(self, node: PrintExpr, op: Any) -> None:
         if node.name == "boolnot":
@@ -1320,19 +1464,54 @@ class PrintC(PrintLanguage):
             )
 
     def op_type_cast(self, node: PrintExpr, op: Any) -> None:
-        if not self.option_nocasts and node.ctype is not None:
-            self.push_op(PrintC.typecast, node)
-            self.push_type(node.ctype)
+        if self.option_nocasts or node.ctype is None:
+            self.push_node(node.args[0], node, self.mods)
+            return
+        curtype = getattr(node.args[0], "ctype", None)
+        # PrintC::opTypecast + TypeOp*::getInputCast (typeop.cc:944-1128):
+        # Less/Sless cuidan el signedness (care_uint_int=true); el resto no.
+        care = self._care_uint_int(op)
+        if (
+            not getattr(node, "force_cast", False)
+            and CastStrategyC.cast_standard(node.ctype, curtype, care_uint_int=care)
+            is None
+        ):
+            self.push_node(node.args[0], node, self.mods)
+            return
+        self.push_op(PrintC.typecast, node)
+        self.push_type(node.ctype)
         self.push_node(node.args[0], node, self.mods)
 
-    def push_type_cast(self, ctype: PrintType, node: Any, op: Any) -> None:
-        """Push an explicit cast around an already built expression node."""
+    def push_type_cast(self, ctype: PrintType, node: Any, op: Any,
+                       *, force: bool = False) -> None:
+        """Push an explicit cast around an already built expression node.
+
+        ``force`` keeps the cast even when ``castStandard`` would drop it: the
+        backend materialises extension/concat subtrees where the inner cast
+        carries the extension semantics (e.g. ``(int64_t)(int32_t)a``)."""
         if self.option_nocasts or ctype is None:
+            self.push_node(node, op, self.mods)
+            return
+        curtype = getattr(node, "ctype", None)
+        care = self._care_uint_int(op)
+        if not force and CastStrategyC.cast_standard(ctype, curtype, care_uint_int=care) is None:
             self.push_node(node, op, self.mods)
             return
         self.push_op(PrintC.typecast, op)
         self.push_type(ctype)
         self.push_node(node, op, self.mods)
+
+    @staticmethod
+    def _care_uint_int(parent: Any) -> bool:
+        """¿El padre del cast es una comparación sensible al signedness?
+        (TypeOpIntLess/Sless::getInputCast, typeop.cc:1042-1128.)"""
+        if parent is None or getattr(parent, "kind", None) != "op":
+            return False
+        name = getattr(parent, "name", "")
+        return (
+            name in PrintC._UNSIGNED_COMPARISONS
+            or name in PrintC._SIGNED_COMPARISONS
+        )
 
     def op_hidden_func(self, node: PrintExpr, op: Any) -> None:
         self.push_op(PrintC.hidden, node)
@@ -1362,7 +1541,9 @@ class PrintC(PrintLanguage):
             return
         self.push_op(PrintC.typecast, node)
         self.push_type(outer)
-        self.push_type_cast(inner, operand, node)
+        # El cast interno lleva la SEMÁNTICA de la extensión (p.ej.
+        # ``(int64_t)(int32_t)a``): siempre se materializa.
+        self.push_type_cast(inner, operand, node, force=True)
 
     def op_subpiece(self, node: PrintExpr, op: Any) -> None:
         """SUBPIECE/truncation: the backend prints it as an unsigned cast."""
@@ -1416,9 +1597,164 @@ class PrintC(PrintLanguage):
         self.push_node(mask_node, node, self.mods)
         self.push_node(shifted, node, self.mods)
 
+    @staticmethod
+    def _is_value_flexible(node: Any) -> bool:
+        """Ghidra's ``isValueFlexible``: the base expression is itself a
+        PTRSUB/PTRADD (through a COPY in the C++ model; the AST folds copies),
+        so the dereference can be absorbed into it."""
+        return getattr(node, "kind", None) in {"ptradd", "ptrsub"}
+
+    @staticmethod
+    def _ptrsub_field(node: Any) -> Any:
+        """Resolve the struct field a PTRSUB node selects, or None.
+
+        Mirrors the ``findTruncation`` lookup of Ghidra's ``opPtrsub``: the
+        offset is a byte offset into the structure the base points at.
+        """
+        if getattr(node, "kind", None) != "ptrsub" or len(node.args) < 2:
+            return None
+        base, offset_node = node.args[0], node.args[1]
+        offset = int(getattr(offset_node, "int_value", 0) or 0)
+        base_ct = getattr(base, "ctype", None)
+        if base_ct is None:
+            return None
+        target = (
+            base_ct.pointer_to
+            if base_ct.metatype == METATYPE_PTR
+            else base_ct
+        )
+        if target is None or target.metatype not in (
+            METATYPE_STRUCT,
+            METATYPE_UNION,
+        ):
+            return None
+        return _find_field(target, offset)
+
+    def check_array_deref(self, node: Any) -> bool:
+        """True when a load/store address is written by PTRSUB/PTRADD.
+
+        Ghidra's ``PrintC::checkArrayDeref`` accepts both opcodes and requires
+        the address varnode to be implied and written; the AST already
+        collapses the address to its defining expression.  Ghidra's type
+        engine guarantees PTRSUB only forms onto struct/array/spacebase
+        pointers, where ``opPtrsub`` prints a *value* (member or subscript).
+        The flat model has no such invariant, so a PTRSUB whose field does not
+        resolve keeps the dereference form instead.
+        """
+        kind = getattr(node, "kind", None)
+        if kind == "ptradd":
+            return True
+        return kind == "ptrsub" and self._ptrsub_field(node) is not None
+
+    def op_ptradd(self, node: PrintExpr, op: Any) -> None:
+        """CPUI_PTRADD: ``base[index]`` under load/store value mode.
+
+        Mirrors ``PrintC::opPtradd``: the subscript token is used when the
+        value flag is set (the array-deref path of opLoad/opStore) and a plain
+        ``+`` otherwise.  The index operand is in element units; C pointer
+        arithmetic on the base type supplies the scale.
+        """
+        printval = self.mods & (
+            Modifier.print_load_value | Modifier.print_store_value
+        )
+        cleared = self.mods & ~(
+            Modifier.print_load_value | Modifier.print_store_value
+        )
+        self.push_op(PrintC.subscript if printval else PrintC.binary_plus, node)
+        # Inputs queued in reverse order (see PrintLanguage.push_node).
+        self.push_node(node.args[1], node, cleared)
+        self.push_node(node.args[0], node, cleared)
+
+    def op_ptrsub(self, node: PrintExpr, op: Any) -> None:
+        """CPUI_PTRSUB: struct member access (Ghidra ``PrintC::opPtrsub``).
+
+        The table mirrors the C++ printer: ``&( ).name`` / ``&( )->name`` for
+        addresses, ``( ).name`` / ``( )->name`` for values, ``[0]`` appended
+        for array fields, and ``base + off`` where no field resolves (the C++
+        implementation throws ``LowlevelError`` for unstructured pointers).
+        """
+        base = node.args[0] if node.args else None
+        offset_node = node.args[1] if len(node.args) > 1 else None
+        in1const = int(getattr(offset_node, "int_value", 0) or 0)
+        valueon = bool(
+            self.mods & (Modifier.print_load_value | Modifier.print_store_value)
+        )
+        flex = self._is_value_flexible(base)
+        m = self.mods & ~(
+            Modifier.print_load_value | Modifier.print_store_value
+        )
+        field = self._ptrsub_field(node)
+        if field is not None:
+            fieldtype = field.ctype
+            arrayvalue = False
+            # The '&' is dropped if the output type is an array.
+            if fieldtype is not None and fieldtype.metatype == METATYPE_ARRAY:
+                arrayvalue = valueon
+                valueon = True
+            if not valueon:
+                self.push_op(PrintC.addressof, node)
+            elif arrayvalue:
+                self.push_op(PrintC.subscript, node)
+            member = PrintC.object_member if flex else PrintC.pointer_member
+            self.push_op(member, node)
+            if flex:
+                self.push_node(base, node, m | Modifier.print_load_value)
+            else:
+                self.push_node(base, node, m)
+            self.push_atom(
+                Atom(
+                    field.name,
+                    TagType.fieldtoken,
+                    SyntaxHighlight.no_color,
+                    op=op,
+                    datatype=field.ctype,
+                    offset=field.offset,
+                )
+            )
+            if arrayvalue:
+                self.push_integer(0, 4, False, TagType.syntax, None, None, 0)
+            return
+        base_ct = getattr(base, "ctype", None)
+        target = (
+            base_ct.pointer_to
+            if base_ct is not None and base_ct.metatype == METATYPE_PTR
+            else base_ct
+        )
+        if target is not None and target.metatype == METATYPE_ARRAY and in1const == 0:
+            # Ghidra treats PTRSUB(*,0) as switching to a pointer to the
+            # array element type (the ``( )[0]`` / ``*( )[0]`` forms).
+            if not valueon:
+                if flex:
+                    self.push_node(base, node, m | Modifier.print_load_value)
+                else:
+                    self.push_op(PrintC.dereference, node)
+                    self.push_node(base, node, m)
+            else:
+                self.push_op(PrintC.subscript, node)
+                if flex:
+                    self.push_node(base, node, m | Modifier.print_load_value)
+                else:
+                    self.push_op(PrintC.dereference, node)
+                    self.push_node(base, node, m)
+                self.push_integer(0, 4, False, TagType.syntax, None, None, 0)
+            return
+        # Unstructured pointer: the C++ printer throws LowlevelError; the flat
+        # model keeps the arithmetic form.
+        self.op_binary_token(PrintC.binary_plus, node, op)
+
     def op_load(self, node: PrintExpr, op: Any) -> None:
-        """LOAD: ``*(type *)(ptr)`` (Ghidra's dereference plus a typed pointer)."""
+        """LOAD: ``*(type *)(ptr)`` (Ghidra's dereference plus a typed pointer).
+
+        A PTRADD address uses array notation instead: no dereference and no
+        pointer cast (Ghidra's ``opLoad`` with ``checkArrayDeref``).
+        """
         resolver = self.resolver
+        address = node.args[0] if node.args else None
+        if self.check_array_deref(address) and not (
+            self.mods & Modifier.force_pointer
+        ):
+            self.push_node(address, node, self.mods | Modifier.print_load_value)
+            return
         self.push_op(PrintC.dereference, node)
         if resolver is not None and not self.option_nocasts:
             target = node.ctype or resolver.integer(node.bits, False)
@@ -1427,13 +1763,22 @@ class PrintC(PrintLanguage):
         self.push_node(node.args[0], node, self.mods)
 
     def op_store(self, node: PrintExpr, op: Any) -> None:
+        """STORE: ``*(type *)(ptr) = value``; PTRADD addresses use
+        ``base[index] = value`` (Ghidra's ``opStore`` with checkArrayDeref)."""
         self.push_op(PrintC.assignment, node)
+        args = node.args
+        address = args[0] if args else None
+        if self.check_array_deref(address) and not (
+            self.mods & Modifier.force_pointer
+        ):
+            self.push_node(args[1], node, self.mods)
+            self.push_node(args[0], node, self.mods | Modifier.print_store_value)
+            return
         self.push_op(PrintC.dereference, node)
         resolver = self.resolver
         if resolver is not None and not self.option_nocasts:
             self.push_op(PrintC.typecast, node)
             self.push_type(resolver.pointer(node.ctype or resolver.integer(node.bits)))
-        args = node.args
         self.push_node(args[1], node, self.mods)
         self.push_node(args[0], node, self.mods)
 
@@ -1892,6 +2237,35 @@ class PrintC(PrintLanguage):
             self.emit.end_block(id)
         self.pop_mod()
 
+    def _ifnoexit_inner_return_redundant(self, true_block: Any, follow_block: Any) -> bool:
+        """``return;`` vacio redundante dentro de un cuerpo ``ifnoexit``.
+
+        Devuelve True solo si ``true_block`` es un bloque basico cuyo
+        ultimo statement es ``return;`` (sin valor) y ``follow_block`` es un
+        bloque basico cuyos statements son exactamente ``return;``.  Verdad
+        Ghidra 12.2 (t_taken): ``if (10 < in_EDI) { _DAT_00003011 = 0x2a; }
+        return;``.
+        """
+        from .block import BlockBasic
+        if not isinstance(true_block, BlockBasic) or not isinstance(follow_block, BlockBasic):
+            return False
+        doc = self.doc
+        if doc is None:
+            return False
+        tstart = getattr(true_block, "start_addr", None)
+        fstart = getattr(follow_block, "start_addr", None)
+        if tstart is None or fstart is None:
+            return False
+        tstmts = list(doc.statements_by_block.get(tstart, ()))
+        fstmts = list(doc.statements_by_block.get(fstart, ()))
+        if not tstmts or not fstmts:
+            return False
+        if [s.text.strip() for s in fstmts] != ["return;"]:
+            return False
+        if tstmts[-1].text.strip() != "return;":
+            return False
+        return True
+
     def emit_block_basic(self, bb: Any, boolean_flip: bool = False) -> None:
         doc = self.doc
         if doc is None:
@@ -1908,7 +2282,11 @@ class PrintC(PrintLanguage):
             return
         separator = False
         defer = self._phi_defer[-1] if self._phi_defer else None
-        for stmt in doc.statements_by_block.get(start, ()):
+        suppress = getattr(self, "_suppress_trailing_return", False)
+        stmt_list = list(doc.statements_by_block.get(start, ()))
+        if suppress and stmt_list and stmt_list[-1].text.strip() == "return;":
+            stmt_list = stmt_list[:-1]
+        for stmt in stmt_list:
             if stmt.kind == "phi" and defer is not None:
                 # Ghidra never prints a MULTIEQUAL: heritage has already
                 # folded it into the variable names.  The AST backend keeps it
@@ -1972,17 +2350,28 @@ class PrintC(PrintLanguage):
             if yesparen
             else self.emit.open_group()
         )
-        if boolean_flip:
-            # Ghidra's isBooleanFlip/isFallthruTrue path: the structured body is
-            # the fall-through edge, so the printed condition is negated.  When
-            # the top operator can be flipped, negatetoken does it instead.
-            if self.check_print_negation(term.condition):
-                m |= Modifier.negatetoken.value
+        condition = term.condition
+        if condition is not None:
+            # El p-code de Ghidra solo tiene ops menor (INT_LESS/INT_SLESS):
+            # una relacion mayor ya esta normalizada a la forma menor con
+            # los operandos intercambiados, y replaceLessequal ya aplicado,
+            # antes de imprimir — siempre, no solo al negar.
+            condition = _canonicalize_condition_node(condition)
+        if boolean_flip and condition is not None:
+            # ``Funcdata::opNormalizeFlip`` (funcdata_op.cc:1263): the
+            # structured body is the fall-through edge, so the condition
+            # expression itself is rewritten — the negated opcode with the
+            # operand swap for the relational ops (get_booleanflip,
+            # opcodes.cc:94) and then replaceLessequal.  Ghidra does not
+            # print a negated token here; the CBRANCH's boolean_flip flag is
+            # removed because the comparison op has been changed.
+            if self.check_print_negation(condition):
+                condition = _op_normalize_flip(condition)
                 boolean_flip = False
         if boolean_flip:
             self.push_op(PrintC.boolean_not, term.op)
-        if term.condition is not None:
-            self.push_node(term.condition, term.op, m)
+        if condition is not None:
+            self.push_node(condition, term.op, m)
         self.recurse()
         if yesparen:
             self.emit.close_paren(self.CLOSE_PAREN, id)
@@ -2395,8 +2784,25 @@ class PrintC(PrintLanguage):
             id = self.emit.open_brace_indent(self.OPEN_CURLY, self.option_brace_ifelse)
             true_block = getattr(bl, "true_block", None)
             if true_block is not None:
+                # Ghidra omite el `return;` vacio dentro del cuerpo de un
+                # ifnoexit cuando la rama de seguimiento (follow) es un
+                # bloque basico que solo contiene `return;` (verdad Ghidra
+                # 12.2 capturada sobre t_taken: `if (10 < in_EDI) {
+                # _DAT_00003011 = 0x2a; } return;` -- sin return dentro
+                # del if, porque ambos retornos son el return final de la
+                # funcion).  Solo se suprime ese caso exacto: ambos bloques
+                # basicos, ambos statements `return;` sin valor.
+                suppress_inner_return = False
+                if block_type == "ifnoexit":
+                    follow = getattr(bl, "false_block", None)
+                    suppress_inner_return = self._ifnoexit_inner_return_redundant(
+                        true_block, follow
+                    )
                 id1 = self.emit.begin_block(true_block)
+                if suppress_inner_return:
+                    self._suppress_trailing_return = True
                 self.emit_block(true_block)
+                self._suppress_trailing_return = False
                 self.emit.end_block(id1)
             self.emit.close_brace_indent(self.CLOSE_CURLY, id)
             if block_type == "ifelse":
@@ -2745,6 +3151,8 @@ _AST_DISPATCH = {
     "opaque": PrintC.op_opaque,
     "op": None,  # filled in below (needs the operator name)
     "phi": PrintC.op_multiequal,
+    "ptradd": PrintC.op_ptradd,
+    "ptrsub": PrintC.op_ptrsub,
     "segment": PrintC.op_segment,
     "select": PrintC.op_select,
     "sext": PrintC.op_int_sext,
@@ -3004,6 +3412,39 @@ def _probe_goto_targets(printer: "PrintC", fd: PrintableFunction) -> set:
     return targets
 
 
+def _negated_constant_node(
+    constant: PrintExpr, value: int, size_bits: int
+) -> PrintExpr:
+    """Una constante negada (complemento a dos) para el puente sub2add."""
+    return PrintExpr(
+        kind=constant.kind,
+        args=constant.args,
+        bits=size_bits,
+        ctype=constant.ctype,
+        int_value=value,
+        name=constant.name,
+        op=constant.op,
+        display_format=constant.display_format,
+        signed=True,
+    )
+
+
+def _constant_fits_print(node: PrintExpr, ctype: PrintType) -> bool:
+    """Si una constante cabe sin perdida en el tipo destino (Ghidra no imprime
+    el cast en ese caso)."""
+    if ctype is None or not getattr(ctype, "size", None):
+        return False
+    try:
+        value = node.int_value
+    except AttributeError:
+        return False
+    if value == 0 and getattr(node, "text", None) is None:
+        pass
+    bits = ctype.size * 8
+    limit = 1 << bits
+    return -limit <= value < limit
+
+
 def _cast_node(ctype: PrintType, node: PrintExpr, op: Any) -> PrintExpr:
     """Wrap an expression in an explicit cast node (the AST's CAST operator)."""
     if ctype is None:
@@ -3204,6 +3645,193 @@ def _deciding_leaf(printer: "PrintC", bl: Any) -> Any:
             if term is not None and term.kind in ("cbranch", "cbranch_indirect"):
                 return leaf
     return leaves[-1] if leaves else None
+
+
+_COMPARISON_FLIP = {
+    # ``get_booleanflip`` (opcodes.cc:94): the complementary opcode and
+    # whether the inputs have to be reordered.  Negating a comparison
+    # flips the opcode AND reorders the operands (``!(A < B) => B <= A``);
+    # equality flips without reordering.
+    "ult": ("ule", True),
+    "ule": ("ult", True),
+    "slt": ("sle", True),
+    "sle": ("slt", True),
+    "eq": ("ne", False),
+    "ne": ("eq", False),
+}
+_GREATER_TO_LESS = {"ugt": "ult", "uge": "ule", "sgt": "slt", "sge": "sle"}
+
+
+def _const_bits(node: PrintExpr) -> int:
+    return int(node.bits or 0)
+
+
+def _new_const_like(node: PrintExpr, value: int) -> PrintExpr:
+    """A new constant in the same place, keeping the data type (copySymbol)."""
+    return PrintExpr(
+        kind="const",
+        int_value=value,
+        bits=node.bits,
+        ctype=node.ctype,
+        signed=node.signed,
+        op=node.op,
+        create_index=node.create_index,
+    )
+
+
+def _negate_condition_node(node: PrintExpr) -> PrintExpr:
+    """``get_booleanflip`` (opcodes.cc:94) sobre el nodo de impresion."""
+    if node.kind != "op" or len(node.args) != 2:
+        return PrintExpr(
+            kind="unary",
+            args=(node,),
+            name="not",
+            bits=1,
+            ctype=node.ctype,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    op = node.name
+    left, right = node.args
+    if op in _GREATER_TO_LESS:
+        # El p-code de Ghidra no tiene ops mayor: normaliza a la forma menor
+        # con los operandos intercambiados.
+        op = _GREATER_TO_LESS[op]
+        left, right = right, left
+    flip = _COMPARISON_FLIP.get(op)
+    if flip is None:
+        return PrintExpr(
+            kind="unary",
+            args=(node,),
+            name="not",
+            bits=1,
+            ctype=node.ctype,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    new_op, reorder = flip
+    if reorder:
+        left, right = right, left
+    return PrintExpr(
+        kind="op",
+        args=(left, right),
+        name=new_op,
+        bits=1,
+        ctype=node.ctype,
+        signed=node.signed,
+        op=node.op,
+        create_index=node.create_index,
+    )
+
+
+def _canonicalize_condition_node(node: PrintExpr) -> PrintExpr:
+    """``RuleIntLessEqual`` + ``Funcdata::replaceLessequal`` (funcdata_op.cc).
+
+    ``V <= c  =>  V < (c+1)`` y ``c <= V  =>  (c-1) < V`` (y las variantes
+    signed), con los guards de overflow de Ghidra; los tipos de las
+    constantes nuevas se preservan (``newvn->copySymbol(vn)``).
+    """
+    if node.kind != "op" or len(node.args) != 2:
+        return node
+    op = node.name
+    left, right = node.args
+    if op in {"land", "lor"}:
+        return PrintExpr(
+            kind="op",
+            args=(
+                _canonicalize_condition_node(left),
+                _canonicalize_condition_node(right),
+            ),
+            name=op,
+            bits=1,
+            ctype=node.ctype,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    if op in _GREATER_TO_LESS:
+        op = _GREATER_TO_LESS[op]
+        left, right = right, left
+    if op not in {"ule", "sle"}:
+        return node if node.name == op else PrintExpr(
+            kind="op",
+            args=(left, right),
+            name=op,
+            bits=1,
+            ctype=node.ctype,
+            signed=node.signed,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    signed = op == "sle"
+    less_op = "slt" if signed else "ult"
+    bits = max(_const_bits(left), _const_bits(right), 1)
+    if left.kind == "const":
+        value = int(left.int_value)
+        if signed:
+            sign_bit = 1 << (bits - 1)
+            value = (value & ((1 << bits) - 1))
+            if value & sign_bit:
+                value -= 1 << bits
+            if value == -(1 << (bits - 1)):
+                return node
+        else:
+            value &= (1 << bits) - 1
+            if value == 0:
+                return node
+        return PrintExpr(
+            kind="op",
+            args=(_new_const_like(left, value - 1), right),
+            name=less_op,
+            bits=1,
+            ctype=node.ctype,
+            signed=node.signed,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    if right.kind == "const":
+        value = int(right.int_value)
+        if signed:
+            sign_bit = 1 << (bits - 1)
+            value = (value & ((1 << bits) - 1))
+            if value & sign_bit:
+                value -= 1 << bits
+            if value == (1 << (bits - 1)) - 1:
+                return node
+        else:
+            value &= (1 << bits) - 1
+            if value == (1 << bits) - 1:
+                return node
+        return PrintExpr(
+            kind="op",
+            args=(left, _new_const_like(right, value + 1)),
+            name=less_op,
+            bits=1,
+            ctype=node.ctype,
+            signed=node.signed,
+            op=node.op,
+            create_index=node.create_index,
+        )
+    return node if node.name == op else PrintExpr(
+        kind="op",
+        args=(left, right),
+        name=op,
+        bits=1,
+        ctype=node.ctype,
+        signed=node.signed,
+        op=node.op,
+        create_index=node.create_index,
+    )
+
+
+def _op_normalize_flip(node: PrintExpr) -> PrintExpr:
+    """``Funcdata::opNormalizeFlip`` (funcdata_op.cc:1263).
+
+    Reescribe la condicion de un CBRANCH cuya rama estructurada es la
+    caida: opcode negado, operandos reordenados en las relacionales y
+    ``replaceLessequal``.  Equivalente exacto del camino que lleva el
+    p-code de Ghidra a ``INT_LESS(x, 0x62)`` en el fixture a64_compare_hi.
+    """
+    return _canonicalize_condition_node(_negate_condition_node(node))
 
 
 def _if_condition_flipped(printer: "PrintC", bl: Any) -> bool:

@@ -1,0 +1,202 @@
+{
+ "c000": {
+  "arch": "x86_64",
+  "hex": "660f7ec289d1c1fa1e81e1ffffff7f81f10000807f89c8f7d809c8c1f81ff7d021d0c3",
+  "origin": "s_isinff.o:isinff"
+ },
+ "c001": {
+  "arch": "x86_64",
+  "hex": "b81600000083fe027606c30f1f440000834f084031c0897704c3",
+  "origin": "pthread_attr_setschedpolicy.o:pthread_attr_setschedpolicy"
+ },
+ "c002": {
+  "arch": "x86_64",
+  "hex": "48b8000000000000f07f66480f7ec24889d148c1fa3e480fbaf13f4831c14889c848f7d84809c848c1f83ff7d021d0c3",
+  "origin": "s_isinf.o:__isinf"
+ },
+ "c003": {
+  "arch": "x86_64",
+  "hex": "8b07c1e81f890631c0c3",
+  "origin": "pthread_mutexattr_getpshared.o:pthread_mutexattr_getpshared"
+ },
+ "c004": {
+  "arch": "x86_64",
+  "hex": "488b742408488b5424104889f00fbfd289d148c1e8200500000080f7d1c1fa0e09f081e1ff7f000083e20209c189c8f7d809c8b901000000c1f81f29d1f7d021c8c3",
+  "origin": "s_isinfl.o:__isinfl"
+ },
+ "c005": {
+  "arch": "x86_64",
+  "hex": "8b4710a84074118b07c1e813890631c0c30f1f8000000000b816000000c3",
+  "origin": "pthread_mutex_getprioceiling.o:pthread_mutex_getprioceiling"
+ },
+ "c006": {
+  "arch": "x86_64",
+  "hex": "660f7ec0250000807f2d0000807fc1e81fc3",
+  "origin": "s_finitef.o:__finitef"
+ },
+ "c007": {
+  "arch": "x86_64",
+  "hex": "4885f67433488b5658488b4250488b52584839d07213eb200f1f8400000000004883c0484839d0730f4839780875f1488b4030c30f1f400031c0c3",
+  "origin": "argp-parse.o:__argp_input"
+ },
+ "c008": {
+  "arch": "x86_64",
+  "hex": "4889f8400fb6d748c1e80c30c009d0c3",
+  "origin": "makedev.o:gnu_dev_minor"
+ },
+ "c009": {
+  "arch": "x86_64",
+  "hex": "b8ba0000000f05c3",
+  "origin": "gettid.o:gettid"
+ },
+ "c010": {
+  "arch": "x86_64",
+  "hex": "4189cab8dd0000000f0589c2f7da3d00f0ffffb8000000000f47c2c3",
+  "origin": "posix_fadvise64.o:__posix_fadvise64_l64"
+ },
+ "c011": {
+  "arch": "x86_64",
+  "hex": "4889f84889f948f7e64889c70f90c04809f148c1e9200fb6c074054885f67508e9000000000f1f004885c074f331c0c3",
+  "origin": "dl-minimal-malloc.o:__minimal_calloc"
+ },
+ "c012": {
+  "arch": "x86_64",
+  "hex": "488b471048890631c0c3",
+  "origin": "pthread_attr_getguardsize.o:pthread_attr_getguardsize"
+ },
+ "c013": {
+  "arch": "x86_64",
+  "hex": "48b8000000000000f07f66480f7ec24889d148c1fa3e480fbaf13f4831c14889c848f7d84809c848c1f83ff7d021d0c3",
+  "origin": "s_isinf.o:isinf"
+ },
+ "c014": {
+  "arch": "x86_64",
+  "hex": "488b07890631c0c3",
+  "origin": "sem_getvalue.o:sem_getvalue"
+ },
+ "c015": {
+  "arch": "x86_64",
+  "hex": "4889f8400fb6d748c1e80c30c009d0c3",
+  "origin": "makedev.o:__gnu_dev_minor"
+ },
+ "c016": {
+  "arch": "x86_64",
+  "hex": "488b3f4885ff7408e9000000000f1f0031c0c3",
+  "origin": "nsswitch.o:__nss_lookup_function"
+ },
+ "c017": {
+  "arch": "x86_64",
+  "hex": "b8680000000f05c3",
+  "origin": "getgid.o:__getgid"
+ },
+ "c018": {
+  "arch": "x86_64",
+  "hex": "8b4704890631c0c3",
+  "origin": "pthread_rwlockattr_getpshared.o:__pthread_rwlockattr_getpshared"
+ },
+ "c019": {
+  "arch": "x86_64",
+  "hex": "f7d74989f0b8e500000031f68d3cfd020000000f0589c285c07415f7da83f8eab8030000000f44d089d0c30f1f44000041893889d0c3",
+  "origin": "clock_getcpuclockid.o:clock_getcpuclockid"
+ },
+ "c020": {
+  "arch": "x86_64",
+  "hex": "8b1731c085d278088b4708250f100000c3",
+  "origin": "speed.o:cfgetispeed"
+ },
+ "c021": {
+  "arch": "x86_64",
+  "hex": "488b97a0000000488b4208488b4a204839c8480f42c1482b421048c1f802c3",
+  "origin": "wstrops.o:_IO_wstr_count"
+ },
+ "c022": {
+  "arch": "x86_64",
+  "hex": "b86f0000000f05c3",
+  "origin": "getpgrp.o:getpgrp"
+ },
+ "c023": {
+  "arch": "x86_64",
+  "hex": "488b46684863ff0fb704782500080000c3",
+  "origin": "ctype_l.o:isdigit_l"
+ },
+ "c024": {
+  "arch": "x86_64",
+  "hex": "89f8f7d80f48c7c3",
+  "origin": "abs.o:abs"
+ },
+ "c025": {
+  "arch": "x86_64",
+  "hex": "64488b04259806000048c1e802ba000001004883e801483dffff0000771d64488b0425980600004889c248c1ea024883f803b800000400480f46d031c04839fa0f93c0c3",
+  "origin": "alloca_cutoff.o:__libc_alloca_cutoff"
+ },
+ "c026": {
+  "arch": "x86_64",
+  "hex": "b81600000083fe0177158b470889c283e0fd83ca0285f60f45c289470831c0c3",
+  "origin": "pthread_attr_setinheritsched.o:pthread_attr_setinheritsched"
+ },
+ "c027": {
+  "arch": "x86_64",
+  "hex": "89f083fe0177118b3783e6fe09c631c08937c30f1f440000b816000000c3",
+  "origin": "pthread_condattr_setpshared.o:pthread_condattr_setpshared"
+ },
+ "c028": {
+  "arch": "x86_64",
+  "hex": "488b57604889f0482b47184885d2741348634a10488b124839c8480f4fc14885d275edc3",
+  "origin": "genops.o:_IO_least_marker"
+ },
+ "c029": {
+  "arch": "x86_64",
+  "hex": "b81600000083fe01770d8b0701f683e0fd09f0890731c0c3",
+  "origin": "pthread_condattr_setclock.o:pthread_condattr_setclock"
+ },
+ "c030": {
+  "arch": "x86_64",
+  "hex": "8b4710a84074118b07c1e813890631c0c30f1f8000000000b816000000c3",
+  "origin": "pthread_mutex_getprioceiling.o:__pthread_mutex_getprioceiling"
+ },
+ "c031": {
+  "arch": "x86_64",
+  "hex": "488b46684863ff0fb704782500040000c3",
+  "origin": "ctype_l.o:isalpha_l"
+ },
+ "c032": {
+  "arch": "x86_64",
+  "hex": "b8270000000f05c3",
+  "origin": "getpid.o:__getpid"
+ },
+ "c033": {
+  "arch": "x86_64",
+  "hex": "488b46684863ff0fb704782500010000c3",
+  "origin": "ctype_l.o:__isupper_l"
+ },
+ "c034": {
+  "arch": "x86_64",
+  "hex": "8b4704890631c0c3",
+  "origin": "pthread_rwlockattr_getpshared.o:pthread_rwlockattr_getpshared"
+ },
+ "c035": {
+  "arch": "x86_64",
+  "hex": "4885ff741b8b87d002000085c07e11f7d08d04c506000000890631c0c30f1f00b803000000c3",
+  "origin": "pthread_getcpuclockid.o:pthread_getcpuclockid"
+ },
+ "c036": {
+  "arch": "x86_64",
+  "hex": "64488b042510000000c3",
+  "origin": "thrd_current.o:thrd_current"
+ },
+ "c037": {
+  "arch": "x86_64",
+  "hex": "8b0725ff0d000f890631c0c3",
+  "origin": "pthread_mutexattr_gettype.o:__pthread_mutexattr_gettype"
+ },
+ "c038": {
+  "arch": "x86_64",
+  "hex": "8b5710b81600000083e2107416817f08ffffff7f750d648b0425d002000089470831c0c3",
+  "origin": "pthread_mutex_consistent.o:pthread_mutex_consistent"
+ },
+ "c039": {
+  "arch": "x86_64",
+  "hex": "488b47186448890425f802000085f6740f488b5708488b074889d7ffe00f1f00c3",
+  "origin": "cleanup_compat.o:_pthread_cleanup_pop"
+ }
+}

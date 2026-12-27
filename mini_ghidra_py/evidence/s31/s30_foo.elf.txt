@@ -1,0 +1,24 @@
+x86_64_c3	x86_64	c3	void processEntry foo(void){return;}
+x86_64_b82a000000	x86_64	b82a000000c3	undefined8 processEntry foo(void){return 0x2a;}
+x86_64_89f8c3	x86_64	89f8c3	undefined4 processEntry foo(void){undefined4 in_EDI;return in_EDI;}
+x86_64_89d0c3	x86_64	89d0c3	undefined4 processEntry foo(undefined4 param_1){return param_1;}
+x86_64_4801f8c3	x86_64	4801f8c3	long processEntry foo(void){long in_RAX;long in_RDI;return in_RAX + in_RDI;}
+x86_64_4801d0c3	x86_64	4801d0c3	long processEntry foo(long param_1){long in_RAX;return in_RAX + param_1;}
+x86_64_8937c3	x86_64	8937c3	void processEntry foo(void){undefined4 in_ESI;undefined4 *in_RDI;*in_RDI = in_ESI;return;}
+x86_c3	x86	c3	void processEntry foo(void){return;}
+x86_89c8c3	x86	89c8c3	void processEntry foo(void){return;}
+x86_89f8c3	x86	89f8c3	void processEntry foo(void){return;}
+x86_b82a000000	x86	b82a000000c3	undefined4 processEntry foo(void){return 0x2a;}
+x86_89d0c3	x86	89d0c3	undefined4 processEntry foo(undefined4 param_1){return param_1;}
+x86_01c8c3	x86	01c8c3	int processEntry foo(void){int in_EAX;int in_ECX;return in_EAX + in_ECX;}
+x86_83c002c3	x86	83c002c3	int processEntry foo(void){int in_EAX;return in_EAX + 2;}
+x86_8908c3	x86	8908c3	void processEntry foo(void){undefined4 *in_EAX;undefined4 in_ECX;*in_EAX = in_ECX;return;}
+arm_0100a0e31e	arm	0100a0e31eff2fe1	undefined4 processEntry foo(void){return 1;}
+arm_010080e01e	arm	010080e01eff2fe1	int processEntry foo(int param_1){int in_r1;return param_1 + in_r1;}
+thumb_01207047	thumb	01207047	undefined4 processEntry foo(void){return 1;}
+thumb_08407047	thumb	08407047	uint processEntry foo(uint param_1){uint in_r1;return param_1 & in_r1;}
+aarch64_200080d2c0	aarch64	200080d2c0035fd6	undefined8 foo(void){return 1;}
+aarch64_200000f9c0	aarch64	200000f9c0035fd6	void foo(undefined8 param_1,undefined8 *param_2){*param_2 = param_1;return;}
+aarch64_200040f9c0	aarch64	200040f9c0035fd6	undefined8 foo(undefined8 param_1,undefined8 *param_2){return *param_2;}
+x86_entry_ecx	x86	89c8c3	void processEntry entry(void){return;}
+x86_entry_add_eax_ecx	x86	01c8c3	int processEntry entry(void){int in_EAX;int in_ECX;return in_EAX + in_ECX;}

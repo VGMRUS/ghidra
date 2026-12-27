@@ -17,12 +17,13 @@ from __future__ import annotations
 import re
 from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from .model import BasicBlock, Function, Instruction
 from .sleigh import SleighInstruction, SleighPcodeOp, SleighVarnode
 
 _MEMORY = "__memory__"
+_STACK = "__stack__"
 _KNOWN_PURE_USEROPS = frozenset({0x11, 0x12, 0xE7, 0xE8, 0xE9, 0xEA})
 _GPR_FAMILIES = {
     alias: family
@@ -196,6 +197,15 @@ class SSAFunction:
     valid: bool = True
     complete: bool = True
     return_sites: tuple[SSAReturnSite, ...] = ()
+    entry_stack_access_instructions: frozenset[int] = frozenset()
+    stack_access_offsets: tuple[tuple[int, tuple[int, ...]], ...] = ()
+    entry_stack_pointer: str | None = None
+    pcode_sites: tuple[_PcodeSite, ...] = ()
+    entry_stack_rewritten: frozenset[int] = frozenset()
+    entry_frame_pointer_access_instructions: frozenset[int] = frozenset()
+    _values_by_id: dict[int, SSAValue] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def phi_count(self) -> int:
@@ -211,7 +221,13 @@ class SSAFunction:
 
     @property
     def value_by_id(self) -> dict[int, SSAValue]:
-        return {value.identifier: value for value in self.values}
+        # Hot lookup path (expression building); cache the id map instead of
+        # rebuilding the dict comprehension on every `value()` call.
+        cached = self._values_by_id
+        if cached is None:
+            cached = {value.identifier: value for value in self.values}
+            object.__setattr__(self, "_values_by_id", cached)
+        return cached
 
     @property
     def phi_by_block(self) -> dict[int, tuple[SSAPhi, ...]]:
@@ -223,6 +239,18 @@ class SSAFunction:
     def value(self, identifier: int) -> SSAValue:
         """Look up a value id, raising ``KeyError`` for an invalid reference."""
         return self.value_by_id[identifier]
+
+
+@dataclass(slots=True)
+class _PcodeSite:
+    """Una operacion p-code tal como la tradujo SLEIGH (antes del heritage)."""
+
+    instruction_address: int
+    sequence: int
+    opcode: str
+    inputs: tuple[SleighVarnode, ...]
+    output: SleighVarnode | None
+    index: int
 
 
 @dataclass(slots=True)
@@ -265,10 +293,16 @@ class SSAHeritage:
         return_registers: Iterable[str] = (),
         call_argument_registers: Iterable[tuple[str, str]] = (),
         no_return_calls: Iterable[int] = (),
+        entry_stack_pointer: str | None = None,
         registers: Mapping[str, SleighVarnode] | None = None,
         implicit_return_uses: bool = False,
+        nop_userops: Iterable[int] = (),
     ) -> None:
         self.function = function
+        # CALLOTHER ids the SLEIGH cspec turns into NOPs (Ghidra's
+        # ``callotherfixup``), e.g. ARM's setISAMode.  They carry no data
+        # effect and are dropped like the fixed-up NOP body.
+        self._nop_userops = frozenset(nop_userops)
         self.translations = {item.address: item for item in translations}
         self._abi_registers = {
             name.lower(): varnode for name, varnode in (registers or {}).items()
@@ -295,6 +329,14 @@ class SSAHeritage:
             self._caller_saved_families | self._return_families
         )
         self._no_return_calls = frozenset(no_return_calls)
+        # Nombre SLEIGH del registro puntero de pila (rsp/esp/sp).  Cuando se
+        # indica, el puntero de pila de ENTRADA no es un valor opaco: el
+        # estado inicial de la pila vive tras el registro (Ghidra's
+        # StackSpacebase, SpacebaseManager), de modo que una lectura
+        # ``LOAD(stack_pointer_in + k)`` lee la ranura de entrada k.
+        self._entry_stack_pointer = (
+            entry_stack_pointer.lower() if entry_stack_pointer else None
+        )
         self._implicit_return_uses = implicit_return_uses
         self._call_register_families: dict[SSALocation, str] = {}
         self._call_stack_locations: dict[int, set[SSALocation]] = defaultdict(set)
@@ -325,6 +367,39 @@ class SSAHeritage:
         self._phi_locations: dict[int, set[SSALocation]] = defaultdict(set)
         self._values: list[SSAValue] = []
         self._input_values: dict[SSALocation, int] = {}
+        self._entry_stack_slots: dict[SSALocation, int] = {}
+        self._definition_by_output: dict[int, tuple[str, int]] = {}
+        self._definition_inputs: dict[int, tuple[tuple, ...]] = {}
+        self._entry_stack_values: set[int] = set()
+        self._entry_stack_pointer_ids: set[int] = set()
+        self._stack_pointer_input: tuple[SSALocation, ...] | None = None
+        self._definition_stack: dict[int, list[int]] = defaultdict(list)
+        self._definition_sequence: dict[int, int] = {}
+        self._pcode_sites: list[_PcodeSite] = []
+        self._pcode_site_by_key: dict[tuple[int, int], int] = {}
+        self._instruction_has_entry_stack_access: set[int] = set()
+        self._stack_access_rewritten: set[int] = set()
+        self._frame_pointer_accesses: set[int] = set()
+        # ``unaff_retaddr`` (Ghidra): el desbordamiento de ``rbp``/``ebp`` en
+        # una funcion x86-32 sin marco de pila es la direccion de retorno del
+        # llamante, no un puntero de pila.
+        self._frame_pointer_register: str | None = None
+        self._frame_pointer_input: tuple[SSALocation, ...] | None = None
+        self._stack_pointer_offset = 0
+        if self.function.instructions:
+            first = self.function.instructions[0]
+            if (
+                first.mnemonic.lower() == "push"
+                and first.op_str.replace(" ", "").lower() in {"ebp", "bp"}
+            ):
+                # ``push ebp`` en la entrada: la pila de entrada queda a 4.
+                self._stack_pointer_offset = 4
+        self._return_instructions: set[int] = {
+            instruction.address
+            for instruction in self.function.instructions
+            if instruction.is_return
+        }
+        self._stack_access_offsets: dict[int, set[int]] = defaultdict(set)
         self._phi_outputs: dict[tuple[int, SSALocation], int] = {}
         self._phi_incoming: dict[tuple[int, SSALocation], dict[int | None, int]] = (
             defaultdict(dict)
@@ -336,6 +411,7 @@ class SSAHeritage:
 
     def build(self) -> SSAFunction:
         """Build and validate the p-code SSA graph."""
+        self._scan_entry_stack_accesses()
         self._build_pcode_cfg()
         if not self._blocks:
             return SSAFunction(
@@ -351,6 +427,7 @@ class SSAHeritage:
                 valid=True,
                 complete=self.complete,
             )
+        self._keep_entry_stack_paths()
         self._compute_dominators()
         self._collect_use_def()
         self._compute_liveness()
@@ -422,6 +499,192 @@ class SSAHeritage:
         if value & (1 << (bits - 1)):
             value -= 1 << bits
         return value
+
+    def _scan_entry_stack_accesses(self) -> None:
+        """Primera pasada (sin heritage): instrucciones cuyo p-code accede a ``[sp_in + k]``."""
+        self._stack_pointer_input = self._stack_pointer_input_values()
+        if self._entry_stack_pointer is None or not self._stack_pointer_input:
+            self._stack_pointer_input = None
+            return
+        if self._entry_stack_pointer == "esp" and "ebp" in self._abi_registers:
+            self._frame_pointer_register = "ebp"
+            varnode = self._abi_registers["ebp"]
+            self._frame_pointer_input = tuple(
+                self._locations_for_varnode(varnode, self.function.address)
+            )
+        for instruction in self.function.instructions:
+            sleigh = self.translations.get(instruction.address)
+            if sleigh is None or sleigh.error:
+                continue
+            for operation in sleigh.ops:
+                if operation.opcode not in {"LOAD", "STORE"} or len(operation.inputs) < 2:
+                    continue
+                if (
+                    instruction.address in self._return_instructions
+                    and operation.opcode == "LOAD"
+                    and operation.output is not None
+                    and operation.output.space == "register"
+                ):
+                    # La carga de la direccion de retorno del ``ret`` no es un
+                    # acceso del marco de pila (Ghidra la consume como flujo).
+                    continue
+                offset = self._address_is_entry_stack_pointer(
+                    operation.inputs[1], sleigh.ops, self._stack_pointer_input
+                )
+                if (
+                    offset is None
+                    and self._frame_pointer_register is not None
+                    and self._stack_pointer_offset == 0
+                    and instruction.address not in self._prologue_frame_instructions()
+                    and operation.opcode == "LOAD"
+                    and operation.output is not None
+                    and not operation.output.space == "register"
+                    and not self._load_only_feeds_return(instruction, operation, sleigh.ops)
+                ):
+                    offset = self._address_is_entry_stack_pointer(
+                        operation.inputs[1], sleigh.ops, self._frame_pointer_input
+                    )
+                if offset is None:
+                    continue
+                if operation.opcode == "LOAD":
+                    access_bits = (
+                        operation.output.size_bits if operation.output is not None else 8
+                    )
+                else:
+                    access_bits = (
+                        operation.inputs[2].size_bits if len(operation.inputs) >= 3 else 8
+                    )
+                self._instruction_has_entry_stack_access.add(instruction.address)
+                if operation.opcode == "LOAD" and operation.output is not None and not operation.output.space == "register":
+                    if self._address_is_entry_stack_pointer(operation.inputs[1], sleigh.ops, self._stack_pointer_input) is None:
+                        self._frame_pointer_accesses.add(instruction.address)
+                for byte in range(max(1, access_bits // 8)):
+                    self._stack_access_offsets[instruction.address].add(offset + byte)
+
+    def _prologue_frame_instructions(self) -> set[int]:
+        """Instrucciones del marco de pila ``push ebp; mov ebp, esp``.
+
+        Solo se reconocen en el comienzo de la funcion: si la funcion monta
+        marco, ``[ebp + k]`` es una ranura local o un parametro del marco y
+        el analisis de marco de pila del decompilador ya la resuelve.
+        """
+        cached = getattr(self, "_prologue_frame_cache", None)
+        if cached is not None:
+            return cached
+        result: set[int] = set()
+        instructions = list(self.function.instructions)
+        if (
+            self._frame_pointer_register is not None
+            and len(instructions) >= 2
+            and instructions[0].mnemonic.lower() == "push"
+            and instructions[0].op_str.replace(" ", "").lower() == "ebp"
+            and instructions[1].mnemonic.lower() == "mov"
+            and instructions[1].op_str.replace(" ", "").lower() == "ebp,esp"
+        ):
+            result.add(instructions[0].address)
+            result.add(instructions[1].address)
+        self._prologue_frame_cache = result
+        return result
+
+    def _load_only_feeds_return(
+        self,
+        instruction: Instruction,
+        operation: SleighPcodeOp,
+        ops: tuple[SleighPcodeOp, ...],
+    ) -> bool:
+        """True si la carga alimenta la direccion de retorno del ``ret``.
+
+        ``mov eax,[ebp+8]; ret`` (ret de registro) y ``leave; ret`` no usan
+        ``unaff_retaddr``: solo un uso de datos de la carga lo hace.
+        """
+        output = operation.output
+        if output is None or output.space == "register":
+            return True
+        consumed: set[tuple[str, int, int]] = set()
+        for other in ops:
+            if other is operation:
+                continue
+            for varnode in other.inputs:
+                if (
+                    other.opcode == "RETURN"
+                    and varnode.space == output.space
+                    and varnode.offset == output.offset
+                    and varnode.size == output.size
+                ):
+                    return True
+        return False
+
+    def _address_is_entry_stack_pointer(
+        self,
+        address: SleighVarnode,
+        ops: Iterable[SleighPcodeOp],
+        pointer_locations: Iterable[SSALocation] | None,
+    ) -> int | None:
+        """``k`` si el varnode direccion es ``sp_in + k`` (analisis de p-code por instruccion).
+
+        Recorre hacia atras las operaciones de la misma instruccion que definen
+        el varnode (COPY/ensanchado/suma/resta de constante, tambien en un
+        temporal ``unique``) y exige llegar al registro puntero de pila en su
+        version de entrada (offset y tamano de la arquitectura, sin escrituras
+        previas en la instruccion).
+        """
+        if address.space not in {"register", "unique"}:
+            return None
+        wanted = tuple(pointer_locations or ())
+        if not wanted:
+            return None
+        pointer_start = wanted[0].offset
+        pointer_bytes = len(wanted)
+        definitions: dict[tuple[str, int, int], SleighPcodeOp] = {}
+        for operation in ops:
+            output = operation.output
+            if output is None or output.space == "ram":
+                continue
+            definitions[(output.space, output.offset, output.size)] = operation
+
+        def is_pointer_input(varnode: SleighVarnode) -> bool:
+            return (
+                varnode.space == "register"
+                and varnode.offset == pointer_start
+                and varnode.size == pointer_bytes
+            )
+
+        def trace(varnode: SleighVarnode, depth: int) -> int | None:
+            if depth > 8:
+                return None
+            if is_pointer_input(varnode):
+                return 0
+            defining = definitions.get((varnode.space, varnode.offset, varnode.size))
+            if defining is None:
+                return None
+            inputs = defining.inputs
+            opcode = defining.opcode
+            if opcode in {"COPY", "INT_ZEXT", "INT_SEXT"} and inputs:
+                return trace(inputs[-1], depth + 1)
+            if opcode in {"INT_ADD", "INT_SUB"} and len(inputs) >= 2:
+                for constant_index in (1, 0):
+                    other_index = 1 - constant_index
+                    constant_node = inputs[constant_index]
+                    if constant_node.space != "const":
+                        continue
+                    if opcode == "INT_SUB" and constant_index == 0:
+                        continue
+                    constant = self._signed_offset(constant_node)
+                    if opcode == "INT_SUB":
+                        constant = -constant
+                    other = trace(inputs[other_index], depth + 1)
+                    if other is not None:
+                        return constant + other
+            return None
+
+        offset = trace(address, 0)
+        if offset is None:
+            return None
+        mask = (1 << (max(1, address.size) * 8)) - 1
+        offset &= mask
+        if offset > mask // 2:
+            offset -= mask + 1
+        return offset
 
     def _build_pcode_cfg(self) -> None:
         machine_blocks = self._machine_blocks()
@@ -533,7 +796,15 @@ class SSAHeritage:
                         sleigh,
                         operation_start,
                         operation_end,
-                        tuple(pcode[operation_start:operation_end]),
+                        tuple(
+                            operation
+                            for operation in pcode[operation_start:operation_end]
+                            if not (
+                                operation.opcode == "CALLOTHER"
+                                and self._userop_id(operation)
+                                in self._nop_userops
+                            )
+                        ),
                         set(),
                         set(),
                     )
@@ -632,6 +903,16 @@ class SSAHeritage:
                 )
         self._entry_blocks = tuple(dict.fromkeys(roots))
         self._active_blocks = reachable
+        if self._entry_stack_pointer is not None:
+            # Los bytes del puntero de pila de entrada son el punto de apoyo
+            # del seguimiento de ``[sp + k]``: sus várnodos de entrada no
+            # deben renombrarse nunca.
+            self._stack_pointer_input = self._stack_pointer_input_values()
+            for entry in self._entry_blocks:
+                for location in self._stack_pointer_input or ():
+                    value_id = self._current_value(location)
+                    self._entry_stack_values.add(value_id)
+                    self._entry_stack_pointer_ids.add(value_id)
         for item in self._blocks:
             item.reachable = item.identifier in reachable
             for successor in item.successors:
@@ -717,6 +998,75 @@ class SSAHeritage:
     def _add_machine_successors(self, item: _PcodeBlock) -> None:
         for successor in item.machine_block.successors:
             self._add_edge(item.identifier, self._machine_entry.get(successor))
+
+    def _keep_entry_stack_paths(self) -> None:
+        """Conserva el flujo p-code de las instrucciones que acceden a ``[sp+k]``.
+
+        El flujo p-code del retorno salta al final del ``ret`` sin pasar por
+        los efectos de pila de la instruccion anterior (``add rsp, 8``); la
+        simplificacion del marco de pila de Ghidra (heritage del espacio de
+        pila, ActionStackPtrFlow) mantiene vivo ese acceso porque la carga
+        que usa es la ranura de entrada.  Se alcanza explicitamente cada
+        bloque p-code de esas instrucciones y su dominador se recompone.
+        """
+        if not self._instruction_has_entry_stack_access:
+            return
+        needed = [
+            item.identifier
+            for item in self._blocks
+            if item.instruction_address in self._instruction_has_entry_stack_access
+        ]
+        if not needed:
+            return
+        roots = list(self._entry_blocks)
+        for identifier in needed:
+            if identifier not in roots:
+                roots.append(identifier)
+        pending = list(reversed(roots))
+        reachable = set()
+        while pending:
+            identifier = pending.pop()
+            if identifier in reachable or identifier not in self._block_by_id:
+                continue
+            reachable.add(identifier)
+            pending.extend(
+                sorted(self._block_by_id[identifier].successors, reverse=True)
+            )
+        self._entry_blocks = tuple(dict.fromkeys(roots))
+        self._active_blocks = reachable
+        self._stacks = defaultdict(list)
+        self._phi_locations = defaultdict(set)
+        self._phi_outputs = {}
+        self._phi_incoming = defaultdict(dict)
+        self._uses = defaultdict(set)
+        self._defs = defaultdict(set)
+        self._live_in = defaultdict(set)
+        self._live_out = defaultdict(set)
+        self._definitions = defaultdict(set)
+        self._dom_parent = {}
+        self._dom_children = defaultdict(list)
+        self._dom_frontier = defaultdict(set)
+        self._rpo_index = {}
+        self._return_sites = []
+        self._operation_list = []
+        self._operation_results = defaultdict(list)
+        self._input_values = {}
+        self._entry_stack_values = set()
+        for item in self._blocks:
+            item.reachable = item.identifier in reachable
+            item.predecessors = set()
+        for item in self._blocks:
+            if item.identifier not in reachable:
+                continue
+            for successor in item.successors:
+                if successor in reachable and successor in self._block_by_id:
+                    self._block_by_id[successor].predecessors.add(item.identifier)
+        for item in self._blocks:
+            item.successors = {
+                successor
+                for successor in item.successors
+                if successor in reachable
+            }
 
     def _add_edge(self, source: int, target: int | None) -> None:
         if target is None or target == source:
@@ -837,6 +1187,27 @@ class SSAHeritage:
                 if reads_memory and MEMORY_LOCATION not in seen_definitions:
                     self._uses[item.identifier].add(MEMORY_LOCATION)
 
+                if item.instruction_address in self._instruction_has_entry_stack_access:
+                    # El acceso ``[sp_in + k]`` conserva viva la pila de
+                    # entrada: su base (el puntero de pila de entrada) es un
+                    # uso real y la ranura queda en el liveIn del espacio de
+                    # pila (StackSpacebase de Ghidra).
+                    for location in self._stack_pointer_input_values() or ():
+                        if location not in seen_definitions:
+                            self._uses[item.identifier].add(location)
+                    for slot in self._stack_slot_locations(
+                        item.instruction_address
+                    ):
+                        if slot not in seen_definitions:
+                            self._uses[item.identifier].add(slot)
+                    if operation.opcode == "STORE":
+                        for slot in self._stack_slot_locations(
+                            item.instruction_address
+                        ):
+                            seen_definitions.add(slot)
+                            self._defs[item.identifier].add(slot)
+                            self._definitions[slot].add(item.identifier)
+
                 if self._is_call_operation(item, operation):
                     for _name, register in self._call_argument_registers:
                         varnode = self._abi_registers.get(register)
@@ -868,6 +1239,12 @@ class SSAHeritage:
                     seen_definitions.add(MEMORY_LOCATION)
                     self._defs[item.identifier].add(MEMORY_LOCATION)
                     self._definitions[MEMORY_LOCATION].add(item.identifier)
+
+    def _stack_slot_locations(self, instruction_address: int) -> tuple[SSALocation, ...]:
+        return tuple(
+            self._entry_stack_slot_location(offset)
+            for offset in sorted(self._stack_access_offsets.get(instruction_address, ()))
+        )
 
     def _compute_liveness(self) -> None:
         order = [
@@ -1020,9 +1397,19 @@ class SSAHeritage:
             return stack[-1]
         value = self._input_values.get(location)
         if value is None:
+            # La ranura de entrada ``stack[k]`` que nadie ha escrito es un
+            # dato de entrada (el ``liveIn`` del espacio de pila de Ghidra),
+            # no una lectura opaca de memoria.
+            kind = "input"
+            name = f"input_{location.label}"
+            if location.space == _MEMORY:
+                kind, name = "memory_input", f"input_{location.label}"
+            elif location.space == _STACK:
+                kind = "stack_input"
+                name = f"stack_input_{self._entry_stack_slots.get(location, location.offset):X}"
             value = self._new_value(
-                kind="memory_input" if location.space == _MEMORY else "input",
-                name=f"input_{location.label}",
+                kind=kind,
+                name=name,
                 size_bits=1 if location.space == _MEMORY else 8,
                 storage=location,
             )
@@ -1042,6 +1429,360 @@ class SSAHeritage:
         return tuple(
             (name, tuple(dict.fromkeys(values))) for name, values in grouped.items()
         )
+
+    def _stack_pointer_input_values(self) -> tuple[SSALocation, ...] | None:
+        """Las localizaciones del puntero de pila de entrada (None si inactivo)."""
+        if self._entry_stack_pointer is None:
+            return None
+        varnode = self._abi_registers.get(self._entry_stack_pointer)
+        if varnode is None or varnode.space != "register":
+            return None
+        return tuple(
+            self._locations_for_varnode(varnode, self.function.address)
+        )
+
+    def _is_entry_stack_pointer_operand(self, operand: SSAOperand) -> bool:
+        """True si el operando ES el puntero de pila en su version de entrada."""
+        if self._entry_stack_pointer is None or not operand.values:
+            return False
+        if len(operand.values) != len(self._stack_pointer_input_values() or ()):
+            return False
+        for value_id in operand.values:
+            if value_id in self._entry_stack_pointer_ids:
+                continue
+            location = self._values[value_id].storage
+            if location is None or location not in (self._stack_pointer_input_values() or ()):
+                return False
+            # version vigente del byte de entrada en este punto: una copia
+            # del puntero de pila (COPY) tambien lo conserva
+            return False
+        return True
+
+    def _entry_stack_offset(self, operand: SSAOperand) -> int | None:
+        """``k`` cuando ``operand`` es el valor de entrada del puntero de pila
+        desplazado ``k`` bytes (``[rsp + k]`` / ``[esp + k]``), None en otro caso.
+
+        Sigue sumas/restas de constantes, los ensanchados (EXT_ZEXT/EXT_SEXT)
+        y los COPY que la traducción SLEIGH inserta entre medias, y solo
+        acepta la versión de ENTRADA del registro de pila.
+        """
+        if self._entry_stack_pointer is None or not operand.values:
+            return None
+        delta = 0
+        width = 8
+        stack = list(operand.values)
+        seen: set[int] = set()
+        while stack:
+            value_id = stack.pop()
+            if value_id in seen:
+                continue
+            seen.add(value_id)
+            if value_id in self._entry_stack_values:
+                continue
+            if value_id in self._entry_stack_pointer_ids:
+                continue
+            value = self._values[value_id]
+            if value.kind == "slice" and value.source is not None:
+                stack.append(value.source)
+                continue
+            defining = self._definition_by_output.get(value_id)
+            if defining is None:
+                return None
+            opcode, size_bits = defining
+            recorded = self._definition_inputs.get(value_id, ())
+            width = max(1, size_bits // 8)
+            if opcode in {"COPY", "INT_ZEXT", "INT_SEXT"} and recorded:
+                stack.extend(recorded[-1][2:])
+                continue
+            if opcode in {"INT_ADD", "INT_SUB"} and len(recorded) >= 2:
+                constant = None
+                other = None
+                if recorded[1][0] == "const" and len(recorded[0][2:]) > 0:
+                    constant = recorded[1][1]
+                    other = recorded[0]
+                elif (
+                    recorded[0][0] == "const"
+                    and opcode == "INT_ADD"
+                    and len(recorded[1][2:]) > 0
+                ):
+                    constant = recorded[0][1]
+                    other = recorded[1]
+                if constant is None or other is None:
+                    return None
+                if opcode == "INT_SUB":
+                    constant = -constant
+                delta += constant
+                stack.extend(other[2:])
+                continue
+            return None
+        bits = max(8, width * 8)
+        mask = (1 << bits) - 1
+        delta &= mask
+        if delta > mask // 2:
+            delta -= mask + 1
+        return delta
+
+    def _entry_stack_slot_location(self, offset: int) -> SSALocation:
+        location = SSALocation(_STACK, offset)
+        self._entry_stack_slots.setdefault(location, offset)
+        return location
+
+    def _trace_operand_offset(
+        self, operation: SleighPcodeOp, address_operand: SSAOperand
+    ) -> int | None:
+        """``k`` si el operando direccion resuelto es ``sp_in + k`` en este punto."""
+        if self._entry_stack_pointer is None or not address_operand.values:
+            return None
+        wanted = self._stack_pointer_input
+        if not wanted:
+            return None
+        pointer_offsets = {location.offset for location in wanted}
+        pointer_bytes = len(wanted)
+        width = max(1, (address_operand.size_bits or 32) // 8)
+
+        def is_input_pointer_bytes(value_ids: tuple[int, ...]) -> bool:
+            if len(value_ids) != pointer_bytes:
+                return False
+            for value_id in value_ids:
+                if value_id in self._entry_stack_pointer_ids:
+                    continue
+                value = self._values[value_id]
+                if value.kind == "slice" and value.source is not None:
+                    base = self._values[value.source]
+                    if base.kind == "input" and base.storage is not None and base.storage.offset in pointer_offsets:
+                        continue
+                return False
+            return True
+
+        def definition_before(value_id: int, sequence: int) -> int | None:
+            stack = self._definition_stack.get(value_id)
+            if not stack:
+                return None
+            candidates = [
+                defined
+                for defined in stack
+                if self._definition_sequence.get(defined, 0) < sequence
+                and defined in self._definition_by_output
+            ]
+            if not candidates:
+                return None
+            return max(
+                candidates,
+                key=lambda defined: self._definition_sequence.get(defined, 0),
+            )
+
+        def trace(value_ids: tuple[int, ...], sequence: int, depth: int = 0) -> int | None:
+            if depth > 12:
+                return None
+            if is_input_pointer_bytes(value_ids):
+                return 0
+            defined = definition_before(value_ids[0], sequence) if value_ids else None
+            if defined is None:
+                return None
+            opcode, _size_bits = self._definition_by_output[defined]
+            recorded = self._definition_inputs.get(defined, ())
+            defined_sequence = self._definition_sequence.get(defined, sequence)
+            if opcode in {"COPY", "INT_ZEXT", "INT_SEXT"} and recorded:
+                return trace(tuple(recorded[-1][2:]), defined_sequence, depth + 1)
+            if opcode in {"INT_ADD", "INT_SUB"} and len(recorded) >= 2:
+                for constant_index in (1, 0):
+                    other_index = 1 - constant_index
+                    if recorded[constant_index][0] != "const":
+                        continue
+                    if not recorded[other_index][2:]:
+                        continue
+                    constant = int(recorded[constant_index][1] or 0)
+                    if opcode == "INT_SUB" and constant_index == 0:
+                        continue
+                    if opcode == "INT_SUB":
+                        constant = -constant
+                    other = trace(
+                        tuple(recorded[other_index][2:]), defined_sequence, depth + 1
+                    )
+                    if other is not None:
+                        return constant + other
+            return None
+
+        offset = trace(tuple(address_operand.values), operation.sequence)
+        if offset is None:
+            return None
+        bits = max(8, width * 8)
+        mask = (1 << bits) - 1
+        offset &= mask
+        if offset > mask // 2:
+            offset -= mask + 1
+        return offset
+
+    def _entry_stack_pcode_offset(
+        self, operation: SleighPcodeOp, address_operand: SSAOperand
+    ) -> int | None:
+        """``k`` si el operando direccion de ``operation`` es ``sp_in + k``.
+
+        El operando ya viene resuelto por el heritage; la definicion exacta de
+        sus valores se recupera en la pila de definiciones (la ultima anterior
+        a la operacion).  Solo se acepta el puntero de pila de ENTRADA, con
+        sumas/restas de constantes, COPY y ensanchados por medio.
+        """
+        if self._entry_stack_pointer is None or not address_operand.values:
+            return None
+        wanted = self._stack_pointer_input_values()
+        if wanted is None:
+            return None
+        pointer_offsets = {location.offset for location in wanted}
+        pointer_bytes = len(wanted)
+        width = max(1, (address_operand.size_bits or 32) // 8)
+
+        def definition_before(value_id: int, sequence: int) -> int | None:
+            stack = self._definition_stack.get(value_id)
+            if not stack:
+                return None
+            candidates = [
+                defined
+                for defined in stack
+                if self._definition_sequence.get(defined, 0) < sequence
+                and defined in self._definition_by_output
+            ]
+            if not candidates:
+                return None
+            return max(candidates, key=lambda defined: self._definition_sequence.get(defined, 0))
+
+        def is_input_pointer_bytes(value_ids: tuple[int, ...]) -> bool:
+            if len(value_ids) != pointer_bytes:
+                return False
+            for value_id in value_ids:
+                if value_id in self._entry_stack_pointer_ids:
+                    continue
+                value = self._values[value_id]
+                if value.kind == "slice" and value.source is not None:
+                    base = self._values[value.source]
+                    if base.kind == "input" and base.storage is not None and base.storage.offset in pointer_offsets:
+                        continue
+                return False
+            return True
+
+        def trace(value_ids: tuple[int, ...], sequence: int, depth: int = 0) -> int | None:
+            if depth > 12:
+                return None
+            if is_input_pointer_bytes(value_ids):
+                return 0
+            defined = definition_before(value_ids[0], sequence) if value_ids else None
+            if defined is None:
+                return None
+            opcode, size_bits = self._definition_by_output[defined]
+            recorded = self._definition_inputs.get(defined, ())
+            defined_sequence = self._definition_sequence.get(defined, sequence)
+            if opcode in {"COPY", "INT_ZEXT", "INT_SEXT"} and recorded:
+                return trace(tuple(recorded[-1][2:]), defined_sequence, depth + 1)
+            if opcode in {"INT_ADD", "INT_SUB"} and len(recorded) >= 2:
+                for constant_index in (1, 0):
+                    other_index = 1 - constant_index
+                    if recorded[constant_index][0] != "const":
+                        continue
+                    constant = int(recorded[constant_index][1] or 0)
+                    if opcode == "INT_SUB" and constant_index == 0:
+                        continue
+                    if opcode == "INT_SUB":
+                        constant = -constant
+                    other = trace(
+                        tuple(recorded[other_index][2:]), defined_sequence, depth + 1
+                    )
+                    if other is not None:
+                        return constant + other
+            return None
+
+        # Los operandos compuestos llegan byte a byte: todos comparten la
+        # definicion del valor entero, salvo cuando la suma se parte en bytes.
+        offset = trace(tuple(address_operand.values), operation.sequence)
+        if offset is None:
+            return None
+        bits = max(8, width * 8)
+        mask = (1 << bits) - 1
+        offset &= mask
+        if offset > mask // 2:
+            offset -= mask + 1
+        return offset
+
+    def _stack_access_is_redundant(self, instruction_address: int, load_values: tuple[int, ...]) -> bool:
+        """True si la carga de la ranura de entrada no la usa nadie.
+
+        La ranura ``[sp_in + k]`` cuyo valor no alcanza ningun uso real (solo
+        el efecto de control del retorno, o nada) es el marco de pila que
+        Ghidra elimina en el punto de entrada (``void entry(void) { return; }``
+        para ``sub rsp,8; add rsp,8; ret``): no se conserva.
+        """
+        if not load_values:
+            return True
+        wanted = set(load_values)
+        # los bytes del valor entero tambien cuentan
+        for value_id in list(wanted):
+            wanted.add(value_id)
+        used = False
+        for operation in self._operation_list:
+            if operation.instruction_address == instruction_address:
+                continue
+            if operation.opcode in {"RETURN", "IMARK", "BRANCH", "CBRANCH", "BRANCHIND"}:
+                continue
+            for operand in operation.inputs:
+                if any(value_id in wanted for value_id in operand.values):
+                    used = True
+                    break
+            if used:
+                break
+        if not used:
+            # un uso en el valor devuelto tambien cuenta
+            for site in self._return_sites:
+                for _name, operand in site.register_values:
+                    if any(value_id in wanted for value_id in operand.values):
+                        used = True
+                        break
+                if used:
+                    break
+        return not used
+
+    def _load_reaches_real_use(
+        self, output_value: int, part_ids: tuple[int, ...], item: _PcodeBlock
+    ) -> bool:
+        """True si el valor de una carga ``[sp_in + k]`` tiene un uso real.
+
+        Uso real = entrada de una operacion que no es la lectura de la
+        direccion de retorno del ``ret`` (la ultima carga de la instruccion de
+        retorno, alimentada a ``RETURN``), ni una operacion de la misma
+        instruccion (la copia al registro de retorno de ``mov eax,[esp+4]``
+        si cuenta: se comprueba siguiendo la cadena hasta usos posteriores).
+        """
+        values = {output_value, *part_ids}
+        for operation in self._operation_list:
+            if operation.instruction_address == item.instruction_address:
+                continue
+            if operation.opcode in {"IMARK", "BRANCH", "CBRANCH", "BRANCHIND"}:
+                continue
+            for operand in operation.inputs:
+                if any(value_id in values for value_id in operand.values):
+                    if operation.opcode == "RETURN":
+                        return False
+                    return True
+        return False
+
+    def _is_pointer_operand_values(self, value_ids: tuple[int, ...]) -> bool:
+        """True si los valores resueltos son exactamente los bytes de ``sp_in``."""
+        wanted = self._stack_pointer_input or ()
+        if not wanted or len(value_ids) != len(wanted):
+            return False
+        pointer_offsets = {location.offset for location in wanted}
+        for value_id in value_ids:
+            if value_id in self._entry_stack_pointer_ids:
+                continue
+            value = self._values[value_id]
+            if value.kind == "slice" and value.source is not None:
+                base = self._values[value.source]
+                if (
+                    base.kind == "input"
+                    and base.storage is not None
+                    and base.storage.offset in pointer_offsets
+                ):
+                    continue
+            return False
+        return True
 
     def _return_register_values(self) -> tuple[tuple[str, SSAOperand], ...]:
         locations_by_family: dict[str, list[SSALocation]] = defaultdict(list)
@@ -1127,6 +1868,19 @@ class SSAHeritage:
                     )
 
             for operation in item.operations:
+                site_key = (item.instruction_address, operation.sequence)
+                if operation.opcode not in {"IMARK", "BRANCH"} and site_key not in self._pcode_site_by_key:
+                    self._pcode_site_by_key[site_key] = len(self._pcode_sites)
+                    self._pcode_sites.append(
+                        _PcodeSite(
+                            item.instruction_address,
+                            operation.sequence,
+                            operation.opcode,
+                            tuple(operation.inputs),
+                            operation.output,
+                            -1,
+                        )
+                    )
                 if operation.opcode == "IMARK":
                     operands: tuple[SSAOperand, ...] = ()
                 else:
@@ -1163,9 +1917,24 @@ class SSAHeritage:
                     else ()
                 )
 
+                # La direccion de los accesos ``[sp_in + k]`` (ya
+                # detectados en la primera pasada) se conserva para el
+                # seguimiento de constantes del propio operando.
+                entry_stack_access = (
+                    item.instruction_address in self._instruction_has_entry_stack_access
+                    and operation.opcode in {"LOAD", "STORE"}
+                    and not (
+                        item.instruction_address in self._return_instructions
+                        and operation.opcode == "LOAD"
+                        and output is not None
+                        and output.space == "register"
+                    )
+                )
+
                 output = operation.output
                 output_value = None
                 output_parts: tuple[int, ...] = ()
+                output_was_pointer_copy = False
                 if output is not None:
                     locations = self._locations_for_varnode(
                         output, item.instruction_address
@@ -1208,6 +1977,88 @@ class SSAHeritage:
                         local_pushes.append(location)
                         part_ids.append(part_id)
                     output_parts = tuple(part_ids)
+                    if output.space != "ram":
+                        self._definition_by_output[output_value] = (
+                            operation.opcode,
+                            max(output.size_bits, 1),
+                        )
+                        self._definition_inputs[output_value] = tuple(
+                            ("const", int(operand.constant or 0), *operand.values)
+                            if operand.kind == "constant"
+                            else (operand.kind, 0, *operand.values)
+                            for operand in operands
+                        )
+                        self._definition_sequence[output_value] = operation.sequence
+                        for part_id in part_ids:
+                            self._definition_stack[part_id].append(output_value)
+                        self._definition_stack[output_value].append(output_value)
+                    if self._stack_pointer_input and operands and operation.opcode in {
+                        "COPY",
+                        "INT_ZEXT",
+                        "INT_SEXT",
+                        "INT_ADD",
+                        "INT_SUB",
+                        "INT_AND",
+                    }:
+                        # Un puntero de pila de entrada copiado/ensanchado (y
+                        # la suma con desplazamiento constante de ``add rsp,8``)
+                        # sigue siendo el puntero de pila de entrada.
+                        if operation.opcode in {"COPY", "INT_ZEXT", "INT_SEXT"}:
+                            pointer_source = operands[-1].values
+                        elif operation.opcode in {"INT_ADD", "INT_SUB"} and len(operands) >= 2:
+                            pointer_source = (
+                                operands[0].values
+                                if operands[1].kind == "constant"
+                                else operands[1].values
+                                if operands[0].kind == "constant"
+                                else ()
+                            )
+                        else:
+                            pointer_source = ()
+                        if pointer_source and self._is_pointer_operand_values(pointer_source):
+                            output_was_pointer_copy = True
+                            self._entry_stack_pointer_ids.add(output_value)
+                            self._entry_stack_pointer_ids.update(part_ids)
+                            self._entry_stack_values.add(output_value)
+                            self._entry_stack_values.update(part_ids)
+                    if (
+                        entry_stack_access
+                        and operation.opcode == "LOAD"
+                        and output.space != "ram"
+                        and item.instruction_address not in self._stack_access_rewritten
+                    ):
+                        # La carga a traves del puntero de pila de entrada
+                        # devuelve la ranura de entrada k (little endian, byte
+                        # a byte): el propio valor de la carga ES ese dato de
+                        # entrada, no el resultado de una operacion.
+                        load_inputs = operands[1].values if len(operands) >= 2 else ()
+                        base_offset = self._trace_operand_offset(operation, operands[1]) if len(operands) >= 2 else None
+                        if base_offset is not None:
+                            self._stack_access_rewritten.add(item.instruction_address)
+                            for byte_index, location in enumerate(locations):
+                                slot_location = self._entry_stack_slot_location(
+                                    base_offset + byte_index
+                                )
+                                part_id = (
+                                    output_value
+                                    if output.size == 1
+                                    else part_ids[byte_index]
+                                )
+                                self._values[part_id] = replace(
+                                    self._values[part_id],
+                                    kind="stack_input",
+                                    name=f"stack_input_{base_offset + byte_index:X}",
+                                    opcode=None,
+                                    operation_sequence=None,
+                                    storage=slot_location,
+                                )
+                                self._entry_stack_values.add(part_id)
+                                self._input_values[slot_location] = part_id
+                            self._definition_by_output.pop(output_value, None)
+                            self._definition_inputs.pop(output_value, None)
+                            self._definition_stack.pop(output_value, None)
+                            for part_id in part_ids:
+                                self._definition_stack.pop(part_id, None)
 
                 call_effect_values: list[int] = []
                 if is_call:
@@ -1307,6 +2158,9 @@ class SSAHeritage:
                     pcode=operation,
                     call_argument_values=call_argument_values,
                 )
+                ssa_operation = replace(ssa_operation, index=len(self._operation_list))
+                if operation.opcode not in {"IMARK", "BRANCH"} and site_key in self._pcode_site_by_key:
+                    self._pcode_sites[self._pcode_site_by_key[site_key]].index = ssa_operation.index
                 self._operation_list.append(ssa_operation)
                 self._operation_results[block_id].append(ssa_operation)
 
@@ -1446,6 +2300,19 @@ class SSAHeritage:
             diagnostics=tuple(self.diagnostics),
             complete=self.complete,
             return_sites=tuple(self._return_sites),
+            entry_stack_access_instructions=frozenset(
+                self._instruction_has_entry_stack_access
+            ),
+            stack_access_offsets=tuple(
+                (address, tuple(sorted(offsets)))
+                for address, offsets in sorted(self._stack_access_offsets.items())
+            ),
+            entry_stack_pointer=self._entry_stack_pointer,
+            pcode_sites=tuple(self._pcode_sites),
+            entry_stack_rewritten=frozenset(self._stack_access_rewritten),
+            entry_frame_pointer_access_instructions=frozenset(
+                self._frame_pointer_accesses
+            ),
         )
         errors = self._validate(result)
         if errors:

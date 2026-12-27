@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from .abi import CallingConvention
+from .abi import PROCESS_ENTRY_CALLING_CONVENTION_NAME, CallingConvention
 from .model import FunctionParameter, FunctionSignature
 from .prototype import PrototypeLayout
 from .typesys import CType, StorageLocation, TypeDatabase, TypeKind
@@ -52,6 +52,40 @@ ARM_AAPCS_SOFTFP = replace(
     floating_return_registers=(),
     vector_argument_registers=(),
 )
+# ARM_win.cspec (Windows on ARM32, PE/ARMNT): the default __stdcall model
+# keeps floats in the VFP bank s0-s15 and integers in r0-r3 as independent
+# banks; variadic calls drop the float bank entirely (not modelled here) and
+# HFAs of up to four floats join in s-regs.
+ARM_WIN32 = CallingConvention(
+    "arm_win32",
+    ("r0", "r1", "r2", "r3"),
+    0,
+    ("r0", "r1"),
+    ("s0", "s1"),
+    (
+        "r0",
+        "r1",
+        "r2",
+        "r3",
+        "r12",
+        "lr",
+        *(f"s{i}" for i in range(16)),
+        *(f"d{i}" for i in range(16, 32)),
+    ),
+    (
+        "r4",
+        "r5",
+        "r6",
+        "r7",
+        "r8",
+        "r9",
+        "r10",
+        "r11",
+        "sp",
+        *(f"d{i}" for i in range(8, 16)),
+    ),
+    vector_argument_registers=tuple(f"s{i}" for i in range(16)),
+)
 AARCH64_AAPCS = CallingConvention(
     "aapcs64",
     tuple(f"x{i}" for i in range(8)),
@@ -70,6 +104,17 @@ AARCH64_AAPCS = CallingConvention(
         *(f"v{i}" for i in range(8, 16)),
     ),
     vector_argument_registers=tuple(f"v{i}" for i in range(8)),
+)
+# AARCH64_win.cspec (Windows on ARM64): x0-x7 plus the 32-byte home/shadow
+# space; the first stack argument lives at sp+0x20.  HFAs of up to four
+# elements join in v-regs (Ghidra's output pentries are loose x0-x7 ints; the
+# real ABI returns integers in x0/x1).
+ARM64_WIN = replace(
+    AARCH64_AAPCS,
+    name="arm64_win",
+    stack_argument_offset=0x20,
+    home_space_start=0,
+    home_space_size=0x20,
 )
 
 
@@ -120,9 +165,19 @@ def arm_calling_convention(
     normalized_name = name.strip().lower()
     if normalized_name == selected.name:
         return selected
+    if is_aarch64 and normalized_name in {
+        "arm64_win",
+        "win64_arm",
+        "aarch64_win",
+        "windows_arm64",
+        "win_arm64",
+    }:
+        return ARM64_WIN
     if is_aarch64 and normalized_name == "__cdecl":
         return selected
     if not is_aarch64:
+        if normalized_name in {"arm_win32", "win32_arm", "win32", "windows_arm", "arm_windows"}:
+            return ARM_WIN32
         if normalized_name in {"__stdcall", "aapcs"}:
             return ARM_AAPCS
         if normalized_name in {
@@ -165,18 +220,40 @@ class ArmPrototypeResolver:
         self, signature: FunctionSignature, convention: CallingConvention
     ) -> PrototypeLayout:
         allowed_names = (
-            {AARCH64_AAPCS.name}
+            {AARCH64_AAPCS.name, ARM64_WIN.name}
             if self.is_aarch64
-            else {ARM_AAPCS.name, ARM_AAPCS_SOFTFP.name}
+            else {
+                ARM_AAPCS.name,
+                ARM_AAPCS_SOFTFP.name,
+                ARM_WIN32.name,
+                # ARM.cspec:288 define `<prototype name="processEntry">`; su
+                # layout de pila es el del modelo base AAPCS (verdad Ghidra
+                # 12.2: `undefined4 processEntry entry(undefined4 *param_1)
+                # {return *param_1;}`).
+                PROCESS_ENTRY_CALLING_CONVENTION_NAME,
+            }
         )
         if convention.name not in allowed_names:
-            allowed = "aapcs64" if self.is_aarch64 else "aapcs o aapcs_softfp"
-            raise ValueError(f"El resolvedor ARM requiere la convención {allowed}")
-        self.hard_float = self.is_aarch64 or convention.name == ARM_AAPCS.name
-        if signature.variadic:
-            raise NotImplementedError(
-                "Los prototipos ARM variádicos aún no están implementados"
+            allowed = (
+                "aapcs64"
+                if self.is_aarch64
+                else "aapcs, aapcs_softfp o arm_win32"
             )
+            raise ValueError(f"El resolvedor ARM requiere la convención {allowed}")
+        self.hard_float = self.is_aarch64 or bool(
+            convention.vector_argument_registers
+        )
+        self._stack_argument_offset = int(
+            convention.stack_argument_offset or 0
+        )
+        self._win64_variadic = bool(
+            signature.variadic and convention.name == ARM64_WIN.name
+        )
+        if signature.variadic:
+            if convention.name == ARM_WIN32.name:
+                # ARM_win.cspec: variadic calls drop the float bank entirely;
+                # floats and HFAs travel in the integer bank / stack.
+                self.hard_float = False
         return_type = self._resolve_type(
             signature.return_data_type, signature.return_type
         )
@@ -189,14 +266,6 @@ class ArmPrototypeResolver:
             parameter_hfas = tuple(
                 self._classify_hfa(item.data_type.unwrapped()) for item in parameters
             )
-            if not self.is_aarch64 and any(
-                member.kind == TypeKind.VECTOR
-                for item in (return_hfa, *parameter_hfas)
-                for member, _ in item
-            ):
-                raise NotImplementedError(
-                    "AAPCS32 HVA/vector aggregate assignment is not implemented"
-                )
         else:
             return_hfa = ()
             parameter_hfas = tuple(() for _ in parameters)
@@ -290,7 +359,16 @@ class ArmPrototypeResolver:
         if not members or len(members) > 4:
             return ()
         primitive_classes = {(item.kind, item.name, item.size) for item, _ in members}
-        return members if len(primitive_classes) == 1 else ()
+        if len(primitive_classes) == 1:
+            return members
+        # AAPCS32: an aggregate of containerized vectors is homogeneous
+        # when all members share the same size, even if the internal
+        # formats differ (e.g. an 8-byte vector + a 4-halfword vector).
+        if all(item.kind == TypeKind.VECTOR for item, _ in members) and len(
+            {item.size for item, _ in members}
+        ) == 1:
+            return members
+        return ()
 
     def _contains_unaligned_member(self, ctype: CType) -> bool:
         base = ctype.unwrapped()
@@ -319,7 +397,10 @@ class ArmPrototypeResolver:
             ctype = self.types.pointer(base.target)
         elif base.kind == TypeKind.FUNCTION:
             ctype = self.types.pointer(base)
-        if ctype.kind in {TypeKind.UNKNOWN, TypeKind.VOID} or ctype.size is None:
+        # Ghidra imprime los tipos undefinedN como parametros de las firmas
+        # ARM (verdad Ghidra 12.2: `undefined8 tb_copy(undefined8 param_1)`);
+        # solo un UNKNOWN sin tamano conocido sigue siendo incompleto.
+        if ctype.kind == TypeKind.VOID or ctype.size is None:
             raise ValueError(
                 f"Tipo de parámetro AAPCS incompleto o no válido: {ctype.name}"
             )
@@ -332,8 +413,47 @@ class ArmPrototypeResolver:
         parameter_hfas: tuple[tuple[tuple[CType, int], ...], ...],
     ) -> tuple[FunctionParameter, ...]:
         if self.is_aarch64:
+            if getattr(self, "_win64_variadic", False):
+                return self._layout_aarch64_win_variadic(parameters)
             return self._layout_aarch64(parameters, parameter_hfas)
         return self._layout_arm32(parameters, hidden_return, parameter_hfas)
+
+    def _layout_aarch64_win_variadic(
+        self, parameters: tuple[FunctionParameter, ...]
+    ) -> tuple[FunctionParameter, ...]:
+        """Windows ARM64 variadic layout (LLVM ``CC_AArch64_Win64_VarArg``).
+
+        All arguments, named ones included, are laid out as if on a stack
+        whose first 64 bytes are loaded into x0-x7: every eight-byte slot
+        fills the next x register and slots past the eighth go to the
+        stack (starting at ``stack_argument_offset``).  Floating-point
+        values are bit-converted to integers, so they travel in the x
+        registers, and a composite is not kept in one register block: when
+        only x7 is left its first eight bytes go in x7 and the rest on the
+        stack.  Composites larger than 16 bytes travel by reference.
+        """
+        gp_registers = tuple(f"x{i}" for i in range(8))
+        stack_base = getattr(self, "_stack_argument_offset", 0)
+        slot = 0
+        result = []
+        for parameter in parameters:
+            base = parameter.data_type.unwrapped()
+            size = base.size or self.pointer_size
+            indirect = base.is_aggregate and size > 16
+            passed_size = self.pointer_size if indirect else size
+            locations, _index, _stack, _spilled = self._place_core_pieces(
+                passed_size,
+                8,
+                gp_registers,
+                min(slot, 8),
+                stack_base + max(slot - 8, 0) * 8,
+                slot >= 8,
+                8,
+                indirect=indirect,
+            )
+            result.append(replace(parameter, locations=locations))
+            slot += (passed_size + 7) // 8
+        return tuple(result)
 
     def _layout_arm32(
         self,
@@ -344,7 +464,7 @@ class ArmPrototypeResolver:
         core_index = 1 if hidden_return else 0
         float_word_index = 0
         float_spilled = False
-        stack_offset = 0
+        stack_offset = getattr(self, "_stack_argument_offset", 0)
         core_spilled = False
         result = []
         for parameter_index, parameter in enumerate(parameters):
@@ -352,6 +472,9 @@ class ArmPrototypeResolver:
             size = base.size or self.pointer_size
             alignment = max(4, min(8, base.alignment or 4))
             hfa = parameter_hfas[parameter_index]
+            if base.kind == TypeKind.VECTOR and self.hard_float and not hfa:
+                # A lone containerized vector is a single-member HVA.
+                hfa = ((base, 0),)
             if hfa:
                 if self._contains_unaligned_member(base):
                     raise NotImplementedError(
@@ -362,13 +485,19 @@ class ArmPrototypeResolver:
                 for member, offset in hfa:
                     member_size = member.size or 0
                     words = member_size // 4
-                    if words not in {1, 2}:
+                    if words not in {1, 2, 4}:
                         raise NotImplementedError(
-                            f"AAPCS32 HFA member width {member_size} is not supported"
+                            f"AAPCS32 HVA member width {member_size} is not supported"
                         )
-                    if words == 2 and cursor % 2:
-                        cursor += 1
-                    register = f"s{cursor}" if words == 1 else f"d{cursor // 2}"
+                    stride = 1 if words == 1 else words
+                    if cursor % stride:
+                        cursor += stride - (cursor % stride)
+                    if words == 1:
+                        register = f"s{cursor}"
+                    elif words == 2:
+                        register = f"d{cursor // 2}"
+                    else:
+                        register = f"q{cursor // 4}"
                     locations.append(
                         StorageLocation(
                             "register",
@@ -388,10 +517,10 @@ class ArmPrototypeResolver:
                 stack_offset += _align(size, 4)
                 result.append(replace(parameter, locations=(location,)))
                 continue
-            if base.kind == TypeKind.VECTOR:
-                raise NotImplementedError(
-                    "AAPCS32 vector register assignment is not yet implemented"
-                )
+            if base.kind == TypeKind.VECTOR and not self.hard_float:
+                # Base standard: a 64-bit vector travels in two core
+                # registers, a 128-bit vector in four (falls through).
+                pass
             if base.kind == TypeKind.FLOAT and size not in {4, 8}:
                 raise NotImplementedError(
                     f"AAPCS32 float width {size} is not supported"
@@ -440,7 +569,7 @@ class ArmPrototypeResolver:
     ) -> tuple[FunctionParameter, ...]:
         gp_index = 0
         simd_index = 0
-        stack_offset = 0
+        stack_offset = getattr(self, "_stack_argument_offset", 0)
         gp_spilled = False
         simd_spilled = False
         result = []
@@ -608,17 +737,19 @@ class ArmPrototypeResolver:
                     register = f"v{len(locations)}"
                 else:
                     words = member_size // 4
-                    if words not in {1, 2}:
+                    if words not in {1, 2, 4}:
                         raise NotImplementedError(
-                            f"AAPCS32 HFA return width {member_size} is not supported"
+                            f"AAPCS32 HVA return width {member_size} is not supported"
                         )
-                    if words == 2 and float_word_index % 2:
-                        float_word_index += 1
-                    register = (
-                        f"s{float_word_index}"
-                        if words == 1
-                        else f"d{float_word_index // 2}"
-                    )
+                    stride = 1 if words == 1 else words
+                    if float_word_index % stride:
+                        float_word_index += stride - (float_word_index % stride)
+                    if words == 1:
+                        register = f"s{float_word_index}"
+                    elif words == 2:
+                        register = f"d{float_word_index // 2}"
+                    else:
+                        register = f"q{float_word_index // 4}"
                     float_word_index += words
                 locations.append(
                     StorageLocation(
@@ -628,11 +759,26 @@ class ArmPrototypeResolver:
             return tuple(locations)
         size = base.size or self.pointer_size
         if base.kind == TypeKind.VECTOR:
-            if not self.is_aarch64 or size > 16:
-                raise NotImplementedError(
-                    "Este layout de vector ARM no está implementado"
+            if self.is_aarch64:
+                if size > 16:
+                    raise NotImplementedError(
+                        "AAPCS64 no admite vectores de más de 16 bytes en vN"
+                    )
+                return (StorageLocation("register", size, register="v0"),)
+            if self.hard_float:
+                # VFP variant: consecutive VFP registers from d0/q0.
+                return self._return_locations(base, ((base, 0),))
+            # Base standard: r0-r1 (64-bit) or r0-r3 (128-bit).
+            words = min(size // 4, 4)
+            return tuple(
+                StorageLocation(
+                    "register",
+                    4,
+                    register=f"r{index}",
+                    value_offset=self._value_offset(index * 4, 4, size, 4),
                 )
-            return (StorageLocation("register", size, register="v0"),)
+                for index in range(words)
+            )
         if base.kind == TypeKind.FLOAT:
             if not self.is_aarch64 and size not in {4, 8}:
                 raise NotImplementedError(
