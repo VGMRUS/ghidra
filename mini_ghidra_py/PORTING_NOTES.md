@@ -2030,3 +2030,46 @@ erróneos y se rehizo):
   muerto), `ldrsb_ret` de stack (inferencia de retorno: el sext a
   64 bits es `long` vivo, el mini lo trata como filler zext y devuelve
   `undefined1` sin el cast `(long)`).
+
+### Sesión 21 (hora ARM 2, s34): retorno sext, slots de frame, plegado
+### store→load y parámetro muerto
+
+- Retorno sext (`arm_infer._infer_return_type`): un `INT_SEXT` en la
+  cadena de retorno ya no es filler de ensanchado: el ancho de salida
+  del sext fija el tipo firmado del retorno con evidencia
+  `return-value-sext` (`ldrsb x0,[x0]; ret` → `long fn(char
+  *param_1) { return (long)*param_1; }`; `sxth` → `int`). Si todo
+  byte leído alimenta un único sext, el parámetro se estrecha al
+  ancho de entrada (`sxtb x0,w0` → `char param_1`). `_strip_redundant_
+  casts` del builder solo desnuda zext; `printdoc` deletrea
+  `(long)`/`(int)`/`(ulong)`/`(uint)` en arcos ARM y `printc._extension_
+  cast` emite un único cast externo (acotado a `arm*`/`aarch64*`).
+  `load_only` ya no pisa a un valor tipado de otro registro.
+- Slots de frame (`arm_print`): identidad por offset neto desde el SP
+  de entrada (tracer que sigue `sub sp,sp,#k`/`add` y devuelve signo
+  y flag «ajustado»). Neto < 0 → `local_<hex |neto|>`; neto ≥ 0 →
+  `in_stack_<hex8>`; si el STORE ajustado guarda un registro de
+  entrada no-parámetro (rastreado con letra por ancho: `x30`/`w19`),
+  el slot se nombra `unaff_<reg>` y el store no se imprime. El slot
+  de frame agrupa por offset exacto (sin campo `._4_4_` ni ensanche
+  a 8). Tipo por uso también en frame y a 64 bits en entrada
+  (aritmética directa → firmado). Solo se declara el slot con carga
+  viva (viveza que sigue COPYs/slices y excluye el snapshot RETURN:
+  el restore `ldp x29,x30` no declara `unaff_x29`). Espejos con
+  constantes firmadas en builder, conversor y `printdoc`.
+- Plegado store→load: un LOAD de slot cuyo STORE alcanzante (orden
+  plano hacia atrás, sin llamadas/saltos ni stores solapantes) llegó
+  al mismo (offset, ancho) vale el operando del store; el store
+  plegado no se imprime y el slot totalmente plegado no se declara
+  (los `unaff_*` no se pliegan: se leen como la variable salvada).
+  En `arm_infer` (espejo SSA) los usos a través del slot tipan el
+  parámetro (consumo numérico directo → firmado del ancho leído,
+  recortado por el ancho del store) y un parámetro cuyo único uso
+  es un store a un slot sin cargas vivas no se declara
+  (`str x0,[sp,#8]; ret` → `void fn(void)`; la viveza de la carga
+  cuenta el snapshot RETURN solo para el registro de retorno x0).
+- Medidas (verdad viva Ghidra 12.2, 63 sondas en `armbatch/2/3/4/5`):
+  batch1 6/6, batch2 19/20 (solo `loop_sum`, estructuración de
+  bucles con phis), batch3 11/12 (solo `ldrb_lt0`, que el vivo pliega
+  a constante), batch4 15/15, batch5 10/10. Suite mini: fallos
+  idénticos a la base válida (23F/645P/288 subtests).
