@@ -2750,6 +2750,11 @@ class ArmArtifactsBuilder:
                 # folded to a plain reference; alias instead of a statement.
                 self._alias[raw_name] = self._resolve_alias(str(expression.value))
                 return
+            if expression.kind == "var" and str(expression.value) == output:
+                # Auto-asignacion sin efecto (`v8 = v8;` de los COPY de
+                # snapshot en clz2/fsel): Ghidra nunca la imprime; el
+                # valor ya vive en esa variable.
+                return
             self._append_statement(
                 block_lines,
                 address,
