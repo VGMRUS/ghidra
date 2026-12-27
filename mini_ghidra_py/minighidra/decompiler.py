@@ -5943,18 +5943,23 @@ class SemanticDecompiler:
                             self._return_type = "uint"
                         elif (
                             return_tree.kind == "op"
-                            and return_tree.value in {"div", "udiv"}
+                            and return_tree.value in {"div", "udiv", "sdiv"}
                             and ret_bits in (32, 64)
                             and not getattr(self, "_x86_process_entry", False)
                             and not _mentions_initial_rax(return_tree)
                         ):
-                            # Verdad Ghidra 12.2 (vivo, s34): el cociente
-                            # de `div` es unsigned (`xor edx,edx; mov
-                            # rax,rdi; div rcx; ret` -> `ulong`); el
-                            # gemelo `sdiv`/`idiv` sigue signed.
-                            self._return_type = (
-                                "ulong" if ret_bits == 64 else "uint"
-                            )
+                            # Verdad Ghidra 12.2 (vivo, s34): a 64 bits el
+                            # cociente de `div` es `ulong` (`xor edx,edx;
+                            # mov rax,rdi; div rcx; ret`) y el de `idiv`
+                            # es `long`; a 32 bits Ghidra modela el par
+                            # edx:eax (cociente:resto) como `[16]` tanto
+                            # para `div` como para `idiv`.
+                            if ret_bits == 32:
+                                self._return_type = "undefined1 [16]"
+                            elif return_tree.value in {"div", "udiv"}:
+                                self._return_type = "ulong"
+                            else:
+                                self._return_type = "long"
                         elif (
                             return_tree.kind == "load"
                             and ret_bits in (32, 64)
@@ -11286,6 +11291,94 @@ class SemanticDecompiler:
                 return True
         return False
 
+    def _final_copy_consumed(self) -> bool:
+        """True si tras la copia final al registro de retorno hay un
+        ``push`` de la familia antes del ``ret``.
+
+        Verdad Ghidra 12.2 (vivo, s34): `mov rax,rsi; push rax; add rsp,8;
+        ret` -> `void`, aunque el texto del valor no reaparezca en el
+        cuerpo (el ``push`` no deja rastro textual y la caida por texto
+        no lo ve). El resto de consumos (store como fuente, salto por
+        registro, llamada) ya los caza la caida por texto; forzarlos aqui
+        en escaneo lineal rompia bucles CAS (copia dentro del bucle con
+        store posterior lineal: v83, medido s34). `test`/`cmp` NO
+        consumen: `mov rax,rsi; test rax,rax; ret` -> `undefined8`.
+        """
+        function = getattr(self, "_function", None)
+        instructions = list(getattr(function, "instructions", ()) or ())
+        if not instructions:
+            return False
+        return_family = self._calling_convention.integer_return_registers[0]
+        family = (
+            {"rax", "eax", "ax", "al", "ah"}
+            if self.bits == 64
+            else {"eax", "ax", "al", "ah"}
+        )
+        if return_family not in family:
+            return False
+        register_names = set(family)
+        for base in ("bx", "cx", "dx", "si", "di", "bp", "sp"):
+            register_names.update({base, "e" + base, "r" + base, base + "l"})
+        register_names.update(
+            {"ah", "bh", "ch", "dh", "sil", "dil", "bpl", "spl"}
+        )
+        for index in range(8, 16):
+            register_names.update(
+                {f"r{index}", f"r{index}d", f"r{index}w", f"r{index}b"}
+            )
+
+        def operands(instruction) -> list[str]:
+            text = str(getattr(instruction, "op_str", "") or "").lower()
+            return [part.strip() for part in text.split(",") if part.strip()]
+
+        def tokens(text: str) -> set[str]:
+            return set(re.findall(r"[a-z0-9]+", text))
+
+        ordered = sorted(instructions, key=lambda item: item.address)
+        for ret in ordered:
+            mnemonic = str(getattr(ret, "_mnemonic", "") or ret.mnemonic).lower()
+            if not (ret.is_return or mnemonic.startswith("ret")):
+                continue
+            preceding = [item for item in ordered if item.address < ret.address]
+            copy_index = None
+            for index in range(len(preceding) - 1, -1, -1):
+                item = preceding[index]
+                ops = operands(item)
+                if not ops or ops[0] not in family:
+                    continue
+                word = (
+                    str(getattr(item, "_mnemonic", "") or item.mnemonic)
+                    .lower()
+                    .split()
+                )
+                token = word[-1] if word else ""
+                if token in _NO_DEST_MNEMONICS or token.startswith("j"):
+                    continue
+                if token not in {"mov", "movabs", "movzx", "movsx"}:
+                    return False
+                if len(ops) != 2 or ops[1] not in register_names:
+                    return False
+                if token in {"mov", "movabs"} and ops[1] in family:
+                    return False
+                copy_index = index
+                break
+            if copy_index is None:
+                return False
+            for item in preceding[copy_index + 1 :]:
+                word = (
+                    str(getattr(item, "_mnemonic", "") or item.mnemonic)
+                    .lower()
+                    .split()
+                )
+                token = word[-1] if word else ""
+                if token not in {"push", "pushf", "pushfq"}:
+                    continue
+                ops = operands(item)
+                if ops and (tokens(", ".join(ops)) & family):
+                    return True
+            return False
+        return False
+
     def _return_register_dedicated_final_copy(self) -> bool:
         """True si el ultimo write al registro de retorno antes de un
         ``ret`` es una copia ``mov`` desde otro registro y ninguna
@@ -11483,6 +11576,12 @@ class SemanticDecompiler:
                 # retorno despues de esa copia (`mov rax,rdx; mov [rdi],rax;
                 # ret` -> void, vivo).
                 return body
+            if self._final_copy_consumed():
+                # Verdad Ghidra 12.2 (vivo, s34): una lectura consumidora
+                # tras la copia final (`push rax`, store, salto por
+                # registro, llamada) anula el retorno aunque el texto del
+                # valor no reaparezca en el cuerpo.
+                return self._replace_entry_return_with_void(body)
         for line in body:
             stripped = line.strip()
             is_return = stripped.startswith("return ") or (

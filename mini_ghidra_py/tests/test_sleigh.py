@@ -1100,6 +1100,22 @@ class DedicatedReturnCopyTests(unittest.TestCase):
         self.assertEqual(self._mini_signature("4889f0c3"), "undefined8")
         self.assertEqual(self._mini_signature("31d24889f848f7f1c3"), "ulong")
 
+    def test_push_after_copy_voids_return(self) -> None:
+        # Vivo (s34): `mov rax,rsi; push rax; add rsp,8; ret` -> `void`
+        # (el push consume sin dejar texto); `test rax,rax` tras la copia
+        # conserva `undefined8` (no consume).
+        self.assertEqual(self._mini_signature("4889f0504883c408c3"), "void")
+        self.assertEqual(
+            self._mini_signature("4889f04885c0c3"), "undefined8"
+        )
+
+    def test_div32_return_is_wide_pair(self) -> None:
+        # Vivo (s34): `mov eax,edi; xor edx,edx; div ecx; ret` ->
+        # `undefined1 [16]` (par edx:eax); a 64 bits es el cociente.
+        self.assertEqual(
+            self._mini_signature("89f831d2f7f1c3"), "undefined1 [16]"
+        )
+
     def test_bitnot_return_is_unsigned(self) -> None:
         # mov eax,edi; not eax; ret -> uint (vivo).
         self.assertEqual(self._mini_signature("89f8f7d0c3"), "uint")

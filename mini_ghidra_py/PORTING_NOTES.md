@@ -1962,3 +1962,19 @@ erróneos y se rehizo):
   void (m34/c129 de s33): la sonda `mov rax,[rdi]; fld [rdi]; ret` →
   `undefined8` vivo muestra que el `fld` final por sí solo no anula; el
   mecanismo de m34 (valor rax→stack→fild) queda sin regla por estrecho.
+
+### Sesión 21 (tercera ronda s34): `push` consume, `div` 32 bits es par
+
+- `_final_copy_consumed`: un `push` de la familia de retorno tras la
+  copia final fuerza `void` aunque el texto no reaparezca (vivo:
+  `mov rax,rsi; push rax; add rsp,8; ret` → `void`; `test rax,rax` tras
+  la copia conserva `undefined8`). Forzar también store/call/salto en
+  el escaneo lineal restaba 2 en v83 (copia dentro de bucle CAS con
+  store posterior lineal): medido, revertido a solo `push`.
+- `div/idiv` de 32 bits → `undefined1 [16]` (par edx:eax, vivo x3);
+  a 64 bits cociente `ulong`/`long` como en la ronda 2.
+- Censo neutro (425/543) en ambas: las muestras no contienen los
+  patrones; se conservan por verdad viva directa a coste cero medido.
+  Suite 24F/637P (+2 tests). Sondas sintéticas: 68/72 tipos OK; restos
+  documentados: `cdq; ret` (`void` vivo, patológico), `div` constante
+  plegada y dos encodings enrevesados de la primera tanda.
