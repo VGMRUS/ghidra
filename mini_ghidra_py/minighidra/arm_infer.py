@@ -1972,19 +1972,8 @@ def _user_opcodes(
     excluded_ops = excluded_ops or set()
     seen: set[int] = set(value_ids)
     frontier: list[int] = list(value_ids)
-    # Aristas inversas de phis: el valor fluye a traves del phi hasta
-    # sus consumidores (p. ej. el INT_UDIV del guard alimenta el phi
-    # del retorno; sin cruzar el phi su metatype uint se perdia).
-    phi_outs: dict[int, list[int]] = {}
-    for phi in getattr(ssa, "phis", ()) or ():
-        for _blk, inc in phi.incoming:
-            phi_outs.setdefault(inc, []).append(phi.output_value)
     while frontier:
         value_id = frontier.pop()
-        for out_id in phi_outs.get(value_id, ()):
-            if out_id not in seen:
-                seen.add(out_id)
-                frontier.append(out_id)
         for user in users.get(value_id, ()):
             if isinstance(user, int):
                 continue

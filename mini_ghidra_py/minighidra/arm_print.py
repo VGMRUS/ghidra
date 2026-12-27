@@ -2438,6 +2438,52 @@ class ArmArtifactsBuilder:
             return False
         return not operation.inputs or operation.inputs[0].kind == "constant"
 
+    _GLOBAL_TYPE_BYTES = {
+        "char": 1, "byte": 1, "uchar": 1, "undefined1": 1, "bool": 1,
+        "short": 2, "ushort": 2, "undefined2": 2,
+        "int": 4, "uint": 4, "undefined4": 4, "float": 4,
+        "long": 8, "ulong": 8, "undefined8": 8, "double": 8,
+    }
+
+    def _symbolize_globals(self, text: str) -> str:
+        """Sustituye direcciones de globales con simbolo por su nombre.
+
+        Ghidra imprime el nombre del simbolo ELF (`ext_counter`) en
+        loads/stores a globales con nombre en vez de la constante de
+        direccion (`*(int *)0x1020f0c`) o el `_DAT_` sintetico del LHS
+        de un store.  Solo simbolos `object` de la imagen; anchos que
+        no coinciden con el tamano del simbolo conservan el cast con
+        `&nombre`.
+        """
+        image = getattr(self.analyzer, "image", None)
+        symbols = getattr(image, "symbols", ()) or ()
+        for sym in symbols:
+            if getattr(sym, "kind", None) != "object":
+                continue
+            addr = sym.address
+            name = _c_identifier(sym.name)
+            if not name:
+                continue
+            # LHS `_DAT_xxxxxxxx` (store pelado a la direccion); el
+            # renderer puede anteponer el cualificador `global::`.
+            text = re.sub(rf"(?:global::)?_DAT_{addr:08X}\b", name, text)
+            # Load pelado `*(tipo *)0xADDR`.
+            pattern = re.compile(
+                r"\*\((?P<ctype>[A-Za-z0-9_ ]+)\*\)\s*0x"
+                + format(addr, "x")
+                + r"\b"
+            )
+
+            def _repl(match, _name=name, _size=sym.size):
+                ctype = match.group("ctype").strip()
+                width = self._GLOBAL_TYPE_BYTES.get(ctype)
+                if width is None or not _size or width == _size:
+                    return _name
+                return f"*({ctype} *)&{_name}"
+
+            text = pattern.sub(_repl, text)
+        return text
+
     def _branch_label(self, target: int, block_starts: set[int]) -> str:
         if target in block_starts:
             return f"loc_{target:X}"
@@ -2896,6 +2942,7 @@ class ArmArtifactsBuilder:
                     self._operation_lines(operation, block_lines, call_records)
             if call_records:
                 self.calls.setdefault(start, []).extend(call_records)
+            block_lines = [self._symbolize_globals(line) for line in block_lines]
             body.extend(block_lines)
             self._block_terminator(ssa_blocks, body, block_starts, next_start)
             statements_by_block[start] = [

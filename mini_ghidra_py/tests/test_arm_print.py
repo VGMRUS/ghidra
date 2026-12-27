@@ -63,6 +63,18 @@ class ArmPrintC(unittest.TestCase):
         self.assertNotIn("if (", printed)
         self.assertNotIn("<< 0x38", printed)
 
+    def test_sdiv_guard_phi_structures_to_if(self) -> None:
+        # sdiv w0, w0, w1; ret -- la semantica SLEIGH del sdiv trae su
+        # propio guard (divisor cero -> 0) como CBRANCH interno con phi
+        # en el join.  Ghidra lo estructura como default + if:
+        # `v0 = 0; if (param_2 != 0) { v0 = param_1 / param_2; }`.
+        analyzer = self.analyze(bytes.fromhex("0008c11ac0035fd6"), "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn("v0 = 0;", printed)
+        self.assertIn("if (param_2 != 0)", printed)
+        self.assertIn("param_1 / param_2", printed)
+        self.assertNotIn("phi(", printed)
+
     def test_stack_frame_stores_reference_parameters(self) -> None:
         # sub sp, sp, #16; str x0, [sp]; ldr x1, [sp]; add sp, sp, #16; ret
         code = bytes.fromhex("ff4300d1e00300f9e10340f9ff430091c0035fd6")
