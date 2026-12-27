@@ -1739,13 +1739,34 @@ class ArmArtifactsBuilder:
             if desc_count.get(out, 0) > 1:
                 marked_multi.add(out)
 
-        # NOTE: multipleInteraction (coreaction.cc:3236) is not
-        # ported: its purge targets -- marked inputs of marked
-        # bool/ZEXT/SEXT producers -- are exactly the values mini's
-        # branch condensation consumes through the ZEXT return
-        # plumbing (sdivf/udivf/umodf divisions), and purging them
-        # regresses the exacts.  Kept out deliberately; see the
-        # PORTING_NOTES backlog entry.
+        # multipleInteraction (coreaction.cc:3236): a marked
+        # bool-output/ZEXT/SEXT/PTRADD producer feeding from another
+        # marked varnode (among its first two inputs) makes the
+        # *input* explicit, unless the input's own def is also a
+        # bool output (PTRADD producers only purge PTRADD inputs).
+        purged: set[int] = set()
+        for vid in marked_multi:
+            opc = _def_opcode(vid)
+            if opc not in _BOOL_OUTPUT_OPS and opc not in (
+                "INT_ZEXT",
+                "INT_SEXT",
+                "PTRADD",
+            ):
+                continue
+            for operand in (self._defs[vid].inputs or ())[:2]:
+                for dep in _operand_roots(operand):
+                    if dep == vid or dep not in marked_multi:
+                        continue
+                    top_opc = _def_opcode(dep)
+                    if top_opc in _BOOL_OUTPUT_OPS:
+                        continue  # try not to make boolean outputs explicit
+                    if opc == "PTRADD" and top_opc != "PTRADD":
+                        continue
+                    purged.add(dep)
+        for dep in purged:
+            marked_multi.discard(dep)
+            self._implied.discard(dep)
+
         # processMultiplier: count terms of the expanded def tree
         # (leaves = explicit or unwritten varnodes, counted per
         # operand); a marked input or more than
