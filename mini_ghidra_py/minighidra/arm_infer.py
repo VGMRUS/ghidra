@@ -1144,6 +1144,11 @@ def _integer_register_parameters(
                 width = slot_bytes
             unsigned = _value_is_unsigned(ssa, value_ids, defs_by_output)
             slot_type = _signed_type_name(width, not unsigned)
+            if width >= 8 and users and users <= {"LZCOUNT", "POPCOUNT"}:
+                # Solo consumidores de conteo de bits: sin evidencia de
+                # signo en ninguna aritmetica, Ghidra deja el parametro
+                # `undefined8` (clz2: `long clz2(undefined8 param_1)`).
+                slot_type = f"undefined{width}"
             folded_unsigned = (
                 _value_is_unsigned(ssa, forwarded_ids, defs_by_output)
                 if forwarded_ids

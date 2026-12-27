@@ -2609,6 +2609,15 @@ class ArmArtifactsBuilder:
             )
             if stack_use is not None:
                 return stack_use
+        if expression.kind == "pcode_builtin" and expression.value in {
+            "lzcount",
+            "popcount",
+        } and expression.args:
+            # Ghidra imprime el builtin crudo (`return LZCOUNT(param_1);`,
+            # verdad Ghidra 12.2), no la expansion a __builtin_clzll del
+            # renderizador compartido (ruta x86).
+            name = "LZCOUNT" if expression.value == "lzcount" else "POPCOUNT"
+            return f"{name}({self._render_expr(expression.args[0])})"
         rendered = self.engine._render(expression)
         # Ghidra: un LOAD de memoria sin tipo de dato conocido imprime el cast
         # undefinedN, no uintN_t (verdad Ghidra 12.2: `void a64_load_store(

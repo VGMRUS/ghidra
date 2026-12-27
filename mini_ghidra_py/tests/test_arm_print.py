@@ -410,10 +410,12 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertIn("int entry(uint param_1)", printed)
 
     def test_lzcount_is_not_dropped(self) -> None:
-        # clz2 del corpus (`clz x0,x0; ret`): el LZCOUNT debe bajar al
-        # builtin del motor, no desaparecer dejando un local sin asignar.
+        # clz2 del corpus (`clz x0,x0; ret`): el LZCOUNT se imprime crudo
+        # como en Ghidra 12.2 (`return LZCOUNT(param_1);`), no desaparece
+        # ni baja a __builtin_clzll en la ruta ARM.
         printed = self.analyze("0010c0dac0035fd6")
-        self.assertIn("__builtin_clzll", printed)
+        self.assertIn("return LZCOUNT(param_1);", printed)
+        self.assertNotIn("__builtin_clzll", printed)
 
     def test_untyped_phi_return_is_undefined8(self) -> None:
         # early_ret del corpus (`if (!a) return 0; return *p;`): el phi
