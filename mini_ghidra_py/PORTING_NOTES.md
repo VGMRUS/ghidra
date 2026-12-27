@@ -2340,12 +2340,19 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   test de interseccion de covers de `checkImpliedCover`
   (ActionMarkImplied, coreaction.cc:3518).
   Efecto medible: `bswap32` materializa el intermedio de doble uso.
-- Censo ARM al inc. 8: 19/47 exactas, 32/47 firmas, 22/47 cuerpos
+- Inc. 10: fase `multipleInteraction` de ActionMarkExplicit portada
+  (sin regresiones con el conteo deduplicado). Inc. 11:
+  coalescencia del diamante con el parametro entrante (union de
+  varnodes del original): si el entrante por defecto es un
+  parametro, el otro entrante no es otro parametro y toda la
+  familia COPY del parametro muere en el bloque del guard, el
+  grupo adopta el nombre del parametro (`clampi` exacta).
+- Censo ARM al inc. 11: 20/47 exactas, 32/47 firmas, 23/47 cuerpos
   (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
   i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
-  signum, clz2, bswap32; cuerpo OK ademas: mkpair, divconst,
-  storefields). Suite completa identica a la baseline (23F) en cada
-  incremento; ARM: 143 passed. El censo x86 (425/543) no se rehizo:
+  signum, clz2, bswap32, clampi; cuerpo OK ademas: mkpair,
+  divconst, storefields). Suite completa identica a la baseline
+  (23F) en cada incremento; ARM: 144 passed. El censo x86 (425/543) no se rehizo:
   la evidencia de no-regresion es la suite identica por incremento.
 - Backlog con referencia al original: (a) la remocion dura de
   `baseExplicit` (descartada con evidencia en el inc. 8), el test
