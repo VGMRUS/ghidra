@@ -1758,8 +1758,39 @@ class PrintC(PrintLanguage):
         self.push_op(PrintC.dereference, node)
         if resolver is not None and not self.option_nocasts:
             target = node.ctype or resolver.integer(node.bits, False)
-            self.push_op(PrintC.typecast, node)
-            self.push_type(resolver.pointer(target))
+            # Un puntero al tipo del load imprime ``*ptr`` sin cast
+            # (verdad Ghidra 12.2 ARM: `long *param_1` con `ldp` ->
+            # `*param_1 + param_1[1]`; el cast solo aparece si el tipo
+            # del puntero no es el del acceso).
+            address_ct = getattr(address, "ctype", None)
+            pointee = (
+                address_ct.pointer_to
+                if address_ct is not None
+                and address_ct.metatype == METATYPE_PTR
+                else None
+            )
+            elide_cast = (
+                target is not None
+                and getattr(address, "kind", None) == "var"
+                and pointee is not None
+                and (
+                    pointee.name == target.name
+                    or (
+                        # Puntero resuelto por uso (`char *param_1`):
+                        # el load del mismo ancho imprime `*param_1`
+                        # sin cast (verdad Ghidra 12.2). Solo si el
+                        # pointee declarado es del ancho del acceso.
+                        pointee.size == target.size
+                        and (
+                            str(target.name).startswith("undefined")
+                            or pointee.name == target.name
+                        )
+                    )
+                )
+            )
+            if not elide_cast:
+                self.push_op(PrintC.typecast, node)
+                self.push_type(resolver.pointer(target))
         self.push_node(node.args[0], node, self.mods)
 
     def op_store(self, node: PrintExpr, op: Any) -> None:
@@ -1777,8 +1808,30 @@ class PrintC(PrintLanguage):
         self.push_op(PrintC.dereference, node)
         resolver = self.resolver
         if resolver is not None and not self.option_nocasts:
-            self.push_op(PrintC.typecast, node)
-            self.push_type(resolver.pointer(node.ctype or resolver.integer(node.bits)))
+            # Direccion var ya tipada como puntero al ancho del store:
+            # `*param_2 = ...` sin cast (verdad Ghidra 12.2:
+            # `ldrb w8,[x0]; strb w8,[x1]` -> `*param_2 = *param_1;`).
+            store_size = (
+                node.ctype.size
+                if getattr(node, "ctype", None) is not None
+                else (node.bits // 8 if node.bits else 0)
+            )
+            address_ct = getattr(address, "ctype", None)
+            pointee = (
+                address_ct.pointer_to
+                if address_ct is not None
+                and address_ct.metatype == METATYPE_PTR
+                else None
+            )
+            elide = (
+                getattr(address, "kind", None) == "var"
+                and pointee is not None
+                and store_size > 0
+                and pointee.size == store_size
+            )
+            if not elide:
+                self.push_op(PrintC.typecast, node)
+                self.push_type(resolver.pointer(node.ctype or resolver.integer(node.bits)))
         self.push_node(args[1], node, self.mods)
         self.push_node(args[0], node, self.mods)
 

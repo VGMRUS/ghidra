@@ -544,7 +544,14 @@ def infer_arm_signature(
     }
 
     is_aarch64 = analyzer.image.bits == 64
-    stack_specs = _stack_parameters(ssa, registers, input_bytes)
+    # AAPCS64: una lectura de ``[sp, #off]`` a la entrada es un slot de
+    # stack local (``in_stack_00000008`` en Ghidra 12.2), no un parametro
+    # de stack; inventarlos ademas disparaba la extension de banco entero
+    # (9 parametros fantasma en `str x0,[sp,#8]; ldr x0,[sp,#8]; ret`).
+    # En ARM32 los argumentos de stack si son parametros reales.
+    stack_specs = (
+        [] if is_aarch64 else _stack_parameters(ssa, registers, input_bytes)
+    )
     parameter_specs: list[dict] = _integer_register_parameters(
         registers,
         input_bytes,
@@ -616,6 +623,61 @@ def _defs_by_output(ssa: SSAFunction) -> dict[int, object]:
                 continue
             defs.setdefault(part, operation)
     return defs
+
+
+def _store_only_width(ssa, span, input_bytes, users) -> int | None:
+    """Ancho del parametro si todo byte leido del registro termina en un
+    STORE (tras COPYs/slices), o None si algun uso escapa a otra cosa.
+
+    Verdad Ghidra 12.2 (DataTypeAnalysis: el parametro se recorta al ancho
+    que sobrevive): `strb w1, [x0, #3]; ret` -> `undefined1 param_2`, no
+    `int`, aunque el registro se lea como w1 de 32 bits. El ancho es el
+    del store destino (memory_write_bits), maximo sobre los bytes.
+    """
+    if span is None or ssa is None:
+        return None
+    byte_ids = [
+        value.identifier
+        for value in ssa.values
+        if value.kind == "input"
+        and value.storage is not None
+        and value.storage.space == "register"
+        and span.offset <= value.storage.offset < span.offset + span.size
+        and value.storage.offset in input_bytes
+    ]
+    if not byte_ids:
+        return None
+    widths: set[int] = set()
+    for start in byte_ids:
+        stack = [start]
+        seen: set[int] = set()
+        reached_store = False
+        while stack:
+            value_id = stack.pop()
+            if value_id in seen:
+                continue
+            seen.add(value_id)
+            for user in users.get(value_id, ()):
+                # Slice que referencia al valor via `source`.
+                if hasattr(user, "source") and hasattr(user, "identifier"):
+                    stack.append(user.identifier)
+                elif getattr(user, "opcode", None) == "STORE":
+                    written = user.memory_write_value
+                    if written is None or value_id not in written.values:
+                        return None
+                    widths.add(max(1, (user.memory_write_bits or 8) // 8))
+                    reached_store = True
+                elif getattr(user, "opcode", None) in {"COPY", "SUBPIECE"} and (
+                    user.output_value is not None
+                ):
+                    # SUBPIECE es la extraccion al ancho del store
+                    # (`strb` trunca w1 a su byte bajo via SUBPIECE).
+                    stack.append(user.output_value)
+                else:
+                    return None
+        if not reached_store:
+            return None
+    return max(widths) if widths else None
 
 
 def _integer_register_parameters(
@@ -694,6 +756,14 @@ def _integer_register_parameters(
                 width = slot_bytes
             unsigned = _value_is_unsigned(ssa, value_ids, defs_by_output)
             slot_type = _signed_type_name(width, not unsigned)
+            store_width = (
+                _store_only_width(ssa, span, input_bytes, ssa_users)
+                if ssa is not None
+                else None
+            )
+            if store_width is not None:
+                # Recorte al ancho del store (ver _store_only_width).
+                slot_type = f"undefined{store_width}"
             # Ghidra tipa un parametro usado como puntero directo de un LOAD
             # (sin aritmetica previa: solo COPYs de por medio, que es lo que
             # _value_users sigue) como puntero al tipo del ancho del load
@@ -704,8 +774,18 @@ def _integer_register_parameters(
             # `long`, como param_2 en esa misma verdad).
             if ssa is not None:
                 direct_load = _direct_load_bytes(ssa, value_ids, ssa_users)
-                if direct_load is not None:
-                    slot_type = f"undefined{direct_load} *"
+                if direct_load is None:
+                    direct_store = _direct_store_bytes(ssa, value_ids, ssa_users)
+                    if direct_store is not None:
+                        slot_type = f"undefined{direct_store} *"
+                        direct_load = direct_store
+                if direct_load is not None and slot_type == _signed_type_name(
+                    width, not unsigned
+                ):
+                    pointee = _pointer_pointee_type(
+                        ssa, value_ids, ssa_users, direct_load
+                    )
+                    slot_type = f"{pointee or f'undefined{direct_load}'} *"
         specs.append(
             {
                 "name": f"param_{index + 1}",
@@ -1153,6 +1233,147 @@ _BOOL_OUTPUT_OPCODES = {
 # con signo `char`/`short`/`int`/`long`, sin signo `uchar`/`ushort`/`uint`/`ulong`.
 _SIGNED_TYPE_NAMES = {1: "char", 2: "short", 4: "int", 8: "long"}
 _UNSIGNED_TYPE_NAMES = {1: "uchar", 2: "ushort", 4: "uint", 8: "ulong"}
+
+
+_POINTEE_SIGNED = {1: "char", 2: "short", 4: "int", 8: "long"}
+_POINTEE_UNSIGNED = {1: "byte", 2: "ushort", 4: "uint", 8: "ulong"}
+_COMPARISON_OPS = {
+    "INT_EQUAL", "INT_NOTEQUAL", "INT_LESS", "INT_LESSEQUAL", "INT_GREATER",
+    "INT_GREATEREQUAL", "INT_SLESS", "INT_SLESSEQUAL", "INT_SGREATER",
+    "INT_SGREATEREQUAL",
+}
+_ARITHMETIC_OPS = {
+    "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "INT_2COMP",
+    "INT_AND", "INT_OR", "INT_XOR", "INT_LEFT", "INT_RIGHT", "INT_SRIGHT",
+    "INT_DIV", "INT_SDIV", "INT_REM", "INT_SREM",
+}
+
+
+def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
+    """Tipo del pointee de un parametro puntero segun el uso de las cargas.
+
+    Espejo acotado de la resolucion de uniones de DataTypeAnalysis
+    (verdad Ghidra 12.2, sondas s34): comparacion -> signo del ancho
+    (`char`/`short`); aritmetica sobre carga con signo (sext) -> signo;
+    aritmetica sobre carga zext -> `byte`/`ushort`/`uint`; aritmetica a
+    64 bits -> `long`; solo retorno/store -> None (queda `undefinedN`).
+    """
+    if ssa is None or width_bytes not in _POINTEE_SIGNED:
+        return None
+    # Cierre hacia adelante: copias y direcciones base+const del puntero.
+    closure = set(value_ids)
+    stack = list(value_ids)
+    while stack:
+        value_id = stack.pop()
+        for user in users.get(value_id, ()):
+            if hasattr(user, "source") and hasattr(user, "identifier"):
+                if user.identifier not in closure:
+                    closure.add(user.identifier)
+                    stack.append(user.identifier)
+            elif getattr(user, "opcode", None) in {"COPY", "INT_ADD", "INT_SUB"}:
+                out = user.output_value
+                if out is not None and out not in closure:
+                    closure.add(out)
+                    stack.append(out)
+    for value in ssa.values:
+        if value.kind == "slice" and value.source in closure:
+            closure.add(value.identifier)
+    loads = []
+    for operation in ssa.operations:
+        if operation.opcode != "LOAD" or len(operation.inputs) < 1:
+            continue
+        address = (
+            operation.inputs[1]
+            if len(operation.inputs) > 1 and operation.inputs[0].kind == "constant"
+            else operation.inputs[0]
+        )
+        if any(v in closure for v in address.values):
+            loads.append(operation)
+    if not loads:
+        return None
+    has_zext = has_sext = False
+    terminals: set[str] = set()
+    for load in loads:
+        if load.output_value is None:
+            continue
+        walk = [load.output_value]
+        seen: set[int] = set()
+        while walk:
+            value_id = walk.pop()
+            if value_id in seen:
+                continue
+            seen.add(value_id)
+            for user in users.get(value_id, ()):
+                if hasattr(user, "source") and hasattr(user, "identifier"):
+                    walk.append(user.identifier)
+                    continue
+                opcode = getattr(user, "opcode", None)
+                if opcode == "INT_ZEXT":
+                    has_zext = True
+                    if user.output_value is not None:
+                        walk.append(user.output_value)
+                elif opcode == "INT_SEXT":
+                    has_sext = True
+                    if user.output_value is not None:
+                        walk.append(user.output_value)
+                elif opcode in {"COPY", "SUBPIECE"}:
+                    # SUBPIECE es el truncado al ancho del store
+                    # (`ldrb w8,[x0]; strb w8,[x1]`: el zext alimenta un
+                    # SUBPIECE hacia el STORE, no debe contar como uso
+                    # aritmetico).
+                    if user.output_value is not None:
+                        walk.append(user.output_value)
+                elif opcode is not None:
+                    terminals.add(opcode)
+    if terminals & _COMPARISON_OPS:
+        return _POINTEE_SIGNED[width_bytes]
+    if has_sext:
+        return _POINTEE_SIGNED[width_bytes]
+    if terminals & _ARITHMETIC_OPS:
+        if width_bytes >= 8:
+            return "long"
+        return _POINTEE_UNSIGNED[width_bytes] if has_zext else _POINTEE_SIGNED[width_bytes]
+    if has_zext and terminals - {"STORE", "RETURN"}:
+        return _POINTEE_UNSIGNED[width_bytes]
+    return None
+
+
+def _direct_store_bytes(ssa: SSAFunction, value_ids: set[int], users: dict[int, list]) -> int | None:
+    """Bytes del primer STORE cuya direccion es exactamente uno de
+    ``value_ids`` (solo COPYs de por medio).  Espejo de
+    ``_direct_load_bytes`` para el destino: verdad Ghidra 12.2
+    (`ldrb w8,[x0]; strb w8,[x1]; ret` -> `void fn(undefined1
+    *param_1,undefined1 *param_2)`; con offset `[x1,#3]` el parametro
+    queda `long`, como en `str_b_off3`)."""
+    # Cierre COPY/slice primero (como _direct_load_bytes): el STORE consume
+    # tambien el VALOR almacenado, asi que hay que mirar si ``value_ids``
+    # alcanza el operando de DIRECCION (inputs[1]), no cualquier input.
+    seen: set[int] = set()
+    queue = list(value_ids)
+    stores: list = []
+    while queue:
+        value_id = queue.pop()
+        if value_id in seen:
+            continue
+        seen.add(value_id)
+        for user in users.get(value_id, ()):
+            if isinstance(user, int):
+                continue
+            is_operation = hasattr(user, "inputs") and hasattr(user, "output_value")
+            if is_operation and getattr(user, "opcode", None) == "STORE":
+                stores.append(user)
+            elif is_operation and getattr(user, "opcode", None) == "COPY":
+                output = getattr(user, "output_value", None)
+                if output is not None:
+                    queue.append(output)
+            elif hasattr(user, "identifier") and hasattr(user, "source"):
+                queue.append(user.identifier)
+    for operation in stores:
+        if len(operation.inputs) >= 2 and any(
+            v in seen for v in operation.inputs[1].values
+        ):
+            return max(1, (operation.memory_write_bits or 8) // 8)
+    return None
 
 
 def _direct_load_bytes(ssa: SSAFunction, value_ids: set[int], users: dict[int, list]) -> int | None:

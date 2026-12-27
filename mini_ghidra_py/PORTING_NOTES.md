@@ -1978,3 +1978,41 @@ erróneos y se rehizo):
   Suite 24F/637P (+2 tests). Sondas sintéticas: 68/72 tipos OK; restos
   documentados: `cdq; ret` (`void` vivo, patológico), `div` constante
   plegada y dos encodings enrevesados de la primera tanda.
+
+### Sesión 21 (hora ARM, PrintC AArch64): loads `undefinedN`, slots
+### `in_stack_*`, resolución de pointee y extensión implícita
+
+- Causa raíz: `print_function` ARM re-renderiza desde `render_catalog`
+  (`DocumentBuilder`), ignorando las reescrituras de texto de
+  `arm_print`. Fix en el conversor (`printdoc.ExpressionConverter`):
+  flag `undefined_loads` (solo arcos ARM): LOAD pelado con cast
+  `undefinedN`, subíndice `param_1[1]` para puntero tipado (ptradd) y
+  tipo del pointee declarado cuando la dirección ya es `var` puntero
+  de ese ancho (`*param_1` sin cast, espejo en `printc.op_load` y en
+  el texto de STORE de `arm_print`).
+- Slots de stack de entrada: tabla `(offset,ancho) -> in_stack_*` en
+  el builder (tracer multi-byte que sigue `slice.source` y COPY/
+  INT_ADD/INT_SUB con constante; la SSA ARM es por bytes `composite`),
+  campo `stack_slots` en `DecompileArtifacts`, declaraciones locales
+  nuevas, espejo `opaque` en el conversor y en AAPCS64
+  `stack_specs=[]` (en AAPCS64 leer `[sp,#off]` a la entrada es local,
+  no parámetro; elimina 9 parámetros fantasma en `stack_store_load`).
+- Firma (`arm_infer`): parámetro usado solo por STOREs se recorta al
+  ancho del store (`strb` → `undefined1 param_2`); resolución del
+  pointee por uso del load (comparación → signo del ancho `char`/
+  `short`; aritmética con sext → signo; con zext → `byte`/`ushort`;
+  64 bits → `long`; solo retorno/store → `undefinedN`; destino de
+  STORE directo → `undefinedN *`); builtins `byte`/`uchar` en typesys.
+- Extensión implícita (`cast.cc::isExtensionCastImplied`): el
+  conversor desenvuelve cadenas zext/sext/trunc sobre LOAD alimentando
+  ops binarios con constante o variable explícita del mismo metatipo
+  (sin cast); constante comparada con load `char` se tipa `char` y
+  printc la imprime `'\0'`/`'\x05'`.
+- Medidas (verdad viva Ghidra 12.2, 32 sondas Keystone nuevas en
+  `armbatch2`/`armbatch3`): batch2 17/20 exactos (sig 19/20), batch3
+  10/12 exactos (sig 11/12). Restos: `loop_sum` (estructuración for),
+  `fp_local` (offsets negativos → `unaff_x30`), `stack_store_load`
+  (plegado store→load), `ldrsb_lt0` (cast `(int32_t)` residual del
+  printer) y `ldrb_lt0` (vivo pliega a `return 0`). Suite mini:
+  conjunto de fallos idéntico al HEAD padre (23F/638P medidos en ambos;
+  el 24F/637P previo cambió por conteo de subtests, no por esta hora).

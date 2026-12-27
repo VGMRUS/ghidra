@@ -270,6 +270,9 @@ class DecompileArtifacts:
     structure: object | None
     structured_body: tuple[str, ...]
     is_thunk: bool = False
+    # ARM: tabla (offset, ancho_bytes) -> texto ``in_stack_*`` de los slots
+    # de stack de entrada (None en x86). Ver arm_print._collect_stack_slots.
+    stack_slots: Any = None
 
 
 # Ops del arbol _Expr con booloutput (comparaciones): su resultado es bool en

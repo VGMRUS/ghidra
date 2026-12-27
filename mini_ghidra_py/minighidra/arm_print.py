@@ -454,6 +454,9 @@ class ArmArtifactsBuilder:
                 for operand in operation.inputs:
                     for value_id in operand.values:
                         self._uses.setdefault(value_id, []).append(operation)
+        self._stack_uses: dict[tuple[int, int], str] = {}
+        self._stack_var_types: dict[str, str] = {}
+        self._collect_stack_slots()
         self._phis = [
             phi
             for block in self.ssa.blocks
@@ -484,6 +487,145 @@ class ArmArtifactsBuilder:
         self._collect_phi_groups()
 
     # -- branch-condition condensation -----------------------------------
+
+    def _trace_stack_value(self, value_id: int, depth: int = 0) -> int | None:
+        """Offset desde el SP de entrada si el valor lo deriva, o None.
+
+        La SSA ARM trabaja por bytes: un operando de direccion llega como
+        ``composite`` de slices byte a byte; todos los bytes de un mismo
+        valor completo comparten el offset base, y un ``slice`` traza a
+        su ``source`` de ancho completo.
+        """
+        if depth > 8:
+            return None
+        if self.renderer.name_of(value_id) == "entry_sp":
+            return 0
+        value = self.ssa.value(value_id)
+        if value.kind == "slice" and value.source is not None:
+            return self._trace_stack_value(value.source, depth + 1)
+        operation = self._defs.get(value_id)
+        if operation is None:
+            return None
+
+        def const_of(operand) -> int | None:
+            if operand.kind != "constant" or operand.constant is None:
+                return None
+            const = int(operand.constant)
+            return const - (1 << 64) if const >= (1 << 63) else const
+
+        if operation.opcode == "COPY" and operation.inputs:
+            return self._trace_stack_operand(operation.inputs[0], depth + 1)
+        if operation.opcode in {"INT_ADD", "INT_SUB"} and len(operation.inputs) >= 2:
+            first, second = operation.inputs[0], operation.inputs[1]
+            first_const, second_const = const_of(first), const_of(second)
+            if operation.opcode == "INT_ADD":
+                if second_const is not None:
+                    base = self._trace_stack_operand(first, depth + 1)
+                    return None if base is None else base + second_const
+                if first_const is not None:
+                    base = self._trace_stack_operand(second, depth + 1)
+                    return None if base is None else base + first_const
+            elif second_const is not None:
+                base = self._trace_stack_operand(first, depth + 1)
+                return None if base is None else base - second_const
+        return None
+
+    def _trace_stack_operand(self, operand, depth: int = 0) -> int | None:
+        if operand is None or not operand.values:
+            return None
+        offsets = set()
+        for value_id in operand.values:
+            offset = self._trace_stack_value(value_id, depth)
+            if offset is None:
+                return None
+            offsets.add(offset)
+        return offsets.pop() if len(offsets) == 1 else None
+
+    def _trace_stack_offset(self, operand) -> int | None:
+        return self._trace_stack_operand(operand)
+
+    def _collect_stack_slots(self) -> None:
+        """Tabla de slots ``in_stack_*`` de entrada (verdad Ghidra 12.2).
+
+        Un LOAD/STORE a ``[entry_sp + off]`` en la entrada se imprime como
+        variable de stack, no como deref de ``entry_sp``: slot alineado al
+        tamano del puntero; acceso que cubre la variable entera -> nombre
+        pelado (``undefined1 in_stack_00000000`` para el byte en 0);
+        acceso parcial a un slot mayor -> campo artificial
+        ``in_stack_00000000._2_2_`` sobre una variable de 8 bytes
+        (``pushPartialSymbol``/``unnamedField`` de printc.cc).
+        """
+        accesses: list[tuple[int, int]] = []
+        for operation in self.ssa.operations:
+            if operation.opcode == "LOAD" and len(operation.inputs) >= 2:
+                address = (
+                    operation.inputs[1]
+                    if operation.inputs[0].kind == "constant"
+                    else operation.inputs[0]
+                )
+                offset = self._trace_stack_offset(address)
+                width = 0
+                if operation.output_value is not None:
+                    width = (self.ssa.value(operation.output_value).size_bits or 0) // 8
+                if offset is not None and width > 0:
+                    accesses.append((offset, width))
+            elif operation.opcode == "STORE":
+                offset = self._trace_stack_offset(operation.memory_write_address)
+                width = (operation.memory_write_bits or 0) // 8
+                if offset is not None and width > 0:
+                    accesses.append((offset, width))
+        slot_bytes = max(1, (self.bits or 64) // 8)
+        per_slot: dict[int, list[tuple[int, int]]] = {}
+        for offset, width in accesses:
+            if offset < 0:
+                continue
+            slot = offset & ~(slot_bytes - 1) if slot_bytes > 1 else offset
+            per_slot.setdefault(slot, []).append((offset, width))
+        for slot, slot_accesses in per_slot.items():
+            if any(off != slot for off, _width in slot_accesses):
+                var_bytes = slot_bytes
+            else:
+                var_bytes = max(width for _off, width in slot_accesses)
+            var_name = f"in_stack_{slot & 0xFFFFFFFF:08x}"
+            self._stack_var_types[var_name] = f"undefined{var_bytes}"
+            for off, width in slot_accesses:
+                if off == slot and width == var_bytes:
+                    use = var_name
+                else:
+                    use = f"{var_name}._{off - slot}_{width}_"
+                self._stack_uses[(off, width)] = use
+
+    def _stack_use_for_expr(self, address, width_bytes: int) -> str | None:
+        """Texto ``in_stack_*`` si la direccion deriva de ``entry_sp``."""
+        if address is None or width_bytes <= 0:
+            return None
+        offset: int | None = None
+        if address.kind == "var" and str(address.value) == "entry_sp":
+            offset = 0
+        elif (
+            address.kind == "op"
+            and str(address.value) == "add"
+            and len(address.args) == 2
+        ):
+            first, second = address.args
+            try:
+                if (
+                    first.kind == "var"
+                    and str(first.value) == "entry_sp"
+                    and second.kind == "const"
+                ):
+                    offset = int(second.value or 0)
+                elif (
+                    second.kind == "var"
+                    and str(second.value) == "entry_sp"
+                    and first.kind == "const"
+                ):
+                    offset = int(first.value or 0)
+            except (TypeError, ValueError):
+                offset = None
+        if offset is None or offset < 0:
+            return None
+        return self._stack_uses.get((offset, width_bytes))
 
     def _collect_condensed_conditions(self) -> None:
         """Merge compare-only boolean varnodes into their CBRANCH condition.
@@ -1294,6 +1436,16 @@ class ArmArtifactsBuilder:
         # retorno: los casts redundantes no se imprimen (verdad Ghidra 12.2:
         # `bool negcmp(int param_1) { return param_1 + -10 < 0; }`).
         expression = _elide_redundant_casts(expression, self._variable_type_map())
+        if expression.kind == "load" and expression.args:
+            # Slot de stack de entrada: variable `in_stack_*`, no deref de
+            # `entry_sp` (verdad Ghidra 12.2; ver _collect_stack_slots).
+            # El camino PrintC re-renderiza desde el catalogo, asi que el
+            # conversor repite esta regla con la tabla compartida.
+            stack_use = self._stack_use_for_expr(
+                expression.args[0], (expression.bits or 0) // 8
+            )
+            if stack_use is not None:
+                return stack_use
         rendered = self.engine._render(expression)
         # Ghidra: un LOAD de memoria sin tipo de dato conocido imprime el cast
         # undefinedN, no uintN_t (verdad Ghidra 12.2: `void a64_load_store(
@@ -1449,10 +1601,25 @@ class ArmArtifactsBuilder:
                 # exacto: literal hexadecimal puro + store de 4 bytes).
                 import re as _re
                 literal = _re.fullmatch(r"0x([0-9a-fA-F]+)", pointer_text.strip())
-                if literal is not None and store_bits == 32:
+                stack_use = self._stack_use_for_expr(pointer, store_bits // 8)
+                if stack_use is not None:
+                    # Slot de stack de entrada: asignacion a la variable
+                    # `in_stack_*` (verdad Ghidra 12.2).
+                    text = f"{stack_use} = {self._render_expr(value)};"
+                elif literal is not None and store_bits == 32:
                     address_value = int(literal.group(1), 16)
                     value_text = self._render_expr(value)
                     text = f"_DAT_{address_value:08X} = {value_text};"
+                elif (
+                    pointer.kind == "var"
+                    and self._pointer_parameters().get(str(pointer.value))
+                    == store_bits // 8
+                ):
+                    # Direccion parametro puntero tipado al ancho del
+                    # store: `*param_2 = ...` sin cast (verdad Ghidra
+                    # 12.2: `ldrb w8,[x0]; strb w8,[x1]` ->
+                    # `*param_2 = *param_1;`).
+                    text = f"*{pointer_text} = {self._render_expr(value)};"
                 elif pointer_text.startswith("((long)"):
                     # Ghidra imprime `*(undefined4 *)((long)param_1 + 4)`:
                     # el cast de aritmetica de puntero ya aporta los
@@ -2094,6 +2261,7 @@ class ArmArtifactsBuilder:
             parameters=parameters,
             parameter_declarations=tuple(parameter_declarations),
             local_declarations=tuple(local_declarations),
+            stack_slots=dict(self._stack_uses),
             blocks=(
                 tuple(
                     block
@@ -2151,4 +2319,11 @@ class ArmArtifactsBuilder:
             if not name.startswith("v") and not name.endswith("_in"):
                 continue
             widths[name] = max(widths.get(name, 0), value.size_bits or self.bits)
-        return [(name, _unsigned_type(width)) for name, width in sorted(widths.items())]
+        declarations = [
+            (name, _unsigned_type(width)) for name, width in sorted(widths.items())
+        ]
+        for var_name, type_name in sorted(self._stack_var_types.items()):
+            if var_name in used and var_name not in declared:
+                declarations.append((var_name, type_name))
+        declarations.sort(key=lambda item: item[0])
+        return declarations

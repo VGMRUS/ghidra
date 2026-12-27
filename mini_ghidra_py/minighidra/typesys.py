@@ -373,6 +373,12 @@ class TypeDatabase:
         # enteros recien inferidos).
         add("uint", TypeKind.INTEGER, 4, signed=False)
         add("ulong", TypeKind.INTEGER, long_size, signed=False)
+        # Alias de un byte de Ghidra: el puntero resuelto por uso imprime
+        # `byte *` (`ldrb w0,[x0]; add w0,w0,#1` -> `int fn(byte
+        # *param_1)`, verdad Ghidra 12.2) y el store a byte imprime el
+        # cast `(uchar)` en el printer de texto.
+        add("byte", TypeKind.INTEGER, 1, signed=False)
+        add("uchar", TypeKind.INTEGER, 1, signed=False)
         for width in range(1, 9):
             add(f"undefined{width}", TypeKind.UNKNOWN, width, signed=False)
         # 128-bit integers are known unconditionally: helper signatures
