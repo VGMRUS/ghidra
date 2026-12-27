@@ -127,12 +127,19 @@ class ArmPrintC(unittest.TestCase):
         code = bytes.fromhex("00008052810000340004001121040051c1ffff35c0035fd6")
         analyzer = self.analyze(code, "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
-        self.assertIn("uVar1 = phi(0,uVar1 + 1);", printed)
+        # Los phis de cabecera de bucle se pliegan en variables (estilo
+        # Ghidra): init antes del bucle y asignacion de retroceso al
+        # final del cuerpo, sin statements `phi(...)` para el contador;
+        # el parametro contador se coalesce consigo mismo.
+        self.assertIn("uVar1 = 0;", printed)
+        self.assertIn("uVar1 = uVar1 + 1;", printed)
+        self.assertIn("param_2 = param_2 + -1;", printed)
+        self.assertNotIn("uVar1 = phi(", printed)
+        self.assertNotIn("phi(param_2,uVar", printed)
         # Ghidra imprime las restas con constante como suma con negativo con
         # signo (`param_2 = param_2 + -1`, verdad Ghidra 12.2 sobre a64_loop:
         # pushConstant tipa como INT la constante de INT_ADD) y sin el cast
         # (uint32_t) sobre el parametro, que ya es `int` con signo.
-        self.assertIn("uVar2 = phi(param_2,uVar2 + -1);", printed)
         self.assertNotIn("<< 0x18", printed)
         self.assertNotIn("uint8_t v8", printed)
 

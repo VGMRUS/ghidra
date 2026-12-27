@@ -3323,6 +3323,137 @@ class ArmArtifactsBuilder:
                 return operation.instruction_address
         return None
 
+    def _loop_phi_plan(self) -> dict:
+        """Plan de eliminacion de phis de cabecera de bucle.
+
+        Un phi/grupo con dos entrantes cuyo bloque de retroceso es
+        alcanzable desde la cabecera es una variable de bucle de
+        Ghidra: su statement ``phi(...)`` se suprime y se emite
+        ``name = init;`` al final del bloque de entrada y
+        ``name = back;`` al final del latch.  Si el entrante de
+        entrada es el propio parametro (valores `input` de un solo
+        registro-parametro), la salida del phi se coalesce con el
+        parametro: los usos imprimen el nombre del parametro y la
+        asignacion de entrada se auto-suprime.
+        """
+        plan: dict = {"groups": {}, "singles": {}, "order": []}
+        succ: dict[int, list] = {}
+        for block in self.ssa.blocks:
+            succ[block.identifier] = list(getattr(block, "successors", ()) or ())
+
+        def reaches(src: int, dst: int) -> bool:
+            if src == dst:
+                return True
+            seen: set[int] = set()
+            stack = [src]
+            while stack:
+                current = stack.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                for nxt in succ.get(current, ()):
+                    if nxt == dst:
+                        return True
+                    stack.append(nxt)
+            return False
+
+        def split(header: int, blocks: tuple) -> tuple[int, int] | None:
+            if len(blocks) != 2:
+                return None
+            back = [b for b in blocks if reaches(header, b)]
+            entry = [b for b in blocks if b not in back]
+            if len(back) != 1 or len(entry) != 1:
+                return None
+            return entry[0], back[0]
+
+        param_names = {p.name for p in self.signature.parameters}
+
+        def coalesce_param(ids) -> str | None:
+            if not ids:
+                return None
+            names = set()
+            for vid in ids:
+                value = self.ssa.value(vid)
+                if value is None or value.kind != "input":
+                    return None
+                names.add(self.renderer.name_of(vid))
+            if len(names) == 1:
+                only = next(iter(names))
+                if only in param_names:
+                    return only
+            return None
+
+        for group in self._phi_groups:
+            header = group["block_id"]
+            split_result = split(header, group["incoming_blocks"])
+            if split_result is None:
+                continue
+            entry_block, back_block = split_result
+            entry_idx = group["incoming_blocks"].index(entry_block)
+            back_idx = group["incoming_blocks"].index(back_block)
+            entry_run = group["incoming"][entry_idx]
+            back_run = group["incoming"][back_idx]
+            param_name = coalesce_param(entry_run)
+            if param_name is not None:
+                group["name"] = param_name
+            entry_plan = {
+                "name": (lambda g=group: g["name"]),
+                "entry": entry_block,
+                "back": back_block,
+                "entry_text": (
+                    lambda run=tuple(entry_run), g=group: self._render_expr(
+                        self._pieces_expr(list(run), g["size_bits"])
+                    )
+                ),
+                "back_text": (
+                    lambda run=tuple(back_run), g=group: self._render_expr(
+                        self._pieces_expr(list(run), g["size_bits"])
+                    )
+                ),
+            }
+            plan["groups"][id(group)] = entry_plan
+            plan["order"].append(entry_plan)
+        grouped_outputs = {
+            byte for group in self._phi_groups for byte in group["bytes"]
+        }
+        for phi in self._phis:
+            if phi.output_value in grouped_outputs:
+                continue
+            incoming = list(phi.incoming)
+            if len(incoming) != 2:
+                continue
+            blocks = tuple(b for b, _v in incoming)
+            if any(b is None for b in blocks):
+                continue
+            split_result = split(phi.block_id, blocks)
+            if split_result is None:
+                continue
+            entry_block, back_block = split_result
+            entry_val = next(v for b, v in incoming if b == entry_block)
+            back_val = next(v for b, v in incoming if b == back_block)
+            param_name = coalesce_param([entry_val])
+            if param_name is not None:
+                raw = self.renderer.name_of(phi.output_value)
+                self._local_display[raw] = param_name
+            entry_plan = {
+                "name": (
+                    lambda out=phi.output_value: self._resolve_alias(
+                        self.renderer.name_of(out)
+                    )
+                ),
+                "entry": entry_block,
+                "back": back_block,
+                "entry_text": (
+                    lambda v=entry_val: self._render_expr(self._value_ref(v))
+                ),
+                "back_text": (
+                    lambda v=back_val: self._render_expr(self._value_ref(v))
+                ),
+            }
+            plan["singles"][phi.output_value] = entry_plan
+            plan["order"].append(entry_plan)
+        return plan
+
     def build(self) -> DecompileArtifacts:
         order = self.renderer._rpo_order()
         block_starts = set(self.engine._block_by_start)
@@ -3340,6 +3471,14 @@ class ArmArtifactsBuilder:
                 continue
             grouped.setdefault(start, []).append(ssa_block)
         ordered_starts = sorted(grouped)
+        # Phis de cabecera de bucle: Ghidra los pliega en variables de
+        # ataque (la salida del phi ES la variable del bucle): el
+        # entrante de entrada se asigna antes del bucle y el de
+        # retroceso al final del cuerpo, sin statement `phi(...)`.
+        # Si el entrante de entrada es el propio parametro, la salida
+        # del phi se coalesce con el parametro (popcnt:
+        # `for (; param_1 != 0; param_1 = param_1 >> 1)`).
+        loop_plan = self._loop_phi_plan()
         for position, start in enumerate(ordered_starts):
             ssa_blocks = sorted(
                 grouped[start],
@@ -3369,6 +3508,13 @@ class ArmArtifactsBuilder:
                 for phi in self.ssa.phi_by_block.get(ssa_block.identifier, ()):
                     if phi.output_value in grouped_bytes:
                         continue
+                    if phi.output_value in loop_plan["singles"]:
+                        # Registra el display del local del phi (o su
+                        # coalescencia con el parametro) y suprime el
+                        # statement `phi(...)`: init y retroceso se
+                        # emiten en sus bloques.
+                        self._resolve_alias(self.renderer.name_of(phi.output_value))
+                        continue
                     name = self._resolve_alias(self.renderer.name_of(phi.output_value))
                     rendered = ", ".join(
                         self._render_expr(self._value_ref(value))
@@ -3377,6 +3523,8 @@ class ArmArtifactsBuilder:
                     block_lines.append(f"{name} = phi({rendered});")
                 for group in self._phi_groups:
                     if group["block_id"] != ssa_block.identifier:
+                        continue
+                    if id(group) in loop_plan["groups"]:
                         continue
                     rendered_list = [
                         self._render_expr(self._pieces_expr(run, group["size_bits"]))
@@ -3392,6 +3540,19 @@ class ArmArtifactsBuilder:
                     self._operation_lines(operation, block_lines, call_records)
             if call_records:
                 self.calls.setdefault(start, []).extend(call_records)
+            # Init de entrada y asignacion de retroceso de los phis de
+            # bucle cuyo bloque (entrada o latch) es este.
+            block_ids_here = {b.identifier for b in ssa_blocks}
+            for entry in loop_plan["order"]:
+                if entry["entry"] in block_ids_here:
+                    rendered = entry["entry_text"]()
+                    if rendered != entry["name"]():
+                        block_lines.append(f"{entry['name']()} = {rendered};")
+            for entry in loop_plan["order"]:
+                if entry["back"] in block_ids_here:
+                    rendered = entry["back_text"]()
+                    if rendered != entry["name"]():
+                        block_lines.append(f"{entry['name']()} = {rendered};")
             block_lines = [self._symbolize_globals(line) for line in block_lines]
             if self.signature.return_type not in {"", "void"}:
                 # Un local de un solo uso que solo alimenta el return se
