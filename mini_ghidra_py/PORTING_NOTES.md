@@ -2236,3 +2236,13 @@ conjunto de fallos no se ha movido en toda la hora).
   `fcsel` sin phis (infraestructura compartida con x86).
 Cierre hora 4: exactas 17/47, firma 30/47, cuerpo 18/47; batch8
 4/6; suite idéntica a base en todos los incrementos.
+- `LZCOUNT`/`POPCOUNT` (clz2) ya no se descartan en el builder ARM:
+  puros + `pcode_builtin` (baja a `__builtin_clzll`); Ghidra imprime
+  el builtin crudo `LZCOUNT(param_1)` (divergencia del renderizador
+  compartido, no del builder).
+- Descartados con diagnostico al cierre de la hora 4: retorno uint
+  de `switchv` (el override por phi "unsigned solo si todos los
+  productores son uint" es neto negativo: rompe `popcnt` sin ganar
+  `switchv`) y retorno fantasma de `glob_inc` (x0 vivo en el `ret`
+  pero la verdad viva declara `void`; familia del artefacto de
+  versionado SSA ya documentada).
