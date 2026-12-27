@@ -2266,3 +2266,11 @@ Cierre hora 4: exactas 17/47, firma 30/47, cuerpo 18/47; batch8
   fantasma), mkpair (firma min `void mkpair(long)` vs vivo
   `void mkpair(void)`), storefields (param undefined4 + casts
   cortos), strchr2, switchv (retorno int del vivo).
+- `switchv` (retorno: mini `uint`, vivo `int`) queda diagnosticado
+  sin arreglo acotado viable: el productor mas cercano del retorno
+  cruza el phi hasta un INT_NEGATE de constante (evidencia uint que
+  en `signum` si es correcta, via el ZEXT booleano del otro brazo).
+  Toda regla simple probada (retirar INT_NEGATE de los uint,
+  exigir todos-los-productores-uint) rompe signum o popcnt sin
+  ganar switchv: la regla de Ghidra es de union de varnodes en el
+  phi, no alcanzable con evidencia por opcodes.
