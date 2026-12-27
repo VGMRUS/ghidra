@@ -67,10 +67,11 @@ class ArmPrintC(unittest.TestCase):
         # sdiv w0, w0, w1; ret -- la semantica SLEIGH del sdiv trae su
         # propio guard (divisor cero -> 0) como CBRANCH interno con phi
         # en el join.  Ghidra lo estructura como default + if:
-        # `v0 = 0; if (param_2 != 0) { v0 = param_1 / param_2; }`.
+        # `uVar1 = 0; if (param_2 != 0) { uVar1 = param_1 / param_2; }`
+        # (local estilo Ghidra: el phi de w0 se declara `uint uVar1`).
         analyzer = self.analyze(bytes.fromhex("0008c11ac0035fd6"), "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
-        self.assertIn("v0 = 0;", printed)
+        self.assertIn("uVar1 = 0;", printed)
         self.assertIn("if (param_2 != 0)", printed)
         self.assertIn("param_1 / param_2", printed)
         self.assertNotIn("phi(", printed)
@@ -126,12 +127,12 @@ class ArmPrintC(unittest.TestCase):
         code = bytes.fromhex("00008052810000340004001121040051c1ffff35c0035fd6")
         analyzer = self.analyze(code, "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
-        self.assertIn("v0 = phi(0,v0 + 1);", printed)
+        self.assertIn("uVar1 = phi(0,uVar1 + 1);", printed)
         # Ghidra imprime las restas con constante como suma con negativo con
         # signo (`param_2 = param_2 + -1`, verdad Ghidra 12.2 sobre a64_loop:
         # pushConstant tipa como INT la constante de INT_ADD) y sin el cast
         # (uint32_t) sobre el parametro, que ya es `int` con signo.
-        self.assertIn("v4 = phi(param_2,v4 + -1);", printed)
+        self.assertIn("uVar2 = phi(param_2,uVar2 + -1);", printed)
         self.assertNotIn("<< 0x18", printed)
         self.assertNotIn("uint8_t v8", printed)
 

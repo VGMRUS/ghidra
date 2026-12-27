@@ -762,8 +762,16 @@ class ArmArtifactsBuilder:
         self._phi_groups: list[dict] = []
         self._phi_group_of_byte: dict[int, dict] = {}
         self._implied: set[int] = set()
+        # Renombrado de locales estilo Ghidra (`iVar1`, `uVar2`, ...):
+        # contador global en orden de creacion (grupos phi primero, en
+        # el orden del heritage; el resto al primer uso impreso).
+        self._local_display: dict[str, str] = {}
+        self._local_display_reverse: dict[str, str] = {}
+        self._local_counter = 0
+        self._renaming_locals = False
         self._collect_implied_values()
         self._collect_phi_groups()
+        self._rename_phi_groups()
 
     # -- branch-condition condensation -----------------------------------
 
@@ -1839,7 +1847,61 @@ class ArmArtifactsBuilder:
         while name in self._alias and name not in seen:
             seen.add(name)
             name = self._alias[name]
+        if getattr(self, "_renaming_locals", False):
+            display = self._local_display.get(name)
+            if display is not None:
+                return display
+            if name.startswith("v") and name[1:].isdigit():
+                return self._assign_local_display(
+                    name, self._local_width_for_name(name)
+                )
         return name
+
+    def _local_width_for_name(self, name: str) -> int:
+        group = next(
+            (
+                g
+                for g in self._phi_groups
+                if g["name"] == name or g.get("internal_name") == name
+            ),
+            None,
+        )
+        if group is not None:
+            return group["size_bits"]
+        vid = int(name[1:])
+        value = self.ssa.value(vid)
+        if value is not None and value.kind == "slice" and value.source is not None:
+            source = self.ssa.value(value.source)
+            if source is not None and source.size_bits:
+                return source.size_bits
+        if value is not None and value.size_bits:
+            return value.size_bits
+        return self.bits
+
+    def _assign_local_display(self, internal: str, width: int) -> str:
+        existing = self._local_display.get(internal)
+        if existing is not None:
+            return existing
+        _decl, prefix = self._local_kind(internal, width)
+        self._local_counter += 1
+        display = f"{prefix}{self._local_counter}"
+        self._local_display[internal] = display
+        self._local_display_reverse[display] = internal
+        return display
+
+    def _rename_phi_groups(self) -> None:
+        """Nombra los grupos phi como locales Ghidra (contador global).
+
+        El orden es el del heritage (orden de bloques de `self._phis`),
+        que es el orden de creacion de los varnodes de Ghidra.
+        """
+        for group in self._phi_groups:
+            internal = group["name"]
+            group["internal_name"] = internal
+            group["name"] = self._assign_local_display(
+                internal, group["size_bits"]
+            )
+        self._renaming_locals = True
 
     def _value_ref(self, value_id: int) -> _Expr:
         """Reference an SSA value the way Ghidra references a varnode.
@@ -3538,8 +3600,15 @@ class ArmArtifactsBuilder:
         es entero; las ops FLOAT_* declaran float/double.
         """
         signed = None
+        internal = self._local_display_reverse.get(name, name)
         group = next(
-            (g for g in self._phi_groups if g["name"] == name), None
+            (
+                g
+                for g in self._phi_groups
+                if g["name"] in {name, internal}
+                or g.get("internal_name") == internal
+            ),
+            None,
         )
         if group is not None:
             results = [
@@ -3551,8 +3620,8 @@ class ArmArtifactsBuilder:
                 signed = True
             elif any(r is False for r in results):
                 signed = False
-        elif name.startswith("v") and name[1:].isdigit():
-            vid = int(name[1:])
+        elif internal.startswith("v") and internal[1:].isdigit():
+            vid = int(internal[1:])
             operation = self._defs.get(vid)
             if operation is not None and operation.opcode.startswith("FLOAT_"):
                 return "float" if width <= 32 else "double"
@@ -3575,6 +3644,23 @@ class ArmArtifactsBuilder:
             return pair[0] if signed else pair[1]
         return _unsigned_type(width)
 
+    def _local_kind(self, name: str, width: int) -> tuple[str, str]:
+        """(Tipo de declaracion, prefijo de nombre) estilo Ghidra."""
+        decl = self._local_decl_type(name, width)
+        prefix = {
+            "int": "iVar",
+            "uint": "uVar",
+            "long": "lVar",
+            "ulong": "uVar",
+            "short": "sVar",
+            "ushort": "uVar",
+            "char": "cVar",
+            "byte": "bVar",
+            "float": "fVar",
+            "double": "fVar",
+        }.get(decl, "uVar")
+        return decl, prefix
+
     def _local_declarations(self, texts: list[str]) -> list[tuple[str, str]]:
         import re as _re
 
@@ -3595,7 +3681,8 @@ class ArmArtifactsBuilder:
                 continue
             if value.kind in {"input", "memory_input"}:
                 continue
-            if not name.startswith("v") and not name.endswith("_in"):
+            internal = self._local_display_reverse.get(name, name)
+            if not internal.startswith("v") and not name.endswith("_in"):
                 continue
             widths[name] = max(widths.get(name, 0), value.size_bits or self.bits)
         declarations = [
@@ -3615,5 +3702,11 @@ class ArmArtifactsBuilder:
                 var_name not in declared
             ):
                 declarations.append((var_name, type_name))
-        declarations.sort(key=lambda item: item[0])
+        def _decl_sort_key(item):
+            # Orden de creacion de Ghidra: por contador de nombre
+            # (`iVar1` antes que `uVar2`); el resto detras por nombre.
+            match = _re.search(r"Var(\d+)$", item[0])
+            return (0, int(match.group(1)), "") if match else (1, 0, item[0])
+
+        declarations.sort(key=_decl_sort_key)
         return declarations
