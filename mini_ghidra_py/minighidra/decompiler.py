@@ -8888,6 +8888,14 @@ class SemanticDecompiler:
                     # adicional.
                     value = CCast(source_type, value)
             return CCast(type_name, value)
+        if kind == "cast" and expression.args:
+            # Cast explicito entre familias (conversiones FP de ARM:
+            # `return (float)param_1;`, verdad Ghidra 12.2): el tipo
+            # destino viaja en el propio nodo.
+            return CCast(
+                str(expression.value),
+                self._expression_child_ast(expression.args[0]),
+            )
         if kind == "concat":
             high, low = expression.args
             low_bits = int(expression.value)

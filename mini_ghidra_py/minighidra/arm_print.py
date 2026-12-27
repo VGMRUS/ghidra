@@ -160,6 +160,12 @@ _PURE_OPS = {
     "INT_SCARRY",
     "INT_SBORROW",
     "LOAD",
+    # Conversiones FP (`fcvt`/`scvtf`/`fcvtzs`): puras y de un nodo;
+    # Ghidra las inlinea como cast en el sitio de uso
+    # (`return (float)param_1;`, verdad Ghidra 12.2).
+    "FLOAT_FLOAT2FLOAT",
+    "FLOAT_INT2FLOAT",
+    "FLOAT_TRUNC",
 }
 
 # Defining opcodes whose expressions propagate into use sites when the
@@ -268,6 +274,16 @@ def _strip_redundant_casts(
         if node.kind == "cast" and node.args:
             inner = strip(node.args[0])
             target = str(node.value)
+            # Conversion FP real (double->float, int->float, float->int):
+            # Ghidra la imprime siempre (`return (float)param_1;`,
+            # `return (int)param_1;`, verdad Ghidra 12.2); los guardas de
+            # identidad por tipo de retorno/ancho no aplican entre
+            # familias int/float aunque coincidan los bits.
+            inner_type = (
+                var_types.get(str(inner.value)) if inner.kind == "var" else None
+            )
+            if target in {"float", "double"} or inner_type in {"float", "double"}:
+                return _Expr("cast", target, (inner,), node.bits)
             if inner.kind in {"var", "const"} and ret_type is not None and target == ret_type:
                 return inner
             if inner.kind == "var" and var_types.get(str(inner.value)) == target:
@@ -336,6 +352,14 @@ def _strip_redundant_casts(
         and node.kind == "cast"
         and node.args
         and str(node.value) == ret_type
+        # Las conversiones FP reales no se desenvuelven aunque el cast
+        # coincida con el tipo de retorno (`return (float)param_1;`,
+        # `return (int)param_1;`, verdad Ghidra 12.2).
+        and ret_type not in {"float", "double"}
+        and not (
+            node.args[0].kind == "var"
+            and var_types.get(str(node.args[0].value)) in {"float", "double"}
+        )
     ):
         return node.args[0]
     return node
@@ -1894,6 +1918,7 @@ class ArmArtifactsBuilder:
             source = self.ssa.value(first.source)
             if first.offset_bits == 0:
                 collected = 0
+                consumed = 0
                 for value_id in ids:
                     value = self.ssa.value(value_id)
                     if (
@@ -1901,8 +1926,29 @@ class ArmArtifactsBuilder:
                         or value.source != first.source
                         or value.offset_bits != collected
                     ):
-                        return None
+                        break
                     collected += value.size_bits or 8
+                    consumed += 1
+                if consumed < len(ids):
+                    # Run completo de la fuente seguido de bytes cero
+                    # (p. ej. `fcvtzs` de 32 bits en el x0 de 64 del
+                    # snapshot de retorno): el valor es la fuente
+                    # ensanchada con ceros, no una torre de slices.
+                    if not (
+                        source.size_bits
+                        and collected >= source.size_bits
+                        and all(
+                            (piece := self._value_ref(rest)).kind == "const"
+                            and int(piece.value or 0) == 0
+                            for rest in ids[consumed:]
+                        )
+                    ):
+                        return None
+                    total_bits = 8 * len(ids)
+                    ref = self._value_ref(first.source)
+                    if total_bits > collected:
+                        return _zero_extend(ref, total_bits)
+                    return ref
                 if collected >= (source.size_bits or 0):
                     return self._value_ref(first.source)
                 # Contiguous low-byte run of one source: truncation, which the
@@ -2221,6 +2267,32 @@ class ArmArtifactsBuilder:
         inputs = operation.inputs
         if opcode == "COPY" and inputs:
             return self._operand_expr(inputs[-1], bits)
+        if opcode in {"FLOAT_FLOAT2FLOAT", "FLOAT_INT2FLOAT", "FLOAT_TRUNC"} and inputs:
+            # Conversiones FP (`fcvt`/`scvtf`/`fcvtzs`): Ghidra las imprime
+            # como cast C al tipo destino (`return (float)param_1;`,
+            # `return (int)param_1;`, verdad Ghidra 12.2).
+            inner = self._operand_expr(inputs[0], 0)
+            out_value = (
+                self.ssa.value(operation.output_value)
+                if operation.output_value is not None
+                else None
+            )
+            out_bits = (
+                (out_value.size_bits if out_value is not None else 0)
+                or bits
+                or inputs[0].size_bits
+                or 32
+            )
+            if opcode == "FLOAT_TRUNC":
+                mnemonic = getattr(operation, "instruction_mnemonic", "") or ""
+                unsigned = "zu" in mnemonic
+                if out_bits >= 64:
+                    target = "ulong" if unsigned else "long"
+                else:
+                    target = "uint" if unsigned else "int"
+            else:
+                target = "double" if out_bits >= 64 else "float"
+            return _Expr("cast", target, (inner,), out_bits)
         if opcode == "FLOAT_ADD" and len(inputs) >= 2:
             sibling = self._fmadd_sibling(operation)
             if sibling is not None:
