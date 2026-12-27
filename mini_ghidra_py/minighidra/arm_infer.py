@@ -730,6 +730,117 @@ def _sext_only_width(ssa, span, input_bytes, users) -> int | None:
     return max(widths) if widths else None
 
 
+def _entry_sp_offset(ssa, defs, operand, sp_span) -> int | None:
+    """Offset neto desde el SP de entrada de un operando de direccion, o
+    None. Espejo SSA del tracer del builder (arm_print): slices a su
+    source, COPYs y INT_ADD/INT_SUB con constante; la raiz es cualquier
+    byte de entrada del registro sp."""
+    if sp_span is None or operand is None or not operand.values:
+        return None
+
+    def const_of(op) -> int | None:
+        if op.kind != "constant" or op.constant is None:
+            return None
+        value = int(op.constant)
+        return value - (1 << 64) if value >= (1 << 63) else value
+
+    def trace_value(value_id: int, depth: int = 0) -> int | None:
+        if depth > 8:
+            return None
+        value = ssa.value(value_id)
+        if (
+            value.kind == "input"
+            and value.storage is not None
+            and value.storage.space == "register"
+            and sp_span.offset <= value.storage.offset < sp_span.offset + sp_span.size
+        ):
+            return 0
+        if value.kind == "slice" and value.source is not None:
+            return trace_value(value.source, depth + 1)
+        operation = defs.get(value_id)
+        if operation is None or not operation.inputs:
+            return None
+        if operation.opcode == "COPY":
+            return trace_operand(operation.inputs[0], depth + 1)
+        if operation.opcode in {"INT_ADD", "INT_SUB"} and len(operation.inputs) >= 2:
+            first, second = operation.inputs[0], operation.inputs[1]
+            first_const, second_const = const_of(first), const_of(second)
+            if operation.opcode == "INT_ADD":
+                if second_const is not None:
+                    base = trace_operand(first, depth + 1)
+                    return None if base is None else base + second_const
+                if first_const is not None:
+                    base = trace_operand(second, depth + 1)
+                    return None if base is None else base + first_const
+            elif second_const is not None:
+                base = trace_operand(first, depth + 1)
+                return None if base is None else base - second_const
+        return None
+
+    def trace_operand(op, depth: int = 0) -> int | None:
+        if op is None or not op.values:
+            return None
+        offsets = set()
+        for value_id in op.values:
+            offset = trace_value(value_id, depth)
+            if offset is None:
+                return None
+            offsets.add(offset)
+        return offsets.pop() if len(offsets) == 1 else None
+
+    return trace_operand(operand)
+
+
+def _slot_load_key(ssa, operation, defs, sp_span) -> tuple[int, int] | None:
+    if operation.opcode != "LOAD" or len(operation.inputs) < 1:
+        return None
+    address = (
+        operation.inputs[1]
+        if len(operation.inputs) > 1 and operation.inputs[0].kind == "constant"
+        else operation.inputs[0]
+    )
+    offset = _entry_sp_offset(ssa, defs, address, sp_span)
+    if offset is None or operation.output_value is None:
+        return None
+    width = (ssa.value(operation.output_value).size_bits or 0) // 8
+    return (offset, width) if width > 0 else None
+
+
+def _slot_store_key(ssa, operation, defs, sp_span) -> tuple[int, int] | None:
+    if operation.opcode != "STORE":
+        return None
+    offset = _entry_sp_offset(ssa, defs, operation.memory_write_address, sp_span)
+    width = (operation.memory_write_bits or 0) // 8
+    return (offset, width) if offset is not None and width > 0 else None
+
+
+def _reaching_store_ssa(ssa, defs, sp_span, load_operation):
+    """STORE de slot que alcanza la carga (orden plano hacia atras, sin
+    llamadas/saltos/stores solapantes). Espejo de arm_print."""
+    key = _slot_load_key(ssa, load_operation, defs, sp_span)
+    if key is None:
+        return None
+    for operation in reversed(ssa.operations):
+        if operation.index >= load_operation.index:
+            continue
+        if operation.opcode in {
+            "CALL", "CALLIND", "CALLOTHER", "CBRANCH", "BRANCH", "RETURN",
+        }:
+            return None
+        if operation.opcode != "STORE":
+            continue
+        store_key = _slot_store_key(ssa, operation, defs, sp_span)
+        if store_key is None:
+            return None
+        if store_key == key:
+            return operation
+        off, width = key
+        soff, swidth = store_key
+        if soff < off + width and off < soff + swidth:
+            return None
+    return None
+
+
 def _integer_register_parameters(
     registers: dict[str, SleighVarnode],
     input_bytes: set[int],
@@ -773,6 +884,167 @@ def _integer_register_parameters(
         for site in ssa.return_sites:
             for _family, operand in site.register_values:
                 ssa_return_ids.update(operand.values)
+    # Plegado store->load de slots (espejo del builder): cargas cuyo valor
+    # viene de un STORE alcanzante se atribuyen al registro almacenado
+    # para tipar el parametro (`str x0,[sp,#8]; ldr x1,[sp,#8]; add x0,
+    # x1,#1` -> `long param_1`, verdad Ghidra 12.2), y un parametro cuyo
+    # unico uso es un store a un slot sin cargas no es parametro
+    # (`str x0,[sp,#8]; ret` -> `void fn(void)`).
+    forwarded_load_ids: dict[int, set[int]] = {}
+    dead_store_indexes: set[int] = set()
+    if ssa is not None:
+        sp_span = registers.get("sp")
+        if sp_span is not None:
+            slice_children: dict[int, list[int]] = {}
+            for value in ssa.values:
+                if value.kind == "slice" and value.source is not None:
+                    slice_children.setdefault(value.source, []).append(
+                        value.identifier
+                    )
+            loads_by_key: dict[tuple[int, int], list] = {}
+            slot_stores: list[tuple[tuple[int, int], object]] = []
+            for operation in ssa.operations:
+                if operation.opcode == "LOAD":
+                    key = _slot_load_key(ssa, operation, defs_by_output, sp_span)
+                    if key is not None:
+                        loads_by_key.setdefault(key, []).append(operation)
+                elif operation.opcode == "STORE":
+                    key = _slot_store_key(ssa, operation, defs_by_output, sp_span)
+                    if key is not None:
+                        slot_stores.append((key, operation))
+            phi_incoming_ids: set[int] = set()
+            for operation in ssa.operations:
+                if operation.opcode == "MULTIEQUAL":
+                    for operand in operation.inputs:
+                        phi_incoming_ids.update(operand.values)
+
+            return_register_ids: set[int] = set()
+            if slots:
+                for site in ssa.return_sites:
+                    for family, operand in site.register_values:
+                        if family == slots[0]:
+                            return_register_ids.update(operand.values)
+
+            def _load_value_live(output_id: int) -> bool:
+                # Viva si un uso no-RETURN (siguiendo COPYs de registro y
+                # slices) la consume, o si llega al registro de retorno
+                # (primer slot): el snapshot RETURN de otros registros
+                # no cuenta (`ldr x1,[sp]; ret` es carga muerta;
+                # `ldr x0,[sp,#8]; ret` es el valor devuelto).
+                seen = {output_id}
+                stack = [output_id]
+                while stack:
+                    current = stack.pop()
+                    if (
+                        current in phi_incoming_ids
+                        or current in return_register_ids
+                    ):
+                        return True
+                    for user in ssa_users.get(current, ()):
+                        if isinstance(user, int) or hasattr(
+                            user, "identifier"
+                        ):
+                            continue
+                        opcode = getattr(user, "opcode", None)
+                        if opcode == "RETURN":
+                            continue
+                        if opcode in {"COPY", "SUBPIECE"} and (
+                            user.output_value is not None
+                        ):
+                            if user.output_value not in seen:
+                                seen.add(user.output_value)
+                                stack.append(user.output_value)
+                            continue
+                        return True
+                    for child in slice_children.get(current, ()):
+                        if child not in seen:
+                            seen.add(child)
+                            stack.append(child)
+                return False
+
+            for key, operation in slot_stores:
+                slot_loads = loads_by_key.get(key)
+                if not slot_loads:
+                    dead_store_indexes.add(operation.index)
+                elif all(
+                    not _load_value_live(load.output_value)
+                    for load in slot_loads
+                ):
+                    # La unica carga del slot alimenta un valor muerto
+                    # (p.ej. `str x0,[sp]; ldr x1,[sp]; ret` -> el store
+                    # no tiene efecto observable).
+                    dead_store_indexes.add(operation.index)
+            for loads in loads_by_key.values():
+                for load in loads:
+                    store = _reaching_store_ssa(
+                        ssa, defs_by_output, sp_span, load
+                    )
+                    if store is None:
+                        continue
+                    seeds = {load.output_value} | set(load.output_parts or ())
+                    frontier = list(seeds)
+                    while frontier:
+                        current = frontier.pop()
+                        for child in slice_children.get(current, ()):
+                            if child not in seeds:
+                                seeds.add(child)
+                                frontier.append(child)
+                    forwarded_load_ids.setdefault(store.index, set()).update(seeds)
+
+    def _consuming_stores(seed_ids):
+        """(stores que consumen los valores tras COPYs/slices, escapa)."""
+        seen = set(seed_ids)
+        stack = list(seed_ids)
+        stores: set[int] = set()
+        escape = False
+        while stack:
+            value_id = stack.pop()
+            for user in ssa_users.get(value_id, ()):
+                if isinstance(user, int):
+                    continue
+                if hasattr(user, "source") and hasattr(user, "identifier"):
+                    if user.identifier not in seen:
+                        seen.add(user.identifier)
+                        stack.append(user.identifier)
+                    continue
+                opcode = getattr(user, "opcode", None)
+                if opcode == "STORE":
+                    if user.memory_write_value is not None and any(
+                        v in seen for v in user.memory_write_value.values
+                    ):
+                        stores.add(user.index)
+                    else:
+                        escape = True
+                elif opcode in {"COPY", "SUBPIECE"} and (
+                    user.output_value is not None
+                ):
+                    if user.output_value not in seen:
+                        seen.add(user.output_value)
+                        stack.append(user.output_value)
+                else:
+                    escape = True
+        return stores, escape
+
+    dead_only_flags: dict[int, bool] = {}
+    if ssa is not None:
+        for reg_index, register in enumerate(slots):
+            ids = value_ids_by_register.get(register, set())
+            if not ids:
+                continue
+            stores_hit, escaped = _consuming_stores(ids)
+            dead_only_flags[reg_index] = bool(
+                stores_hit
+                and not escaped
+                and stores_hit <= dead_store_indexes
+            )
+    last_kept_slot = max(
+        (
+            i
+            for i, seen_slot in enumerate(observed)
+            if seen_slot and not dead_only_flags.get(i, False)
+        ),
+        default=-1,
+    )
     for index, register in enumerate(slots):
         if index > highest:
             break
@@ -780,13 +1052,41 @@ def _integer_register_parameters(
         span = registers.get(register)
         slot_bytes = span.size if span is not None else (8 if any(
             name.startswith("x") for name in slots) else 4)
+        if dead_only_flags.get(index, False) and index > last_kept_slot:
+            # Parametro cuyo unico uso es un store muerto a un slot sin
+            # cargas: Ghidra no lo declara (solo slots finales; un hueco
+            # intermedio se conserva por orden ABI).
+            continue
         value_ids = value_ids_by_register.get(register, set())
         users = (
             _user_opcodes(ssa, value_ids, ssa_users, ssa_return_ids)
             if ssa is not None
             else set()
         )
-        if not observed[index] or (ssa is not None and not users):
+        # Usos efectivos a traves del plegado store->load del slot.
+        forwarded_ids: set[int] = set()
+        forwarded_semantic: set[str] = set()
+        if ssa is not None and value_ids:
+            consuming, _escaped = _consuming_stores(value_ids)
+            for store_index in consuming:
+                forwarded_ids.update(forwarded_load_ids.get(store_index, set()))
+            forwarded_ids -= value_ids
+            if forwarded_ids:
+                forwarded_semantic = _user_opcodes(
+                    ssa, forwarded_ids, ssa_users, ssa_return_ids
+                ) - {"STORE", "RETURN", "LOAD"}
+        coverage_width = (
+            1
+            if coverage <= 1
+            else 2
+            if coverage == 2
+            else 4
+            if coverage <= 4
+            else slot_bytes
+        )
+        if not observed[index] or (
+            ssa is not None and not users and not forwarded_semantic
+        ):
             # Ghidra tipa un slot nunca leido como undefinedN (verdad Ghidra
             # 12.2: `int a64_loop(undefined8 param_1, int param_2)`).
             slot_type = f"undefined{slot_bytes}"
@@ -806,6 +1106,32 @@ def _integer_register_parameters(
                 width = slot_bytes
             unsigned = _value_is_unsigned(ssa, value_ids, defs_by_output)
             slot_type = _signed_type_name(width, not unsigned)
+            folded_unsigned = (
+                _value_is_unsigned(ssa, forwarded_ids, defs_by_output)
+                if forwarded_ids
+                else unsigned
+            )
+            if forwarded_semantic and forwarded_semantic <= {
+                "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "COPY", "SUBPIECE",
+            }:
+                # El valor llega al slot y se consume como numerico
+                # directo: tipo firmado del ancho leido (el span de la
+                # lectura, no el tamano del registro: `str x0,[sp,#8];
+                # ldr w1,[sp,#8]; ...` tipa `int param_1`), recortado
+                # por el ancho del store si es menor.
+                read_width = _span_read(span, input_bytes)
+                effective = (
+                    1
+                    if read_width <= 1
+                    else 2
+                    if read_width == 2
+                    else 4
+                    if read_width <= 4
+                    else slot_bytes
+                )
+                if store_width is not None:
+                    effective = min(effective, store_width)
+                slot_type = _signed_type_name(effective, not folded_unsigned)
             store_width = (
                 _store_only_width(ssa, span, input_bytes, ssa_users)
                 if ssa is not None

@@ -495,6 +495,7 @@ class ArmArtifactsBuilder:
         self._stack_uses: dict[tuple[int, int], str] = {}
         self._stack_var_types: dict[str, str] = {}
         self._collect_stack_slots()
+        self._collect_dead_slot_stores()
         self._phis = [
             phi
             for block in self.ssa.blocks
@@ -886,6 +887,129 @@ class ArmArtifactsBuilder:
             # alimenta un ADD, verdad Ghidra 12.2).
             return signed_names[var_bytes]
         return None
+
+    def _block_maps(self) -> tuple[dict[int, object], dict[object, list]]:
+        cached = getattr(self, "_block_maps_cache", None)
+        if cached is None:
+            by_index: dict[int, object] = {}
+            by_block: dict[object, list] = {}
+            for block in self.ssa.blocks:
+                by_block[block.identifier] = list(block.operations)
+                for operation in block.operations:
+                    by_index[operation.index] = block.identifier
+            cached = (by_index, by_block)
+            self._block_maps_cache = cached
+        return cached
+
+    def _load_slot_key(self, operation) -> tuple[int, int] | None:
+        """(offset neto, ancho) si el LOAD lee un slot de stack."""
+        if operation.opcode != "LOAD" or len(operation.inputs) < 1:
+            return None
+        address = (
+            operation.inputs[1]
+            if len(operation.inputs) > 1 and operation.inputs[0].kind == "constant"
+            else operation.inputs[0]
+        )
+        traced = self._trace_stack_offset(address)
+        if traced is None or operation.output_value is None:
+            return None
+        width = (self.ssa.value(operation.output_value).size_bits or 0) // 8
+        if width <= 0:
+            return None
+        return (traced[0], width)
+
+    def _store_slot_key(self, operation) -> tuple[int, int] | None:
+        if operation.opcode != "STORE":
+            return None
+        traced = self._trace_stack_offset(operation.memory_write_address)
+        width = (operation.memory_write_bits or 0) // 8
+        if traced is None or width <= 0:
+            return None
+        return (traced[0], width)
+
+    def _reaching_slot_store(self, load_operation):
+        """STORE de slot cuyo valor alcanza la carga siguiendo el orden
+        plano de ops hacia atras (sin llamadas, saltos ni stores
+        solapantes de por medio), o None. Los micro-bloques IMARK del
+        p-code parten store y load en bloques distintos, asi que el
+        alcance no es por bloque SSA sino por el flujo lineal."""
+        key = self._load_slot_key(load_operation)
+        if key is None:
+            return None
+        for operation in reversed(self.ssa.operations):
+            if operation.index >= load_operation.index:
+                continue
+            opcode = operation.opcode
+            if opcode in {"CALL", "CALLIND", "CALLOTHER", "CBRANCH", "BRANCH", "RETURN"}:
+                return None
+            if opcode != "STORE":
+                continue
+            store_key = self._store_slot_key(operation)
+            if store_key is None:
+                # Store a memoria no trazada: puede aliasar el slot.
+                return None
+            if store_key == key:
+                return operation
+            # Solape parcial con el slot buscado invalida el valor.
+            off, width = key
+            soff, swidth = store_key
+            if soff < off + width and off < soff + swidth:
+                return None
+        return None
+
+    def _forwarded_store_operand(self, load_operation, bits: int):
+        store = self._reaching_slot_store(load_operation)
+        if store is None or store.memory_write_value is None:
+            return None
+        if store.index in getattr(self, "_unaff_store_indexes", set()):
+            # El slot unaff_* se lee como la variable salvada, no como el
+            # registro: `return unaff_x30;`, no `return x30_in;`.
+            return None
+        return self._operand_expr(store.memory_write_value, bits)
+
+    def _collect_dead_slot_stores(self) -> None:
+        """Stores a slot muertos: sin cargas del slot, o todas plegadas
+        desde este store. Se suprimen (verdad Ghidra 12.2: `str
+        x0,[sp,#8]; ret` -> `void fn(void)`, sin slot ni parametro en
+        el cuerpo; el parametro lo elimina la inferencia)."""
+        self._dead_slot_store_indexes: set[int] = set()
+        loads_by_key: dict[tuple[int, int], list] = {}
+        stores: list[tuple] = []
+        for operation in self.ssa.operations:
+            if operation.opcode == "LOAD":
+                key = self._load_slot_key(operation)
+                if key is not None:
+                    loads_by_key.setdefault(key, []).append(operation)
+            elif operation.opcode == "STORE":
+                key = self._store_slot_key(operation)
+                if key is not None:
+                    stores.append((key, operation))
+        for key, store in stores:
+            slot_loads = loads_by_key.get(key, [])
+            if not slot_loads:
+                self._dead_slot_store_indexes.add(store.index)
+                continue
+            if store.index in self._unaff_store_indexes:
+                continue
+            if all(
+                self._reaching_slot_store(load) is store for load in slot_loads
+            ):
+                self._dead_slot_store_indexes.add(store.index)
+        # Slots cuyas cargas se pliegan todas: ni declaracion (el nombre
+        # in_stack_* no aparece en la salida). Los unaff_* no se pliegan.
+        self._stack_forwarded_names: set[str] = set()
+        for key, slot_loads in loads_by_key.items():
+
+            def _is_forwarded(load) -> bool:
+                store = self._reaching_slot_store(load)
+                return store is not None and (
+                    store.index not in self._unaff_store_indexes
+                )
+
+            if slot_loads and all(_is_forwarded(load) for load in slot_loads):
+                use = self._stack_uses.get(key)
+                if use:
+                    self._stack_forwarded_names.add(use.split(".")[0])
 
     def _stack_use_for_expr(self, address, width_bytes: int) -> str | None:
         """Texto ``in_stack_*``/``local_*``/``unaff_*`` si la direccion
@@ -1649,6 +1773,14 @@ class ArmArtifactsBuilder:
             low = self._operand_expr(inputs[1], 0)
             return _concat(high, low, low.bits or 0)
         if opcode == "LOAD" and inputs:
+            # Plegado store->load de slot de stack: si un STORE al mismo
+            # (offset, ancho) alcanza esta carga en el bloque sin
+            # llamadas ni stores solapantes de por medio, el valor es el
+            # del store (verdad Ghidra 12.2: `str x0,[sp,#8]; ldr
+            # x0,[sp,#8]; ret` -> `return param_1;`).
+            forwarded = self._forwarded_store_operand(operation, bits)
+            if forwarded is not None:
+                return forwarded
             address = self._operand_expr(inputs[-1], self.bits)
             return _Expr("load", None, (address,), bits)
         if opcode in {"INT_CARRY", "INT_SCARRY", "INT_SBORROW"} and len(inputs) >= 2:
@@ -1883,6 +2015,10 @@ class ArmArtifactsBuilder:
                 # variable declarada ya lleva el valor del registro
                 # salvado (verdad Ghidra 12.2, frame_two/frame_x30).
                 if operation.index in getattr(self, "_unaff_store_indexes", set()):
+                    return
+                if operation.index in getattr(
+                    self, "_dead_slot_store_indexes", set()
+                ):
                     return
                 pointer = self._operand_expr(inputs[1], self.bits)
                 value = self._operand_expr(inputs[2], 0)
@@ -2637,7 +2773,9 @@ class ArmArtifactsBuilder:
         # conversor PrintC renderiza in_stack_* en todo acceso: la
         # declaracion sale de los slots con cargas (o de los tokens del
         # texto, para un store impreso a un slot sin cargas).
-        stack_names = set(getattr(self, "_stack_loaded_names", set()))
+        stack_names = set(getattr(self, "_stack_loaded_names", set())) - set(
+            getattr(self, "_stack_forwarded_names", set())
+        )
         for var_name, type_name in sorted(self._stack_var_types.items()):
             if (var_name in used or var_name in stack_names) and (
                 var_name not in declared

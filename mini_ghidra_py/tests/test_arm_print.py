@@ -78,9 +78,11 @@ class ArmPrintC(unittest.TestCase):
         # redundante al stack frame se elimina (delta de sobre-siembra
         # documentado en DIFFERENTIAL.md, backlog); el assert conserva la
         # forma del cast fiel.
-        # El slot de frame se imprime con su nombre `local_10` (offset
-        # neto -0x10 en hex de Ghidra), no como deref de entry_sp.
-        self.assertIn("local_10 = param_1;", printed)
+        # El store->load se pliega y la carga es muerta: Ghidra 12.2
+        # imprime exactamente `void entry(void) { return; }` (sin
+        # parametro ni slot), y el motor ahora tambien.
+        self.assertIn("void entry(void)", printed)
+        self.assertNotIn("local_10", printed)
         self.assertIn("return", printed)
 
     def test_arm32_prints_through_same_engine(self) -> None:
