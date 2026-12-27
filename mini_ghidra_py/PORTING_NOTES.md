@@ -2278,3 +2278,6 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   exigir todos-los-productores-uint) rompe signum o popcnt sin
   ganar switchv: la regla de Ghidra es de union de varnodes en el
   phi, no alcanzable con evidencia por opcodes.
+- `mkpair` (cuerpo OK, firma no): el SSA ni contiene los STOREs del
+  struct devuelto via x8; x0 solo alimenta el ADD muerto, Ghidra no
+  declara parametro y mini si (`void mkpair(long param_1)`).
