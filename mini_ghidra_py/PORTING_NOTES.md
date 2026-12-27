@@ -2091,3 +2091,17 @@ erróneos y se rehizo):
   solo aritmética genérica/comparación con signo (vía COPY/ZEXT) se
   tipa con signo (`*(int *)(param_1 + 0x10)`), propagación del
   consumidor como en `DataTypeAnalysis`. Total: 74/78 exactas.
+-batch8 (división, csel, float): `madd` exacto ya. Restos
+  documentados: (1) `csel`/división con guarda — la semántica SLEIGH
+  expande a CBRANCH+phi de merge y el builder imprime el phi con los
+  entrantes mal resueltos (`phi(param_1,param_1)`, `phi(param_1,0)`)
+  sin estructurar el `if` que Ghidra imprime (`if (p2 != 0) { p1 =
+  p3; }`, división guardada con `iVar1 = 0; if (...) {...}`); (2)
+  cuerpo float: firma exacta (`float param_1/param_2` secuencial,
+  ops `FLOAT_*` en `_BINARY_OPS`) pero el cuerpo nombra `z0_in` y el
+  snapshot de retorno no colapsa a la expresión float
+  (`v8 = ...; return x0_in;` vs `return param_1 + param_2;`).
+  `cbz_early` de la sonda era un artefacto (salto a relleno) y se
+  descarta. Total acumulado: 73/79 sondas útiles exactas (fallan
+  `loop_sum`, `ldrb_lt0`, `csel_eq`, `sdiv_w`, `udiv_w` y el cuerpo
+  de `fadd_s`).

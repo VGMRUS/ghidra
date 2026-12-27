@@ -74,6 +74,10 @@ _BINARY_OPS = {
     "BOOL_AND": "land",
     "BOOL_OR": "lor",
     "BOOL_XOR": "ne",
+    "FLOAT_ADD": "add",
+    "FLOAT_SUB": "sub",
+    "FLOAT_MULT": "mul",
+    "FLOAT_DIV": "div",
 }
 
 # Opcodes cuyo TypeOp tiene inherits_sign (typeop.cc addlflags).  Un

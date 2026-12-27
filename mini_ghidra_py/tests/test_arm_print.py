@@ -330,6 +330,16 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertIn("*(int *)(param_1 + 0x14)", printed)
         self.assertNotIn("0x10U", printed)
 
+    def test_float_parameters_use_sequential_param_names(self) -> None:
+        # fadd s0,s0,s1; ret — verdad Ghidra 12.2 (firma): `float
+        # fn(float param_1,float param_2)`; los parametros float de
+        # AAPCS64 se numeran param_N secuencial, no float_param_N.
+        # (El cuerpo float tiene brecha conocida: snapshot de retorno
+        # y nombrado de registros vectoriales, ver PORTING_NOTES.)
+        printed = self.analyze("0028211ec0035fd6")
+        self.assertIn("float entry(float param_1,float param_2)", printed)
+        self.assertNotIn("float_param_", printed)
+
     def test_store_only_parameter_narrows_to_store_width(self) -> None:
         # strb w1,[x0,#3]; ret — verdad Ghidra 12.2: `void fn(long
         # param_1,undefined1 param_2) { *(undefined1 *)(param_1 + 3) =

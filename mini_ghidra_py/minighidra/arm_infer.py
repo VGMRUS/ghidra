@@ -1531,14 +1531,30 @@ def _build_parameters(
             global_evidence.add("softfp-stack-slot-order-approximated")
 
     integer_index = sum(1 for spec in specs if spec["name"].startswith("param_"))
+    # Ghidra numera los parametros float/vectores de AAPCS64 como
+    # param_N secuencial junto a los enteros (verdad Ghidra 12.2:
+    # `float fn(float param_1,float param_2)` para `fadd s0,s0,s1`),
+    # no float_param_N. Se renombra al construir respetando el orden
+    # de specs (enteros primero, despues vectores).
+    has_vector_specs = any(
+        spec["name"].startswith("float_param_") for spec in specs
+    )
+    has_integer_specs = any(
+        spec["name"].startswith("param_") and spec.get("read")
+        for spec in specs
+    )
+    param_counter = integer_index
     parameters: list[FunctionParameter] = []
     for spec in specs:
         evidence = set(spec.get("evidence", ()))
         confidence = spec.get("confidence")
         name = spec["name"]
+        if name.startswith("float_param_"):
+            param_counter += 1
+            name = f"param_{param_counter}"
         if name.startswith("stack@"):
-            name = f"param_{integer_index + 1}"
-            integer_index += 1
+            param_counter += 1
+            name = f"param_{param_counter}"
             confidence = 0.6 if confidence is None else confidence
         elif not spec.get("read"):
             confidence = 0.2 if confidence is None else confidence
@@ -1572,14 +1588,10 @@ def _build_parameters(
             )
         )
 
-    has_integer = any(
-        parameter.name.startswith("param_")
-        and "positional-gap-retained-for-ABI-order" not in parameter.evidence
-        for parameter in parameters
-    )
-    has_vector = any(
-        parameter.name.startswith("float_param_") for parameter in parameters
-    )
+    # Calculados desde los specs previos al renombrado float_param_->param_
+    # (tras renombrar, todo parametro empieza por param_).
+    has_integer = has_integer_specs
+    has_vector = has_vector_specs
     has_stack = any(
         "ssa-stack-load" in evidence for evidence in (parameter.evidence for parameter in parameters)
     )
