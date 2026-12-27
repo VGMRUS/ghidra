@@ -2351,3 +2351,11 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   `BlockWhileDo::findLoopVariable/testTerminal/testIterateForm`
   (block.cc:3279-3560) y `emitForLoop` (printc.cc:3115), capa
   PcodeOp de la que mini carece en su grafo textual (hoy DoWhile).
+  Verificado en la hora 5: ni `ruleBlockWhileDo` (blockaction.cc:
+  1526, puerto identico en mini) ni ninguna otra regla crea el
+  WhileDo desde los bloques [guard][autobucle][exit] de popcnt, y
+  no hay accion de rotacion de bucles en coreaction: el origen
+  tiene que estar en el marcado de inicios de bloque de la capa
+  pcode (flow.cc `splitBasic`/translate), que en mini sustituye el
+  agrupado por bloques maquina del builder. Pendiente de evidencia
+  (con Ghidra en vivo) antes de tocar el agrupado.
