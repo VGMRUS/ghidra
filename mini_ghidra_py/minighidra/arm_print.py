@@ -509,6 +509,45 @@ def _fold_empty_if_phi_return(body: list[str]) -> tuple[list[str], str | None, t
     return lines, new_return_type, removed
 
 
+def _fold_float_single_use_return(body: list[str]) -> list[str]:
+    """Pliega ``vN = EXPR; return vN;`` a ``return EXPR;`` (retorno float).
+
+    Ghidra no materializa un local float de un solo uso que solo
+    alimenta elreturn (`return param_1 + param_2;` para un `fadd s0,
+    s0, s1`): el valor del snapshot vectorial se inlinea en el
+    return.  Solo el patron adyacente con nombre usado exactamente
+    en esas dos lineas; el resto de formas queda intacto.
+    """
+    lines = list(body)
+    index = 0
+    while index + 1 < len(lines):
+        assign_match = re.fullmatch(
+            r"(?:/\* 0x[0-9a-fA-F]+ \*/ )?([A-Za-z_][A-Za-z0-9_]*) = (.+);",
+            lines[index].strip(),
+        )
+        return_match = re.fullmatch(
+            r"(/\* 0x[0-9a-fA-F]+ \*/ )?return ([A-Za-z_][A-Za-z0-9_]*);",
+            lines[index + 1].strip(),
+        )
+        if assign_match and return_match:
+            name = assign_match.group(1)
+            expr = assign_match.group(2).strip()
+            if (
+                name == return_match.group(2)
+                and not re.search(rf"\b{re.escape(name)}\b", expr)
+                and sum(
+                    len(re.findall(rf"\b{re.escape(name)}\b", line))
+                    for line in lines
+                )
+                == 2
+            ):
+                prefix = return_match.group(1) or ""
+                lines[index:index + 2] = [f"{prefix}return {expr};"]
+                continue
+        index += 1
+    return lines
+
+
 class ArmArtifactsBuilder:
     """Recover one ARM function into printer-ready ``DecompileArtifacts``."""
 
@@ -2834,6 +2873,26 @@ class ArmArtifactsBuilder:
             _name, operand = site.register_values[0]
             ret_width = self.bits
             ret_type = self.signature.return_type
+            if ret_type in {"float", "double"}:
+                # El valor devuelto vive en el snapshot del primer
+                # registro vectorial (v0/s0/d0 -> arm_vec0), no en x0:
+                # `return x0_in` era el input entero sin escribir.
+                for fam_name, fam_operand in site.register_values:
+                    if fam_name == "arm_vec0":
+                        operand = fam_operand
+                        break
+                ret_width = 32 if ret_type == "float" else 64
+                # El snapshot vectorial es el q0 completo (16 bytes):
+                # el retorno escalar usa solo los 4/8 bajos; sin el
+                # recorte `_operand_expr` reensambla la torre de 128
+                # bits entera.
+                keep = ret_width // 8
+                if len(operand.values) > keep:
+                    from dataclasses import replace as _dc_replace
+
+                    operand = _dc_replace(
+                        operand, values=operand.values[:keep], size_bits=ret_width
+                    )
             if ret_type.startswith(("uint", "int")) and ret_type.endswith("_t"):
                 digits = ret_type[4:-2] if ret_type.startswith("uint") else ret_type[3:-2]
                 try:
@@ -2943,6 +3002,8 @@ class ArmArtifactsBuilder:
             if call_records:
                 self.calls.setdefault(start, []).extend(call_records)
             block_lines = [self._symbolize_globals(line) for line in block_lines]
+            if self.signature.return_type in {"float", "double"}:
+                block_lines = _fold_float_single_use_return(block_lines)
             body.extend(block_lines)
             self._block_terminator(ssa_blocks, body, block_starts, next_start)
             statements_by_block[start] = [
