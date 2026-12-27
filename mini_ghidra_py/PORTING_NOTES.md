@@ -2258,12 +2258,11 @@ Cierre hora 4: exactas 17/47, firma 30/47, cuerpo 18/47; batch8
   15/15, batch5 10/10, batch6 6/6, batch7 5/5, batch8 4/6.
 - Suite completa identica a la baseline preexistente (23F) en
   cada incremento; ARM: 143 passed.
-- Firmas restantes (19): arrmax (pointee ulong por union),
+- Firmas restantes (17): arrmax (pointee ulong por union),
   atomic_add/cas (prototipos), bitmask/divconst/clz2 (anchos y
   division por constante magica), call_ext/call_fp/tail_wrap
-  (quirks de prototipos del vivo), clampi (cuerpo; firma int ya
-  OK en rondas previas), fib (param uint vs int en el vivo),
-  fsum/memset_fwd (bucles NEON), glob_inc (retorno fantasma),
-  mkpair (firma min `void mkpair(long)` vs vivo `void mkpair(void)`),
-  popcnt (cuerpo de bucle), storefields (param undefined4 +
-  casts cortos), strchr2, switchv (retorno int del vivo).
+  (quirks de prototipos del vivo), fib (param uint vs int en el
+  vivo), fsum/memset_fwd (bucles NEON), glob_inc (retorno
+  fantasma), mkpair (firma min `void mkpair(long)` vs vivo
+  `void mkpair(void)`), storefields (param undefined4 + casts
+  cortos), strchr2, switchv (retorno int del vivo).
