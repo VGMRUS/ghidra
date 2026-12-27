@@ -2323,6 +2323,66 @@ class ArmArtifactsBuilder:
                     return (defin, idx)
         return None
 
+    def _magic_div7_operand(self, left: _Expr, right: _Expr) -> _Expr | None:
+        """Operando de la expansion de division con signo por 7.
+
+        Patron (divconst): ``(X >>s 2) + (uint(X) >> 31)`` con
+        ``X = param + ((magic * param) >>u 32)`` y
+        ``magic = 0x92492493`` (la constante de la secuencia `smull`
+        para /7).  Devuelve el operando `param` sin casts si el
+        patron casa en ambos lados; si no, None.
+        """
+
+        def peel(expr):
+            while (
+                expr is not None
+                and expr.kind in {"cast", "trunc", "sext", "zext"}
+                and expr.args
+            ):
+                expr = expr.args[0]
+            return expr
+
+        def is_op(expr, value) -> bool:
+            return (
+                expr is not None
+                and expr.kind == "op"
+                and expr.value == value
+                and len(expr.args) == 2
+            )
+
+        def const_val(expr) -> int | None:
+            expr = peel(expr)
+            if expr is not None and expr.kind in {"const", "const_unsigned"}:
+                return int(expr.value or 0)
+            return None
+
+        left_p = peel(left)
+        right_p = peel(right)
+        if not (is_op(left_p, "ashr") and const_val(left_p.args[1]) == 2):
+            return None
+        if not (is_op(right_p, "lshr") and const_val(right_p.args[1]) == 31):
+            return None
+        inner_left = peel(left_p.args[0])
+        inner_right = peel(right_p.args[0])
+        if not (is_op(inner_left, "add") and is_op(inner_right, "add")):
+            return None
+        if inner_left != inner_right and self.engine._render(
+            inner_left
+        ) != self.engine._render(inner_right):
+            return None
+        shift = peel(inner_left.args[1])
+        if not (is_op(shift, "lshr") and const_val(shift.args[1]) == 32):
+            return None
+        mul = peel(shift.args[0])
+        if not is_op(mul, "mul"):
+            return None
+        if not any(
+            value is not None and (value & 0xFFFFFFFF) == 0x92492493
+            for value in (const_val(arg) for arg in mul.args)
+        ):
+            return None
+        return peel(inner_left.args[0])
+
     def _operation_expr(self, operation, bits: int) -> _Expr:
         """Expression tree for the operation's right-hand side.
 
@@ -2386,6 +2446,16 @@ class ArmArtifactsBuilder:
         if opcode in _BINARY_OPS and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
+            if opcode == "INT_ADD":
+                dividend = self._magic_div7_operand(left, right)
+                if dividend is not None:
+                    # Division con signo por constante via multiplicacion
+                    # magica (`smull` + shifts): Ghidra imprime la
+                    # division (`return param_1 / 7;`, verdad Ghidra 12.2
+                    # sobre divconst), no la torre de shifts.
+                    return _binary(
+                        "sdiv", dividend, _Expr("const", 7, (), bits), bits
+                    )
             if (
                 opcode == "INT_ADD"
                 and right.kind == "const"
