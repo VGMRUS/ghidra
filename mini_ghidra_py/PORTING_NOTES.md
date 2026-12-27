@@ -2253,7 +2253,7 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
 - Descartado al cierre: parametro <=4B sin evidencia de signo ->
   `undefinedN` (probarlo rompe storefields al reves: exactas
   17->15; el `int` por defecto manda en el resto del corpus).
-### Cierre hora ARM 4 — evidencia final (2026-12-27 21:19 UTC, HEAD 0cd75c8a; firma 31/47 tras el ajuste ZEXT de f7d0a788)
+### Cierre hora ARM 4 — evidencia final (2026-12-27 21:19 UTC, HEAD al cierre de la hora (ver git log); firma 31/47 tras el ajuste ZEXT de f7d0a788)
 - Censo ARM: 17/47 exactas, 31/47 firmas, 18/47 cuerpos
   (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
   i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
