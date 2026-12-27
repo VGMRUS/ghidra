@@ -1534,6 +1534,11 @@ class ArmArtifactsBuilder:
         (``param_1 + 2U`` prints at every read site in the Ghidra truth
         dumps), and a load with no clobbering store or call between its
         definition and its last read inlines the same way.
+        Afterwards the ActionMarkExplicit phase below
+        (``processMultiplier``, coreaction.cc:3286) forces back to
+        explicit multi-use values whose expanded tree would
+        duplicate more than ``max_term_duplication`` terms at every
+        read site (``bswap32``'s two-use OR intermediate).
         """
         use_count: dict[int, int] = {}
         use_addresses: dict[int, list[int]] = {}

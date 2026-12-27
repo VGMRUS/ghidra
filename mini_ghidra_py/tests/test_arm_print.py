@@ -76,6 +76,22 @@ class ArmPrintC(unittest.TestCase):
         self.assertIn("param_1 / param_2", printed)
         self.assertNotIn("phi(", printed)
 
+    def test_bswap32_intermediate_materializes(self) -> None:
+        # rev w0, w0; ret -- la semantica SLEIGH de REV expande a
+        # AND/SHIFT/OR; el OR intermedio alimenta dos shifts (doble
+        # uso).  ActionMarkExplicit::processMultiplier (coreaction.cc:
+        # 3286; max_term_duplication=2) lo fuerza explicito por
+        # terminos duplicados si se inlina, y Ghidra imprime el
+        # temporal materializado en vez de repetir la expresion en
+        # el return (verdad viva: `uVar1 >> 0x10 | uVar1 << 0x10`).
+        analyzer = self.analyze(bytes.fromhex("0008c05ac0035fd6"), "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn(
+            "uVar1 = (param_1 & 0xff00ff00) >> 8 | (param_1 & 0xff00ff) << 8;",
+            printed,
+        )
+        self.assertIn("return uVar1 >> 0x10 | uVar1 << 0x10;", printed)
+
     def test_stack_frame_stores_reference_parameters(self) -> None:
         # sub sp, sp, #16; str x0, [sp]; ldr x1, [sp]; add sp, sp, #16; ret
         code = bytes.fromhex("ff4300d1e00300f9e10340f9ff430091c0035fd6")
