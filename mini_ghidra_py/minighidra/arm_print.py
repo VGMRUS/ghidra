@@ -3484,6 +3484,97 @@ class ArmArtifactsBuilder:
             is_thunk=False,
         )
 
+    def _producer_signedness(self, value_id, seen=None):
+        """Signo del productor de un valor SSA (True/False/None).
+
+        INT_SDIV/INT_SREM/INT_SEXT producen con signo; INT_DIV/INT_REM/
+        INT_ZEXT sin signo; la aritmetica sigue a su primer operando y
+        los phis a sus entrantes (slices transparentes).  Es la base del
+        tipo de declaracion del local (Ghidra declara `int iVar1;` para
+        el phi de la guarda de sdiv y `uint uVar1;` para el de udiv).
+        """
+        if seen is None:
+            seen = set()
+        if value_id in seen or len(seen) > 24:
+            return None
+        seen.add(value_id)
+        value = self.ssa.value(value_id)
+        if value is None:
+            return None
+        if value.kind == "slice" and value.source is not None:
+            return self._producer_signedness(value.source, seen)
+        for phi in self._phis:
+            if phi.output_value == value_id:
+                results = [
+                    self._producer_signedness(v, seen) for _b, v in phi.incoming
+                ]
+                if any(r is True for r in results):
+                    return True
+                if any(r is False for r in results):
+                    return False
+                return None
+        operation = self._defs.get(value_id)
+        if operation is None:
+            return None
+        if operation.opcode in {"INT_SDIV", "INT_SREM", "INT_SEXT"}:
+            return True
+        if operation.opcode in {"INT_DIV", "INT_REM", "INT_ZEXT"}:
+            return False
+        if operation.opcode in {
+            "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "INT_2COMP", "COPY",
+        } and operation.inputs:
+            for v in operation.inputs[0].values:
+                result = self._producer_signedness(v, seen)
+                if result is not None:
+                    return result
+        return None
+
+    def _local_decl_type(self, name: str, width: int) -> str:
+        """Tipo de declaracion Ghidra (BuiltIn) para un local `vN`/phi.
+
+        Ghidra declara `int`/`uint`/`long`/`ulong` (nunca `uint32_t`):
+        el signo sale del productor del valor (sdiv -> int, udiv ->
+        uint); sin productor concluyente manda el tipo de retorno si
+        es entero; las ops FLOAT_* declaran float/double.
+        """
+        signed = None
+        group = next(
+            (g for g in self._phi_groups if g["name"] == name), None
+        )
+        if group is not None:
+            results = [
+                self._producer_signedness(v)
+                for run in group["incoming"]
+                for v in run[:1]
+            ]
+            if any(r is True for r in results):
+                signed = True
+            elif any(r is False for r in results):
+                signed = False
+        elif name.startswith("v") and name[1:].isdigit():
+            vid = int(name[1:])
+            operation = self._defs.get(vid)
+            if operation is not None and operation.opcode.startswith("FLOAT_"):
+                return "float" if width <= 32 else "double"
+            signed = self._producer_signedness(vid)
+        if signed is None:
+            ret = self.signature.return_type or ""
+            if ret in {"int", "long", "short", "char"}:
+                signed = True
+            elif ret in {"uint", "ulong", "ushort", "uchar", "byte"}:
+                signed = False
+            else:
+                signed = False
+        pair = {
+            8: ("char", "byte"),
+            16: ("short", "ushort"),
+            32: ("int", "uint"),
+            64: ("long", "ulong"),
+        }.get(width)
+        if pair is not None:
+            return pair[0] if signed else pair[1]
+        return _unsigned_type(width)
+
     def _local_declarations(self, texts: list[str]) -> list[tuple[str, str]]:
         import re as _re
 
@@ -3508,7 +3599,8 @@ class ArmArtifactsBuilder:
                 continue
             widths[name] = max(widths.get(name, 0), value.size_bits or self.bits)
         declarations = [
-            (name, _unsigned_type(width)) for name, width in sorted(widths.items())
+            (name, self._local_decl_type(name, width))
+            for name, width in sorted(widths.items())
         ]
         # La ruta de texto del builder solo nombra el slot en un LOAD
         # directo (el ADD anidado imprime el deref de entry_sp), pero el
