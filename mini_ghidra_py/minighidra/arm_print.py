@@ -188,6 +188,21 @@ _CONDENSABLE_OPS = _IMPLIED_DEF_OPS | set(_BINARY_OPS) | set(_UNARY_OPS)
 # the RPN emitter a monstrous tree).
 _IMPLIED_MAX_NODES = 16
 
+# ActionMarkExplicit thresholds, defaults of the architecture
+# (architecture.cc:1421: "max_implied_ref = 2", "max_term_duplication = 2").
+_MAX_IMPLIED_REF = 2
+_MAX_TERM_DUPLICATION = 2
+
+# PcodeOp::isBoolOutput() (op.hh:186, flag `booloutput`): integer and
+# floating-point comparisons and carry/borrow producers.
+_BOOL_OUTPUT_OPS = {
+    "INT_EQUAL", "INT_NNOTEQUAL", "INT_LESS", "INT_SLESS",
+    "INT_LESSEQUAL", "INT_SLESSEQUAL", "INT_CARRY", "INT_SBORROW",
+    "INT_SCARRY",
+    "FLOAT_EQUAL", "FLOAT_NNOTEQUAL", "FLOAT_LESS", "FLOAT_NLESS",
+    "FLOAT_GREATER", "FLOAT_NGREATER",
+}
+
 
 def _unsigned_type(width: int) -> str:
     if width <= 8:
@@ -1620,6 +1635,171 @@ class ArmArtifactsBuilder:
                 candidates.append((out, operation))
 
         self._implied.update(out for out, _operation in candidates)
+
+        # --- ActionMarkExplicit (coreaction.cc:3381 apply; defaults
+        # architecture.cc:1421) -------------------------------------
+        # ActionMarkImplied marks by default; ActionMarkExplicit then
+        # forces back to explicit the implied varnodes that would
+        # duplicate work at every read site:
+        #   baseExplicit (3148): more than max_implied_ref descendants
+        #     -> explicit; 2..max descendants -> "marked" multi-use.
+        #   multipleInteraction (3236): a marked multi-use producer
+        #     (bool-output/ZEXT/SEXT/PTRADD def) feeding from another
+        #     marked varnode makes the *input* explicit.
+        #   processMultiplier (3286): a marked varnode whose expanded
+        #     def tree has more than max_term_duplication terms
+        #     (explicit or unwritten leaves), or that feeds from a
+        #     marked varnode -> explicit.
+        # Mini-model adaptations (the flat byte SSA has no counterpart
+        # for addrTied/mapped/proto-partial HighVariables, and its
+        # register-snapshot COPYs are identity plumbing that Ghidra
+        # does not materialise as descendant ops): descendants are
+        # counted per using op over whole rooted values (byte uses of
+        # one operand collapse to one), COPY uses count only when the
+        # copy chain reaches RETURN, terms are counted per operand,
+        # and COPY-def candidates (snapshot plumbing) are exempt from
+        # the explicit marking.
+        def _operand_roots(operand) -> set[int]:
+            return {root(value_id) for value_id in operand.values}
+
+        def _def_opcode(value_id: int):
+            defining = self._defs.get(value_id)
+            return defining.opcode if defining is not None else None
+
+        # Roots reaching RETURN directly or through snapshot COPYs.
+        return_roots: set[int] = set()
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if operation.opcode == "RETURN":
+                    for operand in operation.inputs:
+                        return_roots.update(_operand_roots(operand))
+        changed = True
+        while changed:
+            changed = False
+            for block in self.ssa.blocks:
+                for operation in block.operations:
+                    if operation.opcode != "COPY" or not operation.inputs:
+                        continue
+                    out = operation.output_value
+                    if out is None or root(out) not in return_roots:
+                        continue
+                    before = len(return_roots)
+                    return_roots.update(_operand_roots(operation.inputs[0]))
+                    changed = len(return_roots) != before
+
+        desc_ops: dict[int, set[int]] = {}
+        copy_return_use: set[int] = set()
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if (
+                    operation.index in self._dropped_statements
+                    and operation.index not in self._condensed_chain
+                ):
+                    continue
+                for operand in operation.inputs:
+                    for rid in _operand_roots(operand):
+                        if operation.opcode == "COPY":
+                            if rid in return_roots:
+                                copy_return_use.add(rid)
+                            continue
+                        desc_ops.setdefault(rid, set()).add(operation.index)
+        desc_count: dict[int, int] = {
+            rid: len(ops) for rid, ops in desc_ops.items()
+        }
+        for rid in copy_return_use:
+            desc_count[rid] = desc_count.get(rid, 0) + 1
+        seen_phi_edges: set[tuple] = set()
+        for phi in self._phis:
+            phi_block = getattr(phi, "block_id", None)
+            for bid, value_id in phi.incoming:
+                rid = root(value_id)
+                edge = (phi_block, bid, rid)
+                if edge in seen_phi_edges:
+                    continue
+                seen_phi_edges.add(edge)
+                desc_count[rid] = desc_count.get(rid, 0) + 1
+
+        # NOTE (deviation from the original, by necessity in this
+        # model): baseExplicit's hard removal for count >
+        # max_implied_ref is NOT applied.  Mini's textual branch
+        # condensation and bool collapse (the equivalents of
+        # Ghidra's printc-level condition merging) consume implied
+        # values that the original keeps explicit but still prints
+        # inline at the branch; hard removal regresses them
+        # (signum/sdivf/early_ret).  Only the marking survives.
+        marked_multi: set[int] = set()
+        for out in list(self._implied):
+            if _def_opcode(out) == "COPY":
+                continue  # snapshot plumbing, see comment above
+            if desc_count.get(out, 0) > 1:
+                marked_multi.add(out)
+
+        # NOTE: multipleInteraction (coreaction.cc:3236) is not
+        # ported: its purge targets -- marked inputs of marked
+        # bool/ZEXT/SEXT producers -- are exactly the values mini's
+        # branch condensation consumes through the ZEXT return
+        # plumbing (sdivf/udivf/umodf divisions), and purging them
+        # regresses the exacts.  Kept out deliberately; see the
+        # PORTING_NOTES backlog entry.
+        # processMultiplier: count terms of the expanded def tree
+        # (leaves = explicit or unwritten varnodes, counted per
+        # operand); a marked input or more than
+        # _MAX_TERM_DUPLICATION terms -> explicit.
+        for vid in list(marked_multi):
+            if vid not in self._implied:
+                continue
+            # Bool-family producers feed mini's condition machinery;
+            # processMultiplier in the original still applies to them
+            # but their explicitness is load-bearing here -- skip.
+            if _def_opcode(vid) in _BOOL_OUTPUT_OPS or _def_opcode(vid) in (
+                "INT_ZEXT",
+                "INT_SEXT",
+                "PTRADD",
+            ):
+                continue
+            terms = 0
+            force_explicit = False
+            stack = [vid]
+            while stack and not force_explicit:
+                cur = stack.pop()
+                defining = self._defs.get(cur)
+                if defining is None:
+                    continue
+                for operand in defining.inputs or ():
+                    if getattr(operand, "kind", None) == "constant":
+                        # A constant varnode in the original: not
+                        # written, so it counts as a term.
+                        terms += 1
+                        if terms > _MAX_TERM_DUPLICATION:
+                            force_explicit = True
+                            break
+                        continue
+                    roots = _operand_roots(operand)
+                    if any(rid in marked_multi for rid in roots):
+                        force_explicit = True
+                        break
+                    # One operand is one Ghidra varnode: the unwritten
+                    # bytes of an operand (parameter/constant pieces)
+                    # collapse to a single term, each distinct explicit
+                    # written root counts one term, and implied roots
+                    # are descended into.
+                    operand_terms = 0
+                    has_unwritten = False
+                    for rid in roots:
+                        if rid in self._implied and rid in self._defs:
+                            stack.append(rid)
+                        elif rid in self._defs:
+                            operand_terms += 1
+                        else:
+                            has_unwritten = True
+                    if has_unwritten:
+                        operand_terms += 1
+                    terms += operand_terms
+                    if terms > _MAX_TERM_DUPLICATION:
+                        force_explicit = True
+                        break
+            if force_explicit:
+                self._implied.discard(vid)
 
         # Size-capped propagation for pure expressions: a candidate is
         # implied only while its expanded tree stays small.  The fixed point
