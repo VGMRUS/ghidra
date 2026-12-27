@@ -1166,12 +1166,29 @@ class SemanticDecompiler:
                 self._declared_signature is None
                 and self._saw_value_return
                 and return_type in {"long", "ulong"}
+                and not any(
+                    (
+                        str(
+                            getattr(item, "_mnemonic", "") or item.mnemonic
+                        )
+                        .lower()
+                        .split()
+                        or [""]
+                    )[-1]
+                    == "cmpxchg"
+                    for item in (
+                        getattr(self._function, "instructions", None) or ()
+                    )
+                )
                 and _function_last_rdx_is_reg_copy(
                     getattr(self._function, "instructions", None)
                 )
             ):
                 # Senal rdx (ver _function_last_rdx_is_reg_copy): Ghidra usa
-                # el par rdx:rax de 128 bits.
+                # el par rdx:rax de 128 bits. Un `lock cmpxchg` en bucle
+                # tambien deja `mov rdx,rax` como ultimo write a rdx, pero
+                # ahi rdx es el valor viejo del CAS (vivo, s34: `ulong`),
+                # no la mitad alta de un __int128.
                 return_type = "undefined1 [16]"
             signature = FunctionSignature(
                 return_type, tuple(parameters), self._calling_convention.name
@@ -5833,11 +5850,18 @@ class SemanticDecompiler:
                         elif (
                             ret_bits == 64
                             and not getattr(self, "_x86_process_entry", False)
-                            and _contains_unsigned_bitop(return_tree)
+                            and (
+                                _contains_unsigned_bitop(return_tree)
+                                or (
+                                    return_tree.kind == "unary"
+                                    and return_tree.value == "bitnot"
+                                )
+                            )
                         ):
                             # Verdad Ghidra 12.2 (corpus libc, s33, c043/c089):
                             # un retorno de 64 bits con and/or/xor/desplazamiento
-                            # logico es `ulong`, no `long`.
+                            # logico es `ulong`, no `long`. Vivo (s34):
+                            # `not rax; ret` -> `ulong fn(ulong)` tambien.
                             self._return_type = "ulong"
                         elif (
                             (
@@ -5862,6 +5886,45 @@ class SemanticDecompiler:
                             # bit a bit o de desplazamiento logico es `uint` (`and
                             # eax,0x100f; ret` -> `uint fn(...)`), no `int`.
                             self._return_type = "uint"
+                        elif (
+                            return_tree.kind == "unary"
+                            and return_tree.value == "bitnot"
+                            and ret_bits == 32
+                            and not getattr(self, "_x86_process_entry", False)
+                        ):
+                            # Verdad Ghidra 12.2 (vivo, s34): `not eax; ret`
+                            # -> `uint fn(uint)` y `~(a & b)` -> `uint`, no
+                            # `int` (gemelo de 64 bits arriba).
+                            self._return_type = "uint"
+                        elif (
+                            return_tree.kind == "load"
+                            and ret_bits in (32, 64)
+                            and not getattr(self, "_x86_process_entry", False)
+                            and self._return_register_dedicated_final_copy()
+                            and self._atomic_cmpxchg_signedness() is not None
+                        ):
+                            # Verdad Ghidra 12.2 (vivo, s34): en un bucle CAS
+                            # el valor devuelto es el viejo leido de memoria;
+                            # su signo es el de la operacion del bucle
+                            # (`or`/`and`/`xor`/`not` -> ulong/uint,
+                            # `add` via lea -> long). Sin el bucle, un load
+                            # pelado sigue siendo `undefinedN` (abajo).
+                            unsigned = self._atomic_cmpxchg_signedness()
+                            if ret_bits == 64:
+                                self._return_type = "ulong" if unsigned else "long"
+                            else:
+                                self._return_type = "uint" if unsigned else "int"
+                        elif (
+                            self._movzx_return_source_bits() in (8, 16)
+                            and not getattr(self, "_x86_process_entry", False)
+                        ):
+                            # Verdad Ghidra 12.2 (vivo, s34): un retorno por
+                            # `movzx` desde 8/16 bits es `undefined1/2`
+                            # (el ancho de la fuente manda sobre el destino
+                            # de 32/64 bits: `movzx rax,dil; ret`).
+                            self._return_type = _ghidra_undefined_type(
+                                self._movzx_return_source_bits()
+                            )
                         elif (
                             return_tree.kind == "load"
                             and return_tree.bits in (8, 16, 32, 64)
@@ -10931,6 +10994,257 @@ class SemanticDecompiler:
             inner = inner.args[0]
         return self._render(inner)
 
+    def _atomic_cmpxchg_signedness(self) -> bool | None:
+        """Signo del valor viejo en un bucle ``lock cmpxchg``: ``True``
+        (unsigned) si la operacion del bucle es and/or/xor/not/shr,
+        ``False`` (signed) si es add/sub/lea/neg/sar, ``None`` si no hay
+        cmpxchg o la operacion es mixta/ausente.
+
+        Verdad Ghidra 12.2 (vivo, s34): bucle CAS con `or` ->
+        `ulong fn(ulong *,ulong)`, el mismo bucle con el nuevo valor por
+        `lea rcx,[rdx+rsi]` (fetch-add) -> `long fn(long *,long)`.
+        """
+        function = getattr(self, "_function", None)
+        instructions = list(getattr(function, "instructions", ()) or ())
+        if not instructions:
+            return None
+        unsigned_ops = {"and", "or", "xor", "not", "shr"}
+        signed_ops = {"add", "sub", "lea", "neg", "adc", "sbb", "sar"}
+        has_cmpxchg = False
+        has_unsigned = False
+        has_signed = False
+        for item in instructions:
+            mnemonic = str(
+                getattr(item, "_mnemonic", "") or item.mnemonic
+            ).lower()
+            base = mnemonic.split()[-1] if mnemonic.split() else mnemonic
+            if base == "cmpxchg":
+                # Exacto: `lock cmpxchg16b` es el CAS de 128 bits (par
+                # rdx:rax), no el CAS escalar de 32/64 bits de aqui.
+                has_cmpxchg = True
+                continue
+            first_operand = (
+                str(getattr(item, "op_str", "") or "").lower().split(",")[0].strip()
+            )
+            # Solo writes a registro: `and byte ptr [rdi+0x38],0xf9` es un
+            # store, no la operacion sobre el valor atomico.
+            if "[" in first_operand or not first_operand:
+                continue
+            if base in unsigned_ops:
+                has_unsigned = True
+            elif base in signed_ops:
+                has_signed = True
+        if not has_cmpxchg or has_unsigned == has_signed:
+            return None
+        return has_unsigned
+
+    def _movzx_return_source_bits(self) -> int:
+        """Ancho de la fuente si el ultimo write al registro de retorno
+        antes de un ``ret`` es un ``movzx``; 0 en caso contrario.
+
+        Verdad Ghidra 12.2 (vivo, s34): `movzx eax,dil; ret` y
+        `movzx rax,dil; ret` -> `undefined1`, `movzx eax,di; ret` ->
+        `undefined2` (la extension cero tipa por la fuente, no por el
+        destino; `movsx` es el gemelo firmado y no entra aqui).
+        """
+        function = getattr(self, "_function", None)
+        instructions = list(getattr(function, "instructions", ()) or ())
+        if not instructions:
+            return 0
+        return_family = self._calling_convention.integer_return_registers[0]
+        family = (
+            {"rax", "eax", "ax", "al", "ah"}
+            if self.bits == 64
+            else {"eax", "ax", "al", "ah"}
+        )
+        if return_family not in family:
+            return 0
+        width8 = {
+            "ah", "bh", "ch", "dh", "al", "bl", "cl", "dl",
+            "sil", "dil", "bpl", "spl",
+        } | {f"r{i}b" for i in range(8, 16)}
+        width16 = {
+            "ax", "bx", "cx", "dx", "si", "di", "bp", "sp",
+        } | {f"r{i}w" for i in range(8, 16)}
+        ordered = sorted(instructions, key=lambda item: item.address)
+        for ret in ordered:
+            mnemonic = str(getattr(ret, "_mnemonic", "") or ret.mnemonic).lower()
+            if not (ret.is_return or mnemonic.startswith("ret")):
+                continue
+            preceding = [item for item in ordered if item.address < ret.address]
+            for item in reversed(preceding):
+                ops = [
+                    part.strip().lower()
+                    for part in str(getattr(item, "op_str", "") or "").split(",")
+                    if part.strip()
+                ]
+                if not ops or ops[0] not in family:
+                    continue
+                item_mnemonic = str(
+                    getattr(item, "_mnemonic", "") or item.mnemonic
+                ).lower()
+                if item_mnemonic != "movzx" or len(ops) != 2:
+                    return 0
+                if ops[1] in width8 or "byte ptr" in ops[1]:
+                    return 8
+                if ops[1] in width16 or "word ptr" in ops[1]:
+                    return 16
+                return 0
+        return 0
+
+    def _return_register_dedicated_final_copy(self) -> bool:
+        """True si el ultimo write al registro de retorno antes de un
+        ``ret`` es una copia ``mov`` desde otro registro y ninguna
+        instruccion posterior (hasta ese ``ret``) lee la familia del
+        registro de retorno como fuente.
+
+        Verdad Ghidra 12.2 (vivo, s34): `mov rax,rdx; ret` devuelve
+        `param_3`; `mov rax,rdx; mov [rdi],rax; ret` es void (el store lee
+        rax tras la copia); `mov rax,rdx; add rax,1; ret` devuelve
+        `param_3+1` (el add transforma el valor, no lo consume). En el
+        corpus s33 esto separa los bucles CAS de libgcc (`lock cmpxchg;
+        jne; mov rax,rdx; ret` -> `ulong`, 17 casos) de los void por store
+        tardio (`mov eax,[rax+0xc8]; mov [rsi+8],eax; ret` -> void).
+        """
+        function = getattr(self, "_function", None)
+        instructions = list(getattr(function, "instructions", ()) or ())
+        if not instructions:
+            return False
+        return_family = self._calling_convention.integer_return_registers[0]
+        family = (
+            {"rax", "eax", "ax", "al", "ah"}
+            if self.bits == 64
+            else {"eax", "ax", "al", "ah"}
+        )
+        register_names = set(family)
+        for base in ("bx", "cx", "dx", "si", "di", "bp", "sp"):
+            register_names.update(
+                {base, "e" + base, "r" + base, base + "l"}
+            )
+        register_names.update({"ah", "bh", "ch", "dh", "sil", "dil", "bpl", "spl"})
+        for index in range(8, 16):
+            register_names.update(
+                {f"r{index}", f"r{index}d", f"r{index}w", f"r{index}b"}
+            )
+        if return_family not in register_names:
+            return False
+
+        def operands(instruction) -> list[str]:
+            text = str(getattr(instruction, "op_str", "") or "").lower()
+            return [part.strip() for part in text.split(",") if part.strip()]
+
+        def tokens(text: str) -> set[str]:
+            return set(re.findall(r"[a-z0-9]+", text))
+
+        def writes_return(instruction) -> bool:
+            ops = operands(instruction)
+            return bool(ops) and ops[0] in family
+
+        ordered = sorted(instructions, key=lambda item: item.address)
+        for ret in ordered:
+            mnemonic = str(getattr(ret, "_mnemonic", "") or ret.mnemonic).lower()
+            if not (ret.is_return or mnemonic.startswith("ret")):
+                continue
+            preceding = [item for item in ordered if item.address < ret.address]
+            # Variante xadd (vivo, s34): `mov eax,esi; lock xadd [rdi],eax;
+            # ret` -> `int` (el valor viejo) y con `add eax,esi` tras el
+            # xadd -> `int` (`return iVar1 + param_2`). El xadd escribe la
+            # familia de retorno implicitamente; solo writes aritmeticos
+            # posteriores a la misma familia pueden seguir hasta el `ret`.
+            arithmetic = {
+                "add", "sub", "adc", "sbb", "and", "or", "xor", "shl", "shr",
+                "sar", "rol", "ror", "rcl", "rcr", "neg", "not", "imul",
+            }
+            for xadd_index, item in enumerate(preceding):
+                item_mnemonic = str(
+                    getattr(item, "_mnemonic", "") or item.mnemonic
+                ).lower()
+                if "xadd" not in item_mnemonic:
+                    continue
+                item_ops = operands(item)
+                if len(item_ops) < 2 or tokens(item_ops[1]) & family == set():
+                    continue
+                dedicated = True
+                for after in preceding[xadd_index + 1 :]:
+                    after_mnemonic = str(
+                        getattr(after, "_mnemonic", "") or after.mnemonic
+                    ).lower()
+                    if after.is_call or after_mnemonic.startswith("call"):
+                        dedicated = False
+                        break
+                    after_ops = operands(after)
+                    if not after_ops:
+                        continue
+                    if after_ops[0] in family and after_mnemonic in arithmetic:
+                        continue
+                    if tokens(", ".join(after_ops)) & family:
+                        dedicated = False
+                        break
+                if dedicated:
+                    return True
+            last_write_index = None
+            for index, item in enumerate(preceding):
+                if writes_return(item):
+                    last_write_index = index
+            if last_write_index is None:
+                continue
+            candidate = preceding[last_write_index]
+            cand_mnemonic = str(
+                getattr(candidate, "_mnemonic", "") or candidate.mnemonic
+            ).lower()
+            if cand_mnemonic not in {"mov", "movabs", "movzx", "movsx"}:
+                continue
+            ops = operands(candidate)
+            if len(ops) != 2 or ops[1] not in register_names:
+                continue
+            if cand_mnemonic in {"mov", "movabs"} and ops[1] in family:
+                continue
+            if ops[1] == ops[0]:
+                continue
+            # `movzx eax,al` tras un `sete al` (libgomp `omp_test_lock`,
+            # vivo s34: `bool`) materializa el valor estrecho de la misma
+            # familia; por eso movzx/movsx admiten fuente subregistro.
+            # Sin lecturas por fuente entre la copia y el `ret`: un store
+            # `mov [mem], rax`, un `push rax`, un `test rax,rax`, un salto
+            # por registro o una llamada (clobber) anulan la copia
+            # dedicada. Escribir de nuevo la familia como destino
+            # (`add rax,1`) no: transforma el valor devuelto.
+            dedicated = True
+            for item in preceding[last_write_index + 1 :]:
+                item_mnemonic = str(
+                    getattr(item, "_mnemonic", "") or item.mnemonic
+                ).lower()
+                if item.is_call or item_mnemonic.startswith("call"):
+                    dedicated = False
+                    break
+                item_ops = operands(item)
+                if not item_ops:
+                    continue
+                if item_mnemonic in {"test", "cmp"}:
+                    if tokens(", ".join(item_ops)) & family:
+                        dedicated = False
+                        break
+                    continue
+                if tokens(item_ops[0]) & family and "[" in item_ops[0]:
+                    dedicated = False
+                    break
+                if len(item_ops) > 1 and tokens(", ".join(item_ops[1:])) & family:
+                    dedicated = False
+                    break
+                if item_mnemonic.startswith(("j", "loop")) and (
+                    tokens(", ".join(item_ops)) & family
+                ):
+                    dedicated = False
+                    break
+                if item_mnemonic in {"push", "pushf", "pushfq"} and (
+                    tokens(", ".join(item_ops)) & family
+                ):
+                    dedicated = False
+                    break
+            if dedicated:
+                return True
+        return False
+
     def _drop_entry_return_used_elsewhere(self, body: list[str]) -> list[str]:
         """Drop a ``processEntry`` return value that another statement also uses.
 
@@ -10964,6 +11278,16 @@ class SemanticDecompiler:
                 if re.search(r"\breturn [^;]", line)
             )
             if value_returns != 1:
+                return body
+            if self._return_register_dedicated_final_copy():
+                # Verdad Ghidra 12.2 (vivo, s34): `mov rax,rdx; ret` y el
+                # bucle CAS de libgcc (`lock cmpxchg ...; jne loop; mov
+                # rax,rdx; ret`) devuelven el valor copiado al registro de
+                # retorno al final, aunque la misma expresion aparezca en el
+                # cuerpo (el store del bucle). Lo que anula el retorno no es
+                # que el valor se use, sino que se LEA el registro de
+                # retorno despues de esa copia (`mov rax,rdx; mov [rdi],rax;
+                # ret` -> void, vivo).
                 return body
         for line in body:
             stripped = line.strip()

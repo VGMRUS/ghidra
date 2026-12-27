@@ -1836,3 +1836,87 @@ Huecos restantes (para la siguiente pasada): indexado de símbolo parcial
 vía `getInputCast`), phi de registro en bucles con runs entrantes mixtos
 (solo se agrupan runs completos), y fusionar el cast del LOAD+extend en uno
 solo.
+
+# Sesión 21 (s34, 2026-12-27): copia dedicada al registro de retorno, xadd y signo CAS
+
+Ventana verificada con `date` de bash: inicio 17:54:23 UTC, reproducción de
+línea base en este entorno (venv nuevo, capstone 5.0.9, pypcode 3.3.3,
+Ghidra 12.2 extraído de los `.7z` del repo a `/home/user/ghidra_dist`):
+suite 24F/626P y censo s33 394/543, idénticos a las sesiones previas.
+
+## El mecanismo: `_drop_entry_return_used_elsewhere` confundía uso con consumo
+
+La caída a `void` de una función normal (no `processEntry`) se disparaba
+cuando el texto del valor devuelto reaparecía en el RHS de otra sentencia.
+Experimento A (desactivarla fuera de processEntry): 394→392 neto
+(+13 en atómicos gcc, −15 en corpus/holdout/pool/fresh/v78/v80): el uso
+no es el criterio. Probes vivos (oráculo agrupado, layout stub/fn) fijan
+el criterio temporal real de Ghidra:
+
+- `mov rax,rdx; ret` → devuelve (`undefined8`); `mov rax,rdx; add rax,1; ret`
+  → devuelve (`long`).
+- `mov rax,rdx; mov [rdi],rax; ret` → `void`; `mov rax,[rdi]; add rax,1;
+  mov [rdi],rax; ret` → `void`. Lo que anula el retorno es **leer** el
+  registro de retorno tras la copia final, no que el valor se use antes.
+
+## Cambios (`decompiler.py`)
+
+1. `_return_register_dedicated_final_copy()`: el último write a la familia
+   de retorno antes de un `ret` es `mov/movabs/movzx/movsx` desde un
+   registro (subregistro de la misma familia admitido para movzx/movsx:
+   `sete al; movzx eax,al` de libgomp) y ninguna instrucción posterior
+   hasta el `ret` lee la familia como fuente (store, push, test/cmp,
+   salto por registro, llamada), admitiendo writes aritméticos a la
+   familia (`add rax,1` transforma, no consume). Variante `lock xadd
+   [mem], fam` (write implícito del valor viejo) con solo writes
+   aritméticos posteriores: vivos `xadd32→int`, `xadd32+add→int`,
+   `xadd64→long`.
+2. Tipado del retorno-load en bucle CAS dedicado:
+   `_atomic_cmpxchg_signedness()` (mnemónico exacto `cmpxchg`, no
+   `cmpxchg16b`): operación and/or/xor/not/shr → `ulong/uint`;
+   add/sub/lea/neg/sar → `long/int`. Vivos: fetch-add por cmpxchg
+   (`lea rcx,[rdx+rsi]`) → `long`; CAS con `or` → `ulong`.
+3. `bitnot` suelto → unsigned en ambos anchos (vivos: `not eax; ret` →
+   `uint`, `not rax; ret` → `ulong`, `~(a&b)` → `uint`).
+4. Guarda de la señal rdx de 128 bits: un `lock cmpxchg` escalar dejaba
+   `mov rdx,rax` como último write a rdx y la señal de `[16]` pisaba el
+   tipado CAS; corregido a mnemónico exacto para no romper el CAS de
+   128 bits (`lock cmpxchg16b`, par rdx:rax, sigue `[16]`).
+
+## Medidas
+
+- Censo s33 (12 muestras, 543): retorno **394→417** (+23; v81 27→31,
+  v82 34→42, v83 25→32, v84 28→32; ninguna muestra regresa).
+- Suite: 24F/626P → 24F/632P (6 tests nuevos `DedicatedReturnCopyTests`
+  en `test_sleigh.py`, mismo conjunto de fallos baseline).
+- Specs s30–s33: IDENTICOS sin cambios en ninguna muestra salvo
+  `s32_holdout2` (4→3), preexistente en este entorno: la copia baseline
+  (HEAD sin s34) también da 3/6 aquí (deriva capstone/pypcode).
+- Blind v86 (40, libstdc++/supc++/ubsan/asan/gomp/itm/lsan/tsan/gcov/
+  BrokenLocale, semilla 86, sin solape): retorno 23/40 y nº params 11/40
+  **idénticos** en HEAD y s34; sin ningún caso cmpxchg/xadd/not en la
+  población (0/40 por grep de mnemónicos): ni daño ni evidencia de
+  transferencia.
+- Blind v87 (20, libc.a ≤300B semilla 87, lo que quedaba del pool tras
+  excluir 579 hex usados): 13/20 en ambos motores, salidas idénticas.
+- Blind atómica v88 (7, muestreo sesgado a cmpxchg/xadd sin solape):
+  HEAD 0/7 → s34 2/7 (`omp_test_lock` x2: `bool` con `movzx`); el resto
+  son anchos de 8 bits (`byte`/`undefined4`/`[16]`) ya conocidos.
+- Soak AAPCS (`tools/arm_abi_soak.py`, 900 s, semilla 674404, en
+  background durante la sesión): **374.864 layouts comprobados, exit 0**,
+  sin fallos.
+- Re-verificado en vivo: diferencial de FunctionStartPatterns 10/10
+  fixtures (tabla de DIFFERENTIAL.md); impresión ARM `a64_load_store`
+  cuerpo mini ≡ cuerpo Ghidra. Oráculo ARM establecido en este entorno
+  (`AARCH64:LE:64:v8A`, cspec `default`): los probes `ldrb` difieren en
+  nomenclatura (`entry_sp` vs `in_stack_00000000`), no tocado.
+
+5. Retorno por `movzx` desde 8/16 bits → `undefined1/2` (vivos:
+   `movzx eax/rax,dil; ret`, `movzx eax,di; ret`; `movsx` no entra).
+   Neutro en el censo (417) y en la suite; se mantiene por verdad viva
+   directa (8/8 probes) en la misma familia de tipado por valor.
+
+Descartado con datos (sin cambio): retorno phi de bucle → void
+(14 nonvoid selfref vs 1 void; 75 vs 12 en plain-phi: no separa).
+Los 19 probes sintéticos x86 quedan 18 OK (solo difiere el tipo de la
+copia pelada `mov rax,rdx; ret`: mini `long`, Ghidra `undefined8`).
