@@ -3629,6 +3629,10 @@ class ArmArtifactsBuilder:
             signed = self._producer_signedness(vid)
         if signed is None:
             ret = self.signature.return_type or ""
+            if ret.startswith("undefined"):
+                # El varnode sin evidencia de signo adopta el tipo del
+                # retorno (`undefined8 uVar1;` en early_ret, no `ulong`).
+                return ret
             if ret in {"int", "long", "short", "char"}:
                 signed = True
             elif ret in {"uint", "ulong", "ushort", "uchar", "byte"}:
