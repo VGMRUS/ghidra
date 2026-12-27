@@ -2021,6 +2021,86 @@ class ArmArtifactsBuilder:
                 for value_id in group["bytes"]:
                     self._phi_group_of_byte[value_id] = group
 
+    def _phi_param_coalescible(
+        self, group, pos_a: int, guard_block_id: int, param_name: str
+    ) -> bool:
+        """True si el valor del parametro entrante muere en el guard.
+
+        Todos los usos SSA de la raiz del parametro deben estar en
+        el bloque maquina del guard (su comparacion de rama) o ser
+        COPYs de snapshot; cualquier uso posterior (incluidas
+        aristas de otros phis fuera del guard) bloquea la union.
+        """
+        del param_name  # la identidad ya la fija el texto entrante
+        ssa = self.ssa
+
+        def root(value_id: int) -> int:
+            value = ssa.value(value_id)
+            seen: set[int] = set()
+            while (
+                value.kind == "slice"
+                and value.source is not None
+                and value_id not in seen
+            ):
+                seen.add(value_id)
+                value_id = value.source
+                value = ssa.value(value_id)
+            return value_id
+
+        run = group["incoming"][pos_a]
+        roots = {root(value_id) for value_id in run}
+        if len(roots) != 1:
+            return False
+        param_root = next(iter(roots))
+        guard = ssa.block_by_id.get(guard_block_id)
+        if guard is None:
+            return False
+        guard_start = guard.machine_block_start
+        group_bytes = set(group["bytes"])
+        # Familia del valor por cadenas COPY: cada bloque vuelve a
+        # copiar los registros vivos (snapshot), asi que los usos
+        # posteriores del parametro llegan como valores nuevos cuya
+        # COPY de origen esta en la familia.  Sin cerrar por COPY,
+        # el chequeo veria solo los usos del primer snapshot.
+        family = {param_root}
+        changed = True
+        while changed:
+            changed = False
+            for block in ssa.blocks:
+                for operation in block.operations:
+                    if operation.opcode != "COPY" or not operation.inputs:
+                        continue
+                    out = operation.output_value
+                    if out is None:
+                        continue
+                    out_root = root(out)
+                    if out_root in family:
+                        continue
+                    in_roots = {
+                        root(v) for v in operation.inputs[0].values
+                    }
+                    if in_roots and in_roots <= family:
+                        family.add(out_root)
+                        changed = True
+        for block in ssa.blocks:
+            for operation in block.operations:
+                if operation.opcode == "COPY":
+                    continue
+                for operand in operation.inputs:
+                    if family & {root(v) for v in operand.values}:
+                        if block.machine_block_start != guard_start:
+                            return False
+        for phi in self._phis:
+            if phi.output_value in group_bytes:
+                continue
+            for bid, value_id in phi.incoming:
+                if root(value_id) not in family:
+                    continue
+                pred = ssa.block_by_id.get(bid)
+                if pred is None or pred.machine_block_start != guard_start:
+                    return False
+        return True
+
     def _diamond_phi_lines(self, group, rendered: list[str]) -> list[str] | None:
         """Estructura un phi de diamante como ``default + if`` (estilo Ghidra).
 
@@ -2090,6 +2170,31 @@ class ArmArtifactsBuilder:
             zero_match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*) != 0", cond_text)
             if zero_match is not None and default_text == zero_match.group(1):
                 default_text = "0"
+            # Coalescencia con el parametro entrante (union de
+            # varnodes del original): si el entrante por defecto ES
+            # un parametro y todos sus usos SSA estan en el bloque
+            # maquina del guard (su comparacion) o son COPYs de
+            # snapshot, el grupo adopta el nombre del parametro y no
+            # hace falta la asignacion por defecto (`param_2 = iVar1`
+            # en clampi, no `uVar2 = param_2; ... uVar2 = iVar1;`).
+            param_names = {
+                parameter.name for parameter in self.signature.parameters
+            }
+            if (
+                default_text in param_names
+                and branch_text not in param_names
+                and group["name"] != default_text
+            ):
+                try:
+                    if self._phi_param_coalescible(
+                        group, pos_a, a_id, default_text
+                    ):
+                        group["name"] = default_text
+                        return [
+                            f"if ({cond_text}) {{ {default_text} = {branch_text}; }}"
+                        ]
+                except Exception:
+                    pass
             return [
                 f"{group['name']} = {default_text};",
                 f"if ({cond_text}) {{ {group['name']} = {branch_text}; }}",
