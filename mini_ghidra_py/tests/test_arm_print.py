@@ -361,6 +361,32 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertIn("undefined1 param_2", printed)
         self.assertIn("*(undefined1 *)(param_1 + 3) = param_2;", printed)
 
+    def test_float_conversions_print_explicit_casts(self) -> None:
+        # fcvt s0,d0; ret / scvtf s0,w0; ret / fcvtzs w0,s0; ret —
+        # verdad Ghidra 12.2: `float d2f(double param_1) { return
+        # (float)param_1; }`, `float i2f(int param_1) { return
+        # (float)param_1; }`, `int f2i(float param_1) { return
+        # (int)param_1; }`.  Las conversiones FP se imprimen siempre
+        # como cast, sin elidir por tipo de retorno ni por ancho.
+        printed = self.analyze("0040621ec0035fd6")
+        self.assertIn("float entry(double param_1)", printed)
+        self.assertIn("return (float)param_1;", printed)
+        printed = self.analyze("0000221ec0035fd6")
+        self.assertIn("float entry(int param_1)", printed)
+        self.assertIn("return (float)param_1;", printed)
+        printed = self.analyze("0000381ec0035fd6")
+        self.assertIn("int entry(float param_1)", printed)
+        self.assertIn("return (int)param_1;", printed)
+
+    def test_sub_of_shifted_self_distributes_to_mul(self) -> None:
+        # submix del corpus (a - b*3 compilado a sub/shl): verdad
+        # Ghidra 12.2: `int submix(int param_1,int param_2) { return
+        # param_2 * -3 + param_1; }` — la resta sobre el producto de
+        # factor constante se distribuye a INT_MULT por (1-c).
+        printed = self.analyze("2808014b0001000bc0035fd6")
+        self.assertIn("int entry(int param_1,int param_2)", printed)
+        self.assertIn("return param_2 * -3 + param_1;", printed)
+
 
 if __name__ == "__main__":
     unittest.main()
