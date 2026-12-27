@@ -2407,13 +2407,162 @@ def _infer_return_type(
         family = _family_of(primary)
         vector_state = state_of(family)
         if vector_state != "none":
-            evidence.add(f"return-register-defined:{primary}")
-            if vector_state != "all":
-                evidence.add("return-value-not-defined-at-all-sites")
-            confidence = 0.6 if vector_state == "all" else 0.5
-            if family_widths.get(family, 0) <= 4:
-                return "float", confidence, evidence
-            return "double", confidence, evidence
+            # Un retorno float exige produccion FP real del valor
+            # devuelto (ops FLOAT_* alcanzables desde el snapshot):
+            # los temporales vectoriales de un bucle de copia
+            # (`memcpy_fwd`: loads NEON a q0 con phi) estan definidos
+            # en el snapshot pero la funcion devuelve void en Ghidra.
+            fp_widths: set[int] = set()
+            seeds: set[int] = set()
+            for site in ssa.return_sites:
+                for fam, operand in site.register_values:
+                    if fam == family:
+                        seeds.update(operand.values)
+            # Un snapshot `phi` de inputs FP (p. ej. el resultado de
+            # un `fcmin`/`fmax` selectivo en fsel, alcanzado via
+            # slices) tambien es produccion float: al seguir los
+            # entrantes de un phi, un input dentro del span del
+            # registro primario devuelto cuenta con el ancho del span.
+            primary_span = (registers or {}).get(primary)
+            # Spans de todos los registros vectoriales: el phi de un
+            # `fcsel` mezcla inputs de s1/s2, no solo del primario.
+            vec_spans = [
+                (span.offset, span.offset + span.size)
+                for reg_name, span in (registers or {}).items()
+                if _family_of(reg_name).startswith("arm_vec")
+            ]
+            def _is_vec_input(value) -> bool:
+                return bool(
+                    value is not None
+                    and value.kind == "input"
+                    and value.storage is not None
+                    and value.storage.space == "register"
+                    and any(
+                        lo <= value.storage.offset < hi for lo, hi in vec_spans
+                    )
+                )
+
+            def _terminal_input(vid: int):
+                # Resuelve slices y COPYs de un solo paso hasta el
+                # valor terminal (para clasificar entrantes de phi).
+                term = ssa.value(vid)
+                hops = 0
+                while term is not None and hops < 8:
+                    if term.kind == "slice" and term.source is not None:
+                        term = ssa.value(term.source)
+                    elif term.kind == "operation":
+                        node_t = defs_by_output.get(term.identifier)
+                        if (
+                            node_t is not None
+                            and node_t.opcode == "COPY"
+                            and node_t.inputs
+                            and len(node_t.inputs[0].values) == 1
+                        ):
+                            term = ssa.value(node_t.inputs[0].values[0])
+                        else:
+                            break
+                    else:
+                        break
+                    hops += 1
+                return term
+
+            default_width = (
+                primary_span.size if primary_span is not None else 4
+            )
+            seen_fp: set[int] = set()
+            stack_fp = list(seeds)
+            visited_phis: set[int] = set()
+            direct_fp_input = False
+            while stack_fp:
+                vid = stack_fp.pop()
+                if vid in seen_fp:
+                    continue
+                seen_fp.add(vid)
+                value = ssa.value(vid)
+                if value is None:
+                    continue
+                if value.kind == "input":
+                    if _is_vec_input(value):
+                        direct_fp_input = True
+                    continue
+                if value.kind == "phi":
+                    # No se atraviesan phis en la clausura directa:
+                    # un phi de bucle de copia trae el input de
+                    # entrada como entrante y no es produccion float.
+                    # Se evaluan aparte (todos los entrantes inputs).
+                    visited_phis.add(vid)
+                    continue
+                if value.source is not None:
+                    stack_fp.append(value.source)
+                    continue
+                node = defs_by_output.get(vid)
+                if node is None:
+                    continue
+                if node.opcode.startswith("FLOAT_"):
+                    if node.output_value is not None:
+                        out_v = ssa.value(node.output_value)
+                        if out_v is not None and out_v.size_bits:
+                            fp_widths.add(out_v.size_bits // 8)
+                    continue
+                if node.opcode in {"COPY", "INT_ZEXT", "INT_SEXT"} and (
+                    node.inputs
+                ):
+                    for inp in node.inputs:
+                        stack_fp.extend(inp.values)
+            fp_evidence = direct_fp_input
+            def _chain_has_float(vid: int) -> bool:
+                term = ssa.value(vid)
+                hops = 0
+                while term is not None and hops < 12:
+                    if term.kind == "slice" and term.source is not None:
+                        term = ssa.value(term.source)
+                    elif term.kind == "operation":
+                        node_t = defs_by_output.get(term.identifier)
+                        if node_t is None:
+                            break
+                        if node_t.opcode.startswith("FLOAT_"):
+                            return True
+                        if (
+                            node_t.opcode in {"COPY", "INT_ZEXT", "INT_SEXT"}
+                            and node_t.inputs
+                            and len(node_t.inputs[0].values) == 1
+                        ):
+                            term = ssa.value(node_t.inputs[0].values[0])
+                        else:
+                            break
+                    else:
+                        break
+                    hops += 1
+                return False
+
+            for pvid in visited_phis:
+                pvalue = ssa.value(pvid)
+                if pvalue is None or not pvalue.incoming:
+                    continue
+                if all(
+                    _is_vec_input(_terminal_input(inc))
+                    for _blk, inc in pvalue.incoming
+                ) or any(
+                    _chain_has_float(inc) for _blk, inc in pvalue.incoming
+                ):
+                    fp_evidence = True
+            if fp_widths or fp_evidence:
+                evidence.add(f"return-register-defined:{primary}")
+                if vector_state != "all":
+                    evidence.add("return-value-not-defined-at-all-sites")
+                confidence = 0.6 if vector_state == "all" else 0.5
+                evidence.add("return-value-float-produced")
+                # Ancho escalar: el menor ancho FLOAT_* producido en
+                # la cadena (una op vectorial de 16 bytes en fsum no
+                # convierte el retorno en double); sin ops, el ancho
+                # de familia escrito.
+                if fp_widths:
+                    width = min(fp_widths)
+                else:
+                    width = family_widths.get(family, default_width)
+                if width <= 4:
+                    return "float", confidence, evidence
+                return "double", confidence, evidence
 
     evidence.add("no-return-register-write-observed")
     return "void", 0.55, evidence
