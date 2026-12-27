@@ -2025,7 +2025,44 @@ def _value_is_unsigned(
     `and w0,w0,w1` -> `uint t_andw(uint,uint)`; `cmp x0,x1; cset w0,lo`
     -> `ulong`; `adds x0,x0,x1; cset w0,cs` -> `ulong` aunque el ADD sea
     con signo; `add w0,w0,#2` -> `int`).  El valor por defecto es con signo."""
-    if _user_opcodes(ssa, value_ids, excluded_ops=excluded_ops).intersection(
+    # Phi de bucle: la entrada del bucle y la salida de su phi son el
+    # mismo varnode en Ghidra (en popcnt el parametro alimenta el phi
+    # del contador y los consumidores reales, AND/RIGHT, cuelgan de la
+    # salida del phi).  Solo se cruzan phis con arista de retroceso
+    # (la cabeza alcanza al bloque entrante): los de diamante no
+    # cruzan (clampi conservaria su signo por los INT_SLESS).
+    blocks_by_id = {bl.identifier: bl for bl in ssa.blocks}
+
+    def _reaches(src, dst):
+        seen_blocks = set()
+        stack = [src]
+        while stack:
+            current = stack.pop()
+            if current == dst:
+                return True
+            if current in seen_blocks:
+                continue
+            seen_blocks.add(current)
+            block = blocks_by_id.get(current)
+            if block is not None:
+                stack.extend(block.successors)
+        return False
+
+    phi_forward: dict[int, list[int]] = {}
+    for phi in getattr(ssa, "phis", ()) or ():
+        head = phi.block_id
+        if any(blk == head or _reaches(head, blk) for blk, _inc in phi.incoming):
+            for _blk, inc in phi.incoming:
+                phi_forward.setdefault(inc, []).append(phi.output_value)
+    check_ids = set(value_ids)
+    frontier = list(check_ids)
+    while frontier:
+        current = frontier.pop()
+        for out_id in phi_forward.get(current, ()):
+            if out_id not in check_ids:
+                check_ids.add(out_id)
+                frontier.append(out_id)
+    if _user_opcodes(ssa, check_ids, excluded_ops=excluded_ops).intersection(
         _UINT_INPUT_OPCODES
     ):
         return True
