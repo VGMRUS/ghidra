@@ -1605,8 +1605,8 @@ class ArmArtifactsBuilder:
                     total += node_count(argument)
             return total
 
-        for _pass in range(32):
-            oversized: list[int] = []
+        for _pass in range(len(candidates) + 2):
+            oversized: list[tuple[int, int]] = []
             for out, operation in candidates:
                 if out not in self._implied:
                     continue
@@ -1614,11 +1614,32 @@ class ArmArtifactsBuilder:
                 expression = self._operation_expr(
                     defining, self.ssa.value(out).size_bits or self.bits
                 )
-                if node_count(expression) > _IMPLIED_MAX_NODES:
-                    oversized.append(out)
+                count = node_count(expression)
+                if count > _IMPLIED_MAX_NODES:
+                    oversized.append((count, out))
             if not oversized:
                 break
-            self._implied.difference_update(oversized)
+            # Un solo descarte por pasada, productor primero: retirar
+            # todos a la vez (o el mayor primero) condena a los
+            # dependientes, cuyos arboles solo se encogen cuando su
+            # productor sale de _implied (loop_sum: el SLESS del
+            # latch solo cabe sin el SUB, 19 nodos).  Se elige el
+            # oversized con mas dependientes oversized (empate: el
+            # de arbol mayor).
+            oversized_ids = {out for _count, out in oversized}
+            dependents: dict[int, int] = {out: 0 for out in oversized_ids}
+            for out in oversized_ids:
+                defining = self._defs[out]
+                for operand in defining.inputs or ():
+                    for value_id in operand.values:
+                        dep = root(value_id)
+                        if dep in dependents and dep != out:
+                            dependents[dep] += 1
+            oversized.sort(
+                key=lambda item: (dependents.get(item[1], 0), item[0]),
+                reverse=True,
+            )
+            self._implied.discard(oversized[0][1])
 
     # -- whole-register phi groups ----------------------------------------
 
@@ -3198,6 +3219,45 @@ class ArmArtifactsBuilder:
                 if swap:
                     in0, in1 = in1, in0
                 return make_op(flipped, (in0, in1), inner.bits)
+        # SBORROW/SCARRY de cmp: `(a - b < 0) != sborrow(a, b)` es
+        # `a < b` con signo (y el-analogo unsigned con carry):
+        # la condicion del latch de loop_sum es ese patron.
+        if op_is(node, "ne") and len(args) == 2:
+            for less_node, flag_node in ((args[0], args[1]), (args[1], args[0])):
+                less_inner = bool_inner(less_node)
+                if not (
+                    op_is(less_inner, "slt")
+                    and len(less_inner.args) == 2
+                    and less_inner.args[1].kind == "const"
+                    and int(less_inner.args[1].value or 0) == 0
+                ):
+                    continue
+                sub = bool_inner(less_inner.args[0])
+                if sub.kind == "var":
+                    # El SUB puede no estar implied (fuera del tope de
+                    # nodos): se resuelve su definicion para casar el
+                    # patron contra sborrow(a, b).
+                    internal = self._local_display_reverse.get(str(sub.value))
+                    defining = None
+                    if internal is not None and internal[1:].isdigit():
+                        defining = self._defs.get(int(internal[1:]))
+                    if defining is not None and defining.opcode == "INT_SUB":
+                        sub = self._operation_expr(
+                            defining,
+                            defining.inputs[0].size_bits or self.bits,
+                        )
+                        sub = bool_inner(sub)
+                if not (op_is(sub, "sub") and len(sub.args) == 2):
+                    continue
+                a, b = sub.args
+                if (
+                    flag_node.kind == "flag_call"
+                    and str(flag_node.value).startswith("SBORROW")
+                    and len(flag_node.args or ()) == 2
+                    and same_operand(a, flag_node.args[0])
+                    and same_operand(b, flag_node.args[1])
+                ):
+                    return make_op("slt", (a, b), node.bits)
         # RuleLessNotEqual: (s)lessequal AND notequal -> (s)less.
         if op_is(node, "land") and len(args) == 2:
             left = bool_inner(args[0])
@@ -3584,8 +3644,12 @@ class ArmArtifactsBuilder:
                 group["name"] = param_name
             entry_plan = {
                 "name": (lambda g=group: g["name"]),
+                "kind": "group",
+                "group": group,
                 "entry": entry_block,
                 "back": back_block,
+                "entry_run": list(entry_run),
+                "back_run": list(back_run),
                 "entry_text": (
                     lambda run=tuple(entry_run), g=group: self._render_expr(
                         self._pieces_expr(list(run), g["size_bits"])
@@ -3627,8 +3691,12 @@ class ArmArtifactsBuilder:
                         self.renderer.name_of(out)
                     )
                 ),
+                "kind": "single",
+                "output": phi.output_value,
                 "entry": entry_block,
                 "back": back_block,
+                "entry_run": [entry_val],
+                "back_run": [back_val],
                 "entry_text": (
                     lambda v=entry_val: self._render_expr(self._value_ref(v))
                 ),
@@ -3638,6 +3706,93 @@ class ArmArtifactsBuilder:
             }
             plan["singles"][phi.output_value] = entry_plan
             plan["order"].append(entry_plan)
+        # Coalescencia del phi de salida con el contador: si un phi
+        # de dos entrantes nace del mismo bloque de entrada que el
+        # contador (con el mismo texto de init ya hoisteado) y su
+        # otro entrante pelado (COPY/ZEXT/slices) es el valor de
+        # retroceso del contador, el phi ES el contador (popcnt:
+        # `return phi(0, (uint)uVar5)` -> `return uVar2;`).
+        def peel_root(value_id: int) -> int:
+            seen: set[int] = set()
+            current = value_id
+            while current not in seen:
+                seen.add(current)
+                value = self.ssa.value(current)
+                if value is None:
+                    break
+                if value.kind == "slice" and value.source is not None:
+                    current = value.source
+                    continue
+                defining = self._defs.get(current)
+                if (
+                    defining is not None
+                    and defining.opcode in {"COPY", "INT_ZEXT", "INT_SEXT"}
+                    and defining.inputs
+                    and defining.inputs[0].values
+                ):
+                    current = defining.inputs[0].values[0]
+                    continue
+                break
+            return current
+
+        def exit_counter(blocks, runs):
+            if len(blocks) != 2:
+                return None
+            for counter in plan["order"]:
+                if counter["entry"] not in blocks:
+                    continue
+                other_idx = 1 - blocks.index(counter["entry"])
+                other_block = blocks[other_idx]
+                if other_block == counter["entry"]:
+                    continue
+                entry_idx = blocks.index(counter["entry"])
+                if runs[entry_idx] is None:
+                    continue
+                # El texto de init del phi de salida debe coincidir
+                # con el init hoisteado del contador.
+                if counter["kind"] == "group":
+                    init_text = self._render_expr(
+                        self._pieces_expr(
+                            list(runs[entry_idx]), counter["group"]["size_bits"]
+                        )
+                    )
+                else:
+                    init_text = self._render_expr(
+                        self._value_ref(runs[entry_idx][0])
+                    )
+                if init_text != counter["entry_text"]():
+                    continue
+                back_roots = {peel_root(v) for v in counter["back_run"]}
+                other_roots = {peel_root(v) for v in runs[other_idx]}
+                if other_roots and other_roots <= back_roots:
+                    return counter
+            return None
+
+        for group in self._phi_groups:
+            if id(group) in plan["groups"]:
+                continue
+            counter = exit_counter(
+                group["incoming_blocks"],
+                [list(run) for run in group["incoming"]],
+            )
+            if counter is not None:
+                group["name"] = counter["name"]()
+                plan["groups"][id(group)] = {"exit_only": True}
+        for phi in self._phis:
+            if phi.output_value in grouped_outputs:
+                continue
+            if phi.output_value in plan["singles"]:
+                continue
+            incoming = list(phi.incoming)
+            if len(incoming) != 2 or any(b is None for b, _v in incoming):
+                continue
+            blocks = tuple(b for b, _v in incoming)
+            runs = [[v] for _b, v in incoming]
+            counter = exit_counter(blocks, runs)
+            if counter is not None:
+                raw = self.renderer.name_of(phi.output_value)
+                self._local_display[raw] = counter["name"]()
+                plan["singles"][phi.output_value] = {"exit_only": True}
         return plan
 
     def build(self) -> DecompileArtifacts:
