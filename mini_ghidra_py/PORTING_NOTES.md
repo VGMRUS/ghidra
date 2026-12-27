@@ -2246,3 +2246,6 @@ Cierre hora 4: exactas 17/47, firma 30/47, cuerpo 18/47; batch8
   `switchv`) y retorno fantasma de `glob_inc` (x0 vivo en el `ret`
   pero la verdad viva declara `void`; familia del artefacto de
   versionado SSA ya documentada).
+- Descartado al cierre: parametro <=4B sin evidencia de signo ->
+  `undefinedN` (probarlo rompe storefields al reves: exactas
+  17->15; el `int` por defecto manda en el resto del corpus).
