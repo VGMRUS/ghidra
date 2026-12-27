@@ -2281,3 +2281,6 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
 - `mkpair` (cuerpo OK, firma no): el SSA ni contiene los STOREs del
   struct devuelto via x8; x0 solo alimenta el ADD muerto, Ghidra no
   declara parametro y mini si (`void mkpair(long param_1)`).
+- Barrido QA de cierre sobre las 47 del corpus: ningun retorno de
+  local sin asignar ni cuerpo vacio inesperado (la clase de fallo
+  que tenia clz2 antes del arreglo LZCOUNT).
