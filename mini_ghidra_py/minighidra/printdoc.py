@@ -1298,6 +1298,15 @@ class ExpressionConverter:
                     # `*param_1` sin cast para `char *param_1`), no el
                     # genérico `undefinedN`.
                     ctype = pointer.ctype.pointer_to
+                elif value == "signed":
+                    # El builder marco el load cuyo valor alimenta
+                    # aritmetica generica: Ghidra propaga el signo al
+                    # cast (`*(int *)(param_1 + 0x10)`, verdad 12.2).
+                    signed_name = {
+                        8: "char", 16: "short", 32: "int", 64: "long",
+                    }.get(load_bits)
+                    if signed_name is not None:
+                        ctype = self.resolver.from_spec(signed_name)
                 stack_text = self._stack_slot_use(pointer, load_bits)
                 if stack_text is not None:
                     return PrintExpr(

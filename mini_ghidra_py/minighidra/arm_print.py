@@ -1036,6 +1036,65 @@ class ArmArtifactsBuilder:
                 if use:
                     self._stack_forwarded_names.add(use.split(".")[0])
 
+    def _slice_children_map(self) -> dict[int, list[int]]:
+        cached = getattr(self, "_slice_children_cache", None)
+        if cached is None:
+            cached = {}
+            for value in self.ssa.values:
+                if value.kind == "slice" and value.source is not None:
+                    cached.setdefault(value.source, []).append(value.identifier)
+            self._slice_children_cache = cached
+        return cached
+
+    def _load_result_signed(self, operation) -> bool:
+        """True si el valor del LOAD alimenta (via COPY/SUBPIECE/
+        ZEXT/SEXT/slices) solo aritmetica generica y/o RETURN: Ghidra
+        propaga el signo del consumidor al varnode del load y el cast
+        es ``int *`` (verdad Ghidra 12.2: `ldp w0,w1,[x0,#16]; add`
+        -> `*(int *)(param_1 + 0x10)`), mientras que un load que solo
+        vuelve es ``undefinedN *`` (`ptr_w_off8`)."""
+        if operation.output_value is None:
+            return False
+        slice_children = self._slice_children_map()
+        terminals: set[str] = set()
+        seen: set[int] = set()
+        stack = [operation.output_value, *(operation.output_parts or ())]
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            for child in slice_children.get(current, ()):
+                if child not in seen:
+                    stack.append(child)
+            for user in self._uses.get(current, ()):
+                opcode = getattr(user, "opcode", None)
+                if opcode in {"COPY", "SUBPIECE", "INT_ZEXT", "INT_SEXT"} and (
+                    getattr(user, "output_value", None) is not None
+                ):
+                    if user.output_value not in seen:
+                        stack.append(user.output_value)
+                    for part in user.output_parts or ():
+                        if part not in seen:
+                            stack.append(part)
+                elif opcode is not None:
+                    terminals.add(opcode)
+        # Los ops de flags del modelado (CARRY/SCARRY/SBORROW y las
+        # comparaciones de igualdad) no tipan: se ignoran. Las
+        # comparaciones con signo (SLESS/SLESSEQUAL) son evidencia
+        # firmada; el resto de terminales (AND/OR/XOR, comparaciones
+        # unsigned, divisiones...) invalida la marca.
+        signed_evidence = terminals & {
+            "INT_ADD", "INT_SUB", "INT_MULT", "INT_2COMP",
+            "INT_SLESS", "INT_SLESSEQUAL",
+        }
+        ignored = {
+            "INT_CARRY", "INT_SCARRY", "INT_SBORROW",
+            "INT_EQUAL", "INT_NOTEQUAL", "RETURN",
+        }
+        bad = terminals - signed_evidence - ignored
+        return bool(signed_evidence) and not bad
+
     def _stack_use_for_expr(self, address, width_bytes: int) -> str | None:
         """Texto ``in_stack_*``/``local_*``/``unaff_*`` si la direccion
         deriva de ``entry_sp`` por una cadena add/sub de constantes."""
@@ -1734,19 +1793,35 @@ class ArmArtifactsBuilder:
             # no se fuerza unsigned (regla 6 de cast.cc).
             return operand
         # Regla 8 (loneDescend): los usos reales de la salida del op.
+        # Sin U si todo uso real termina en un consumidor que no hereda
+        # signo, descendiendo a traves de ADD/SUB de un solo uso (las
+        # direcciones encadenadas de `ldp`: el offset +16 alimenta el
+        # LOAD y el ADD +4, cuyo unico uso es el segundo LOAD -> sin U;
+        # verdad Ghidra 12.2: `*(int *)(param_1 + 0x10)`). Un consumidor
+        # terminal que hereda signo (LESS en a64_compare_hi) si marca U.
         output_value = getattr(operation, "output_value", None)
         if output_value is not None:
-            real_users = self._semantic_user_ops(output_value)
-            if len(real_users) == 0:
-                # Sin usos reales conocidos: conservador, sin U.
+
+            def _all_noninheriting(value_id: int, depth: int) -> bool:
+                users = self._semantic_user_ops(value_id)
+                if not users:
+                    return True
+                for user_opcode, user_op in users:
+                    if user_opcode == "RETURN" or (
+                        user_opcode not in _INHERITS_SIGN_OPCODES
+                    ):
+                        continue
+                    if depth <= 0 or user_op is None:
+                        return False
+                    next_output = getattr(user_op, "output_value", None)
+                    if next_output is None or not _all_noninheriting(
+                        next_output, depth - 1
+                    ):
+                        return False
+                return True
+
+            if _all_noninheriting(output_value, 2):
                 return operand
-            if len(real_users) == 1:
-                only_opcode = real_users[0][0]
-                if only_opcode == "RETURN" or only_opcode not in _INHERITS_SIGN_OPCODES:
-                    # Un unico consumidor que no hereda signo (el RETURN no
-                    # hereda signo): sin U (verdad Ghidra 12.2: `int
-                    # t_addw2(int param_1) { return param_1 + 2; }`).
-                    return operand
         return _Expr("const_unsigned", operand.value, (), operand.bits or bits)
 
     def _operation_expr(self, operation, bits: int) -> _Expr:
@@ -1763,6 +1838,24 @@ class ArmArtifactsBuilder:
         if opcode in _BINARY_OPS and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
+            if (
+                opcode == "INT_ADD"
+                and right.kind == "const"
+                and left.kind == "op"
+                and left.value == _BINARY_OPS["INT_ADD"]
+                and len(left.args) == 2
+                and left.args[1].kind in {"const", "const_unsigned"}
+                and left.args[0].kind != "const"
+            ):
+                # (x + c1) + c2 -> x + (c1 + c2): las direcciones de
+                # `ldp` encadenan offsets (`[x0,#16]` y `+4` para el
+                # segundo elemento) y Ghidra imprime la constante ya
+                # sumada (`param_1 + 0x14`, verdad Ghidra 12.2).
+                total = int(left.args[1].value or 0) + int(right.value or 0)
+                if bits:
+                    total &= (1 << bits) - 1
+                left = left.args[0]
+                right = _const(total, bits)
             # Los smart constructors pliegan identidades (x + 0 -> x) ANTES
             # de cualquier marca, como en Ghidra (RuleAdd0 corre antes de
             # ActionSetCasts/markExplicitUnsigned).  La marca se aplica solo
@@ -1807,7 +1900,10 @@ class ArmArtifactsBuilder:
             if forwarded is not None:
                 return forwarded
             address = self._operand_expr(inputs[-1], self.bits)
-            return _Expr("load", None, (address,), bits)
+            signed_marker = (
+                "signed" if self._load_result_signed(operation) else None
+            )
+            return _Expr("load", signed_marker, (address,), bits)
         if opcode in {"INT_CARRY", "INT_SCARRY", "INT_SBORROW"} and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)

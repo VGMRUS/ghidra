@@ -2083,3 +2083,11 @@ erróneos y se rehizo):
   parámetro (`str x0,[x1,#-8]; ldr x0,[x1,#-8]` imprime ambos accesos).
   Total acumulado: 69/73 sondas exactas (quedan `loop_sum` y
   `ldrb_lt0`).
+-batch7 (direccionamiento por registro y pares): 5/5. `ldp` con
+  offset encadena direcciones `(x+c1)+c2` que el builder reasocia a
+  `x+(c1+c2)`; la regla 8 del loneDescend desciende a través de
+  ADD/SUB de un solo uso (sin sufijo `U` en offsets de `ldp`, con `U`
+  intacto en `a64_compare_hi`); el cast de un LOAD cuyo valor alimenta
+  solo aritmética genérica/comparación con signo (vía COPY/ZEXT) se
+  tipa con signo (`*(int *)(param_1 + 0x10)`), propagación del
+  consumidor como en `DataTypeAnalysis`. Total: 74/78 exactas.

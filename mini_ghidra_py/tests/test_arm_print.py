@@ -318,6 +318,18 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertIn("undefined4 entry(undefined4 param_1)", printed)
         self.assertIn("return param_1;", printed)
 
+    def test_ldp_offsets_fold_and_signed_load_cast(self) -> None:
+        # ldp w0,w1,[x0,#16]; add w0,w0,w1; ret — verdad Ghidra 12.2:
+        # `int fn(long param_1) { return *(int *)(param_1 + 0x10) +
+        # *(int *)(param_1 + 0x14); }` (offsets encadenados plegados
+        # en una constante, sin sufijo U por el loneDescend a traves
+        # del ADD intermedio, y cast firmado por el consumidor
+        # aritmetico).
+        printed = self.analyze("000442290000010bc0035fd6")
+        self.assertIn("*(int *)(param_1 + 0x10)", printed)
+        self.assertIn("*(int *)(param_1 + 0x14)", printed)
+        self.assertNotIn("0x10U", printed)
+
     def test_store_only_parameter_narrows_to_store_width(self) -> None:
         # strb w1,[x0,#3]; ret — verdad Ghidra 12.2: `void fn(long
         # param_1,undefined1 param_2) { *(undefined1 *)(param_1 + 3) =
