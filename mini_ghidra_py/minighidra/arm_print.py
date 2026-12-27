@@ -2792,20 +2792,21 @@ class ArmArtifactsBuilder:
             return
         if opcode == "COPY" and operation.inputs and operation.output_value is not None:
             source = operation.inputs[-1]
-            output_name = self.renderer.name_of(operation.output_value)
+            raw_name = self.renderer.name_of(operation.output_value)
+            output_name = self._resolve_alias(raw_name)
             if source.values and len(source.values) == 1:
-                self._alias[output_name] = self._resolve_alias(
+                self._alias[raw_name] = self._resolve_alias(
                     self.renderer.name_of(source.values[0])
                 )
                 return
             if source.values and len(source.values) > 1:
                 folded = self._folded_pieces(source.values)
                 if folded is not None and folded.kind == "var":
-                    self._alias[output_name] = self._resolve_alias(str(folded.value))
+                    self._alias[raw_name] = self._resolve_alias(str(folded.value))
                     return
             expression = self._operand_expr(source, self.ssa.value(operation.output_value).size_bits or self.bits)
             if expression.kind == "var":
-                self._alias[output_name] = str(expression.value)
+                self._alias[raw_name] = str(expression.value)
                 return
             self._append_statement(
                 block_lines,
