@@ -2284,3 +2284,70 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
 - Barrido QA de cierre sobre las 47 del corpus: ningun retorno de
   local sin asignar ni cuerpo vacio inesperado (la clase de fallo
   que tenia clz2 antes del arreglo LZCOUNT).
+
+### Sesión 21 (hora ARM 5, s34): bucles plegados, stores con signo y puerto de ActionMarkExplicit
+
+- Inc. 1: builtins crudos `LZCOUNT(...)`/`POPCOUNT(...)` en la ruta ARM
+  (intercepto `pcode_builtin` en `_render_expr`; el renderizador
+  compartido sigue emitiendo `__builtin_clzll` en x86) y parametro de
+  ancho >= 8 consumido solo por `LZCOUNT`/`POPCOUNT` -> `undefinedN`.
+  Exacta: `clz2`. Censo 17->18 exactas.
+- Inc. 2: `_loop_phi_plan()` pliega los phis de cabecera de bucle en
+  el builder ARM (init en la entrada, retroceso al final del latch,
+  coalescencia con el parametro si el entrante es el propio
+  parametro): desaparece el `phi(...)` crudo y la cascada de
+  temporales en bucles simples.
+- Inc. 3: division con signo por 7 plegada a `param_1 / 7`
+  (`_magic_div7_operand`; mascara magica 0x92492493 y shifts 2/31/32).
+  Cuerpo OK `divconst`.
+- Inc. 4: stores con pointee tipado con signo: si el valor viene de
+  una var tipada con signo (sin descender a argumentos de `load`),
+  cast empujado al operando en `ADD` con constante
+  (`(short)param_2 + 1`) y offsets divisibles por el pointee escalados
+  (`param_1 + 4`). Cuerpo OK `storefields`.
+- Inc. 5: sin fuga de nombres `vN` crudos en statements `COPY`
+  (`_resolve_alias` sobre el LHS; barrido del corpus en 0).
+- Inc. 6: pase de tope productor-primero en `_collect_implied_values`
+  (un descarte por pasada: el oversized con mas dependientes
+  oversized), regla `(a - b < 0) != SBORROW(a, b)` -> `a < b` en
+  `_collapse_bool` y coalescencia del phi de salida con el contador
+  del bucle (`exit_counter`/`peel_root` en `_loop_phi_plan`):
+  `loop_sum` y `popcnt` sin `SBORROW8`/`cVar9`/`cVar11` crudos.
+- Inc. 7: default cero en diamantes (`VAR != 0` con entrante la propia
+  VAR -> `VAR = 0;` en el borde falso) y fold diamante->bool aceptando
+  el default ya materializado como constante 0.
+- Inc. 8 (puerto desde el original, a peticion expresa): tramo de
+  `ActionMarkExplicit` (coreaction.cc:3381 `apply`, 3286
+  `processMultiplier`; defaults architecture.cc:1421
+  `max_implied_ref=2`, `max_term_duplication=2`) dentro de
+  `_collect_implied_values`. Adaptaciones al SSA byte a byte de mini:
+  descendientes por valor entero con usos COPY contando solo si la
+  cadena llega a RETURN y aristas de phi deduplicadas por
+  (bloque, predecesor, valor); terminos contados por operando (los
+  bytes no escritos de un operando colapsan a un termino, como un
+  varnode del original; un operando constante de mini cuenta un
+  termino); los candidatos COPY de snapshot quedan exentos.
+  Desviaciones deliberadas: ni la remocion dura de `baseExplicit`
+  ni `multipleInteraction` (coreaction.cc:3148/3236): la
+  condensacion textual de condiciones de mini consume esos valores
+  como implicitos y aplicarlas regresaba signum/sdivf/udivf/umodf/
+  early_ret (verificado y revertido durante la hora).
+  Efecto medible: `bswap32` materializa el intermedio de doble uso.
+- Censo ARM al inc. 8: 19/47 exactas, 32/47 firmas, 22/47 cuerpos
+  (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
+  i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
+  signum, clz2, bswap32; cuerpo OK ademas: mkpair, divconst,
+  storefields). Suite completa identica a la baseline (23F) en cada
+  incremento; ARM: 143 passed. El censo x86 (425/543) no se rehizo:
+  la evidencia de no-regresion es la suite identica por incremento.
+- Backlog con referencia al original: (a) fases restantes de
+  ActionMarkExplicit + la fusion de varnodes (union) que en Ghidra
+  coalesce el phi de `clampi` con `param_2` y da el retorno `int`
+  de `switchv`; (b) el `if (C) { }` vacio de `early_ret` en el
+  documento (lo regenera el terminador cbranch del guard; en el
+  original ese BlockIf no llega a la emision de printc.cc:3021
+  porque la estructura no lo crea); (c) bucles `for` de `popcnt`/
+  `loop_sum`: el original llega a BlockWhileDo con iterateOp via
+  `BlockWhileDo::findLoopVariable/testTerminal/testIterateForm`
+  (block.cc:3279-3560) y `emitForLoop` (printc.cc:3115), capa
+  PcodeOp de la que mini carece en su grafo textual (hoy DoWhile).
