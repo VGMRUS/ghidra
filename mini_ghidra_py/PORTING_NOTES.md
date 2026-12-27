@@ -2073,3 +2073,13 @@ erróneos y se rehizo):
   bucles con phis), batch3 11/12 (solo `ldrb_lt0`, que el vivo pliega
   a constante), batch4 15/15, batch5 10/10. Suite mini: fallos
   idénticos a la base válida (23F/645P/288 subtests).
+- Plegado entre anchos (batch6, 6/6): mismo offset con store más
+  ancho que la carga pliega truncando (`str x0; ldr w0` →
+  `undefined4 param_1` passthrough, con el `INT_ZEXT` w→x como
+  transparente); store más estrecho único pliega ensanchando y el
+  retorno se estrecha al ancho del store (`str w0; ldr x0` →
+  `undefined4 fn(undefined4 param_1) { return param_1; }`, evidencia
+  `return-value-stored-load`). El plegado no atraviesa punteros de
+  parámetro (`str x0,[x1,#-8]; ldr x0,[x1,#-8]` imprime ambos accesos).
+  Total acumulado: 69/73 sondas exactas (quedan `loop_sum` y
+  `ldrb_lt0`).

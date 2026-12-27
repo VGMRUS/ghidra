@@ -936,6 +936,8 @@ class ArmArtifactsBuilder:
         key = self._load_slot_key(load_operation)
         if key is None:
             return None
+        off, width = key
+        candidate = None
         for operation in reversed(self.ssa.operations):
             if operation.index >= load_operation.index:
                 continue
@@ -948,14 +950,26 @@ class ArmArtifactsBuilder:
             if store_key is None:
                 # Store a memoria no trazada: puede aliasar el slot.
                 return None
-            if store_key == key:
-                return operation
-            # Solape parcial con el slot buscado invalida el valor.
-            off, width = key
             soff, swidth = store_key
+            if soff == off:
+                if candidate is not None:
+                    # Otro store al mismo offset antes del candidato
+                    # estrecho: no se puede plegar con seguridad.
+                    return None
+                if swidth >= width:
+                    # Mismo ancho o store mas ancho (la carga lee los
+                    # bytes bajos del valor guardado).
+                    return operation
+                # Store mas estrecho que la carga: solo pliega si es el
+                # unico store al offset (verdad Ghidra 12.2:
+                # `str w0,[sp,#8]; ldr x0,[sp,#8]; ret` -> `return
+                # param_1;` con retorno undefined4).
+                candidate = operation
+                continue
+            # Solape parcial con el slot buscado invalida el valor.
             if soff < off + width and off < soff + swidth:
                 return None
-        return None
+        return candidate
 
     def _forwarded_store_operand(self, load_operation, bits: int):
         store = self._reaching_slot_store(load_operation)
@@ -984,16 +998,27 @@ class ArmArtifactsBuilder:
                 key = self._store_slot_key(operation)
                 if key is not None:
                     stores.append((key, operation))
+        loads_by_offset: dict[int, list] = {}
+        for loads in loads_by_key.values():
+            for load in loads:
+                load_key = self._load_slot_key(load)
+                if load_key is not None:
+                    loads_by_offset.setdefault(load_key[0], []).append(load)
+        reaching = {
+            load.index: self._reaching_slot_store(load)
+            for offset_loads in loads_by_offset.values()
+            for load in offset_loads
+        }
         for key, store in stores:
-            slot_loads = loads_by_key.get(key, [])
-            if not slot_loads:
-                self._dead_slot_store_indexes.add(store.index)
-                continue
             if store.index in self._unaff_store_indexes:
                 continue
-            if all(
-                self._reaching_slot_store(load) is store for load in slot_loads
-            ):
+            offset_loads = loads_by_offset.get(key[0], [])
+            if not offset_loads:
+                self._dead_slot_store_indexes.add(store.index)
+                continue
+            # Muerto si cada carga del offset se pliega desde algun
+            # store (este quedo sobreescrito o su valor se propaga).
+            if all(reaching.get(load.index) is not None for load in offset_loads):
                 self._dead_slot_store_indexes.add(store.index)
         # Slots cuyas cargas se pliegan todas: ni declaracion (el nombre
         # in_stack_* no aparece en la salida). Los unaff_* no se pliegan.

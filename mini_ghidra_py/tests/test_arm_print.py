@@ -303,6 +303,21 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertIn("return unaff_x30;", printed)
         self.assertNotIn("x30_in", printed)
 
+    def test_slot_fold_across_widths(self) -> None:
+        # str w0,[sp,#8]; ldr x0,[sp,#8]; ret — verdad Ghidra 12.2:
+        # `undefined4 fn(undefined4 param_1) { return param_1; }`
+        # (store estrecho unico: la carga ancha se pliega y el retorno
+        # se estrecha al ancho del store).
+        printed = self.analyze("e00b00b9e00740f9c0035fd6")
+        self.assertIn("undefined4 entry(undefined4 param_1)", printed)
+        self.assertIn("return param_1;", printed)
+        # str x0,[sp,#8]; ldr w0,[sp,#8]; ret — `undefined4
+        # fn(undefined4 param_1) { return param_1; }` (passthrough con
+        # truncacion: parametro undefined4 pese al store de 8 bytes).
+        printed = self.analyze("e00700f9e00b40b9c0035fd6")
+        self.assertIn("undefined4 entry(undefined4 param_1)", printed)
+        self.assertIn("return param_1;", printed)
+
     def test_store_only_parameter_narrows_to_store_width(self) -> None:
         # strb w1,[x0,#3]; ret — verdad Ghidra 12.2: `void fn(long
         # param_1,undefined1 param_2) { *(undefined1 *)(param_1 + 3) =

@@ -568,7 +568,7 @@ def infer_arm_signature(
         analyzer, function, convention, parameter_specs, global_evidence
     )
     return_type, return_confidence, return_evidence = _infer_return_type(
-        ssa, convention
+        ssa, convention, registers
     )
     confidences = [parameter.confidence or 0.0 for parameter in parameters]
     confidences.append(return_confidence)
@@ -820,6 +820,8 @@ def _reaching_store_ssa(ssa, defs, sp_span, load_operation):
     key = _slot_load_key(ssa, load_operation, defs, sp_span)
     if key is None:
         return None
+    off, width = key
+    candidate = None
     for operation in reversed(ssa.operations):
         if operation.index >= load_operation.index:
             continue
@@ -832,13 +834,17 @@ def _reaching_store_ssa(ssa, defs, sp_span, load_operation):
         store_key = _slot_store_key(ssa, operation, defs, sp_span)
         if store_key is None:
             return None
-        if store_key == key:
-            return operation
-        off, width = key
         soff, swidth = store_key
+        if soff == off:
+            if candidate is not None:
+                return None
+            if swidth >= width:
+                return operation
+            candidate = operation
+            continue
         if soff < off + width and off < soff + swidth:
             return None
-    return None
+    return candidate
 
 
 def _integer_register_parameters(
@@ -891,6 +897,7 @@ def _integer_register_parameters(
     # unico uso es un store a un slot sin cargas no es parametro
     # (`str x0,[sp,#8]; ret` -> `void fn(void)`).
     forwarded_load_ids: dict[int, set[int]] = {}
+    forwarded_load_widths: dict[int, set[int]] = {}
     dead_store_indexes: set[int] = set()
     if ssa is not None:
         sp_span = registers.get("sp")
@@ -962,17 +969,41 @@ def _integer_register_parameters(
                             stack.append(child)
                 return False
 
+            # Alcance por carga (mismo offset, anchos compatibles) y
+            # stores muertos: sin cargas vivas que lo alcancen.
+            loads_by_offset: dict[int, list] = {}
+            reaching: dict[int, object] = {}
+            for loads in loads_by_key.values():
+                for load in loads:
+                    load_key = _slot_load_key(ssa, load, defs_by_output, sp_span)
+                    if load_key is None:
+                        continue
+                    loads_by_offset.setdefault(load_key[0], []).append(load)
+                    reaching[load.index] = _reaching_store_ssa(
+                        ssa, defs_by_output, sp_span, load
+                    )
             for key, operation in slot_stores:
-                slot_loads = loads_by_key.get(key)
-                if not slot_loads:
+                offset_loads = loads_by_offset.get(key[0], [])
+                reaching_loads = [
+                    load
+                    for load in offset_loads
+                    if reaching.get(load.index) is operation
+                ]
+                if reaching_loads:
+                    if all(
+                        not _load_value_live(load.output_value)
+                        for load in reaching_loads
+                    ):
+                        # La unica carga del slot alimenta un valor
+                        # muerto (p.ej. `str x0,[sp]; ldr x1,[sp]; ret`).
+                        dead_store_indexes.add(operation.index)
+                elif not offset_loads:
                     dead_store_indexes.add(operation.index)
                 elif all(
-                    not _load_value_live(load.output_value)
-                    for load in slot_loads
+                    reaching.get(load.index) is not None
+                    for load in offset_loads
                 ):
-                    # La unica carga del slot alimenta un valor muerto
-                    # (p.ej. `str x0,[sp]; ldr x1,[sp]; ret` -> el store
-                    # no tiene efecto observable).
+                    # Sobreescrito antes de cualquier lectura.
                     dead_store_indexes.add(operation.index)
             for loads in loads_by_key.values():
                 for load in loads:
@@ -990,6 +1021,13 @@ def _integer_register_parameters(
                                 seeds.add(child)
                                 frontier.append(child)
                     forwarded_load_ids.setdefault(store.index, set()).update(seeds)
+                    load_key = _slot_load_key(
+                        ssa, load, defs_by_output, sp_span
+                    )
+                    if load_key is not None:
+                        forwarded_load_widths.setdefault(store.index, set()).add(
+                            load_key[1]
+                        )
 
     def _consuming_stores(seed_ids):
         """(stores que consumen los valores tras COPYs/slices, escapa)."""
@@ -1149,6 +1187,38 @@ def _integer_register_parameters(
                 # Estrechado al ancho de entrada del sext (ver
                 # _sext_only_width): `sxtb x0,w0` -> `char param_1`.
                 slot_type = _signed_type_name(sext_width, True)
+            if (
+                sext_width is None
+                and forwarded_ids
+                and forwarded_semantic <= {"INT_ZEXT"}
+                and ssa is not None
+                and value_ids
+            ):
+                # Passthrough por el slot: el valor almacenado vuelve sin
+                # transformarse (solo COPY/RETURN). Ghidra tipa el
+                # parametro con el ancho efectivo min(store, load) sin
+                # signo (`str x0,[sp,#8]; ldr w0,[sp,#8]; ret` ->
+                # `undefined4 param_1`; `str w0,...; ldr x0,...` ->
+                # `undefined4 param_1`).
+                raw_users = _user_opcodes(
+                    ssa, forwarded_ids, ssa_users, ssa_return_ids
+                )
+                # INT_ZEXT aqui es el ensanchado w->x de la escritura del
+                # registro (la carga de 4 bytes alimenta x0), no un uso
+                # semantico nuevo.
+                if raw_users <= {"RETURN", "COPY", "SUBPIECE", "INT_ZEXT"}:
+                    consuming_now, _esc = _consuming_stores(value_ids)
+                    load_widths: set[int] = set()
+                    for store_index in consuming_now:
+                        load_widths.update(
+                            forwarded_load_widths.get(store_index, set())
+                        )
+                    if load_widths:
+                        base_width = (
+                            store_width if store_width is not None else slot_bytes
+                        )
+                        effective = min(base_width, min(load_widths))
+                        slot_type = f"undefined{effective}"
             # Ghidra tipa un parametro usado como puntero directo de un LOAD
             # (sin aritmetica previa: solo COPYs de por medio, que es lo que
             # _value_users sigue) como puntero al tipo del ancho del load
@@ -1951,7 +2021,9 @@ def _return_value_ids(ssa: SSAFunction) -> set[int]:
     return ids
 
 
-def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[str]]:
+def _infer_return_type(
+    ssa: SSAFunction, convention, registers=None
+) -> tuple[str, float, set[str]]:
     evidence: set[str] = set()
     family_defined: dict[str, list[bool]] = {}
     family_widths: dict[str, int] = {}
@@ -2221,6 +2293,30 @@ def _infer_return_type(ssa: SSAFunction, convention) -> tuple[str, float, set[st
             # snapshot del return), manda el tipado (verdad Ghidra 12.2:
             # `long fn(void) { return unaff_x30 + unaff_x19; }`).
             evidence.add("return-value-untyped-load")
+            # Carga de slot plegada desde un store mas estrecho: el valor
+            # devuelto es el del store (`str w0,[sp,#8]; ldr x0,[sp,#8];
+            # ret` -> `undefined4 fn(undefined4 param_1)`, verdad
+            # Ghidra 12.2).
+            if registers is not None and registers.get("sp") is not None:
+                sp_span = registers["sp"]
+                for value_id in semantic_ids:
+                    node = defs_by_output.get(value_id)
+                    if node is None or node.opcode != "LOAD":
+                        continue
+                    store = _reaching_store_ssa(
+                        ssa, defs_by_output, sp_span, node
+                    )
+                    if store is None:
+                        continue
+                    store_width = (store.memory_write_bits or 0) // 8
+                    load_width = 0
+                    if node.output_value is not None:
+                        load_width = (
+                            ssa.value(node.output_value).size_bits or 0
+                        ) // 8
+                    if 0 < store_width < load_width:
+                        evidence.add("return-value-stored-load")
+                        return f"undefined{store_width}", confidence, evidence
             if width in (1, 2, 4):
                 return f"undefined{width}", confidence, evidence
             return f"undefined{8 if primary.startswith('x') else 4}", confidence, evidence
