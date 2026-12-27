@@ -2131,12 +2131,55 @@ def _infer_return_type(
             node = defs_by_output.get(source)
         return width > 0 and value.offset_bits >= width
 
+    _snapshot_users = _value_users(ssa)
+
+    def _is_real_definition(value_id: int) -> bool:
+        # Un slice del snapshot cuyo terminal es un input solo es una
+        # definicion real si algun op (que no sea el RETURN) consume el
+        # input o sus slices: en `glob_inc` x0 nunca se escribe ni se
+        # lee y el snapshot es el input intacto -> retorno void, no
+        # `int` fantasma.  En un passthrough (`mov x0,x0; ret`) el COPY
+        # si consume el input y el retorno sigue tipado.
+        value = ssa.value(value_id)
+        if value is None or value.kind == "input":
+            return False
+        if value.kind != "slice":
+            return True
+        terminal = value
+        hops = 0
+        while (
+            terminal.kind == "slice"
+            and terminal.source is not None
+            and hops < 16
+        ):
+            nxt = ssa.value(terminal.source)
+            if nxt is None:
+                break
+            terminal = nxt
+            hops += 1
+        if terminal.kind != "input":
+            return True
+        seen_u: set[int] = set()
+        frontier_u = [terminal.identifier]
+        while frontier_u:
+            cur = frontier_u.pop()
+            if cur in seen_u:
+                continue
+            seen_u.add(cur)
+            for user in _snapshot_users.get(cur, ()):
+                if isinstance(user, SSAOperation):
+                    if user.opcode != "RETURN":
+                        return True
+                elif isinstance(user, SSAValue) and user.identifier not in seen_u:
+                    frontier_u.append(user.identifier)
+        return False
+
     for site in ssa.return_sites:
         for family, operand in site.register_values:
             defined = [
                 value_id
                 for value_id in operand.values
-                if ssa.value(value_id).kind != "input"
+                if _is_real_definition(value_id)
             ]
             family_defined.setdefault(family, []).append(bool(defined))
             # AArch64 scalar SIMD ops zero-extend the untouched lanes with

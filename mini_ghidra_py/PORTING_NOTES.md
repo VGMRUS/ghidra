@@ -2114,3 +2114,42 @@ erróneos y se rehizo):
   descarta. Total acumulado: 73/79 sondas útiles exactas (fallan
   `loop_sum`, `ldrb_lt0`, `csel_eq`, `sdiv_w`, `udiv_w` y el cuerpo
   de `fadd_s`).
+-hora ARM 3 (censo real + fix CFG + phis de diamante): corpus de 47
+  funciones C compiladas freestanding a AArch64 (`evidence/arm/`,
+  zig cc, build reproducible en `build_corpus.py`, verdad viva
+  Ghidra 12.2 en `corpus_live.json`, comparador `arm_census.py`).
+  Baseline honesto: exactas 3/47, firma 20/47, cuerpo 4/47. La causa
+  raíz del (1) de batch8 quedó pinpointada: el pcode SLEIGH crudo de
+  `csel` es correcto; el bug estaba en `ssa.py._add_continuations`:
+  el fallthrough de un micro-bloque que no es el último segmento de
+  su instrucción saltaba a la siguiente instrucción en vez de al
+  segmento siguiente, perdiendo el join `x0 = temp` y el phi del
+  temporal `unique` compartido (mismo patrón en guardas de
+  división). Fix mínimo en el fallthrough intra-instrucción +
+  grupos phi también para el espacio `unique` en `arm_print`.
+  Suite completa idéntica a base tras tocar `ssa.py`.
+  Sobre el diamante ya correcto, `_diamond_phi_lines` estructura
+  los phis de 2 entrantes como `v = default; if (cond) { v =
+  rama; }` (csel, guardas de sdiv/udiv, clamp/nested_if), con la
+  polaridad por fallthrough y negación RuleBoolNegate; las
+  condiciones de CBRANCH internos ahora se condensan.
+  Retorno float: exige producción FP real alcanzable sin cruzar
+  phis de bucle (`memcpy_fwd`/`memset_fwd` ya `void`), con
+  evidencia por entrantes-input y por cadena FLOAT_* en phis.
+  Tipado a través de phis: `_output_has_semantic_use` sigue
+  aristas inversas de phi y `_value_is_unsigned` busca el
+  productor más cercano tras slices/phis con COPY/ZEXT/SEXT
+  transparentes (`sdivf` dividendo `int`, `udivf` retorno `uint`,
+  `signum` retorno `ulong`, `popcnt` retorno `int`).
+  Globales con símbolo ELF se imprimen por nombre
+  (`ext_counter`, `_symbolize_globals`); `glob_get` exacto.
+  Cierre de la hora: exactas 4/47, firma 27/47, cuerpo 5/47;
+  batches 1–8 sin regresiones (73/79); suite idéntica a base.
+  Pendiente documentado: bucles (phis de bucle crudos, sin
+  nombrado de acumuladores ni `for`), cuerpo float NEON
+  (snapshots `z0_in`/`x0_in`), llamadas (parámetros fantasma en
+  `call_ext`/`call_fp`/`tail_wrap`), tipado de atómicas
+  (`atomic_add`/`atomic_cas`/`memset_fwd` ancho del valor),
+  `divconst`/`bitmask`/`clz2` (ancho de parámetro por uso),
+  retorno de `early_ret` (`undefined8` desde LOAD) y el `;` tras
+  `}` de los if diamante (viene de `c_ast`, compartido).
