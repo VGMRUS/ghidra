@@ -2096,7 +2096,16 @@ erróneos y se rehizo):
   expande a CBRANCH+phi de merge y el builder imprime el phi con los
   entrantes mal resueltos (`phi(param_1,param_1)`, `phi(param_1,0)`)
   sin estructurar el `if` que Ghidra imprime (`if (p2 != 0) { p1 =
-  p3; }`, división guardada con `iVar1 = 0; if (...) {...}`); (2)
+  p3; }`, división guardada con `iVar1 = 0; if (...) {...}`).
+  Diagnóstico: el SSA ya trae mal el entrante — en `csel_eq` el phi
+  del bloque de merge toma del predecessor destino los bytes
+  snapshot de x0 previos a la rama (42..49) en vez del resultado del
+  COPY local de la rama (77..84), y simétrico en el otro predecessor;
+  el builder solo refleja el SSA. Causa probable: semántica SLEIGH
+  de csel con temporales o la construcción de phis de
+  `ssa.py` para ramas internas a la semántica (infraestructura
+  compartida con x86: no tocar sin regresión del censo 425/543);
+  (2)
   cuerpo float: firma exacta (`float param_1/param_2` secuencial,
   ops `FLOAT_*` en `_BINARY_OPS`) pero el cuerpo nombra `z0_in` y el
   snapshot de retorno no colapsa a la expresión float
