@@ -2190,3 +2190,36 @@ inlina el cuerpo del callee), no por contenido; joins de pointee
 para `strchr2`/`atomic_add` demasiado frágiles. Cierre: exactas
 10/47, firma 27/47, cuerpo 11/47; batches 1-8 sin regresiones
 (73/79 utiles, batch8 2/6); suite completa identica a base.
+### Sesión 21 (hora ARM 4, continuación): locales Ghidra, `if_block` y censo 17/47
+Segunda mitad de la hora, sobre el cierre anterior (10/47):
+- Tipo de declaración Ghidra para locales: `_local_decl_type`
+  infiere el signo del productor del valor (`INT_SDIV`->`int`,
+  `INT_DIV`->`uint`, `INT_SEXT/ZEXT`, la aritmética sigue al primer
+  operando, los phis a sus entrantes; respaldo: tipo de retorno) y
+  declara `int`/`uint`/`long`/`ulong`/`float`/`double` en vez de
+  `uint32_t`.  Las ops `FLOAT_*` declaran float/double.
+- Nombres de locales estilo Ghidra: prefijo por tipo declarado
+  (`iVar`/`uVar`/`lVar`/`fVar`/`bVar`/`cVar`/`sVar`) y contador
+  global en orden de creación (grupos phi en el orden del heritage
+  al construirse; el resto al primer uso impreso vía
+  `_resolve_alias`).  Declaraciones ordenadas por contador.
+- `if_block`: los `if (...) { x = ...; }` de una línea del
+  default+if ya no reciben `;` terminador en PrintC (printdoc los
+  clasifica como compuesto; antes salía `}`).  Con nombre+tipo+
+  sin-`;`, `sdivf`/`sremf`/`udivf`/`umodf` exactos y `sdiv_w`/
+  `udiv_w` de la sonda batch8 exactos (4/6).
+- Distribución también en `INT_ADD` (`x + 2*x` -> `x * 3`, con el
+  helper de factor parametrizado por varnode objetivo) y fold de
+  retorno único generalizado a todo retorno no-void (`ext_fn` y
+  `nested_if` exactos).
+- Extensión de booleano con un solo cast: el engine AST no emite
+  cast interno de fuente si el operando es de 1 bit y
+  `PrintC._extension_cast` tampoco en la rama ARM
+  (`(ulong)(0 < param_1)`).  `signum` exacto.
+- `fsel` diagnosticado y aparcado: el SSA linealiza los brazos del
+  `fcsel` (cadena de bloques sin phis), así que el builder no puede
+  estructurar el `if (param_2 <= param_1)`; arreglarlo exige tocar
+  la construcción de bloques en `ssa.py` (compartido con x86).
+Cierre: exactas 17/47, firma 27/47, cuerpo 18/47; batches 1-8 sin
+regresiones (batch8 4/6); suite completa idéntica a base (el
+conjunto de fallos no se ha movido en toda la hora).

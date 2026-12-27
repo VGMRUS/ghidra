@@ -388,6 +388,18 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertIn("int entry(int param_1,int param_2)", printed)
         self.assertIn("return param_2 * -3 + param_1;", printed)
 
+    def test_bool_extension_prints_single_cast_and_ghidra_local_name(self) -> None:
+        # signum del corpus: cmp x0,#0; cset...; csel... — verdad
+        # Ghidra 12.2: `ulong signum(long param_1) { ulong uVar1;
+        # uVar1 = (ulong)(0 < param_1); ... }`.  La extension de un
+        # booleano de 1 bit lleva un solo cast (sin `(uint8_t)` interno)
+        # y el phi de diamante se declara con nombre/tipo Ghidra.
+        printed = self.analyze("1f0000f1e8d79f9a00519fdac0035fd6")
+        self.assertIn("ulong entry(long param_1)", printed)
+        self.assertIn("ulong uVar1;", printed)
+        self.assertIn("uVar1 = (ulong)(0 < param_1);", printed)
+        self.assertNotIn("(uint8_t)(0 <", printed)
+
 
 if __name__ == "__main__":
     unittest.main()
