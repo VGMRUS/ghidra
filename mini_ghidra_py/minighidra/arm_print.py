@@ -166,6 +166,11 @@ _PURE_OPS = {
     "FLOAT_FLOAT2FLOAT",
     "FLOAT_INT2FLOAT",
     "FLOAT_TRUNC",
+    # Contadores de bits (`clz`/`cnt`): puros; el motor los baja a
+    # `__builtin_clzll`/`popcountll` (Ghidra imprime el builtin crudo
+    # `LZCOUNT(param_1)`, divergencia conocida del renderizador compartido).
+    "LZCOUNT",
+    "POPCOUNT",
 }
 
 # Defining opcodes whose expressions propagate into use sites when the
@@ -2329,6 +2334,14 @@ class ArmArtifactsBuilder:
         inputs = operation.inputs
         if opcode == "COPY" and inputs:
             return self._operand_expr(inputs[-1], bits)
+        if opcode in {"LZCOUNT", "POPCOUNT"} and inputs:
+            inner = self._operand_expr(inputs[0], 0)
+            return _Expr(
+                "pcode_builtin",
+                "lzcount" if opcode == "LZCOUNT" else "popcount",
+                (inner,),
+                bits,
+            )
         if opcode in {"FLOAT_FLOAT2FLOAT", "FLOAT_INT2FLOAT", "FLOAT_TRUNC"} and inputs:
             # Conversiones FP (`fcvt`/`scvtf`/`fcvtzs`): Ghidra las imprime
             # como cast C al tipo destino (`return (float)param_1;`,
