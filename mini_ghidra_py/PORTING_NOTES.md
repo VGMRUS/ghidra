@@ -2846,3 +2846,12 @@ ARM y suite completa contra la baseline 656P/23F).
   con fallback si el nombre no resuelve, p. ej. `ushort`); el cast
   por signedness de `(long)param_3 < 1` en memset ya coincide.
   Suite identica al baseline (23/658/288).
+- Inc. 37 (parcial, sin ganancia de censo): punteros locales estilo
+  `RulePtrArith` en arm_print — deteccion SSA de grupos phi usados
+  solo como direcciones (accesos uniformes, offsets divisibles,
+  init desde parametro), declaracion `undefinedN *puVar`/`int *piVar`,
+  reescritura de lineas a indice escalado (`puVar4[-1]`), cast de
+  inicializacion y escala de incrementos. memset_fwd ya muestra los
+  tres tiers con punteros; pendientes: split de accesos de 128 bits,
+  torres CONCATn, estructura if/else por rama y numeracion/reuso de
+  variables por localizacion. Suite identica (23/658/288).

@@ -934,6 +934,11 @@ class ArmArtifactsBuilder:
                     self._return_uses[value_id] = self._return_uses.get(value_id, 0) + 1
         self._phi_groups: list[dict] = []
         self._phi_group_of_byte: dict[int, dict] = {}
+        # Grupos phi que son punteros locales (RulePtrArith de Ghidra):
+        # nombre interno -> bytes del pointee.  Se declara
+        # `undefinedN *puVar` y las direcciones se imprimen con indice
+        # escalado (`puVar4[-1]`, `puVar4 + 4`).
+        self._pointer_info: dict[str, int] = {}
         # Grupos phi de salida coalescidos con el contador del bucle
         # (`exit_only` en `_loop_phi_plan`): su anchura es la del snapshot
         # de salida, no la de la variable, y no debe ganar el tipo.
@@ -960,6 +965,9 @@ class ArmArtifactsBuilder:
         self._compute_suppressed_phi_groups()
         self._collect_call_groups()
         self._apply_implied_size_cap()
+        # Deteccion de punteros antes del renombrado: el prefijo
+        # puVar/piVar del nombre visible sale de `_local_kind`.
+        self._detect_pointer_locals()
         self._rename_phi_groups()
         self._collect_cover_explicit_values()
 
@@ -3439,6 +3447,260 @@ class ArmArtifactsBuilder:
                         continue
                     break
                 self._suppressed_phi_groups[id(group)] = root
+
+    def _detect_pointer_locals(self) -> None:
+        """Grupos phi que en Ghidra serian punteros locales tipados.
+
+        Equivalente acotado de `RulePtrArith` (ruleaction.cc): el grupo
+        solo alimenta direcciones de LOAD/STORE (con offsets constantes
+        divisibles por el pointee), incrementos constantes de si mismo
+        (backedge) y ops de flags transparentes; nunca comparaciones ni
+        valores almacenados.  El ancho de acceso uniforme (recortado a
+        64 bits) fija el pointee y algun entrante debe derivar de un
+        valor `input` (parametro).  En memset/memcpy esto da los tres
+        tiers de punteros (`undefined8 *`/`undefined1 *`); los contadores
+        quedan fuera por su uso en comparaciones.
+        """
+        self._pointer_info = {}
+        ssa = self.ssa
+        if ssa is None or not self._phi_groups:
+            return
+
+        def root(value_id: int) -> int:
+            value = ssa.value(value_id)
+            seen: set[int] = set()
+            while (
+                value is not None
+                and value.kind == "slice"
+                and value.source is not None
+                and value_id not in seen
+            ):
+                seen.add(value_id)
+                value_id = value.source
+                value = ssa.value(value_id)
+            return value_id
+
+        def signed_const(operand, bits: int):
+            if operand is None or operand.kind != "constant" or operand.constant is None:
+                return None
+            value = int(operand.constant)
+            if bits:
+                value &= (1 << bits) - 1
+                if value >= (1 << (bits - 1)):
+                    value -= 1 << bits
+            return value
+
+        def trace(values):
+            """(raiz, offset) siguiendo COPY y ADD/SUB de constante."""
+            if not values:
+                return (None, 0)
+            result = root(values[0])
+            offset = 0
+            seen: set[int] = set()
+            while result not in seen:
+                seen.add(result)
+                operation = self._defs.get(result)
+                if operation is None:
+                    break
+                if operation.opcode == "COPY" and operation.inputs and operation.inputs[0].values:
+                    result = root(operation.inputs[0].values[0])
+                    continue
+                if operation.opcode in ("INT_ADD", "INT_SUB") and len(operation.inputs) >= 2:
+                    bits = ssa.value(result).size_bits or 64
+                    c0 = signed_const(operation.inputs[0], bits)
+                    c1 = signed_const(operation.inputs[1], bits)
+                    if c1 is not None and c0 is None:
+                        offset += c1 if operation.opcode == "INT_ADD" else -c1
+                        vals = operation.inputs[0].values
+                    elif c0 is not None and c1 is None and operation.opcode == "INT_ADD":
+                        offset += c0
+                        vals = operation.inputs[1].values
+                    else:
+                        break
+                    if not vals:
+                        break
+                    result = root(vals[0])
+                    continue
+                break
+            return (result, offset)
+
+        def reaches_input(values) -> bool:
+            stack = list(values or ())
+            seen: set[int] = set()
+            while stack:
+                vid = stack.pop()
+                if vid in seen:
+                    continue
+                seen.add(vid)
+                value = ssa.value(vid)
+                if value is None:
+                    continue
+                if value.kind == "input":
+                    return True
+                if value.kind == "slice" and value.source is not None:
+                    stack.append(value.source)
+                    continue
+                operation = self._defs.get(vid)
+                if operation is not None and operation.opcode in (
+                    "COPY",
+                    "INT_ADD",
+                    "INT_SUB",
+                ):
+                    for operand in operation.inputs:
+                        stack.extend(operand.values or ())
+            return False
+
+        accesses: dict[int, list[tuple[int | None, int]]] = {}
+        for block in ssa.blocks:
+            for operation in block.operations:
+                if operation.opcode == "LOAD":
+                    address = operation.inputs[1] if len(operation.inputs) > 1 else None
+                    width = (
+                        ssa.value(operation.output_value).size_bits
+                        if operation.output_value
+                        else None
+                    )
+                elif operation.opcode == "STORE":
+                    address = operation.inputs[1] if len(operation.inputs) > 1 else None
+                    width = getattr(operation, "memory_write_bits", None)
+                else:
+                    continue
+                if address is None or not address.values:
+                    continue
+                root_vid, offset = trace(address.values)
+                if root_vid is not None:
+                    accesses.setdefault(root_vid, []).append((width, offset))
+
+        flag_ops = {"INT_CARRY", "INT_SCARRY", "INT_SBORROW", "INT_BORROW"}
+        for group in self._phi_groups:
+            if group["size_bits"] != self.bits:
+                continue
+            group_bytes = set(group["bytes"])
+            group_accesses: list[tuple[int | None, int]] = []
+            for byte_vid in group_bytes:
+                group_accesses += accesses.get(byte_vid, [])
+            if not group_accesses:
+                continue
+            widths = {min(w, self.bits) for w, _off in group_accesses if w}
+            if len(widths) != 1:
+                continue
+            pointee = next(iter(widths)) // 8
+            if pointee not in (1, 2, 4, 8):
+                continue
+            if any(off % pointee for _w, off in group_accesses):
+                continue
+            ok = True
+            for block in ssa.blocks:
+                for operation in block.operations:
+                    for operand_index, operand in enumerate(operation.inputs):
+                        if not any(root(v) in group_bytes for v in operand.values):
+                            continue
+                        if operation.opcode in flag_ops or operation.opcode == "COPY":
+                            continue
+                        if operation.opcode in ("INT_ADD", "INT_SUB"):
+                            continue
+                        if operation.opcode in ("LOAD", "STORE") and operand_index == 1:
+                            continue
+                        ok = False
+                        break
+                    if not ok:
+                        break
+                if not ok:
+                    break
+            if not ok:
+                continue
+            for phi in self._phis:
+                if phi.output_value in group_bytes:
+                    continue
+                for _bid, vid in phi.incoming:
+                    if root(vid) in group_bytes:
+                        ok = False
+                        break
+                if not ok:
+                    break
+            if not ok:
+                continue
+            if any(byte_vid in self._return_uses for byte_vid in group_bytes):
+                continue
+            if not any(reaches_input(run) for run in group["incoming"]):
+                continue
+            self._pointer_info[group["name"]] = pointee
+            # El nombre interno que usa el renombrado de locales es
+            # `v<vid del byte 0>`; el del grupo (`uVar1`) es el ya
+            # renombrado en el constructor.  Se registra en ambos.
+            if group["bytes"]:
+                self._pointer_info[f"v{group['bytes'][0]}"] = pointee
+
+    _POINTEE_TYPE = {1: "undefined1", 2: "ushort", 4: "int", 8: "undefined8"}
+
+    def _pointer_rewrite_line(self, text: str) -> str:
+        """Punteros locales: indice escalado y casts de inicializacion.
+
+        `*(undefined8 *)(puVar4 + -0x10)` -> `puVar4[-1]`;
+        `puVar4 = param_1 + 0x10` -> `puVar4 = (undefined8 *)(param_1 + 0x10)`;
+        `puVar4 = puVar4 + 0x20` -> `puVar4 = puVar4 + 4`.  Idempotente.
+        """
+        if not self._pointer_info or "puVar" not in text and "piVar" not in text:
+            if not self._pointer_info:
+                return text
+
+        def pointee_of(display: str):
+            internal = self._local_display_reverse.get(display, display)
+            return self._pointer_info.get(internal)
+
+        def index_text(index: int) -> str:
+            if -10 < index < 10:
+                return str(index)
+            if index >= 10:
+                return hex(index)
+            return "-" + hex(-index)
+
+        def deref_repl(match: re.Match) -> str:
+            var = match.group(1)
+            pointee = pointee_of(var)
+            offset_text = match.group(3)
+            if pointee is None:
+                return match.group(0)
+            if offset_text is None:
+                return f"*{var}"
+            offset = int(offset_text, 0)
+            if offset % pointee:
+                return match.group(0)
+            index = offset // pointee
+            if index == 0:
+                return f"*{var}"
+            return f"{var}[{index_text(index)}]"
+
+        text = re.sub(
+            r"\*\(undefined\d+ \*\)\((puVar\d+|piVar\d+)((?: \+ (-?(?:0x[0-9a-fA-F]+|\d+)))?)\)",
+            deref_repl,
+            text,
+        )
+        assign = re.match(r"^((?:puVar|piVar)\d+) = (.+);$", text)
+        if assign is not None:
+            lhs, rhs = assign.group(1), assign.group(2)
+            pointee = pointee_of(lhs)
+            if pointee is not None:
+                self_ref = re.match(
+                    r"^" + lhs + r" ([+-]) (-?(?:0x[0-9a-fA-F]+|\d+))$", rhs
+                )
+                if self_ref is not None:
+                    offset = int(self_ref.group(2), 0)
+                    if self_ref.group(1) == "-":
+                        offset = -offset
+                    if offset % pointee == 0:
+                        index = offset // pointee
+                        sign_text = index_text(index) if index < 0 else str(index) if index < 10 else hex(index)
+                        text = f"{lhs} = {lhs} + {sign_text};"
+                elif not rhs.startswith("(") and not rhs.startswith("*"):
+                    bare_var = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", rhs)
+                    other_pointer = re.fullmatch(
+                        r"(?:puVar|piVar)\d+ [+-] -?(?:0x[0-9a-fA-F]+|\d+)", rhs
+                    )
+                    if bare_var is None and other_pointer is None:
+                        type_name = self._POINTEE_TYPE[pointee]
+                        text = f"{lhs} = ({type_name} *)({rhs});"
+        return text
 
     def _phi_run_expr(self, ids) -> _Expr | None:
         """Reassembly of one whole phi-group's bytes is the group variable."""
@@ -7198,6 +7460,7 @@ class ArmArtifactsBuilder:
                         f"{_b_name} = {_rotation_entry_b['rotation_new']};"
                     )
             block_lines = [self._symbolize_globals(line) for line in block_lines]
+            block_lines = [self._pointer_rewrite_line(line) for line in block_lines]
             if self.signature.return_type not in {"", "void"}:
                 # Un local de un solo uso que solo alimenta el return se
                 # inlinea tambien en retornos enteros (el ADD final de
@@ -7228,6 +7491,7 @@ class ArmArtifactsBuilder:
                 )
                 for text in block_lines
             ]
+        body = [self._pointer_rewrite_line(line) for line in body]
         body = self.engine._structure_control_flow(body)
         self._redistribute_empty_diamond_ifs()
         self._fold_guarded_do_while_to_while()
@@ -7638,6 +7902,10 @@ class ArmArtifactsBuilder:
         """
         signed = None
         internal = self._local_display_reverse.get(name, name)
+        pointee = self._pointer_info.get(internal)
+        if pointee is not None:
+            # Puntero local (RulePtrArith): `undefined8 *puVar4`.
+            return f"{self._POINTEE_TYPE[pointee]} *"
         group = next(
             (
                 g
@@ -7742,6 +8010,9 @@ class ArmArtifactsBuilder:
     def _local_kind(self, name: str, width: int) -> tuple[str, str]:
         """(Tipo de declaracion, prefijo de nombre) estilo Ghidra."""
         decl = self._local_decl_type(name, width)
+        if decl.endswith(" *"):
+            # `undefined8 *`/`ushort *` -> puVar; `int *` -> piVar.
+            return decl, "piVar" if decl == "int *" else "puVar"
         prefix = {
             "int": "iVar",
             "uint": "uVar",
