@@ -1214,6 +1214,11 @@ def _integer_register_parameters(
     # como vivo: el modelo SSA de mini renombra valores por bloque y
     # un analisis mas fino (DCE de lecturas muertas como en mkpair)
     # requeriria seguir esas cadenas sin romper casos reales.
+    # (Reintentado con vivacidad inversa desde ops observables, con y
+    # sin cruce explicito de phis: las firmas del censo caen 40 -> 26
+    # porque los snapshots por bloque no enlazan en el grafo con los
+    # valores de entrada.  No reintentar sin reparar antes esos
+    # enlaces entre bloques.)
     if ssa is not None:
         for reg_index, register in enumerate(slots):
             if dead_only_flags.get(reg_index):

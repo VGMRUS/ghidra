@@ -2541,7 +2541,10 @@ ARM y suite completa contra la baseline 656P/23F).
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini); (b) DCE fino de mkpair (ver
-  inc. 3); (d) switchv: retorno
+  inc. 3; vivacidad inversa en infer descartada con evidencia en dos
+  intentos — firmas 40->26 aun cruzando phis: el renombrado por
+  bloque no enlaza los snapshots con la entrada; exige reparar los
+  enlaces SSA entre bloques antes de reintentar); (d) switchv: retorno
   `int` por union de varnodes y `0xffffffff` vs `-1`; (f) arrmax:
   pointee `ulong *` siguiendo evidencia a traves del trabajo NEON
   (los compares de indice no deben contar); (g) atomicas: el signo
