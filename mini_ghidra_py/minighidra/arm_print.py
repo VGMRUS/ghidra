@@ -4418,6 +4418,27 @@ class ArmArtifactsBuilder:
                     _ge["byte_roots"] = _ge.get("byte_roots", set()) | {_vid}
                     _ve["dead"] = True
                     break
+        _lane_blocked_storages: set = set()
+        _lane_gids = getattr(self, "_lane_int_group_ids", None) or set()
+        _lane_synth_ids = (
+            getattr(self, "_lane_synth_group_ids", None) or set()
+        )
+        if _lane_gids:
+            _lane_blocks = {
+                g.get("block_id")
+                for g in live
+                if id(g) in _lane_synth_ids
+            } or {
+                g.get("block_id") for g in live if id(g) in _lane_gids
+            }
+            for _g in live:
+                if id(_g) in _lane_gids or (
+                    _g.get("block_id") in _lane_blocks
+                    and _g.get("size_bits") == 64
+                ):
+                    _st = storages.get(id(_g))
+                    if _st is not None:
+                        _lane_blocked_storages.add(_st)
         _mt_stack: list[dict] = []
         for _e in sorted(
             (e for e in _mt_entries if not e["dead"]),
@@ -4425,10 +4446,36 @@ class ArmArtifactsBuilder:
         ):
             _placed = None
             for _s in _mt_stack:
-                if _s["cat"] != _e["cat"] or _s["size"] != _e["size"]:
+                if _s["size"] != _e["size"]:
+                    continue
+                if _s["cat"] != _e["cat"] and not (
+                    _lane_gids
+                    and {_s["cat"], _e["cat"]} == {"long", "long-sub"}
+                    and any(
+                        id(_g) in _lane_gids
+                        for _g in _s["groups"] + _e["groups"]
+                    )
+                ):
                     continue
                 if not (_s.get("fullw", True) and _e.get("fullw", True)):
                     continue
+                if _lane_blocked_storages and _s["groups"] and _e["groups"]:
+                    _both_blk = any(
+                        storages.get(id(_g)) in _lane_blocked_storages
+                        or id(_g) in _lane_gids
+                        for _g in _s["groups"]
+                    ) and any(
+                        storages.get(id(_g)) in _lane_blocked_storages
+                        or id(_g) in _lane_gids
+                        for _g in _e["groups"]
+                    )
+                    if _both_blk and len(
+                        {
+                            id(_gfind(_g))
+                            for _g in _s["groups"] + _e["groups"]
+                        }
+                    ) > 1:
+                        continue
                 if _s["groups"] and _e["groups"]:
                     if _s.get("inc_roots") and _s["inc_roots"] & _e.get(
                         "byte_roots", set()
@@ -4544,6 +4591,10 @@ class ArmArtifactsBuilder:
         space_rank = {"register": 0, "unique": 1}
 
         def _sort_key(mems):
+            _sov = getattr(self, "_numbering_sort_override", None) or {}
+            for _m in mems:
+                if id(_m) in _sov:
+                    return _sov[id(_m)]
             rep = min(mems, key=_first_byte)
             st = storages.get(id(rep)) or ("", 0)
             return (
@@ -4690,10 +4741,16 @@ class ArmArtifactsBuilder:
             return _Expr("var", f"unk_{bits}", (), bits)
         if len(ids) == 1:
             return self._value_ref(ids[0])
-        return self._pieces_expr(ids, bits)
+        return self._pieces_expr(ids, bits, _from_operand=True)
 
-    def _pieces_expr(self, ids, bits: int) -> _Expr:
-        _lane_expr = self._lane_pieces_expr(ids, bits)
+    def _pieces_expr(
+        self, ids, bits: int, _from_operand: bool = False
+    ) -> _Expr:
+        _lane_expr = (
+            None
+            if (_from_operand and bits == 64)
+            else self._lane_pieces_expr(ids, bits)
+        )
         if _lane_expr is not None:
             return _lane_expr
         folded = self._folded_pieces(ids)
@@ -5938,8 +5995,15 @@ class ArmArtifactsBuilder:
                                 continue
                             role = load_roots[r0]
                             ok = len(vals) == 4 and o0 % 4 == 0
+                            if (
+                                not ok
+                                and op.opcode == "COPY"
+                                and len(vals) == 8
+                                and o0 % 8 == 0
+                            ):
+                                ok = True
                             if ok:
-                                for k in range(4):
+                                for k in range(len(vals)):
                                     rk, okk = self._lane_root_offset(vals[k])
                                     if rk != r0 or okk != o0 + k:
                                         ok = False
@@ -5955,15 +6019,26 @@ class ArmArtifactsBuilder:
                         break
                 if bad:
                     continue
+                full_lanes = {
+                    (r, o) for r in (1, 2) for o in (0, 4, 8, 12)
+                }
                 fadd_uses = [
                     u for u in uses if u[0].opcode == "FLOAT_ADD" and u[1] == 1
                 ]
-                covered = {(r, o) for (_op, _ii, r, o) in fadd_uses}
-                if covered != {
-                    (r, o) for r in (1, 2) for o in (0, 4, 8, 12)
-                }:
+                sext_uses = [
+                    u for u in uses if u[0].opcode == "INT_SEXT" and u[1] == 0
+                ]
+                if {(r, o) for (_op, _ii, r, o) in fadd_uses} == full_lanes:
+                    kind = "float"
+                elif {(r, o) for (_op, _ii, r, o) in sext_uses} == full_lanes:
+                    kind = "int"
+                else:
                     continue
-                plan = {"idx": len(self._lane_split_plans), "loads": (l1, l2)}
+                plan = {
+                    "idx": len(self._lane_split_plans),
+                    "loads": (l1, l2),
+                    "kind": kind,
+                }
                 for key in ("addr_lo1", "addr_hi1", "addr_hi2"):
                     internal = f"laneaddr{plan['idx']}_{key}"
                     self._pointer_info[internal] = 8
@@ -6078,7 +6153,11 @@ class ArmArtifactsBuilder:
                 # Orden de numeracion medio/cola: el desempate de
                 # `VarnodeCompareLocDef` es el seqnum definidor, no el
                 # vid del snapshot de entrada del grupo de cola.
-                middle_group = self._phi_group_of_byte.get(base1)
+                middle_group = (
+                    self._phi_group_of_byte.get(base1)
+                    if kind == "float"
+                    else None
+                )
 
                 def _def_first(g):
                     cands = []
@@ -6118,7 +6197,9 @@ class ArmArtifactsBuilder:
                 # definicion (el `movi d0` de entrada), no al final del
                 # predecesor del bucle vectorial.
                 last_bytes = set(
-                    getattr(chain[-1], "output_parts", ()) or ()
+                    (getattr(chain[-1], "output_parts", ()) or ())
+                    if chain
+                    else ()
                 )
                 loop_group = None
                 for g in accum_groups:
@@ -6154,6 +6235,349 @@ class ArmArtifactsBuilder:
                                 id(loop_group)
                             ] = d.block_id
                         break
+                if kind == "int":
+                    # Acumuladores de 64 bits por lane (saddw): SEXT y
+                    # COPY de mitad implied; los INT_ADD acumuladores
+                    # no se pliegan (la reduccion los lee como
+                    # variables del grupo sintetico de su lane).
+                    sext_ops = sorted(
+                        {u[0] for u in sext_uses}, key=lambda op: op.index
+                    )
+                    plan["sext_chain"] = sext_ops
+                    for op in sext_ops:
+                        if op.output_value is not None:
+                            self._implied.add(op.output_value)
+                    for (op, _ii, _r, _o) in uses:
+                        if op.opcode == "COPY" and op.output_value is not None:
+                            self._implied.add(op.output_value)
+                    _sext_outs = {op.output_value: op for op in sext_ops}
+                    acc_adds = []
+                    for blk in self.ssa.blocks:
+                        for op in blk.operations:
+                            if op.opcode != "INT_ADD" or len(op.inputs) != 2:
+                                continue
+                            _in1 = getattr(op.inputs[1], "values", ()) or ()
+                            if not _in1:
+                                continue
+                            _sx = _sext_outs.get(
+                                self._lane_root_offset(_in1[0])[0]
+                            )
+                            if _sx is not None:
+                                acc_adds.append((op, _sx))
+                    plan["acc_adds"] = acc_adds
+                    _acc_sts = []
+                    for _aop, _sx in acc_adds:
+                        _ast = _op_storage(_aop)
+                        if _ast is not None and _ast not in _acc_sts:
+                            _acc_sts.append(_ast)
+                    synth_by_st = {}
+                    for g in list(self._phi_groups):
+                        if g.get("block_id") != l1.block_id:
+                            continue
+                        if g.get("size_bits") != 128:
+                            continue
+                        if len(g.get("bytes", ())) != 16 or any(
+                            len(run) != 16
+                            for run in g.get("incoming") or ()
+                        ):
+                            continue
+                        _gst = _storage_of(g)
+                        if _gst is None or _gst not in _acc_sts:
+                            continue
+                        for _lo in (True, False):
+                            _byts = (
+                                tuple(g["bytes"][:8])
+                                if _lo
+                                else tuple(g["bytes"][8:])
+                            )
+                            _synth = {
+                                "name": self._resolve_alias(
+                                    self.renderer.name_of(_byts[0])
+                                ),
+                                "block_id": g["block_id"],
+                                "bytes": _byts,
+                                "offset": g["offset"] + (0 if _lo else 8),
+                                "size_bits": 64,
+                                "incoming": tuple(
+                                    tuple(run[:8])
+                                    if _lo
+                                    else tuple(run[8:])
+                                    for run in g["incoming"]
+                                ),
+                                "incoming_blocks": g["incoming_blocks"],
+                            }
+                            self._phi_groups.append(_synth)
+                            for _bv in _byts:
+                                self._phi_group_of_byte[_bv] = _synth
+                            synth_by_st[
+                                (_gst[0], _gst[1] + (0 if _lo else 8))
+                            ] = _synth
+                        self._suppressed_phi_groups[id(g)] = tuple(
+                            g["bytes"][:8]
+                        )[0]
+                    plan["synth_by_st"] = synth_by_st
+                    for _aop, _sx in acc_adds:
+                        _synth = synth_by_st.get(_op_storage(_aop))
+                        if _synth is None:
+                            continue
+                        _internal = _synth["name"]
+                        self._alias[
+                            self.renderer.name_of(_aop.output_value)
+                        ] = _internal
+                        for _pv in getattr(_aop, "output_parts", ()) or ():
+                            self._alias[self.renderer.name_of(_pv)] = _internal
+                        self._dropped_statements.add(_aop.index)
+                    # Snapshots de salida de acumuladores y de las
+                    # cargas: suprimidos con representante en el lane.
+                    for g in list(self._phi_groups):
+                        if g.get("block_id") == l1.block_id:
+                            continue
+                        if id(g) in self._suppressed_phi_groups:
+                            continue
+                        _gst = _storage_of(g)
+                        if _gst is None:
+                            continue
+                        _rep = None
+                        if _gst in synth_by_st:
+                            _rep = synth_by_st[_gst]["bytes"][0]
+                        elif _gst in load_st_of or (
+                            g.get("size_bits") == 128 and _gst in load_sts
+                        ):
+                            for run in g.get("incoming") or ():
+                                if not run:
+                                    continue
+                                _rr, _ro = self._lane_root_offset(run[0])
+                                if _rr in (l1.output_value, l2.output_value):
+                                    _ld = (
+                                        l1
+                                        if _rr == l1.output_value
+                                        else l2
+                                    )
+                                    _rep = _ld.output_parts[_ro]
+                                    break
+                        if _rep is not None:
+                            self._suppressed_phi_groups[id(g)] = _rep
+                    # Cadena del acumulador escalar (mismo registro que
+                    # la base tras el bucle): se fusiona con el lane
+                    # bajo del primer acumulador vectorial (en vivo
+                    # ambos son lVar4); el arbol de reduccion se pliega
+                    # implied y el COPY final imprime su linea.
+                    _bv = _val(base1)
+                    _bst = (
+                        getattr(_bv, "storage", None) if _bv is not None else None
+                    )
+                    _x8acc = []
+                    _x8_st = None
+                    if _bst is not None:
+                        _x8_st = (_bst.space, _bst.offset)
+                        for g in self._phi_groups:
+                            if g.get("block_id") == l1.block_id:
+                                continue
+                            if g.get("size_bits") != 64:
+                                continue
+                            if _storage_of(g) == _x8_st:
+                                _x8acc.append(g)
+                    plan["x8acc"] = _x8acc
+                    _lg = getattr(self, "_lane_int_group_ids", None)
+                    if _lg is None:
+                        _lg = self._lane_int_group_ids = set()
+                    for _g in list(synth_by_st.values()) + list(_x8acc):
+                        _lg.add(id(_g))
+                    _lsg = getattr(self, "_lane_synth_group_ids", None)
+                    if _lsg is None:
+                        _lsg = self._lane_synth_group_ids = set()
+                    for _g in synth_by_st.values():
+                        _lsg.add(id(_g))
+                    if _acc_sts and synth_by_st:
+                        _v0lo_st = min(_acc_sts, key=lambda s: s[1])
+                        _v0lo = synth_by_st.get(_v0lo_st)
+                        if _v0lo is not None and _x8acc:
+                            for _g in _x8acc:
+                                self._lane_forced_merges.append((_v0lo, _g))
+                            _first_x8 = min(
+                                _x8acc, key=lambda g: g.get("block_id") or 0
+                            )
+                            self._numbering_first_byte_override[
+                                id(_first_x8)
+                            ] = 0
+                        _v0hi_st = (_v0lo_st[0], _v0lo_st[1] + 8)
+                        _v0hi = synth_by_st.get(_v0hi_st)
+                        if _v0hi is not None and _x8_st is not None:
+                            _ov = getattr(
+                                self, "_numbering_sort_override", None
+                            )
+                            if _ov is None:
+                                _ov = self._numbering_sort_override = {}
+                            _ov[id(_v0hi)] = (
+                                0,
+                                _v0hi_st[0],
+                                _x8_st[1] + 9,
+                                64,
+                                0,
+                            )
+                        _acc_add_idxs = {op.index for op, _sx in acc_adds}
+                        _stack = []
+                        for _g in _x8acc:
+                            for run in _g.get("incoming") or ():
+                                if not run:
+                                    continue
+                                _rr, _ro = self._lane_root_offset(run[0])
+                                _d = self._defs.get(_rr)
+                                if (
+                                    _d is not None
+                                    and _d.opcode == "INT_ADD"
+                                    and _op_storage(_d) in _acc_sts
+                                ):
+                                    _stack.append(_d)
+                        _seen = set()
+                        while _stack:
+                            _op = _stack.pop()
+                            if (
+                                _op is None
+                                or _op.index in _seen
+                                or _op.index in _acc_add_idxs
+                            ):
+                                continue
+                            _seen.add(_op.index)
+                            if _op.opcode != "INT_ADD":
+                                continue
+                            if _op.output_value is not None:
+                                self._implied.add(_op.output_value)
+                            for _inp in _op.inputs:
+                                for _iv in getattr(_inp, "values", ()) or ():
+                                    _d2 = self._defs.get(
+                                        self._lane_root_offset(_iv)[0]
+                                    )
+                                    if _d2 is not None:
+                                        _stack.append(_d2)
+                        for _g in _x8acc:
+                            for run in _g.get("incoming") or ():
+                                if not run:
+                                    continue
+                                _d0 = self._defs.get(run[0])
+                                if _d0 is not None and _d0.opcode == "COPY":
+                                    _internal = _g["name"]
+                                    self._alias[
+                                        self.renderer.name_of(_d0.output_value)
+                                    ] = _internal
+                                    for _pv in (
+                                        getattr(_d0, "output_parts", ()) or ()
+                                    ):
+                                        self._alias[
+                                            self.renderer.name_of(_pv)
+                                        ] = _internal
+                    _succ_map = {
+                        _blk.identifier: list(
+                            getattr(_blk, "successors", ()) or ()
+                        )
+                        for _blk in self.ssa.blocks
+                    }
+
+                    def _reach_j(_src, _dst, _seen_j=None):
+                        if _src == _dst:
+                            return True
+                        if _seen_j is None:
+                            _seen_j = {_src}
+                        for _nxt in _succ_map.get(_src, ()):
+                            if _nxt not in _seen_j:
+                                _seen_j.add(_nxt)
+                                if _reach_j(_nxt, _dst, _seen_j):
+                                    return True
+                        return False
+
+                    _ll_ids = {
+                        id(_g)
+                        for _g in _x8acc
+                        if any(
+                            _reach_j(_g["block_id"], _pb)
+                            and _g["block_id"]
+                            in _succ_map.get(_pb, ())
+                            for _pb in (_g.get("incoming_blocks") or ())
+                        )
+                    }
+                    if _ll_ids:
+                        _rep_grp = next(
+                            _g for _g in _x8acc if id(_g) in _ll_ids
+                        )
+                        _rep_byte = _rep_grp["bytes"][0]
+                        _fbov = getattr(
+                            self, "_numbering_first_byte_override", None
+                        )
+                        if _fbov is None:
+                            _fbov = self._numbering_first_byte_override = {}
+                        _fbov[id(_rep_grp)] = 0
+                        _v0hi_grp_t = None
+                        if _acc_sts:
+                            _v0lo_st_t = min(_acc_sts, key=lambda s: s[1])
+                            _v0hi_grp_t = synth_by_st.get(
+                                (_v0lo_st_t[0], _v0lo_st_t[1] + 8)
+                            )
+                        if _v0hi_grp_t is not None:
+                            for _g in self._phi_groups:
+                                if _g.get("block_id") != _rep_grp["block_id"]:
+                                    continue
+                                if _g.get("size_bits") != 64:
+                                    continue
+                                _gst_t = _storage_of(_g)
+                                if (
+                                    _gst_t is None
+                                    or _gst_t == _x8_st
+                                    or _gst_t in synth_by_st
+                                ):
+                                    continue
+                                try:
+                                    _gdt = self._local_decl_type(
+                                        _g["name"], 64
+                                    )
+                                except Exception:
+                                    continue
+                                if _gdt.endswith(" *"):
+                                    continue
+                                self._lane_forced_merges.append(
+                                    (_v0hi_grp_t, _g)
+                                )
+                                _lg.add(id(_g))
+                                break
+                        for _g in _x8acc:
+                            if id(_g) in _ll_ids:
+                                continue
+                            self._suppressed_phi_groups[id(_g)] = _rep_byte
+                            _run_defs = []
+                            _has_const = False
+                            for _run in _g.get("incoming") or ():
+                                if not _run:
+                                    continue
+                                _rr, _ro = self._lane_root_offset(_run[0])
+                                _dd = self._defs.get(_rr)
+                                _run_defs.append(_dd)
+                                if (
+                                    _dd is not None
+                                    and _dd.opcode == "COPY"
+                                    and _dd.inputs
+                                    and any(
+                                        _it.kind == "constant"
+                                        for _it in _dd.inputs
+                                    )
+                                ):
+                                    _has_const = True
+                            if not _has_const:
+                                continue
+                            for _dd in _run_defs:
+                                if _dd is None or _dd.output_value is None:
+                                    continue
+                                if _dd.opcode not in ("COPY", "INT_ADD"):
+                                    continue
+                                self._implied.discard(_dd.output_value)
+                                self._dropped_statements.discard(_dd.index)
+                                self._alias[
+                                    self.renderer.name_of(_dd.output_value)
+                                ] = _rep_grp["name"]
+                                for _pv in (
+                                    getattr(_dd, "output_parts", ()) or ()
+                                ):
+                                    self._alias[
+                                        self.renderer.name_of(_pv)
+                                    ] = _rep_grp["name"]
                 self._lane_split_plans.append(plan)
                 done = True
                 break
@@ -6163,6 +6587,7 @@ class ArmArtifactsBuilder:
         los grupos (en fsum es el numero 10)."""
         for plan in getattr(self, "_lane_split_plans", ()) or ():
             internal = f"lanetemp{plan['idx']}"
+            self._stack_var_types[internal] = "undefined8"
             display = self._assign_local_display(internal, 64)
             plan["temp"] = display
             self._stack_var_types[display] = "undefined8"
@@ -6174,6 +6599,41 @@ class ArmArtifactsBuilder:
         `(float)((ulong)*ptr >> 0x20)` para el alto; la mitad en la
         direccion del puntero medio usa el temporal asignado.
         """
+        if len(ids) == 8 and bits == 64:
+            _r8, _o8 = self._lane_root_offset(ids[0])
+            _d8 = self._defs.get(_r8)
+            if (
+                _d8 is not None
+                and _d8.opcode == "INT_ADD"
+                and len(_d8.inputs) == 2
+                and (_d8.inputs[1].values or None)
+            ):
+                _sx_root = self._lane_root_offset(_d8.inputs[1].values[0])[0]
+                _sd = self._defs.get(_sx_root)
+                if _sd is not None and _sd.opcode == "INT_SEXT":
+                    _synth_ids = (
+                        getattr(self, "_lane_synth_group_ids", None) or set()
+                    )
+                    if _synth_ids and not any(
+                        id(_g) in _synth_ids
+                        and tuple(ids)
+                        in {tuple(_r) for _r in _g.get("incoming") or ()}
+                        for _g in self._phi_groups
+                    ):
+                        return None
+                    _lane = self._lane_pieces_expr(
+                        list(_sd.inputs[0].values or ()), 32
+                    )
+                    if _lane is not None:
+                        return _binary(
+                            "add",
+                            self._pieces_expr(
+                                list(_d8.inputs[0].values or ()), 64
+                            ),
+                            _Expr("cast", "int", (_lane,), 64),
+                            64,
+                        )
+            return None
         by_root = getattr(self, "_lane_split_by_root", None)
         if not by_root or len(ids) != 4:
             return None
@@ -6202,6 +6662,8 @@ class ArmArtifactsBuilder:
                 _const(0x20, 64),
                 64,
             )
+        if plan.get("kind") == "int":
+            return src
         return _Expr("cast", "float", (src,), 32)
 
     def _load_split_root(self, vid):
@@ -7779,6 +8241,8 @@ class ArmArtifactsBuilder:
             return None
 
         for group in self._phi_groups:
+            if id(group) in getattr(self, "_suppressed_phi_groups", {}):
+                continue
             header = group["block_id"]
             split_result = split(header, group["incoming_blocks"])
             if split_result is None:
@@ -9611,6 +10075,11 @@ class ArmArtifactsBuilder:
                     # la direccion del COPY: Ghidra mueve el ADD que
                     # escribe el registro leido por el otro ADD.
                     def _entry_is_copy_def(_entry):
+                        _grp = _entry.get("group") if isinstance(_entry, dict) else None
+                        if _grp is not None and id(_grp) in getattr(
+                            self, "_lane_int_group_ids", set()
+                        ):
+                            return False
                         _op = self._loop_back_op(_entry.get("entry_run"))
                         return _op is not None and _op.opcode == "COPY"
 
@@ -10285,6 +10754,21 @@ class ArmArtifactsBuilder:
                         stack.extend(operand.values or ())
                     continue
             return None
+        if operation.opcode == "INT_AND" and operation.inputs:
+            # TypeOpIntAnd hereda el tipo de la entrada: un parametro
+            # sin signo como operando declara el local sin signo
+            # (contadores enmascarados `uVar8 = param_2 & ~7`).
+            for _inp in operation.inputs:
+                for _v in getattr(_inp, "values", ()) or ():
+                    _vv = self.ssa.value(_v)
+                    if _vv is not None and _vv.kind == "input":
+                        if self._input_parameter_unsigned(_v):
+                            return False
+                        continue
+                    _r = self._producer_signedness(_v, seen)
+                    if _r is not None:
+                        return _r
+            return None
         if operation.opcode in {"INT_ADD", "INT_SUB"}:
             # Un operando AND fuerza TYPE_INT en la salida (TypeOpIntAnd
             # marca INT in/out; la resta/suma propaga el INT): el local
@@ -10400,6 +10884,9 @@ class ArmArtifactsBuilder:
         """
         signed = None
         internal = self._local_display_reverse.get(name, name)
+        _stack_decl = getattr(self, "_stack_var_types", {}).get(internal)
+        if _stack_decl is not None:
+            return _stack_decl
         pointee = self._pointer_info.get(internal)
         if pointee is not None:
             # Puntero local (RulePtrArith): `undefined8 *puVar4`.

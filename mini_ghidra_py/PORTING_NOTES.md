@@ -3158,3 +3158,53 @@ Objetivo del tramo: 43/47 manteniendo 42/47 y la suite en baseline
 Resultado: **43/47 exactas** (`fsum` cierra el bucle NEON de
 suma de floats). Pendientes: `arrsum`, `dotp`, `arrmax`, `u16sum`
 (mismo patrón de lanes con saddw/blend y reducciones horizontales).
+
+## Inc. 51 — lane-split entero saddw (arrsum): 44/47
+
+- `_collect_lane_split` admite `kind == "int"`: los usos de las
+  8 lanes son `INT_SEXT` (slot 0) en vez de `FLOAT_ADD`; los
+  `COPY` de mitad (8B) cuentan como uso válido. Los SEXT y COPYs
+  de lane se marcan `_implied`; cada `INT_ADD` acumulador
+  (`acc + sext(lane)`) se suprime y su salida se aliasa al grupo
+  sintético de 64b de esa lane (mitades de los grupos phi 128b de
+  cabecera, creados antes de renombrar; los 128b se suprimen con
+  representante en la mitad baja). Intercept en
+  `_lane_pieces_expr` (solo cuando los ids son un entrante del
+  grupo sintético y no vienen de `_operand_expr`): el retroceso
+  del lane imprime `(int)*p` / `(int)((ulong)*p >> 0x20)` vía
+  nodo cast `int` de 64 bits (un cast de 32b se promueve con
+  `(ulong)(uint)` en el ADD; un sext duplica el cast interno).
+- Fusión de la cadena x8 (grupos 64b del storage de la base fuera
+  de la cabecera) con el lane bajo v0 por fuerza, con override de
+  primer byte en el grupo de bucle de cola; snapshots de salida
+  de acumuladores y de las cargas suprimidos. Los joins de salida
+  blk32/blk38 se suprimen con representante en el grupo de cola y
+  sus statements (COPY constante de la ruta corta y ADD final de
+  la reducción) se aliasan a ese grupo y salen de `_implied`/
+  `_dropped_statements`: `lVar4 = 0;` en la ruta corta y la
+  reducción horizontal tras el bucle, sin `phi(...)`. El contador
+  de cola (mismo bloque que el grupo x8 de bucle, escalar 64b no
+  puntero) se fuerza con el lane alto de v0 (`lVar7` en vivo).
+- Guarda fase 1.5 para lanes enteros: los storages de los lanes,
+  de la cadena x8 y de los grupos 64b de la cabecera sintética
+  forman un conjunto bloqueado; dos entradas con grupos de ese
+  conjunto (o grupos lane por id) solo se fusionan si ya comparten
+  raíz UF. Sin ella, contadores y lanes —todos `long` con covers
+  disjuntos por bloques— se fundían en un solo super-grupo.
+  Categorías `long`/`long-sub` fusionables si un lado es grupo
+  lane. El plan de bucle ya no emite líneas de grupos suprimidos
+  (en fsum el `split` fallaba y no se notaba). Las entradas lane
+  se excluyen de la permutación por storage de entradas COPY
+  (orden por seqnum de la definición).
+- `_producer_signedness`: `INT_AND` hereda el signo de un
+  operando parámetro sin signo (`uVar8 = param_2 & ~7`, antes
+  `long` por el fallback del tipo de retorno). El temporal lane
+  pre-registra `undefined8` en `_stack_var_types` antes de
+  numerar (`uVar16`, no `lVar17`) y `_local_decl_type` consulta
+  ese mapa por nombre interno.
+
+Resultado: **44/47 exactas** (`arrsum`). Pendientes: `dotp`
+(productos `(long)(int)*p * (long)(int)*p` por lane), `u16sum`
+(lanes de 16b con `& 0xffff`), `arrmax` (blend NEON y
+`NEON_ext`, fuera del patrón de lanes 32b). Suite en baseline:
+23 failed / 658 passed / 288 subtests.
