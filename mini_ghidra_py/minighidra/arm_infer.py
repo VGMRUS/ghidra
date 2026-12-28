@@ -670,32 +670,53 @@ def _store_only_width(ssa, span, input_bytes, users) -> int | None:
                 return False
         return True
 
+    size_of = {
+        value.identifier: getattr(value, "size_bits", 0) or 0
+        for value in ssa.values
+    }
     widths: set[int] = set()
     for start in byte_ids:
-        stack = [start]
-        seen: set[int] = set()
+        # Aportado: bytes que el parametro realmente suministra por
+        # este camino.  Una SUBPIECE lo recorta a su salida y un
+        # ZEXT/SEXT al ancho de su entrada: un `dup v0.16b,w1`
+        # (SUBPIECE de 1 byte + ZEXT a 128 hasta un store de 16
+        # bytes) tipa el parametro `undefined1`, no `undefined16`
+        # (verdad 12.2 sobre memset_fwd).
+        stack = [(start, span.size)]
+        best: dict[int, int] = {}
         reached_store = False
         while stack:
-            value_id = stack.pop()
-            if value_id in seen:
+            value_id, aportado = stack.pop()
+            if best.get(value_id, -1) >= aportado:
                 continue
-            seen.add(value_id)
+            best[value_id] = aportado
             for user in users.get(value_id, ()):
                 # Slice que referencia al valor via `source`.
                 if hasattr(user, "source") and hasattr(user, "identifier"):
-                    stack.append(user.identifier)
+                    stack.append((user.identifier, aportado))
                 elif getattr(user, "opcode", None) == "STORE":
                     written = user.memory_write_value
                     if written is None or value_id not in written.values:
                         return None
-                    widths.add(max(1, (user.memory_write_bits or 8) // 8))
+                    store_bytes = max(1, (user.memory_write_bits or 8) // 8)
+                    widths.add(min(store_bytes, aportado))
                     reached_store = True
-                elif getattr(user, "opcode", None) in {"COPY", "SUBPIECE"} and (
+                elif getattr(user, "opcode", None) == "SUBPIECE" and (
                     user.output_value is not None
                 ):
-                    # SUBPIECE es la extraccion al ancho del store
-                    # (`strb` trunca w1 a su byte bajo via SUBPIECE).
-                    stack.append(user.output_value)
+                    out_bits = size_of.get(user.output_value, 0)
+                    stack.append(
+                        (
+                            user.output_value,
+                            min(aportado, max(1, out_bits // 8))
+                            if out_bits
+                            else aportado,
+                        )
+                    )
+                elif getattr(user, "opcode", None) == "COPY" and (
+                    user.output_value is not None
+                ):
+                    stack.append((user.output_value, aportado))
                 elif getattr(user, "opcode", None) in {
                     "INT_ADD",
                     "INT_SUB",
@@ -705,15 +726,25 @@ def _store_only_width(ssa, span, input_bytes, users) -> int | None:
                     "INT_CARRY",
                     "INT_SCARRY",
                     "INT_SBORROW",
+                } and user.output_value is not None:
+                    # Aritmetica simple camino al STORE: el valor no
+                    # escapa a ningun uso semantico adicional
+                    # (`add w8,w1,#1; strh w8,[x0,#0x10]` con el
+                    # `str w1,[x0]` directo -> `undefined4 param_2`).
+                    stack.append((user.output_value, aportado))
+                elif getattr(user, "opcode", None) in {
                     "INT_ZEXT",
                     "INT_SEXT",
                 } and user.output_value is not None:
-                    # Aritmetica simple (y flags NZCV del snapshot, cuyos
-                    # outputs mueren en copias de snapshot) camino al
-                    # STORE: el valor no escapa a ningun uso semantico
-                    # adicional (`add w8,w1,#1; strh w8,[x0,#0x10]` con el
-                    # `str w1,[x0]` directo -> `undefined4 param_2`).
-                    stack.append(user.output_value)
+                    in_bits = size_of.get(value_id, 0)
+                    stack.append(
+                        (
+                            user.output_value,
+                            min(aportado, max(1, in_bits // 8))
+                            if in_bits
+                            else aportado,
+                        )
+                    )
                 elif getattr(user, "opcode", None) in {
                     "INT_EQUAL",
                     "INT_NOTEQUAL",
