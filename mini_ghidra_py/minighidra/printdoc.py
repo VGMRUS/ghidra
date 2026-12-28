@@ -1383,6 +1383,18 @@ class ExpressionConverter:
                 signed=signed,
                 **common,
             )
+        if kind == "cast":
+            # Nodo cast explicito del backend (p. ej. el cast de signo
+            # de TypeOpIntSright::getInputCast: `(long)param_1 >> 1`):
+            # el tipo destino viaja en `value`.  Sin esta rama el nodo
+            # caia a opaco como `unknown_expr_cast`.
+            operand = self.convert(args[0], op) if args else None
+            return PrintExpr(
+                kind="cast",
+                args=(operand,) if operand is not None else (),
+                ctype=self.resolver.from_spec(str(value)),
+                **common,
+            )
         if kind == "load":
             pointer = self.convert(args[0], op) if args else None
             load_bits = bits or self.bits

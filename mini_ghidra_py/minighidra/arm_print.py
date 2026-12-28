@@ -306,16 +306,64 @@ def _elide_return_casts(
     return _strip_redundant_casts(node, var_types, ret_type=ret_type)
 
 
+def _cast_sign_class(type_name: str) -> str | None:
+    """Clase de signo de un nombre de tipo entero (``s``/``u``/None)."""
+    if type_name in {
+        "char",
+        "short",
+        "int",
+        "long",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+    }:
+        return "s"
+    if type_name in {
+        "byte",
+        "uchar",
+        "ushort",
+        "uint",
+        "ulong",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+    }:
+        return "u"
+    return None
+
+
 def _strip_redundant_casts(
     expression: _Expr,
     var_types: dict[str, str],
     ret_type: str | None,
 ) -> _Expr:
     """Elimina los casts redundantes de un arbol de expresiones."""
-    def strip(node: _Expr) -> _Expr:
+    def strip(node: _Expr, parent_value: object = None) -> _Expr:
         if node.kind == "cast" and node.args:
-            inner = strip(node.args[0])
+            inner = strip(node.args[0], node.value)
             target = str(node.value)
+            # TypeOpIntRight/IntSright::getInputCast (typeop.cc) usa
+            # castStandard(..., care_uint_int=true, ...): bajo un shift
+            # a la derecha, un cast de igual ancho que cambia el signo
+            # SI se imprime (`(long)param_1 >> 1` con param_1 ulong,
+            # verdad Ghidra 12.2 sobre collatz_steps).
+            inner_known_type = (
+                var_types.get(str(inner.value)) if inner.kind == "var" else None
+            )
+            target_bits = _type_name_bits(target)
+            if (
+                str(parent_value) in {"ashr", "lshr", ">>"}
+                and inner_known_type is not None
+                and target_bits
+                and inner.bits
+                and target_bits == inner.bits
+                and _cast_sign_class(target) is not None
+                and _cast_sign_class(inner_known_type) is not None
+                and _cast_sign_class(target) != _cast_sign_class(inner_known_type)
+            ):
+                return _Expr("cast", target, (inner,), node.bits)
             # Conversion FP real (double->float, int->float, float->int):
             # Ghidra la imprime siempre (`return (float)param_1;`,
             # `return (int)param_1;`, verdad Ghidra 12.2); los guardas de
@@ -343,7 +391,7 @@ def _strip_redundant_casts(
                     pass
             return _Expr("cast", target, (inner,), node.bits)
         if node.kind in {"trunc", "extract"} and node.args:
-            inner = strip(node.args[0])
+            inner = strip(node.args[0], node.value)
             # Un trunc al ancho del propio operando es la identidad: Ghidra
             # no imprime `uint32_t` sobre un param ya de 32 bits (verdad
             # Ghidra 12.2: `int negadd_w(int param_1) { return param_1 + -1; }`).
@@ -355,7 +403,10 @@ def _strip_redundant_casts(
                 return node
             return _Expr(node.kind, node.value, (inner,), node.bits)
         if node.args:
-            args = tuple(strip(arg) for arg in node.args)
+            args = tuple(
+                strip(arg, node.value if node.kind == "op" else None)
+                for arg in node.args
+            )
             # Extension implicita (cast.cc::isExtensionCastImplied) en la
             # ruta de texto: cadena zext/sext/trunc sobre un LOAD (incluido
             # un slot in_stack_*) alimentando un op binario junto a una
@@ -3291,6 +3342,22 @@ class ArmArtifactsBuilder:
         if opcode in _BINARY_OPS and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
+            if opcode == "INT_SRIGHT" and inputs[0].values:
+                # TypeOpIntSright::getInputCast (typeop.cc): el slot 0
+                # del shift aritmetico quiere signo; un operando sin
+                # signo se castea (`(long)param_1 >> 1` con param_1
+                # ulong, verdad Ghidra 12.2 sobre collatz_steps).
+                if self._producer_signedness(inputs[0].values[0]) is False:
+                    signed_name = {
+                        8: "char",
+                        16: "short",
+                        32: "int",
+                        64: "long",
+                    }.get(left.bits or bits)
+                    if signed_name:
+                        left = _Expr(
+                            "cast", signed_name, (left,), left.bits or bits
+                        )
             if opcode == "INT_ADD":
                 dividend = self._magic_div7_operand(left, right)
                 if dividend is not None:
@@ -5585,6 +5652,39 @@ class ArmArtifactsBuilder:
             is_thunk=False,
         )
 
+    def _input_parameter_unsigned(self, value_id: int) -> bool:
+        """True si el valor input pertenece a un parametro sin signo.
+
+        El registro se resuelve por ``byte_register`` y el tipo sale de
+        la firma (``locations[].register``); punteros y tipos con signo
+        no cuentan como evidencia.
+        """
+        value = self.ssa.value(value_id)
+        if (
+            value is None
+            or value.storage is None
+            or value.storage.space != "register"
+        ):
+            return False
+        mapping = getattr(self.renderer, "byte_register", {}).get(
+            value.storage.offset
+        )
+        if not mapping:
+            return False
+        register = mapping[0]
+        for parameter in self.signature.parameters:
+            for location in parameter.locations:
+                if location.register == register:
+                    type_name = parameter.type_name or ""
+                    return type_name in {
+                        "uint",
+                        "ulong",
+                        "ushort",
+                        "uchar",
+                        "byte",
+                    } or type_name.startswith("uint")
+        return False
+
     def _producer_signedness(self, value_id, seen=None):
         """Signo del productor de un valor SSA (True/False/None).
 
@@ -5655,6 +5755,51 @@ class ArmArtifactsBuilder:
             return False
         if operation.opcode in {"INT_DIV", "INT_REM"}:
             return False
+        if operation.opcode in {"INT_RIGHT", "INT_SRIGHT"} and operation.inputs:
+            # Shifts a la derecha: TypeOpIntRight/TypeOpIntSright
+            # heredan el tipo de in0 (getOutputToken, typeop.cc), asi
+            # que el signo sale del operando izquierdo tal como esta
+            # tipado en la firma (`uVar2 = (long)param_1 >> 1` con
+            # param_1 `ulong` en collatz_steps: el asr hereda ulong).
+            # Solo evidencia sin signo desde un parametro sin signo:
+            # cualquier otro origen no fuerza signo por esta via.
+            stack = list(operation.inputs[0].values)
+            seen_right: set[int] = set()
+            while stack:
+                current = stack.pop()
+                if current in seen_right or len(seen_right) > 4096:
+                    continue
+                seen_right.add(current)
+                current_value = self.ssa.value(current)
+                if current_value is None:
+                    continue
+                if (
+                    current_value.kind == "slice"
+                    and current_value.source is not None
+                ):
+                    stack.append(current_value.source)
+                    continue
+                if current_value.kind == "input":
+                    if self._input_parameter_unsigned(current):
+                        return False
+                    continue
+                if current_value.kind == "phi":
+                    for _blk, _inc in (current_value.incoming or ()):
+                        if isinstance(_inc, (list, tuple)):
+                            stack.extend(_inc)
+                        else:
+                            stack.append(_inc)
+                    continue
+                producer = self._defs.get(current)
+                if (
+                    producer is not None
+                    and producer.opcode in {"COPY", "INT_ZEXT", "INT_SEXT"}
+                    and producer.inputs
+                ):
+                    for operand in producer.inputs:
+                        stack.extend(operand.values or ())
+                    continue
+            return None
         if operation.opcode in {
             "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "INT_2COMP", "COPY",
         } and operation.inputs:

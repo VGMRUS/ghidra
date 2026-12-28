@@ -1537,6 +1537,9 @@ class PrintC(PrintLanguage):
         return (
             name in PrintC._UNSIGNED_COMPARISONS
             or name in PrintC._SIGNED_COMPARISONS
+            # TypeOpIntRight/IntSright::getInputCast (typeop.cc:1565,1604)
+            # tambien piden care_uint_int=true: `(long)param_1 >> 1`.
+            or name in {">>", "ashr", "lshr"}
         )
 
     def op_hidden_func(self, node: PrintExpr, op: Any) -> None:
