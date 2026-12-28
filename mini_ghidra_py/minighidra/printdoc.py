@@ -481,6 +481,26 @@ class TypeResolver:
             name = "__int128_t" if signed else "__uint128_t"
         else:
             name = f"{'int' if signed else 'uint'}{width}_t"
+            # En ARM/AArch64 Ghidra deletrea los enteros con los nombres
+            # BuiltIn (`long`/`ulong`, nunca `int64_t`: el corpus vivo
+            # no contiene ningun `int64_t`/`uint64_t`/`int32_t`).  El
+            # cast materializado por signedness en un compare imprime
+            # el nombre del resolver, asi que aqui se elige el deletreo
+            # BuiltIn cuando la base de datos es ARM y el nombre
+            # resuelve (`ushort` puede no existir en la DB: fallback).
+            arch = str(getattr(self.database, "architecture", "") or "")
+            if arch.startswith(("arm", "aarch64")):
+                builtin = (
+                    {8: "char", 16: "short", 32: "int", 64: "long"}
+                    if signed
+                    else {8: "byte", 16: "ushort", 32: "uint", 64: "ulong"}
+                ).get(width)
+                if builtin:
+                    try:
+                        self.database.resolve(builtin)
+                        name = builtin
+                    except (KeyError, ValueError, TypeError):
+                        pass
         try:
             return self.from_spec(name)
         except (KeyError, ValueError):  # pragma: no cover - defensive

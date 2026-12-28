@@ -2841,3 +2841,8 @@ ARM y suite completa contra la baseline 656P/23F).
   memset/memcpy: punteros locales con indice escalado (RulePtrArith),
   render CONCATn del dup, polaridad de estructura if/else y
   `(long)` vs `(int64_t)` en compares con signo.
+- Inc. 36: deletreo BuiltIn de enteros en el resolver de printdoc
+  para bases ARM (`long`/`ulong`/`int`/`uint`/`char`/`byte`/`short`,
+  con fallback si el nombre no resuelve, p. ej. `ushort`); el cast
+  por signedness de `(long)param_3 < 1` en memset ya coincide.
+  Suite identica al baseline (23/658/288).
