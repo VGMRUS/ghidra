@@ -2614,14 +2614,43 @@ ARM y suite completa contra la baseline 656P/23F).
   ancho sigue disponible para los bloques forwarded/passthrough
   (`str w0,[sp]; ldr x0,[sp]` -> `undefined4` intacto).  Suite y
   censo sin cambios (30/47, 42/47, 31/47; 658P/23F/288).
+- Inc. 19 (arm_infer): parametros solo por lecturas vivas —
+  `_live_read_value_ids` porta la cascada ActionDeadCode ->
+  ActionActiveParam/UnjustifiedParams de coreaction.cc/fspec.cc
+  (raices: ops con efectos + valores del registro de retorno
+  primario con definicion real; punto fijo por ops/phis/slices;
+  proyeccion final a operandos directos de ops vivas para no
+  contar inputs que solo entran por el borde de un phi — q0 bajo
+  el acumulador NEON de arrsum).  mkpair pasa a exacta
+  (`void mkpair(void)`): el ADD a x1 muere y el x0 del retorno es
+  passthrough.  La precondicion de sp de `_stack_parameters`
+  conserva lecturas totales (el SSA del mini no encadena el LOAD
+  de stack a su uso en ARM32).  Censo 31/47 exactas, 43/47
+  firmas, 31/47 cuerpos; suite identica 658P/23F/288 (un test de
+  test_arm actualizado: `add x2,x2,x0; ret` ya no retiene
+  parametros, misma evidencia que mkpair).
+- Inc. 20 (decompiler._binary): folds NZMask portados de
+  ruleaction.cc/op.cc — `_nzmask` (getNZMaskLocal) mas
+  RuleAndMask, RuleOrMask, RuleShiftBitops, RuleDoubleShift,
+  RuleShiftAnd/RuleRightShiftAnd, RuleAndDistribute y
+  RuleAndCommute (`(V<<c)&d => (V&(d>>c))<<c`).  El cuerpo BFI de
+  bitmask pasa de la torre cruda de mascaras a
+  `param_1 & 0xff | (param_1 >> 8 & 0xff) << 0x10`: solo difiere
+  de vivo en los casts del parametro `undefined8` (vivo) frente
+  a `uint` (mini) — la unificacion de tamano de Cover upstream
+  (varnode x0 de 8 bytes leido por RETURN fusionado con los
+  usos w0 de 4) no esta portada.  Guarda necesaria: la identidad
+  de RuleAndMask no pliega `x & 1` (el ejecutor SLEIGH reconoce
+  `(shift & 1) == 0` en _sleigh_branch_fact para podar paths de
+  BSF/BSR; sin el AND explotan y la instruccion cae a
+  "unsupported").  Suite y censo sin cambios numericos
+  (31/47, 43/47, 31/47; 658P/23F/288).
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini; memset_fwd ya tiene firma
-  exacta); (b) DCE fino de mkpair (ver inc. 3; vivacidad inversa en
-  infer descartada con evidencia en dos intentos — firmas 40->26
-  aun cruzando phis: el renombrado por bloque no enlaza los snapshots
-  con la entrada; exige reparar los enlaces SSA entre bloques antes
-  de reintentar); (d) switchv: retorno `int` por union de varnodes
+  exacta); (b) ~~DCE fino de mkpair~~ hecho en inc. 19 (lecturas
+  vivas con proyeccion a operandos directos; la vivacidad inversa
+  global de inc. 3 sigue descartada); (d) switchv: retorno `int` por union de varnodes
   (entrantes ~(x+10) via ADD y -1 via NEGATE(0); signum devuelve
   `ulong` con el mismo NEGATE(0): la union inconsistente de tipos
   compartidos hace el caso contradictorio para el productor simple)
@@ -2635,9 +2664,11 @@ ARM y suite completa contra la baseline 656P/23F).
   `void` (x0 mezcla el input con el byte de estado del stlxr via
   ZEXT en el phi de salida; la union inconsistente lo anula en
   vivo; el chase de snapshots no basta); firma ya solo falla por
-  eso; (h) bitmask: patron BFI de 4 instrucciones (el cuerpo pliega
-  torres AND/OR de la expansion por bytes; el parametro queda
-  `undefined8` en vivo pese a la cobertura de 4); (i) snapshots de
+  eso; (h) bitmask: cuerpo ya en forma viva tras inc. 20 salvo los
+  casts del parametro; falta la unificacion de tamano de Cover de
+  merge.cc (el varnode x0 de 8 bytes leido por RETURN se fusiona con
+  los usos w0 de 4: parametro `undefined8` y shift impreso a 64 bits
+  `(ulong)param_1 >> 8`); (i) snapshots de
   latch de strlen2/fib: variable copia de la instancia de entrada
   del phi para lecturas en condicion/retorno tras la asignacion de
   retroceso (strlen2 ademas cast `char *` y `'\0'`); (j) strchr2:
