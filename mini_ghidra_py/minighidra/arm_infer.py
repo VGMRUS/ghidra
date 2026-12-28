@@ -2663,6 +2663,25 @@ def _infer_return_type(
                 ):
                     evidence.add("return-pointer-parameter")
                     return type_name, confidence, evidence
+        # Valor devuelto que solo se uso para almacenar: el registro de
+        # retorno fue reutilizado como temporal del store y el snapshot de
+        # retorno no es un valor devuelto real (`glob_inc`: el ADD va al
+        # STORE de la global y a x0; Ghidra declara `void`).  Acotado a los
+        # ids del snapshot consumidos por un STORE y por ningun otro op.
+        _stored_value_ids = {
+            stored_id
+            for operation in ssa.operations
+            if operation.opcode == "STORE" and operation.memory_write_value is not None
+            for stored_id in operation.memory_write_value.values
+        }
+        _stored_return_ids = returned_ids & _stored_value_ids
+        if _stored_return_ids and all(
+            _user_opcodes(ssa, {_stored_id}, _snapshot_users, _return_value_ids(ssa))
+            <= {"STORE"}
+            for _stored_id in _stored_return_ids
+        ):
+            evidence.add("return-value-only-stored")
+            return "void", confidence, evidence
         # El ensanchado del registro de retorno (INT_ZEXT/INT_SEXT hacia x0)
         # es un artefacto del modelado del IR, no semantica: Ghidra devuelve
         # el valor semantico directamente (`int negadd_w(int param_1) {
