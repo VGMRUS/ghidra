@@ -1967,7 +1967,18 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
                         walk.append(user.output_value)
                 elif opcode is not None:
                     terminals.add(opcode)
-    if terminals & _COMPARISON_OPS:
+    comparison_terminals = terminals & _COMPARISON_OPS
+    if (
+        comparison_terminals
+        and comparison_terminals <= {"INT_EQUAL", "INT_NOTEQUAL"}
+        and has_zext
+        and not has_sext
+    ):
+        # Igualdad contra el valor zero-extendido: sin compares de
+        # orden, el signo lo fija el ZEXT (`ldrb` comparado con `==`
+        # tipa `byte *`, verdad 12.2 sobre strchr2).
+        return _POINTEE_UNSIGNED[width_bytes]
+    if comparison_terminals:
         return _POINTEE_SIGNED[width_bytes]
     if has_sext:
         return _POINTEE_SIGNED[width_bytes]
@@ -2243,6 +2254,92 @@ def _value_is_unsigned(
         ssa, extra_ids, excluded_ops=excluded_ops
     ).intersection(_UINT_INPUT_OPCODES - {"INT_ZEXT"}):
         return True
+    # Igualdad contra un valor derivado de INT_ZEXT: la union de
+    # varnodes propaga el signo del otro operando al parametro
+    # (`cmp w1,w8` tras `ldrb`+zext -> `uint param_2` en strchr2).
+    # Un SEXT en la cadena del otro operando conserva el signo.
+    def _producer_is_zext(vid: int, seen: frozenset) -> bool:
+        if vid in seen:
+            return False
+        seen = seen | {vid}
+        val = ssa.value(vid)
+        if val is not None and getattr(val, "source", None) is not None:
+            return _producer_is_zext(val.source, seen)
+        if val is not None and getattr(val, "kind", None) == "phi":
+            for phi in getattr(ssa, "phis", ()) or ():
+                if phi.output_value == vid:
+                    return any(
+                        _producer_is_zext(inc, seen)
+                        for _blk, inc in phi.incoming
+                    )
+            return False
+        node = defs_by_output.get(vid)
+        if node is None:
+            return False
+        if node.opcode == "INT_ZEXT":
+            return True
+        if node.opcode == "INT_SEXT":
+            return False
+        if node.opcode in {"COPY", "SUBPIECE"}:
+            return any(
+                _producer_is_zext(inp_id, seen)
+                for inp in (node.inputs or ())
+                for inp_id in inp.values
+            )
+        return False
+
+    for operation in ssa.operations:
+        if operation.opcode not in {"INT_EQUAL", "INT_NOTEQUAL"}:
+            continue
+        if excluded_ops and operation.index in excluded_ops:
+            continue
+        if not operation.inputs:
+            continue
+        if not any(value_ids.intersection(inp.values) for inp in operation.inputs):
+            continue
+        for inp in operation.inputs:
+            if value_ids.intersection(inp.values):
+                continue
+            if any(_producer_is_zext(v, frozenset()) for v in inp.values):
+                return True
+    # Compare por resta (`cmp w1,w8` de pypcode = SUB + flags): si el
+    # SUB resta el valor contra un derivado de ZEXT y su resultado se
+    # compara contra cero, es el mismo compare de igualdad.
+    _users_map = _value_users(ssa)
+    for operation in ssa.operations:
+        if operation.opcode != "INT_SUB" or not operation.inputs:
+            continue
+        if excluded_ops and operation.index in excluded_ops:
+            continue
+        if not any(value_ids.intersection(inp.values) for inp in operation.inputs):
+            continue
+        if operation.output_value is None:
+            continue
+        compared_to_zero = False
+        _compare_ops = {
+            "INT_EQUAL", "INT_NOTEQUAL", "INT_SLESS", "INT_LESS",
+            "INT_SLESSEQUAL", "INT_LESSEQUAL", "INT_SGREATER",
+            "INT_GREATER", "INT_SGREATEREQUAL", "INT_GREATEREQUAL",
+        }
+        _consumers = list(_users_map.get(operation.output_value, ()))
+        _expanded = []
+        for _c in _consumers:
+            _expanded.append(_c)
+            if hasattr(_c, "source") and hasattr(_c, "identifier"):
+                _expanded.extend(_users_map.get(_c.identifier, ()))
+        for consumer in _expanded:
+            if isinstance(consumer, int) or hasattr(consumer, "source"):
+                continue
+            if getattr(consumer, "opcode", None) in _compare_ops:
+                compared_to_zero = True
+                break
+        if not compared_to_zero:
+            continue
+        for inp in operation.inputs:
+            if value_ids.intersection(inp.values):
+                continue
+            if any(_producer_is_zext(v, frozenset()) for v in inp.values):
+                return True
     # Productor mas cercano hacia atras por slices y phis, atravesando
     # ops transparentes (COPY/ZEXT/SEXT/SUBPIECE conservan el tipo): el
     # snapshot de retorno de udivf son slices de un phi cuyo entrante
