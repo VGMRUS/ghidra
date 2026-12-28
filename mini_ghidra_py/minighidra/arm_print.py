@@ -812,6 +812,10 @@ class ArmArtifactsBuilder:
                     self._return_uses[value_id] = self._return_uses.get(value_id, 0) + 1
         self._phi_groups: list[dict] = []
         self._phi_group_of_byte: dict[int, dict] = {}
+        # Grupos phi de salida coalescidos con el contador del bucle
+        # (`exit_only` en `_loop_phi_plan`): su anchura es la del snapshot
+        # de salida, no la de la variable, y no debe ganar el tipo.
+        self._exit_only_group_ids: set[int] = set()
         self._call_groups: list[dict] = []
         self._call_group_of_byte: dict[int, dict] = {}
         self._call_primary_by_op: dict[int, dict] = {}
@@ -2558,15 +2562,78 @@ class ArmArtifactsBuilder:
         self._local_display_reverse[display] = internal
         return display
 
+    def _phi_group_param_coalesce(self, group: dict) -> str | None:
+        """Parametro con el que coalesce un grupo phi de bucle, o None.
+
+        Misma prueba que `_loop_phi_plan`: grupo de dos entrantes cuyo
+        entrante de entrada (el que no es alcanzable desde la cabecera)
+        son valores `input` de un unico registro-parametro.  En Ghidra
+        la salida del phi y el parametro son el mismo HighVariable, asi
+        que no nace un local nuevo ni consume numeracion.
+        """
+        blocks = group.get("incoming_blocks")
+        incoming = group.get("incoming")
+        if not blocks or not incoming or len(blocks) != 2:
+            return None
+        header = group.get("block_id")
+        succ: dict[int, list] = {}
+        for block in self.ssa.blocks:
+            succ[block.identifier] = list(getattr(block, "successors", ()) or ())
+
+        def reaches(src: int, dst: int) -> bool:
+            if src == dst:
+                return True
+            seen: set[int] = set()
+            stack = [src]
+            while stack:
+                current = stack.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                for nxt in succ.get(current, ()):
+                    if nxt == dst:
+                        return True
+                    stack.append(nxt)
+            return False
+
+        back = [b for b in blocks if reaches(header, b)]
+        entry = [b for b in blocks if b not in back]
+        if len(back) != 1 or len(entry) != 1:
+            return None
+        entry_idx = blocks.index(entry[0])
+        if entry_idx >= len(incoming):
+            return None
+        param_names = {p.name for p in self.signature.parameters}
+        names = set()
+        for vid in incoming[entry_idx]:
+            value = self.ssa.value(vid)
+            if value is None or value.kind != "input":
+                return None
+            names.add(self.renderer.name_of(vid))
+        if len(names) == 1:
+            only = next(iter(names))
+            if only in param_names:
+                return only
+        return None
+
     def _rename_phi_groups(self) -> None:
         """Nombra los grupos phi como locales Ghidra (contador global).
 
         El orden es el del heritage (orden de bloques de `self._phis`),
-        que es el orden de creacion de los varnodes de Ghidra.
+        que es el orden de creacion de los varnodes de Ghidra.  Un grupo
+        coalescido con un parametro adopta su nombre sin consumir
+        contador (popcnt: el phi de `param_1` no desplaza al acumulador,
+        que es `iVar1`).
         """
         for group in self._phi_groups + self._call_groups:
             internal = group["name"]
             group["internal_name"] = internal
+            param_name = self._phi_group_param_coalesce(group)
+            if param_name is not None:
+                group["name"] = param_name
+                self._local_display[internal] = param_name
+                self._local_display_reverse[param_name] = internal
+                continue
             group["name"] = self._assign_local_display(
                 internal, group["size_bits"]
             )
@@ -4575,6 +4642,7 @@ class ArmArtifactsBuilder:
             if counter is not None:
                 group["name"] = counter["name"]()
                 plan["groups"][id(group)] = {"exit_only": True}
+                self._exit_only_group_ids.add(id(group))
         for phi in self._phis:
             if phi.output_value in grouped_outputs:
                 continue
@@ -4694,6 +4762,239 @@ class ArmArtifactsBuilder:
         root = graph.get_block(0) if hasattr(graph, "get_block") else None
         if root is not None:
             visit(root)
+
+    def _fold_guarded_do_while_to_while(self) -> None:
+        """Fusiona la guarda y el latch duplicados (``ConditionalJoin``).
+
+        En Ghidra, ``ActionNodeJoin``/``ConditionalJoin``
+        (blockaction.cc:1906-2112,2341) fusiona dos bloques de condicion
+        con los mismos exits y condiciones equivalentes (up to merges)
+        en un unico bloque cabeza antes de estructurar; despues
+        ``ruleBlockWhileDo`` forma el ``BlockWhileDo`` y
+        ``BlockWhileDo::finalTransform`` extrae init/iterate para la
+        sintaxis ``for``.  El grafo de mini trabaja a nivel de bloque
+        maquina, asi que el patron ya estructurado ``BlockIf`` de guarda
+        + ``BlockDoWhile`` cuyo latch repite el mismo par de exits se
+        reescribe aqui al ``BlockWhileDo`` equivalente (condicion =
+        guarda, cuerpo = cuerpo del do-while).  El statement del
+        iterate no se mueve en el builder: lo consume la forma `for`
+        de ``printc`` (``_for_loop_form``), como ``finalizePrinting``
+        marca no-imprimible el ``iterateOp`` en el original.  El
+        temporal del acumulador (`tmp = var + expr; ...; var = tmp;`)
+        si se pliega aqui: en el original el COPY de retroceso no es un
+        statement y la operacion define directamente la variable del
+        phi.
+        """
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if graph is None or not block_lines or not terminators:
+            return
+        from .block import BlockBasic, BlockDoWhile, BlockIf, BlockWhileDo
+
+        complement = {
+            "==": "!=", "!=": "==", "<=": ">", ">=": "<",
+            "<": ">=", ">": "<=",
+        }
+        cast_re = re.compile(
+            r"\((?:u?int(?:8|16|32|64)?|long|ulong|short|ushort|char|byte|bool|undefined\d+)\)"
+        )
+        op_re = re.compile(r"^(.*?)(<=|>=|==|!=|<|>)(.*)$")
+        word_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+        assign_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = (.+);$")
+
+        def parse_condition(text: str):
+            text = cast_re.sub("", text or "")
+            text = re.sub(r"\s+", "", text)
+            match = op_re.match(text)
+            if match is None:
+                return None
+            return (match.group(1), match.group(2), match.group(3))
+
+        def condition_relation(left_text: str, right_text: str):
+            """``eq``/``comp`` si las condiciones son iguales/complementarias."""
+            left = parse_condition(left_text)
+            right = parse_condition(right_text)
+            if left is None or right is None:
+                return None
+            if left == right:
+                return "eq"
+            if (
+                left[0] == right[0]
+                and left[2] == right[2]
+                and complement.get(left[1]) == right[1]
+            ):
+                return "comp"
+            if left[1] in {"==", "!="} and left[1] == right[1]:
+                if left[0] == right[2] and left[2] == right[0]:
+                    return "eq"
+                if (
+                    left[0] == right[2]
+                    and left[2] == right[0]
+                    and complement.get(left[1]) == right[1]
+                ):
+                    return "comp"
+            return None
+
+        def eliminate_temp_copy(records):
+            records = list(records)
+            while True:
+                texts = [record.text.strip() for record in records]
+                changed = False
+                for copy_index, text in enumerate(texts):
+                    copy_match = re.match(
+                        r"^([A-Za-z_][A-Za-z0-9_]*) = ([A-Za-z_][A-Za-z0-9_]*);$",
+                        text,
+                    )
+                    if copy_match is None:
+                        continue
+                    variable, temp = copy_match.groups()
+                    if variable == temp:
+                        continue
+                    defs = [
+                        index
+                        for index, other in enumerate(texts[:copy_index])
+                        if (m := assign_re.match(other)) and m.group(1) == temp
+                    ]
+                    if len(defs) != 1:
+                        continue
+                    def_index = defs[0]
+                    rhs = assign_re.match(texts[def_index]).group(2).strip()
+                    if re.search(rf"\b{re.escape(variable)}\b", rhs) is None:
+                        continue
+                    occurrences = sum(
+                        len(re.findall(rf"\b{re.escape(temp)}\b", item))
+                        for item in texts
+                    )
+                    if occurrences != 2:
+                        continue
+                    records[def_index] = StatementRecord(
+                        text=f"{variable} = {rhs};",
+                        address=records[def_index].address,
+                    )
+                    del records[copy_index]
+                    changed = True
+                    break
+                if not changed:
+                    return tuple(records)
+
+        def match_guarded(ifnode, parent, index):
+            if (
+                not isinstance(ifnode, BlockIf)
+                or getattr(ifnode, "block_type", "") != "if"
+                or len(ifnode.blocks) != 2
+            ):
+                return None
+            cond, true_block = ifnode.blocks
+            if (
+                not isinstance(cond, BlockBasic)
+                or not isinstance(true_block, BlockDoWhile)
+                or len(true_block.blocks) != 1
+            ):
+                return None
+            body = true_block.blocks[0]
+            if not isinstance(body, BlockBasic):
+                return None
+            guard_start = cond.start_addr
+            body_start = body.start_addr
+            if guard_start is None or body_start is None or guard_start == body_start:
+                return None
+            guard_term = terminators.get(guard_start)
+            body_term = terminators.get(body_start)
+            if (
+                guard_term is None
+                or body_term is None
+                or guard_term.kind != "cbranch"
+                or body_term.kind != "cbranch"
+                or guard_term.condition is None
+                or body_term.condition is None
+            ):
+                return None
+            if ifnode.size_out():
+                exit_node = ifnode.get_out(0)
+            elif parent is not None and index + 1 < len(parent.blocks):
+                exit_node = parent.blocks[index + 1]
+            else:
+                return None
+            exit_leaf = exit_node.get_front_leaf()
+            exit_start = getattr(exit_leaf, "start_addr", None)
+            if exit_start is None:
+                return None
+            if {guard_term.true_target, guard_term.fallthrough} != {
+                body_start,
+                exit_start,
+            }:
+                return None
+            if {body_term.true_target, body_term.fallthrough} != {
+                body_start,
+                exit_start,
+            }:
+                return None
+            guard_text = self._render_expr(guard_term.condition)
+            body_text = self._render_expr(body_term.condition)
+            relation = condition_relation(guard_text, body_text)
+            if relation is None:
+                return None
+            guard_to_body_true = guard_term.true_target == body_start
+            body_repeat_true = body_term.true_target == body_start
+            if relation == "eq" and guard_to_body_true != body_repeat_true:
+                return None
+            if relation == "comp" and guard_to_body_true == body_repeat_true:
+                return None
+            cond_vars = set(word_re.findall(body_text))
+            for record in block_lines.get(body_start, ()):
+                assign = assign_re.match(record.text.strip())
+                if assign is None:
+                    continue
+                name, rhs = assign.groups()
+                if name in cond_vars and re.search(
+                    rf"\b{re.escape(name)}\b", rhs
+                ):
+                    return cond, body, true_block, exit_node
+            return None
+
+        def transform(node) -> bool:
+            children = getattr(node, "blocks", None)
+            if not children:
+                return False
+            changed = False
+            for index, child in enumerate(list(children)):
+                matched = match_guarded(child, node, index)
+                if matched is not None:
+                    cond, body, dowhile, exit_node = matched
+                    body_start = body.start_addr
+                    block_lines[body_start] = eliminate_temp_copy(
+                        block_lines.get(body_start, ())
+                    )
+                    whiledo = BlockWhileDo()
+                    whiledo.blocks = [cond, body]
+                    cond.parent = whiledo
+                    body.parent = whiledo
+                    whiledo.parent = node
+                    whiledo.index = child.index
+                    whiledo.leaf_count = (
+                        cond.get_basic_count() + body.get_basic_count()
+                    )
+                    if child.size_out():
+                        graph.remove_edge(child, exit_node)
+                    if cond.get_out_index(dowhile) != -1:
+                        graph.remove_edge(cond, dowhile)
+                    if body.get_out_index(body) != -1:
+                        graph.remove_edge(body, body)
+                    graph.add_edge(cond, body)
+                    graph.add_edge(body, cond)
+                    if exit_node is not None:
+                        graph.add_edge(whiledo, exit_node)
+                    children[index] = whiledo
+                    changed = True
+                    continue
+                if transform(child):
+                    changed = True
+            return changed
+
+        root = graph.get_block(0) if hasattr(graph, "get_block") else None
+        if root is not None:
+            transform(root)
 
     def build(self) -> DecompileArtifacts:
         order = self.renderer._rpo_order()
@@ -4827,6 +5128,7 @@ class ArmArtifactsBuilder:
             ]
         body = self.engine._structure_control_flow(body)
         self._redistribute_empty_diamond_ifs()
+        self._fold_guarded_do_while_to_while()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
         if folded_return_type is not None:
             from dataclasses import replace as _replace
@@ -4913,10 +5215,18 @@ class ArmArtifactsBuilder:
         return_type = self.signature.return_type
         function.signature = self.signature
         function.calling_convention = self.signature.calling_convention or ""
+        # Las declaraciones se calculan desde las lineas finales (las que
+        # alimentan el documento): los post-procesos de estructura
+        # (`_redistribute_empty_diamond_ifs`, `_fold_guarded_do_while`)
+        # reescriben `engine._block_lines` y un temporal eliminado no
+        # debe declararse.
+        final_statements = (
+            statements_by_block
+            if fold_removed is not None
+            else getattr(self.engine, "_block_lines", statements_by_block)
+        )
         statement_texts = [
-            record.text
-            for records in statements_by_block.values()
-            for record in records
+            record.text for records in final_statements.values() for record in records
         ]
         for terminator in self.engine._terminators.values():
             statement_texts.extend(terminator.text)
@@ -5016,7 +5326,41 @@ class ArmArtifactsBuilder:
             return None
         if operation.opcode in {"INT_SDIV", "INT_SREM", "INT_SEXT"}:
             return True
-        if operation.opcode in {"INT_DIV", "INT_REM", "INT_ZEXT"}:
+        if operation.opcode == "INT_ZEXT":
+            # Un ZEXT de una constante (`mov w8, wzr` llega como COPY de
+            # la constante 0 + ZEXT de snapshot) no aporta evidencia de
+            # signo: en Ghidra es un COPY de un literal y el signo lo
+            # decide el resto del merge (o el tipo de retorno).  Un ZEXT
+            # de un valor real (carga/operacion) si es sin signo.
+            current = operation.inputs[0].values[0] if operation.inputs and operation.inputs[0].values else None
+            for _ in range(4):
+                if current is None:
+                    break
+                current_value = self.ssa.value(current)
+                if current_value is not None and current_value.kind == "slice" and current_value.source is not None:
+                    current = current_value.source
+                    continue
+                defining = self._defs.get(current)
+                if defining is None or defining.opcode != "COPY":
+                    break
+                if any(item.kind == "constant" for item in defining.inputs):
+                    return None
+                if defining.inputs and defining.inputs[0].values:
+                    current = defining.inputs[0].values[0]
+                    continue
+                break
+            if current is not None and current not in seen:
+                # ZEXT de una aritmetica cuyo primer operando es el propio
+                # valor en curso (el ADD de retroceso de un phi de bucle):
+                # el signo es el del operando, no «sin signo» por el ZEXT
+                # de snapshot; el ciclo se corta con sin evidencia arriba.
+                defining = self._defs.get(current)
+                if defining is not None and defining.opcode in {
+                    "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "INT_2COMP",
+                }:
+                    return self._producer_signedness(current, seen)
+            return False
+        if operation.opcode in {"INT_DIV", "INT_REM"}:
             return False
         if operation.opcode in {
             "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "INT_2COMP", "COPY",
@@ -5111,6 +5455,11 @@ class ArmArtifactsBuilder:
             used.update(token.findall(text))
         widths: dict[str, int] = {}
         for group in self._phi_groups:
+            if id(group) in self._exit_only_group_ids:
+                # Snapshot de salida coalescido con el contador: manda la
+                # anchura del grupo contador/declarado, no la del snapshot
+                # (`int iVar1` en a64_loop, no `long` por el x0 de 64 bits).
+                continue
             if group["name"] in used and group["name"] not in declared:
                 widths[group["name"]] = max(
                     widths.get(group["name"], 0), group["size_bits"]

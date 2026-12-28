@@ -146,11 +146,15 @@ class ArmPrintC(unittest.TestCase):
         # Los phis de cabecera de bucle se pliegan en variables (estilo
         # Ghidra): init antes del bucle y asignacion de retroceso al
         # final del cuerpo, sin statements `phi(...)` para el contador;
-        # el parametro contador se coalesce consigo mismo.
-        self.assertIn("uVar1 = 0;", printed)
-        self.assertIn("uVar1 = uVar1 + 1;", printed)
-        self.assertIn("param_2 = param_2 + -1;", printed)
-        self.assertNotIn("uVar1 = phi(", printed)
+        # el parametro contador se coalesce consigo mismo.  La guarda y
+        # el latch duplicados se fusionan (ConditionalJoin) y el bucle
+        # imprime como `for` con el acumulador `int iVar1` de 32 bits
+        # (verdad Ghidra 12.2 sobre a64_loop).
+        self.assertIn("int iVar1;", printed)
+        self.assertIn("iVar1 = 0;", printed)
+        self.assertIn("for (; param_2 != 0; param_2 = param_2 + -1)", printed)
+        self.assertIn("iVar1 = iVar1 + 1;", printed)
+        self.assertNotIn("iVar1 = phi(", printed)
         self.assertNotIn("phi(param_2,uVar", printed)
         # Ghidra imprime las restas con constante como suma con negativo con
         # signo (`param_2 = param_2 + -1`, verdad Ghidra 12.2 sobre a64_loop:
@@ -435,12 +439,15 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
     def test_loop_latch_condition_reads_phi_variable(self) -> None:
         # popcnt del corpus: la condicion del latch lee el varnode
         # fusionado del phi del bucle, no la expresion del entrante de
-        # retroceso (verdad Ghidra 12.2: `while (param_1 != 0)`, no
+        # retroceso.  La guarda duplicada se fusiona con el latch
+        # (ConditionalJoin) y el bucle imprime como `for` con la
+        # condicion del phi (verdad Ghidra 12.2:
+        # `for (; param_1 != 0; param_1 = param_1 >> 1)`, no
         # `while (param_1 >> 1 != 0)`).
         printed = self.analyze(
             "e8031f2aa000003409000012007c01530801090ba0ffff35e003082ac0035fd6"
         )
-        self.assertIn("} while (param_1 != 0);", printed)
+        self.assertIn("for (; param_1 != 0; param_1 = param_1 >> 1)", printed)
         self.assertNotIn("param_1 >> 1 != 0", printed)
 
     def test_call_results_materialize(self) -> None:

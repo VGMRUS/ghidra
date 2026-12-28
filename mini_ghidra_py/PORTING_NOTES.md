@@ -2397,7 +2397,7 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   agrupado por bloques maquina del builder. Pendiente de evidencia
   (con Ghidra en vivo) antes de tocar el agrupado.
 
-## Hora ARM 6 (incs. 1-13)
+## Hora ARM 6 (incs. 1-14)
 
 Objetivo fijado tras la pregunta de brecha: portar las capas que
 separan ARM de x86 (desacople signo-store/firma, tabla de punteros de
@@ -2527,14 +2527,38 @@ ARM y suite completa contra la baseline 656P/23F).
   (`_fold_float_single_use_return` protegido) y `emit_call_statement`
   sigue la secuencia de encolado de `opCallind` (printc.cc), que
   resolvia el intercambio objetivo/argumento en indirectas.
-- Censo ARM al inc. 13: 28/47 exactas, 40/47 firmas, 29/47 cuerpos
+- Inc. 14: el `for` de popcnt exacto (y a64_loop en la ruta
+  documento).  Pieza principal: `_fold_guarded_do_while_to_while`
+  en arm_print (post-estructura; en el original es
+  `ConditionalJoin` pre-colapso, blockaction.cc:1906-2112,2341, mas
+  `ruleBlockWhileDo` y `finalTransform`): un `BlockIf` de guarda +
+  `BlockDoWhile` cuyo latch repite el mismo par de exits con
+  condicion equivalente/complementaria se reescribe a `BlockWhileDo`
+  (cond=guarda), plegando el temporal del acumulador
+  (`tmp = var + expr; var = tmp;` -> `var = var + expr;`).  En
+  printc, `_for_loop_form` gana la forma por asignaciones (el
+  builder coalesce los merges del header a asignaciones, no a
+  `phi`): el iterate es la asignacion del tail a la variable de la
+  condicion que se lee a si misma, y los statements del bloque de
+  guarda son pre-statements (init de otros phis) impresos antes
+  del `for` y suprimidos en cuerpo/encabezado.  Tres ajustes de
+  nombre/tipo que el cuerpo exacto exigia: (1) un `INT_ZEXT` de
+  constante o de la aritmetica de retroceso de un phi no aporta
+  signo (sin evidencia manda el retorno: `iVar1` en popcnt y
+  a64_loop); (2) un grupo phi coalescido con un parametro no
+  consume contador de locales (`_phi_group_param_coalesce`); (3)
+  los grupos `exit_only` coalescidos con el contador no ganan la
+  anchura de declaracion (el snapshot x0 de 64 bits no convierte
+  `iVar1` en `long`).  Tests de popcnt/a64_loop actualizados a la
+  forma `for` viva.
+- Censo ARM al inc. 14: 29/47 exactas, 40/47 firmas, 30/47 cuerpos
   (exactas: _start, absdiff, add3, bswap32, call_ext, call_fp,
   clampi, clz2, d2f, divconst, early_ret, ext_fn, f2i, faddf,
-  fmuladdf, glob_get, glob_inc, i2f, loadfields, nested_if, sdivf,
-  shifts, signum, sremf, storefields, submix, udivf, umodf;
+  fmuladdf, glob_get, glob_inc, i2f, loadfields, nested_if, popcnt,
+  sdivf, shifts, signum, sremf, storefields, submix, udivf, umodf;
   cuerpo OK ademas: mkpair; firma OK ademas: arrsum, collatz_steps,
-  dotp, fib, fsel, fsum, memcpy_fwd, popcnt, strchr2, strlen2,
-  tail_wrap, u16sum).
+  dotp, fib, fsel, fsum, memcpy_fwd, strchr2, strlen2, tail_wrap,
+  u16sum).
   Suite identica a la baseline en cada incremento; ARM: 146 passed.
   Los batches b1-b8 no se re-ejecutaron en esta instancia (sus
   comparadores y binarios vivian en /tmp): la red es censo + tests.
@@ -2553,8 +2577,4 @@ ARM y suite completa contra la baseline 656P/23F).
   (i) tail_wrap: Ghidra despliega ext_fn tras el tail-branch
   (inlining interprocedural que mini no hace); (j) strchr2: solo el
   cuerpo (goto/do-while frente a estructurado; la firma ya es
-  exacta tras los incs. 6-7); (k) popcnt `for`: evidencia leida en
-  block.cc (`findLoopVariable`/`testIterateForm`/`finalizePrinting`)
-  y printc.cc:3109 (`emitForLoop`); pendiente el punto de insercion
-  correcto (ruta documento, ver inc. 12) mas la captura temporal de
-  fib/popcnt (ordenacion de tails).
+  exacta tras los incs. 6-7).

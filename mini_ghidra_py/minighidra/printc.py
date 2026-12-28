@@ -478,6 +478,9 @@ class PrintC(PrintLanguage):
         # Phi statements of a loop head are held back while the head is printed
         # inside a `while(...)`/`for(...)` header and re-emitted in the body.
         self._phi_defer: list[_PhiDefer] = []
+        # Statements extracted into a `for` header (iterate/pre-statements)
+        # that must not print again when their block is emitted.
+        self._suppressed_stmt_ids: set[int] = set()
 
         # Set the flip tokens
         PrintC.less_than.negate = PrintC.greater_equal
@@ -607,6 +610,7 @@ class PrintC(PrintLanguage):
         self._visited_blocks = set()
         self._label_targets = _collect_label_targets(doc)
         self._phi_defer = []
+        self._suppressed_stmt_ids = set()
 
     def doc_function(self, fd: PrintableFunction) -> None:
         """Emit the declaration and body of a complete function."""
@@ -2429,6 +2433,13 @@ class PrintC(PrintLanguage):
         if suppress and stmt_list and stmt_list[-1].text.strip() == "return;":
             stmt_list = stmt_list[:-1]
         for stmt in stmt_list:
+            if id(stmt) in self._suppressed_stmt_ids:
+                continue
+            if defer is not None and id(stmt) in defer.consumed:
+                # Statement extraido al encabezado del bucle (el merge de
+                # `emitForLoop` o el iterate/pre-statement de la forma por
+                # asignaciones): no se imprime en el cuerpo.
+                continue
             if stmt.kind == "phi" and defer is not None:
                 # Ghidra never prints a MULTIEQUAL: heritage has already
                 # folded it into the variable names.  The AST backend keeps it
@@ -3025,6 +3036,11 @@ class PrintC(PrintLanguage):
         self.unset_mod(Modifier.no_branch.value | Modifier.only_branch.value)
         self.emit_any_label_statement(bl)
         cond_block = bl.cond_block
+        if form.pre_statements:
+            # Initializers of other loop variables in the head block: in
+            # Ghidra they live in the predecessor block of the joined head
+            # and print before the loop.
+            self.emit_deferred_statements(list(form.pre_statements))
         self.emit_comment_block_tree(cond_block)
         self.emit.tag_line()
         self.emit.tag_op(self.KEYWORD_FOR, SyntaxHighlight.keyword_color, form.op)
@@ -3032,7 +3048,14 @@ class PrintC(PrintLanguage):
         id1 = self.emit.open_paren(self.OPEN_PAREN)
         self.push_mod()
         self.set_mod(Modifier.comma_separate.value)
-        self._phi_defer.append(_PhiDefer(consumed=frozenset({id(form.loop_def)})))
+        self._phi_defer.append(
+            _PhiDefer(
+                consumed=frozenset(
+                    {id(form.loop_def)}
+                    | {id(stmt) for stmt in form.pre_statements}
+                )
+            )
+        )
         if form.initialize is not None:  # Emit the (optional) initializer
             id3 = self.emit.begin_statement(form.initialize.op)
             self.emit_expression(form.initialize)
@@ -3057,7 +3080,16 @@ class PrintC(PrintLanguage):
         self.set_mod(Modifier.no_branch.value)  # Dont print goto at bottom of clause
         id2 = self.emit.begin_block(bl.body_block)
         self.emit_deferred_statements(deferred.statements)
-        self.emit_block(bl.body_block)
+        # The iterate statement was extracted into the header: suppress it
+        # in the body (the deferred-phi stack is already popped here).
+        suppressed = {id(form.loop_def)} | {
+            id(stmt) for stmt in form.pre_statements
+        }
+        self._suppressed_stmt_ids.update(suppressed)
+        try:
+            self.emit_block(bl.body_block)
+        finally:
+            self._suppressed_stmt_ids.difference_update(suppressed)
         self.emit.end_block(id2)
         self.emit.close_brace_indent(self.CLOSE_CURLY, indent)
         self.pop_mod()
@@ -3631,6 +3663,11 @@ class ForLoopForm:
     loop_def: PrintStatement
     iterate: PrintStatement
     initialize: Optional[PrintStatement] = None
+    # Statements of the head block that precede the loop (the ARM builder
+    # coalesces the head merges into plain assignments, so the initializer
+    # of another loop variable lives in the guard block and stays outside
+    # the `for` header, unlike the catalog form where it is `initialize`).
+    pre_statements: tuple[PrintStatement, ...] = ()
 
 
 def _expr_mentions(node: Any, name: str) -> bool:
@@ -3688,6 +3725,22 @@ def _block_successors(doc: PrintableFunction, start: int) -> tuple[int, ...]:
     return ()
 
 
+def _expr_var_names(node: Any) -> set[str]:
+    """Variable names read by a printed expression."""
+    if node is None:
+        return set()
+    if node.kind == "var":
+        names = {node.name} if node.name else set()
+        symbol = node.symbol
+        if symbol is not None and getattr(symbol, "name", None):
+            names.add(symbol.name)
+        return names
+    names: set[str] = set()
+    for arg in node.args or ():
+        names.update(_expr_var_names(arg))
+    return names
+
+
 def _for_loop_form(printer: "PrintC", bl: Any) -> Optional[ForLoopForm]:
     """``BlockWhileDo::finalTransform``: recover the ``for`` form of a loop."""
     if not printer.analyze_for_loops:
@@ -3715,7 +3768,16 @@ def _for_loop_form(printer: "PrintC", bl: Any) -> Optional[ForLoopForm]:
     if tail_start is None:
         return None
     successors = _block_successors(doc, tail_start)
-    if successors != (start,):
+    tail_to_head = successors == (start,)
+    if not tail_to_head:
+        # The structured graph may already carry the back edge to the head
+        # even when the flat document blocks still list the machine-level
+        # successors (the ARM builder's joined-head rewrite).
+        for out in getattr(tail, "out_edges", ()) or ():
+            if front_leaf(out) is head:
+                tail_to_head = True
+                break
+    if not tail_to_head:
         return None
     for stmt in doc.statements_by_block.get(start, ()):
         if stmt.kind != "phi" or not stmt.out_name:
@@ -3733,7 +3795,38 @@ def _for_loop_form(printer: "PrintC", bl: Any) -> Optional[ForLoopForm]:
             iterate=_assign_from_phi(stmt, iterate_value),
             initialize=_assign_from_phi(stmt, init_value),
         )
-    return None
+    # Assignment form: the ARM builder coalesces the head merges into
+    # plain assignments (`param_1 = param_1 >> 1;` in the tail) instead of
+    # phi statements.  This is the same `findLoopVariable` test in the
+    # printed document: the branch reads the variable, and the tail's
+    # assignment to it reads it back as the iterate statement.  The other
+    # assignments of the head block are loop-variable initializers that
+    # print before the loop (`pre_statements`).
+    cond_vars = _expr_var_names(term.condition)
+    iterate = None
+    for stmt in reversed(doc.statements_by_block.get(tail_start, ())):
+        if (
+            stmt.kind == "assign"
+            and stmt.out_name in cond_vars
+            and _expr_mentions(stmt.expression, stmt.out_name)
+        ):
+            iterate = stmt
+            break
+    if iterate is None:
+        return None
+    pre_statements = tuple(
+        stmt
+        for stmt in doc.statements_by_block.get(start, ())
+        if stmt.kind != "phi"
+    )
+    return ForLoopForm(
+        op=iterate.op,
+        head=head,
+        loop_def=iterate,
+        iterate=iterate,
+        initialize=None,
+        pre_statements=pre_statements,
+    )
 
 
 def _loop_condition_flipped(
