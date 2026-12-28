@@ -2956,3 +2956,32 @@ ARM y suite completa contra la baseline 656P/23F).
   al contador x11 y no al x8), (c) temporal de la torre del dup
   (`uVar6 = CONCAT17(...)` pre-bucle, reutilizado en [-1]/[1]) y
   split de loads 128b de memcpy con temporales, (d) lanes NEON.
+
+## Inc.43 — merge por tipo (ActionMergeType) + signo SUB/ADD con AND
+
+- Fase 1.5 en `_rename_phi_groups`: emulación de `mergeByDatatype`+
+  `mergeLinear` upstream sobre grupos numerados y varnodes de salida
+  INT_AND virtuales (entrantes phi). Pila ordenada por bloque de def
+  más temprano; gates: mismo tamaño, misma categoría de tipo
+  declarado (con cubo `long-sub` para entrantes SUB/ADD con operando
+  AND o de grupo alimentado por AND), ancho completo de entrantes,
+  rechazo por intersección de spans (raíces vía slice/snapshot/COPY,
+  incluidos operandos un nivel de SUB/ADD) y por contacto
+  entrante↔bytes. Pre-fusión adyacente del AND en el grupo alimentado
+  elegible más tardío. Resultado en `_merge_type_virtuals` →
+  `_and_alias_vids` (lecturas del AND se resuelven al nombre del
+  grupo fusionado) y re-render por expresión en redistribute.
+- Gate fase 1: el entrante compartido debe tener raíz no-implied
+  (el AND 249 compartido no fusiona blk22 con blk32 en memset).
+- Signo: INT_SUB/INT_ADD con operando directo INT_AND → firmado
+  (`lVar3`/`lVar4` en memset/memcpy).
+- Redistribute: inserción por addr de la op definidora (mapa
+  display→addr vía `_local_display_reverse`) y dedupe conservando el
+  plan de mayor addr; casts `(byte)` eliminados renderizando desde
+  la raíz completa del AND.
+- Censo: 40/47 exactas, 47/47 firmas (sin cambio); suite 23/658/288.
+  Partición de memset ya LIVE (uVar5=blk15+blk22, uVar1=blk32+ANDs,
+  lVar3=blk27+blk34). Pendiente: uVar6 (torre materializada), orden
+  de latch 8B/1B y LAB, sentencia mov `uVar5 = uVar1`, posición de la
+  línea de entrada de bucle uVar5, y espaciado de torres (saltos del
+  pretty-printer a 80 col aplanados en el corpus).

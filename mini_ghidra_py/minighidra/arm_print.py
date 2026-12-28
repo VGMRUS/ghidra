@@ -3984,14 +3984,338 @@ class ArmArtifactsBuilder:
             for _blk, _iv in _phi.incoming:
                 sset.add(_iv)
         live = [g for g in numbered if id(g) not in absorbed]
+        _implied_set = getattr(self, "_implied", set())
+
+        def _shared_root_ok(_vid):
+            _seen = set()
+            while _vid not in _seen:
+                _seen.add(_vid)
+                _val = self.ssa.value(_vid)
+                if _val is None or _val.source is None or _val.kind not in (
+                    "slice",
+                    "snapshot",
+                ):
+                    break
+                _vid = _val.source
+            return _vid not in _implied_set
+
         for _i, a in enumerate(live):
             for bgrp in live[_i + 1:]:
                 if a["size_bits"] != bgrp["size_bits"]:
                     continue
-                if incoming_of.get(id(a), set()) & incoming_of.get(
+                _shared = incoming_of.get(id(a), set()) & incoming_of.get(
                     id(bgrp), set()
-                ):
+                )
+                # Un entrante compartido cuyo productor es «implied»
+                # (el AND de memset compartido por dos phis distintos)
+                # no fusiona: upstream mergeOpcode(MULTIEQUAL) exige
+                # mergeTestBasic sobre el varnode entrante.
+                if _shared and any(_shared_root_ok(_v) for _v in _shared):
                     _gunion(a, bgrp)
+        # Fase 1.5 (ActionMergeType upstream: mergeByDatatype +
+        # mergeLinear): union especulativa de HighVariables del
+        # mismo tipo ordenados por bloque de definicion mas
+        # temprano, con pila y rechazo por interseccion de covers.
+        # Los varnodes de salida de INT_AND que alimentan entrantes
+        # phi participan como candidatos virtuales; un AND cuyo
+        # cover termina a mas tardar en el bloque del phi se
+        # pre-fusiona con ese grupo (mergeAdjacent upstream).  El
+        # resultado para cada AND fusionado se guarda en
+        # `_merge_type_virtuals` para el alias de lecturas.
+        def _mt_root(_vid):
+            _seen = set()
+            while _vid not in _seen:
+                _seen.add(_vid)
+                _val = self.ssa.value(_vid)
+                if _val is None:
+                    break
+                if _val.kind in ("slice", "snapshot") and _val.source is not None:
+                    _vid = _val.source
+                    continue
+                _def = self._defs.get(_vid)
+                if _def is not None and _def.opcode == "COPY" and _def.inputs:
+                    _vals = getattr(_def.inputs[0], "values", ()) or ()
+                    if len(_vals) == 1:
+                        _vid = _vals[0]
+                        continue
+                break
+            return _vid
+
+        def _mt_roots(_vid):
+            _seen = set()
+            _stack = [_vid]
+            _out = set()
+            while _stack:
+                _cur = _stack.pop()
+                if _cur in _seen:
+                    continue
+                _seen.add(_cur)
+                _val = self.ssa.value(_cur)
+                if _val is None:
+                    continue
+                if _val.kind in ("slice", "snapshot") and _val.source is not None:
+                    _stack.append(_val.source)
+                    continue
+                _def = self._defs.get(_cur)
+                if _def is not None and _def.opcode == "COPY" and _def.inputs:
+                    _vals = getattr(_def.inputs[0], "values", ()) or ()
+                    if _vals:
+                        _stack.extend(_vals)
+                        continue
+                _out.add(_cur)
+            return _out
+
+        def _mt_cat_of_root(_vid, _depth=0):
+            _def = self._defs.get(_vid)
+            if _def is not None and _def.opcode == "INT_AND":
+                return "S"
+            if _depth < 4 and _def is not None and _def.opcode in (
+                "COPY",
+                "INT_ADD",
+                "INT_SUB",
+            ):
+                for _inp in _def.inputs:
+                    _vals = getattr(_inp, "values", ()) or ()
+                    if _vals:
+                        if _mt_cat_of_root(_mt_root(_vals[0]), _depth + 1) == "S":
+                            return "S"
+                        break
+            if self._producer_signedness(_vid):
+                return "S"
+            return "U"
+
+        def _mt_decl_cat(_internal, _size, _rootvid):
+            try:
+                _decl = self._local_decl_type(_internal, _size)
+            except Exception:
+                _decl = ""
+            if _decl:
+                return _decl
+            if _rootvid is not None and _mt_cat_of_root(_rootvid) == "S":
+                return "long"
+            return "ulong"
+
+        _mt_byte_group = {}
+        for _g in live:
+            for _byt in _g.get("bytes", ()):
+                _mt_byte_group[_byt] = _g
+        _mt_cat_memo: dict[int, str] = {}
+        _mt_cat_active: set = set()
+
+        def _mt_group_cat_inner(_g):
+            _key = id(_g)
+            if _key in _mt_cat_memo:
+                return _mt_cat_memo[_key]
+            if _key in _mt_cat_active:
+                return "ulong"
+            _mt_cat_active.add(_key)
+            try:
+                _res = _mt_group_cat(_g)
+            finally:
+                _mt_cat_active.discard(_key)
+            _mt_cat_memo[_key] = _res
+            return _res
+
+        def _mt_group_cat(_g):
+            _rootvid = None
+            for _run in _g.get("incoming") or ():
+                for _v in _run:
+                    _rootvid = _mt_root(_v)
+                    break
+                if _rootvid is not None:
+                    break
+            _cat = _mt_decl_cat(_g["internal_name"], _g["size_bits"], _rootvid)
+            if "*" not in _cat:
+                # Entrante aritmetico con operando AND: el tipo del
+                # HighVariable es el INT firmado del SUB/ADD
+                # (upstream TypeOpIntSubtract propaga el INT del
+                # AND), distinto del ulong del resto (`lVar3` en
+                # memset frente a `uVar5`).
+                for _run in _g.get("incoming") or ():
+                    for _v in _run:
+                        _d = self._defs.get(_mt_root(_v))
+                        if _d is None or _d.opcode not in ("INT_SUB", "INT_ADD"):
+                            continue
+                        for _inp in _d.inputs:
+                            for _ov in getattr(_inp, "values", ()) or ():
+                                _oroot = _mt_root(_ov)
+                                _od = self._defs.get(_oroot)
+                                if _od is not None and _od.opcode == "INT_AND":
+                                    return "long-sub"
+                                _og = _mt_byte_group.get(_oroot)
+                                if _og is not None and _og is not _g:
+                                    if _mt_group_cat_inner(_og) == "long-sub":
+                                        return "long-sub"
+                                    for _orun in _og.get("incoming") or ():
+                                        for _ov2 in _orun:
+                                            _od2 = self._defs.get(_mt_root(_ov2))
+                                            if (
+                                                _od2 is not None
+                                                and _od2.opcode == "INT_AND"
+                                            ):
+                                                return "long-sub"
+            return _cat
+
+        _virt_groups: dict[int, list] = {}
+        for _g in live:
+            for _run in _g.get("incoming") or ():
+                for _v in _run:
+                    _r = _mt_root(_v)
+                    _d = self._defs.get(_r)
+                    if _d is not None and _d.opcode == "INT_AND":
+                        _virt_groups.setdefault(_r, []).append(_g)
+        _root_use_blocks: dict[int, set] = {}
+        for _op in self._defs.values():
+            for _inp in _op.inputs:
+                for _byt in getattr(_inp, "values", ()) or ():
+                    for _rt in _mt_roots(_byt):
+                        _root_use_blocks.setdefault(_rt, set()).add(_op.block_id)
+        for _phi in self._phis:
+            for _pb, _iv in _phi.incoming:
+                _vals = getattr(_iv, "values", None)
+                if not _vals:
+                    _vals = (_iv,) if isinstance(_iv, int) else ()
+                for _byt in _vals:
+                    for _rt in _mt_roots(_byt):
+                        _root_use_blocks.setdefault(_rt, set()).add(_pb)
+        _mt_entries: list[dict] = []
+        _mt_group_entry: dict[int, dict] = {}
+        for _g in live:
+            _lo, _hi = intervals.get(
+                id(_g), (_g.get("block_id") or 0, _g.get("block_id") or 0)
+            )
+            for _byt in _g.get("bytes", ()):
+                for _ub in _root_use_blocks.get(_mt_root(_byt), ()):
+                    _lo = min(_lo, _ub)
+                    _hi = max(_hi, _ub)
+            _fullw = True
+            for _run in _g.get("incoming") or ():
+                for _v in _run:
+                    _rv = self.ssa.value(_mt_root(_v))
+                    if _rv is not None and (_rv.size_bits or 0) < _g["size_bits"]:
+                        _fullw = False
+                        break
+                if not _fullw:
+                    break
+            _inc_roots: set = set()
+            for _run in _g.get("incoming") or ():
+                for _v in _run:
+                    _rset = _mt_roots(_v)
+                    _inc_roots |= _rset
+                    for _rt in list(_rset):
+                        _d = self._defs.get(_rt)
+                        if _d is not None and _d.opcode in (
+                            "INT_SUB",
+                            "INT_ADD",
+                        ):
+                            for _inp in _d.inputs:
+                                for _ov in getattr(_inp, "values", ()) or ():
+                                    _inc_roots |= _mt_roots(_ov)
+            _e = {
+                "lo": _lo,
+                "hi": _hi,
+                "glo": _lo,
+                "cat": _mt_group_cat_inner(_g),
+                "size": _g["size_bits"],
+                "groups": [_g],
+                "virts": [],
+                "key": _first_byte(_g),
+                "dead": False,
+                "fullw": _fullw,
+                "inc_roots": _inc_roots,
+                "byte_roots": {_mt_root(_b) for _b in _g.get("bytes", ())},
+            }
+            _mt_entries.append(_e)
+            _mt_group_entry[id(_g)] = _e
+        _mt_virt_entry: dict[int, dict] = {}
+        for _vid in _virt_groups:
+            _d = self._defs[_vid]
+            _lo = _d.block_id
+            _hi = max(_root_use_blocks.get(_vid, {_lo}))
+            _val = self.ssa.value(_vid)
+            _e = {
+                "lo": _lo,
+                "hi": _hi,
+                "cat": _mt_decl_cat(
+                    self.renderer.name_of(_vid),
+                    _val.size_bits if _val is not None else 0,
+                    _vid,
+                ),
+                "size": _val.size_bits if _val is not None else 0,
+                "groups": [],
+                "virts": [_vid],
+                "key": _vid,
+                "dead": False,
+                "fullw": True,
+                "inc_roots": set(),
+                "byte_roots": {_vid},
+            }
+            _mt_entries.append(_e)
+            _mt_virt_entry[_vid] = _e
+        # Pre-fusion adyacente AND -> grupo phi destino.
+        for _vid, _gs in _virt_groups.items():
+            _ve = _mt_virt_entry[_vid]
+            for _g in sorted(
+                _gs,
+                key=lambda _gg: _mt_group_entry[id(_gg)]["glo"],
+                reverse=True,
+            ):
+                _ge = _mt_group_entry[id(_g)]
+                if _ve["hi"] <= _ge["glo"]:
+                    _ge["lo"] = min(_ge["lo"], _ve["lo"])
+                    _ge["hi"] = max(_ge["hi"], _ve["hi"])
+                    _ge["virts"].append(_vid)
+                    _ge["byte_roots"] = _ge.get("byte_roots", set()) | {_vid}
+                    _ve["dead"] = True
+                    break
+        _mt_stack: list[dict] = []
+        for _e in sorted(
+            (e for e in _mt_entries if not e["dead"]),
+            key=lambda e: (e["lo"], e["hi"], e["key"]),
+        ):
+            _placed = None
+            for _s in _mt_stack:
+                if _s["cat"] != _e["cat"] or _s["size"] != _e["size"]:
+                    continue
+                if not (_s.get("fullw", True) and _e.get("fullw", True)):
+                    continue
+                if _s["groups"] and _e["groups"]:
+                    if _s.get("inc_roots") and _s["inc_roots"] & _e.get(
+                        "byte_roots", set()
+                    ):
+                        continue
+                    if _e.get("inc_roots") and _e["inc_roots"] & _s.get(
+                        "byte_roots", set()
+                    ):
+                        continue
+                if _s["hi"] >= _e["lo"] and _e["hi"] >= _s["lo"]:
+                    continue
+                _placed = _s
+                break
+            if _placed is None:
+                _mt_stack.append(_e)
+            else:
+                for _g in _e["groups"]:
+                    for _a in _placed["groups"]:
+                        _gunion(_g, _a)
+                _placed["lo"] = min(_placed["lo"], _e["lo"])
+                _placed["hi"] = max(_placed["hi"], _e["hi"])
+                _placed["groups"].extend(_e["groups"])
+                _placed["virts"].extend(_e["virts"])
+                _placed["fullw"] = _placed.get("fullw", True) and _e.get(
+                    "fullw", True
+                )
+                _placed["inc_roots"] = _placed.get("inc_roots", set()) | _e.get(
+                    "inc_roots", set()
+                )
+                _placed["byte_roots"] = _placed.get("byte_roots", set()) | _e.get(
+                    "byte_roots", set()
+                )
+        self._merge_type_virtuals = {}
+        for _e in _mt_stack:
+            if _e["groups"]:
+                for _vid in _e["virts"]:
+                    self._merge_type_virtuals[_vid] = _e["groups"][0]
         # Fase 2 (mergeLinear especulativo upstream): super-grupos con
         # igual (espacio, offset, tamaño) y covers disjuntos se fusionan.
         members: dict[int, list] = {}
@@ -4023,6 +4347,12 @@ class ArmArtifactsBuilder:
                 if gst is None or any(storages.get(id(m)) != gst for m in rm):
                     continue
                 if any(storages.get(id(m)) != gst for m in mems):
+                    continue
+                # Un super-grupo ya fusionado por tipo entre
+                # storages distintos no se apila por storage.
+                if len({storages.get(id(m)) for m in rm}) > 1 or len(
+                    {storages.get(id(m)) for m in mems}
+                ) > 1:
                     continue
                 lo1, hi1 = span[id(root)]
                 lo2, hi2 = span[id(rep)]
@@ -4077,6 +4407,22 @@ class ArmArtifactsBuilder:
                 group["name"] = self._assign_local_display(
                     group["internal_name"], group["size_bits"]
                 )
+        # Alias de lecturas de varnodes AND fusionados por
+        # mergeType (`param_3 & 0x...e0` leido como `uVar1` en
+        # memset): el AND es el mismo HighVariable que el grupo
+        # destino registrado en `_merge_type_virtuals`.
+        self._and_alias_vids = set()
+        self._and_alias_names = {}
+        for _vid, _group in getattr(self, "_merge_type_virtuals", {}).items():
+            _gname = _group.get("name")
+            if not _gname or _vid not in getattr(self, "_implied", set()):
+                continue
+            _internal = self.renderer.name_of(_vid)
+            if _internal in self._local_display:
+                continue
+            self._and_alias_vids.add(_vid)
+            self._and_alias_names[_vid] = _gname
+            self._local_display[_internal] = _gname
         self._renaming_locals = True
 
     def _backedge_var_expr(self, operand) -> _Expr | None:
@@ -4153,6 +4499,10 @@ class ArmArtifactsBuilder:
             if value.storage is not None:
                 offset = value.storage.offset - group["offset"]
             return _extract(_var(group["name"], group["size_bits"]), offset, bits)
+        if value_id in getattr(self, "_and_alias_vids", ()):
+            return _var(
+                self._resolve_alias(self._and_alias_names[value_id]), bits
+            )
         if value_id in self._implied:
             defining = self._defs.get(value_id)
             if defining is not None:
@@ -7080,6 +7430,27 @@ class ArmArtifactsBuilder:
         for group in self._phi_groups:
             groups_by_name.setdefault(group.get("name"), []).append(group)
 
+        _def_addr_by_internal: dict[str, int] = {}
+        for _op in self._defs.values():
+            _out = _op.output_key if getattr(_op, "output_key", None) is not None else _op.output_value
+            if _out is None or _op.instruction_address is None:
+                continue
+            _nm = self.renderer.name_of(_out)
+            _cur = _def_addr_by_internal.get(_nm)
+            if _cur is None or _op.instruction_address < _cur:
+                _def_addr_by_internal[_nm] = _op.instruction_address
+
+        def _record_op_addr(_rec):
+            if _rec.address is not None:
+                return _rec.address
+            _am = assign_re.match(_rec.text.strip())
+            if _am is None:
+                return None
+            _internal = self._local_display_reverse.get(_am.group(1))
+            if _internal is None:
+                return None
+            return _def_addr_by_internal.get(_internal)
+
         phi_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = phi\((.*)\);$")
         assign_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[.*\])? = ")
 
@@ -7124,6 +7495,35 @@ class ArmArtifactsBuilder:
                 if len(rendered) != len(incoming) or len(incoming) < 2:
                     kept.append(record)
                     continue
+                # Los entrantes AND aliasados al grupo se renderizan
+                # como su expresion (nombre del grupo = autorreferencia
+                #); las asignaciones por rama llevan la expresion
+                # (`uVar5 = param_3 & 0x...e0;`), como en vivo.
+                _alias_vids = getattr(self, "_and_alias_vids", set())
+                if _alias_vids and len(rendered) == len(incoming):
+                    for _pos, _run in enumerate(incoming):
+                        if not _run:
+                            continue
+                        _rv = _run[0]
+                        _seen_rv = set()
+                        while _rv not in _seen_rv:
+                            _seen_rv.add(_rv)
+                            _vv = self.ssa.value(_rv)
+                            if (
+                                _vv is None
+                                or _vv.kind != "slice"
+                                or _vv.source is None
+                            ):
+                                break
+                            _rv = _vv.source
+                        if _rv in _alias_vids:
+                            _alias_vids.discard(_rv)
+                            try:
+                                rendered[_pos] = self._render_expr(
+                                    self._value_ref(_rv)
+                                )
+                            finally:
+                                _alias_vids.add(_rv)
                 if any(
                     re.search(r"\b" + re.escape(name) + r"\b", item)
                     for item in rendered
@@ -7163,10 +7563,50 @@ class ArmArtifactsBuilder:
                     continue
                 for target, addr, at_end, line in plans:
                     target_records = list(block_lines.get(target) or ())
-                    if any(r.text.strip() == line for r in target_records):
-                        continue
+                    _dup_index = next(
+                        (
+                            _pos
+                            for _pos, _r in enumerate(target_records)
+                            if _r.text.strip() == line
+                        ),
+                        None,
+                    )
+                    if _dup_index is not None:
+                        # Misma asignacion insertada por otro join con
+                        # addr menor: se conserva la de addr mayor
+                        # (posicion definidora verdadera) y se retira
+                        # la anterior.
+                        _dup_addr = target_records[_dup_index].address
+                        if (
+                            addr is not None
+                            and _dup_addr is not None
+                            and addr > _dup_addr
+                        ):
+                            del target_records[_dup_index]
+                        else:
+                            continue
                     if at_end:
                         index = len(target_records)
+                    elif addr is not None:
+                        # Orden pcode: tras la ultima linea cuya op
+                        # definidora tiene direccion <= addr.
+                        index = 0
+                        _any_addr = False
+                        for pos, rec in enumerate(target_records):
+                            _ra = _record_op_addr(rec)
+                            if _ra is not None:
+                                _any_addr = True
+                                if _ra <= addr:
+                                    index = pos + 1
+                        if not _any_addr:
+                            refs = set(
+                                re.findall(r"[A-Za-z_][A-Za-z0-9_]*", line)
+                            )
+                            index = 0
+                            for pos, rec in enumerate(target_records):
+                                am = assign_re.match(rec.text.strip())
+                                if am is not None and am.group(1) in refs:
+                                    index = pos + 1
                     else:
                         refs = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", line))
                         index = 0
@@ -8369,6 +8809,27 @@ class ArmArtifactsBuilder:
                         stack.extend(operand.values or ())
                     continue
             return None
+        if operation.opcode in {"INT_ADD", "INT_SUB"}:
+            # Un operando AND fuerza TYPE_INT en la salida (TypeOpIntAnd
+            # marca INT in/out; la resta/suma propaga el INT): el local
+            # se declara con signo (`long lVar3` en memset_fwd).
+            for _inp in operation.inputs:
+                for _v in getattr(_inp, "values", ()) or ():
+                    _root = _v
+                    _seen_root = set()
+                    while _root not in _seen_root:
+                        _seen_root.add(_root)
+                        _rv = self.ssa.value(_root)
+                        if (
+                            _rv is None
+                            or _rv.source is None
+                            or _rv.kind not in ("slice", "snapshot")
+                        ):
+                            break
+                        _root = _rv.source
+                    _rdef = self._defs.get(_root)
+                    if _rdef is not None and _rdef.opcode == "INT_AND":
+                        return True
         if operation.opcode in {
             "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "INT_2COMP", "COPY",
         } and operation.inputs:
