@@ -1134,6 +1134,38 @@ def _integer_register_parameters(
                 and not escaped
                 and stores_hit <= dead_store_indexes
             )
+    # Slot sin ningun uso en ops reales: los snapshots de argumentos de
+    # llamada del banco completo (call_argument_values) no aparecen
+    # como usuarios formales en ssa_users, asi que un input que solo
+    # vive en un snapshot residual —nunca leido por ninguna op— no es
+    # parametro (`bl f; add x0,x0,#1` -> `call_ext(void)`; en call_fp
+    # los slots 2..7 solo existen en el snapshot).  Cualquier otro
+    # uso (COPY de snapshot entre bloques, slice, aritmetica) cuenta
+    # como vivo: el modelo SSA de mini renombra valores por bloque y
+    # un analisis mas fino (DCE de lecturas muertas como en mkpair)
+    # requeriria seguir esas cadenas sin romper casos reales.
+    if ssa is not None:
+        for reg_index, register in enumerate(slots):
+            if dead_only_flags.get(reg_index):
+                continue
+            ids = value_ids_by_register.get(register, set())
+            if not ids:
+                continue
+            has_real_use = False
+            for value_id in ids:
+                for user in ssa_users.get(value_id, ()):
+                    if isinstance(user, int):
+                        continue
+                    if hasattr(user, "source") and hasattr(user, "identifier"):
+                        has_real_use = True
+                        break
+                    if getattr(user, "opcode", None) != "RETURN":
+                        has_real_use = True
+                        break
+                if has_real_use:
+                    break
+            if not has_real_use:
+                dead_only_flags[reg_index] = True
     last_kept_slot = max(
         (
             i
