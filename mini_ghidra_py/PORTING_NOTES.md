@@ -2347,22 +2347,43 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   parametro, el otro entrante no es otro parametro y toda la
   familia COPY del parametro muere en el bloque del guard, el
   grupo adopta el nombre del parametro (`clampi` exacta).
-- Censo ARM al inc. 11: 20/47 exactas, 32/47 firmas, 23/47 cuerpos
+- Inc. 12: puerto adaptado del test de interseccion de covers de
+  `ActionMarkImplied::checkImpliedCover` (coreaction.cc:3518) con
+  `Merge::inflateTest` (merge.cc:1649) en `_collect_cover_explicit_values`:
+  un valor implied que consume un parametro no escrito cuya familia
+  COPY muere en su definicion y vive a traves de un guard de diamante
+  (condicion y ambos entrantes del phi derivados de el) pasa a
+  explicito con el nombre del parametro (`absdiff` exacta). Segunda
+  desviacion cerrada del puerto de ActionMarkImplied. Mas
+  `RuleIntLessEqual` (ruleaction.cc:604, `replaceLessequal`
+  funcdata_op.cc:997) en `_collapse_bool`: `c <= x` -> `c-1 < x`,
+  `x <= c` -> `x < c+1` con los checks de overflow del original
+  (caso constante a la izquierda que `minighidra.rule` no cubre).
+- Inc. 13: redistribucion del diamante cond/cuerpo/join en la ruta
+  documento (`_redistribute_empty_diamond_ifs`): si el `BlockIf` del
+  guard tiene cond y cuerpo vacios y el join ya lleva el diamante, el
+  default va al bloque de la condicion y la asignacion de rama al
+  cuerpo, como en el original (donde el MULTIEQUAL del join no se
+  imprime, printc.hh:334). `early_ret` exacta; barrido previo: solo
+  ella casa el patron en el corpus.
+- Inc. 14: estrechamiento del parametro a su primera lectura
+  semantica en `arm_infer` (DataTypeAnalysis: el ancho que sobrevive;
+  `smull x8,w0,w8` tipa `int param_1` aunque el `add x8,x0,...`
+  posterior lea el registro completo y su resultado solo se consuma
+  truncado). `divconst` exacta (firma).
+- Censo ARM al inc. 14: 23/47 exactas, 33/47 firmas, 25/47 cuerpos
   (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
   i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
-  signum, clz2, bswap32, clampi; cuerpo OK ademas: mkpair,
-  divconst, storefields). Suite completa identica a la baseline
-  (23F) en cada incremento; ARM: 144 passed. El censo x86 (425/543) no se rehizo:
-  la evidencia de no-regresion es la suite identica por incremento.
+  signum, clz2, bswap32, clampi, absdiff, early_ret, divconst;
+  cuerpo OK ademas: mkpair, storefields). Suite completa identica a
+  la baseline (23F, 656 passed) en cada incremento; ARM: 144 passed.
+  El censo x86 (425/543) no se rehizo: la evidencia de no-regresion
+  es la suite identica por incremento.
 - Backlog con referencia al original: (a) la remocion dura de
-  `baseExplicit` (descartada con evidencia en el inc. 8), el test
-  de covers de `checkImpliedCover` y la fusion de varnodes (union)
-  que en Ghidra
-  coalesce el phi de `clampi` con `param_2` y da el retorno `int`
-  de `switchv`; (b) el `if (C) { }` vacio de `early_ret` en el
-  documento (lo regenera el terminador cbranch del guard; en el
-  original ese BlockIf no llega a la emision de printc.cc:3021
-  porque la estructura no lo crea); (c) bucles `for` de `popcnt`/
+  `baseExplicit` (descartada con evidencia en el inc. 8) y la fusion
+  de varnodes (union) que en Ghidra coalesce el phi de `clampi` con
+  `param_2` (hecha en el inc. 11 vista desde el phi) y da el retorno
+  `int` de `switchv`; (b) bucles `for` de `popcnt`/
   `loop_sum`: el original llega a BlockWhileDo con iterateOp via
   `BlockWhileDo::findLoopVariable/testTerminal/testIterateForm`
   (block.cc:3279-3560) y `emitForLoop` (printc.cc:3115), capa
