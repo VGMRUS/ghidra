@@ -432,6 +432,17 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         )
         self.assertIn("int entry(uint param_1)", printed)
 
+    def test_loop_latch_condition_reads_phi_variable(self) -> None:
+        # popcnt del corpus: la condicion del latch lee el varnode
+        # fusionado del phi del bucle, no la expresion del entrante de
+        # retroceso (verdad Ghidra 12.2: `while (param_1 != 0)`, no
+        # `while (param_1 >> 1 != 0)`).
+        printed = self.analyze(
+            "e8031f2aa000003409000012007c01530801090ba0ffff35e003082ac0035fd6"
+        )
+        self.assertIn("} while (param_1 != 0);", printed)
+        self.assertNotIn("param_1 >> 1 != 0", printed)
+
     def test_lzcount_is_not_dropped(self) -> None:
         # clz2 del corpus (`clz x0,x0; ret`): el LZCOUNT se imprime crudo
         # como en Ghidra 12.2 (`return LZCOUNT(param_1);`), no desaparece

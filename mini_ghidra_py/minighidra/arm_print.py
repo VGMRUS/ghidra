@@ -808,6 +808,8 @@ class ArmArtifactsBuilder:
         self._phi_groups: list[dict] = []
         self._phi_group_of_byte: dict[int, dict] = {}
         self._implied: set[int] = set()
+        self._loop_backedge_names: dict[int, str] = {}
+        self._condition_refs: dict[int, str] | None = None
         # Renombrado de locales estilo Ghidra (`iVar1`, `uVar2`, ...):
         # contador global en orden de creacion (grupos phi primero, en
         # el orden del heritage; el resto al primer uso impreso).
@@ -2487,6 +2489,13 @@ class ArmArtifactsBuilder:
             if value.offset_bits == 0 and (source.bits or bits) == bits:
                 return source
             return _extract(source, value.offset_bits, bits)
+        if self._condition_refs and value_id in self._condition_refs:
+            return _Expr(
+                "var",
+                self._resolve_alias(self._condition_refs[value_id]),
+                (),
+                bits,
+            )
         if value_id in self._phi_group_of_byte:
             group = self._phi_group_of_byte[value_id]
             offset = 0
@@ -3926,15 +3935,22 @@ class ArmArtifactsBuilder:
         return lessequal_to_less(node)
 
     def _cbranch_condition(self, operation) -> _Expr:
-        condensed = self._condition_by_cbranch.get(
-            (operation.block_id, operation.sequence)
-        )
-        if condensed is not None:
-            defining = self._defs[condensed]
-            return self._collapse_bool(
-                self._operation_expr(defining, defining.inputs[0].size_bits or 1)
+        previous_refs = self._condition_refs
+        self._condition_refs = self._loop_backedge_names or None
+        try:
+            condensed = self._condition_by_cbranch.get(
+                (operation.block_id, operation.sequence)
             )
-        return self._collapse_bool(self._operand_expr(operation.inputs[1], 1))
+            if condensed is not None:
+                defining = self._defs[condensed]
+                return self._collapse_bool(
+                    self._operation_expr(
+                        defining, defining.inputs[0].size_bits or 1
+                    )
+                )
+            return self._collapse_bool(self._operand_expr(operation.inputs[1], 1))
+        finally:
+            self._condition_refs = previous_refs
 
     def _block_terminator(
         self,
@@ -4430,6 +4446,30 @@ class ArmArtifactsBuilder:
                 raw = self.renderer.name_of(phi.output_value)
                 self._local_display[raw] = counter["name"]()
                 plan["singles"][phi.output_value] = {"exit_only": True}
+        # Mapa backedge -> nombre de la variable del phi: la condicion
+        # del latch lee el varnode fusionado del bucle, no la expresion
+        # del entrante (`while (param_1 != 0)` en popcnt, no
+        # `while (param_1 >> 1 != 0)`; `1 < uVar2` en fib).  Lo consume
+        # `_value_ref` solo dentro de `_cbranch_condition`.
+        def _slice_root(vid: int) -> int:
+            seen: set[int] = set()
+            current = vid
+            while current not in seen:
+                seen.add(current)
+                val = self.ssa.value(current)
+                if val is None or val.kind != "slice" or val.source is None:
+                    break
+                current = val.source
+            return current
+
+        backedge_names: dict[int, str] = {}
+        for entry in plan["order"]:
+            if entry.get("exit_only"):
+                continue
+            display = entry["name"]()
+            for vid in entry["back_run"]:
+                backedge_names[_slice_root(vid)] = display
+        self._loop_backedge_names = backedge_names
         return plan
 
     def _redistribute_empty_diamond_ifs(self) -> None:
