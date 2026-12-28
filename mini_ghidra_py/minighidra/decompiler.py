@@ -12545,6 +12545,90 @@ def _shift_to_mult_operand(expression: _Expr) -> _Expr:
     return expression
 
 
+def _nzmask(expression: _Expr, _depth: int = 0) -> int:
+    """Mascara de bits posiblemente no-cero de una expresion.
+
+    Puerto de ``PcodeOp::getNZMaskLocal`` (op.cc) y ``Funcdata::calcNZMask``
+    (funcdata_varnode.cc): una constante vale su propio valor, un AND
+    interseca las mascaras de sus entradas, un OR/XOR las une, los shifts
+    desplazan la mascara, ZEXT conserva (los altos son cero) y todo lo
+    demas es la mascara completa (nada conocido).  Es la base de las
+    reglas RuleAndMask/RuleShiftBitops/RuleShiftAnd de ruleaction.cc.
+    """
+    bits = expression.bits or 0
+    full = _mask(bits) if bits else 0
+    if _depth > 48:
+        return full
+    kind = expression.kind
+    if kind == "const":
+        try:
+            return int(expression.value) & full
+        except (TypeError, ValueError):
+            return full
+    if kind == "zext" and expression.args:
+        return _nzmask(expression.args[0], _depth + 1) & full
+    if kind == "sext" and expression.args:
+        inner = expression.args[0]
+        nz = _nzmask(inner, _depth + 1)
+        in_bits = inner.bits or 0
+        if in_bits and in_bits < bits and (nz >> (in_bits - 1)) & 1:
+            # Extension de signo: los bits altos copian el signo.
+            nz |= full ^ _mask(in_bits)
+        return nz & full
+    if kind == "trunc" and expression.args:
+        return _nzmask(expression.args[0], _depth + 1) & full
+    if kind == "extract" and len(expression.args or ()) == 2:
+        offset = 0
+        if expression.args[1].kind == "const":
+            try:
+                offset = int(expression.args[1].value or 0)
+            except (TypeError, ValueError):
+                offset = 0
+        if offset < 0:
+            return full
+        return (_nzmask(expression.args[0], _depth + 1) >> offset) & full
+    if kind == "unary" and expression.args:
+        if str(expression.value) == "boolnot":
+            return 1 & full
+        return full
+    if kind == "op" and len(expression.args or ()) == 2:
+        op = str(expression.value)
+        left, right = expression.args
+        if op in {
+            "eq", "ne", "ult", "ule", "ugt", "uge",
+            "slt", "sle", "sgt", "sge", "land", "lor",
+        }:
+            return 1 & full
+        if op == "and":
+            return (
+                _nzmask(left, _depth + 1) & _nzmask(right, _depth + 1) & full
+            )
+        if op in {"or", "xor"}:
+            return (
+                _nzmask(left, _depth + 1) | _nzmask(right, _depth + 1)
+            ) & full
+        if op in {"shl", "lshr", "ashr"} and right.kind == "const":
+            try:
+                sa = int(right.value or 0)
+            except (TypeError, ValueError):
+                return full
+            if sa < 0:
+                return full
+            nz = _nzmask(left, _depth + 1)
+            if op == "shl":
+                return (nz << sa) & full
+            if op == "lshr":
+                return (nz >> sa) & full
+            # ashr (op.cc): si el bit de signo puede ser 1, los bits altos
+            # del resultado son desconocidos.
+            result = nz >> sa
+            in_bits = left.bits or bits
+            if in_bits and (nz & (1 << (in_bits - 1))):
+                result |= full ^ (full >> sa)
+            return result & full
+    return full
+
+
 def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
     if op in {"ugt", "uge", "sgt", "sge"}:
         # Ghidra impre SIEMPRE las relaciones mayores como formas menores con
@@ -12644,6 +12728,263 @@ def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
         return _resize(left, bits)
     if op == "and" and right.kind == "const" and int(right.value) == _mask(bits):
         return _resize(left, bits)
+
+    # --- Reglas Rule*Mask/Rule*Shift* de ruleaction.cc sobre NZMask ---
+    # (op.cc getNZMaskLocal, puerto en _nzmask).  El patron BFI/BFM de
+    # AArch64 (`(dst & ~wmask) | (((src>>r)|(src<<(32-r))) & wmask)`) solo
+    # se reduce a la forma viva con estas reglas: sin ellas el cuerpo de
+    # `bitmask` imprimia la secuencia de mascaras cruda de SLEIGH.
+    if op == "and":
+        # RuleAndMask: interseccion vacia -> 0; constante que cubre todos
+        # los bits posibles del otro operando -> el otro operando.
+        nz_left = _nzmask(left)
+        nz_right = _nzmask(right)
+        andmask = nz_left & nz_right
+        if andmask == 0:
+            return _const(0, bits)
+        # Guarda: `x & 1` no se pliega a `x` aunque la mascara sobre.
+        # El ejecutor simbolico de SLEIGH reconoce el patron
+        # `(shift & 1) == 0` (_sleigh_branch_fact) para podar los paths
+        # de los bucles de bit-scan (BSF/BSR); sin el AND los paths
+        # explotan y la instruccion cae al fallback "unsupported".
+        # Upstream no lo necesita: sus reglas operan sobre el grafo
+        # pcode ya construido, sin ejecucion simbolica de por medio.
+        if (
+            andmask == nz_left
+            and right.kind == "const"
+            and int(right.value or 0) != 1
+        ):
+            return _resize(left, bits)
+        if (
+            andmask == nz_right
+            and left.kind == "const"
+            and int(left.value or 0) != 1
+        ):
+            return _resize(right, bits)
+        # RuleAndCommute (ruleaction.cc): `(V << c) & d => (V & (d >> c)) << c`
+        # (y la forma espejo para lshr).  Para LEFT con mascara constante
+        # siempre conmuta (el shift solo alimenta este AND en un arbol de
+        # expresiones); en el resto de casos upstream exige que V lo
+        # produzca un OR/PIECE con un lado disjunto a la mascara conmutada.
+        for side, other in ((left, right), (right, left)):
+            if (
+                side.kind != "op"
+                or str(side.value) not in {"shl", "lshr"}
+                or len(side.args or ()) != 2
+                or side.args[1].kind != "const"
+            ):
+                continue
+            try:
+                commute_sa = int(side.args[1].value or 0)
+            except (TypeError, ValueError):
+                continue
+            if commute_sa < 0:
+                continue
+            fullmask = _mask(bits)
+            othermask = _nzmask(other)
+            if str(side.value) == "lshr":
+                if (fullmask >> commute_sa) == othermask:
+                    continue
+                commuted_mask = othermask << commute_sa
+            else:
+                if ((fullmask << commute_sa) & fullmask) == othermask:
+                    continue
+                commuted_mask = othermask >> commute_sa
+            if commuted_mask == 0 or commuted_mask == fullmask:
+                continue
+            value_arg = side.args[0]
+            if str(side.value) == "shl" and other.kind == "const":
+                break
+            if value_arg.kind != "op" or str(value_arg.value) != "or":
+                if value_arg.kind != "concat" or len(value_arg.args or ()) != 2:
+                    continue
+                low_nz = _nzmask(value_arg.args[1])
+                high_nz = _nzmask(value_arg.args[0]) << (
+                    value_arg.args[1].bits or 0
+                )
+                if (low_nz & commuted_mask) == 0 or (
+                    high_nz & commuted_mask
+                ) == 0:
+                    break
+                continue
+            if len(value_arg.args or ()) != 2:
+                continue
+            mask_1 = _nzmask(value_arg.args[0])
+            mask_2 = _nzmask(value_arg.args[1])
+            if (
+                (mask_1 & commuted_mask) == 0
+                or (mask_2 & commuted_mask) == 0
+                or (
+                    other.kind == "const"
+                    and (mask_1 & commuted_mask) == mask_1
+                )
+                or (
+                    other.kind == "const"
+                    and (mask_2 & commuted_mask) == mask_2
+                )
+            ):
+                break
+        else:
+            side = None
+        if side is not None:
+            commute_op = "lshr" if str(side.value) == "shl" else "shl"
+            new_mask = _binary(
+                commute_op,
+                other,
+                _const(commute_sa, side.args[1].bits or 32),
+                bits,
+            )
+            anded = _binary("and", side.args[0], new_mask, bits)
+            return _binary(str(side.value), anded, side.args[1], bits)
+        # RuleAndDistribute: distribuir AND sobre OR cuando el AND cancela
+        # un lado, o (con constante) lo deja trivial.
+        fullmask = _mask(bits)
+        for side, other in ((left, right), (right, left)):
+            if (
+                side.kind != "op"
+                or str(side.value) != "or"
+                or len(side.args or ()) != 2
+            ):
+                continue
+            othermask = _nzmask(other)
+            if othermask == 0 or othermask == fullmask:
+                continue
+            mask_a = _nzmask(side.args[0])
+            mask_b = _nzmask(side.args[1])
+            if (
+                (mask_a & othermask) == 0
+                or (mask_b & othermask) == 0
+                or (other.kind == "const" and (mask_a & othermask) == mask_a)
+                or (other.kind == "const" and (mask_b & othermask) == mask_b)
+            ):
+                return _binary(
+                    "or",
+                    _binary("and", side.args[0], other, bits),
+                    _binary("and", side.args[1], other, bits),
+                    bits,
+                )
+    if op == "or":
+        # RuleOrMask: OR con constante de mascara completa -> la constante.
+        for side in (left, right):
+            if side.kind == "const" and (int(side.value) & _mask(bits)) == _mask(bits):
+                return _const(_mask(bits), bits)
+    if op in {"shl", "lshr", "ashr"} and right.kind == "const":
+        try:
+            shift_amount = int(right.value or 0)
+        except (TypeError, ValueError):
+            shift_amount = -1
+        if shift_amount >= 0:
+            fullmask = _mask(bits)
+            inner = left
+            inner_op = str(inner.value) if inner.kind == "op" else ""
+            inner_args = inner.args or ()
+            # RuleShiftBitops: un lado del bitop desplazado se anula por
+            # completo tras el shift -> desaparece (o anula el AND).
+            if (
+                inner_op in {"and", "or", "xor", "add"}
+                and len(inner_args) == 2
+                and not (inner_op == "add" and op != "shl")
+            ):
+                for index in (0, 1):
+                    nz_arg = _nzmask(inner_args[index])
+                    shifted = (
+                        (nz_arg << shift_amount)
+                        if op == "shl"
+                        else (nz_arg >> shift_amount)
+                    ) & fullmask
+                    if shifted == 0:
+                        if inner_op == "and":
+                            return _const(0, bits)
+                        return _binary(op, inner_args[1 - index], right, bits)
+            # RuleShiftAnd / RuleRightShiftAnd: el AND bajo el shift es
+            # redundante si la mascara cubre todos los bits que el shift
+            # conserva del operando (nunca para un var libre: upstream
+            # exige !isFree()).
+            if inner_op == "and" and len(inner_args) == 2:
+                for index in (0, 1):
+                    if inner_args[index].kind != "const":
+                        continue
+                    value_arg = inner_args[1 - index]
+                    if value_arg.kind in {"var", "load", "address"}:
+                        continue
+                    try:
+                        mask_value = int(inner_args[index].value or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    nz_value = _nzmask(value_arg)
+                    width_mask = _mask(value_arg.bits or bits)
+                    if op == "shl":
+                        test_mask = (mask_value << shift_amount) & width_mask
+                        test_nz = (nz_value << shift_amount) & width_mask
+                    else:
+                        test_mask = mask_value >> shift_amount
+                        test_nz = nz_value >> shift_amount
+                    if (test_mask & test_nz) == test_nz:
+                        return _binary(op, value_arg, right, bits)
+            # RuleDoubleShift: shifts encadenados con constantes se
+            # combinan; los opuestos se cancelan insertando la mascara
+            # de los bits supervivientes.
+            if (
+                inner_op in {"shl", "lshr"}
+                and op in {"shl", "lshr"}
+                and len(inner_args) == 2
+                and inner_args[1].kind == "const"
+            ):
+                try:
+                    inner_amount = int(inner_args[1].value or 0)
+                except (TypeError, ValueError):
+                    inner_amount = -1
+                if inner_amount >= 0:
+                    size_bits = inner.bits or bits
+                    full_inner = _mask(size_bits)
+                    if inner_op == op:
+                        total = shift_amount + inner_amount
+                        if total < size_bits:
+                            return _binary(
+                                op,
+                                inner_args[0],
+                                _const(total, right.bits or 32),
+                                bits,
+                            )
+                        return _const(0, bits)
+                    if op == "lshr":
+                        # (V << inner) >> outer
+                        cancel_mask = (full_inner >> inner_amount) & full_inner
+                        diff = inner_amount - shift_amount
+                    else:
+                        # (V >> inner) << outer: upstream solo pliega la
+                        # cancelacion exacta (guarda loneDescend + diff!=0).
+                        cancel_mask = (full_inner << inner_amount) & full_inner
+                        diff = shift_amount - inner_amount
+                        if diff != 0:
+                            cancel_mask = None
+                    if cancel_mask is not None:
+                        if diff == 0:
+                            return _binary(
+                                "and",
+                                inner_args[0],
+                                _const(cancel_mask, size_bits),
+                                bits,
+                            )
+                        anded = _binary(
+                            "and",
+                            inner_args[0],
+                            _const(cancel_mask, size_bits),
+                            bits,
+                        )
+                        if diff > 0:
+                            return _binary(
+                                "shl",
+                                anded,
+                                _const(diff, right.bits or 32),
+                                bits,
+                            )
+                        return _binary(
+                            "lshr",
+                            anded,
+                            _const(-diff, right.bits or 32),
+                            bits,
+                        )
 
     if left.kind == "const" and right.kind == "const":
         lhs = int(left.value)
