@@ -3072,6 +3072,48 @@ def _infer_return_type(
                     for inp in node.inputs:
                         stack_fp.extend(inp.values)
             fp_evidence = direct_fp_input
+            _float_compare_ops = {
+                "FLOAT_LESS", "FLOAT_LESSEQUAL", "FLOAT_GREATER",
+                "FLOAT_GREATEREQUAL", "FLOAT_EQUAL", "FLOAT_NOTEQUAL",
+                "FLOAT_NAN",
+            }
+
+            def _chain_float_width(vid: int) -> int | None:
+                # Ancho (bytes) del primer FLOAT aritmetico de la cadena
+                # slice/COPY/ZEXT/SEXT (None si no hay): en fsum el
+                # snapshot de retorno son phis de bucle y el ancho escalar
+                # sale de los FLOAT_ADD de 32 bits de sus entrantes, no
+                # del span de familia (que daria `double`).
+                term = ssa.value(vid)
+                hops = 0
+                while term is not None and hops < 12:
+                    if term.kind == "slice" and term.source is not None:
+                        term = ssa.value(term.source)
+                    elif term.kind == "operation":
+                        node_t = defs_by_output.get(term.identifier)
+                        if node_t is None:
+                            break
+                        if node_t.opcode.startswith("FLOAT_"):
+                            if node_t.opcode in _float_compare_ops:
+                                return None
+                            if node_t.output_value is not None:
+                                out_v = ssa.value(node_t.output_value)
+                                if out_v is not None and out_v.size_bits:
+                                    return out_v.size_bits // 8
+                            return 4
+                        if (
+                            node_t.opcode in {"COPY", "INT_ZEXT", "INT_SEXT"}
+                            and node_t.inputs
+                            and len(node_t.inputs[0].values) == 1
+                        ):
+                            term = ssa.value(node_t.inputs[0].values[0])
+                        else:
+                            break
+                    else:
+                        break
+                    hops += 1
+                return None
+
             def _chain_has_float(vid: int) -> bool:
                 term = ssa.value(vid)
                 hops = 0
@@ -3097,10 +3139,15 @@ def _infer_return_type(
                     hops += 1
                 return False
 
+            chain_fp_widths: set[int] = set()
             for pvid in visited_phis:
                 pvalue = ssa.value(pvid)
                 if pvalue is None or not pvalue.incoming:
                     continue
+                for _blk, inc in pvalue.incoming:
+                    _cw = _chain_float_width(inc)
+                    if _cw:
+                        chain_fp_widths.add(_cw)
                 if all(
                     _is_vec_input(_terminal_input(inc))
                     for _blk, inc in pvalue.incoming
@@ -3120,6 +3167,8 @@ def _infer_return_type(
                 # de familia escrito.
                 if fp_widths:
                     width = min(fp_widths)
+                elif chain_fp_widths:
+                    width = min(chain_fp_widths)
                 else:
                     width = family_widths.get(family, default_width)
                 if width <= 4:
