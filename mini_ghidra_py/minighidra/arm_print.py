@@ -2700,6 +2700,42 @@ class ArmArtifactsBuilder:
             )
         self._renaming_locals = True
 
+    def _backedge_var_expr(self, operand) -> _Expr | None:
+        """Direccion de LOAD sobre el valor de retroceso de un phi de bucle.
+
+        El varnode de retroceso comparte nombre con la variable del phi
+        en Ghidra (`uVar1 = (uint)*param_1;` tras `param_1 = param_1 + 1;`
+        en strchr2), no se despliega la expresion del entrante
+        (`*(param_1 + 1)` / `param_1[1]`).  Solo actua si todos los
+        valores del operando raizan (via slices) en valores de
+        retroceso con el mismo nombre del bucle; el RHS del latch no
+        pasa por esta ruta (se renderiza via el plan).
+        """
+        if not self._loop_backedge_names or not getattr(operand, "values", ()):
+            return None
+        names: set[str] = set()
+        for vid in operand.values:
+            root = vid
+            seen: set[int] = set()
+            while root not in seen:
+                seen.add(root)
+                val = self.ssa.value(root)
+                if val is None or val.kind != "slice" or val.source is None:
+                    break
+                root = val.source
+            name = self._loop_backedge_names.get(root)
+            if name is None:
+                return None
+            names.add(name)
+        if len(names) != 1:
+            return None
+        return _Expr(
+            "var",
+            self._resolve_alias(next(iter(names))),
+            (),
+            operand.size_bits or self.bits,
+        )
+
     def _value_ref(self, value_id: int) -> _Expr:
         """Reference an SSA value the way Ghidra references a varnode.
 
@@ -3383,7 +3419,9 @@ class ArmArtifactsBuilder:
             forwarded = self._forwarded_store_operand(operation, bits)
             if forwarded is not None:
                 return forwarded
-            address = self._operand_expr(inputs[-1], self.bits)
+            address = self._backedge_var_expr(inputs[-1])
+            if address is None:
+                address = self._operand_expr(inputs[-1], self.bits)
             signed_marker = (
                 "signed" if self._load_result_signed(operation) else None
             )
@@ -5111,6 +5149,145 @@ class ArmArtifactsBuilder:
         if root is not None:
             transform(root)
 
+    def _split_return_gotos(self) -> None:
+        """Divide el bloque RETURN compartido por aristas if-goto.
+
+        Port acotado de ``ActionReturnSplit`` (blockaction.cc:2205):
+        un bloque basico que termina en RETURN de un phi con dos
+        entrantes, alcanzado por un ``BlockIfGoto`` desde un bucle,
+        se parte por esa arista: el if-goto pasa a
+        ``if (C) { return V; }`` y el bloque de salida devuelve el
+        otro entrante (strchr2: ``return param_1;`` dentro del bucle
+        y ``return (byte *)0x0;`` tras el).
+        """
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        if graph is None or not block_lines:
+            return
+        from .block import BlockBasic, BlockIf
+
+        ret_re = re.compile(r"^return phi\(.*\);$")
+
+        def first_basic(node):
+            if node is None:
+                return None
+            if getattr(node, "block_type", None) == "basic":
+                return node
+            for child in getattr(node, "blocks", ()) or ():
+                found = first_basic(child)
+                if found is not None:
+                    return found
+            return None
+
+        def collect(node, out):
+            if getattr(node, "block_type", None) == "ifgoto":
+                out.append(node)
+            for child in getattr(node, "blocks", ()) or ():
+                collect(child, out)
+
+        root = graph.get_block(0) if hasattr(graph, "get_block") else None
+        if root is None:
+            return
+        ifgotos: list = []
+        collect(root, ifgotos)
+        ret_type = self.signature.return_type or ""
+
+        def ret_text(run, group):
+            text = self._render_expr(
+                self._pieces_expr(list(run), group["size_bits"])
+            )
+            if text == "0" and ret_type.endswith("*"):
+                return f"({ret_type})0x0"
+            return text
+
+        for ifgoto in ifgotos:
+            target = first_basic(getattr(ifgoto, "gototarget", None))
+            if target is None:
+                continue
+            e_start = target.start_addr
+            lines = block_lines.get(e_start) or ()
+            if len(lines) != 1 or not ret_re.match(lines[0].text.strip()):
+                continue
+            e_group = None
+            for group in self._phi_groups:
+                blk = self.ssa.block_by_id.get(group["block_id"])
+                if blk is None or self._ssa_block_start(blk) != e_start:
+                    continue
+                if not any(op.opcode == "RETURN" for op in blk.operations):
+                    continue
+                e_group = group
+                break
+            if e_group is None:
+                continue
+            incoming_blocks = e_group.get("incoming_blocks") or ()
+            incoming = e_group.get("incoming") or ()
+            if len(incoming_blocks) != 2 or len(incoming) != 2:
+                continue
+            cond_block = (
+                ifgoto.blocks[0] if getattr(ifgoto, "blocks", None) else None
+            )
+            if cond_block is None:
+                continue
+            goto_idx = None
+            for idx, bid in enumerate(incoming_blocks):
+                blk = self.ssa.block_by_id.get(bid)
+                if (
+                    blk is not None
+                    and self._ssa_block_start(blk) == cond_block.start_addr
+                ):
+                    if goto_idx is not None:
+                        goto_idx = None
+                        break
+                    goto_idx = idx
+            if goto_idx is None:
+                continue
+            other_idx = 1 - goto_idx
+            goto_text = ret_text(incoming[goto_idx], e_group)
+            other_text = ret_text(incoming[other_idx], e_group)
+            new_addr = e_start | (1 << 62)
+            while new_addr in block_lines:
+                new_addr += 1
+            branch = BlockBasic(new_addr)
+            block_lines[new_addr] = (
+                StatementRecord(
+                    text=f"return {goto_text};", address=lines[0].address
+                ),
+            )
+            ifnode = BlockIf(cond_block, branch)
+            parent = ifgoto.parent
+            # La posicion real se localiza por identidad: el atributo
+            # `index` del ifgoto puede estar desfasado respecto a la
+            # lista del contenedor.
+            position = None
+            if parent is not None:
+                for pos, child in enumerate(parent.blocks):
+                    if child is ifgoto:
+                        position = pos
+                        break
+            if position is None:
+                continue
+            parent.blocks[position] = ifnode
+            ifnode.parent = parent
+            ifnode.index = position
+            cond_block.parent = ifnode
+            cond_block.index = 0
+            branch.parent = ifnode
+            branch.index = 1
+            ifnode.leaf_count = (
+                cond_block.get_basic_count() + branch.get_basic_count()
+            )
+            try:
+                if cond_block.get_out_index(target) != -1:
+                    graph.remove_edge(cond_block, target)
+                graph.add_edge(cond_block, branch)
+            except Exception:
+                pass
+            block_lines[e_start] = (
+                StatementRecord(
+                    text=f"return {other_text};", address=lines[0].address
+                ),
+            )
+
     def build(self) -> DecompileArtifacts:
         order = self.renderer._rpo_order()
         block_starts = set(self.engine._block_by_start)
@@ -5244,6 +5421,7 @@ class ArmArtifactsBuilder:
         body = self.engine._structure_control_flow(body)
         self._redistribute_empty_diamond_ifs()
         self._fold_guarded_do_while_to_while()
+        self._split_return_gotos()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
         if folded_return_type is not None:
             from dataclasses import replace as _replace

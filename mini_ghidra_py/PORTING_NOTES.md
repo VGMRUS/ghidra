@@ -2645,6 +2645,25 @@ ARM y suite completa contra la baseline 656P/23F).
   BSF/BSR; sin el AND explotan y la instruccion cae a
   "unsupported").  Suite y censo sin cambios numericos
   (31/47, 43/47, 31/47; 658P/23F/288).
+- Inc. 21 (arm_infer._value_is_unsigned + arm_print): modelo de
+  merge de tipos del phi — NEGATE sobre constante se salta al
+  segundo entrante, ZEXT de un BOOL producido es uint (puerta
+  `_output_has_semantic_use`), y el cast sobre literal se retira
+  (`-1` sin cast) con regrafia con signo en el diamante.  switchv
+  pasa a exacta (`int`, `iVar1 = -1`); signum conserva `ulong`.
+  Censo 32/47 exactas, 44/47 firmas, 32/47 cuerpos; suite identica
+  658P/23F/288.  (d) de abajo queda cerrado por este inc.
+- Inc. 22 (arm_print): `ActionReturnSplit` acotado
+  (`_split_return_gotos`) + pliegue del LOAD de retroceso.
+  El split parte el bloque RETURN de un phi por la arista de un
+  BlockIfGoto dentro de un bucle: ``if (C) goto`` pasa a
+  ``if (C) { return V; }`` y la salida devuelve el otro entrante
+  (cast `(byte *)0x0` si el retorno es puntero).  El LOAD cuya
+  direccion raiza en el valor de retroceso de un phi de bucle se
+  imprime sobre la variable del bucle (`*param_1`, no
+  `*(param_1 + 1)` / `param_1[1]`).  strchr2 pasa a exacta.
+  Censo 33/47 exactas, 44/47 firmas, 33/47 cuerpos; suite
+  identica 658P/23F/288.
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini; memset_fwd ya tiene firma
@@ -2671,7 +2690,5 @@ ARM y suite completa contra la baseline 656P/23F).
   `(ulong)param_1 >> 8`); (i) snapshots de
   latch de strlen2/fib: variable copia de la instancia de entrada
   del phi para lecturas en condicion/retorno tras la asignacion de
-  retroceso (strlen2 ademas cast `char *` y `'\0'`); (j) strchr2:
-  solo el cuerpo (goto a la salida con `return phi(...)` frente a
-  `return param_1;` dentro del bucle + `return (byte *)0x0;`); la
-  firma ya es exacta tras los incs. 6-7.
+  retroceso (strlen2 ademas cast `char *` y `'\0'`); (j) ~~strchr2 cuerpo~~ hecho en inc. 22 (return-split acotado +
+  pliegue del LOAD de retroceso).
