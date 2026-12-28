@@ -664,7 +664,7 @@ def _defs_by_output(ssa: SSAFunction) -> dict[int, object]:
     return defs
 
 
-def _store_only_width(ssa, span, input_bytes, users) -> int | None:
+def _store_only_width(ssa, span, input_bytes, users, primary_family=None) -> int | None:
     """Ancho del parametro si todo byte leido del registro termina en un
     STORE (tras COPYs/slices), o None si algun uso escapa a otra cosa.
 
@@ -713,26 +713,50 @@ def _store_only_width(ssa, span, input_bytes, users) -> int | None:
         value.identifier: getattr(value, "size_bits", 0) or 0
         for value in ssa.values
     }
+    # Un valor derivado por aritmetica que llega al snapshot del
+    # registro de retorno primario escapa del patron store-only
+    # aunque la cadena muera en copias de snapshot sin op usuario
+    # (`add w8,w1,...; stlxr ...; mov x0,w8; ret`: el tipado manda la
+    # cobertura aritmetica, `int param_2` en atomic_add).  El byte del
+    # parametro tal cual en su propio snapshot (storefields: x1 al
+    # salir) no aborta: solo cuenta la familia primaria y solo tras
+    # un hop aritmetico/ZEXT/SUBPIECE.
+    sites = list(getattr(ssa, "return_sites", ()) or ())
+    if primary_family is None and sites and sites[0].register_values:
+        primary_family = sites[0].register_values[0][0]
+    return_ids: set[int] = set()
+    for site in sites:
+        for family, operand in site.register_values:
+            if family == primary_family:
+                return_ids.update(operand.values)
     widths: set[int] = set()
     for start in byte_ids:
         # Aportado: bytes que el parametro realmente suministra por
-        # este camino.  Una SUBPIECE lo recorta a su salida y un
-        # ZEXT/SEXT al ancho de su entrada: un `dup v0.16b,w1`
-        # (SUBPIECE de 1 byte + ZEXT a 128 hasta un store de 16
-        # bytes) tipa el parametro `undefined1`, no `undefined16`
-        # (verdad 12.2 sobre memset_fwd).
-        stack = [(start, span.size)]
-        best: dict[int, int] = {}
+        # este camino.  Nace en el span del registro (un store directo
+        # de los bytes de entrada aporta el ancho del store:
+        # storefields) y lo recortan las COPYs de snapshot por byte
+        # (operando de 1 byte) hasta que una COPY/arimetica de
+        # operando ancho completo lo restaura.  Una SUBPIECE lo
+        # recorta a su salida y un ZEXT/SEXT a su entrada: un
+        # `dup v0.16b,w1` (SUBPIECE de 1 byte + ZEXT a 128 hasta un
+        # store de 16 bytes) tipa el parametro `undefined1`, no
+        # `undefined16` (verdad 12.2 sobre memset_fwd, donde ademas
+        # el store vectorial consume las copias de snapshot por byte
+        # del x1 sin pasar por la SUBPIECE).
+        stack = [(start, span.size, False)]
+        best: dict[tuple[int, bool], int] = {}
         reached_store = False
         while stack:
-            value_id, aportado = stack.pop()
-            if best.get(value_id, -1) >= aportado:
+            value_id, aportado, derived = stack.pop()
+            if derived and value_id in return_ids:
+                return None
+            if best.get((value_id, derived), -1) >= aportado:
                 continue
-            best[value_id] = aportado
+            best[(value_id, derived)] = aportado
             for user in users.get(value_id, ()):
                 # Slice que referencia al valor via `source`.
                 if hasattr(user, "source") and hasattr(user, "identifier"):
-                    stack.append((user.identifier, aportado))
+                    stack.append((user.identifier, aportado, derived))
                 elif getattr(user, "opcode", None) == "STORE":
                     written = user.memory_write_value
                     if written is None or value_id not in written.values:
@@ -750,12 +774,19 @@ def _store_only_width(ssa, span, input_bytes, users) -> int | None:
                             min(aportado, max(1, out_bits // 8))
                             if out_bits
                             else aportado,
+                            True,
                         )
                     )
                 elif getattr(user, "opcode", None) == "COPY" and (
                     user.output_value is not None
                 ):
-                    stack.append((user.output_value, aportado))
+                    # La COPY fija el aportado al ancho de su operando:
+                    # snapshot por byte -> 1 (memset_fwd); snapshot
+                    # w/x completo -> restaura el ancho del registro.
+                    widened = aportado
+                    if user.inputs and user.inputs[0].size_bits:
+                        widened = min(span.size, user.inputs[0].size_bits // 8)
+                    stack.append((user.output_value, widened, derived))
                 elif getattr(user, "opcode", None) in {
                     "INT_ADD",
                     "INT_SUB",
@@ -770,18 +801,35 @@ def _store_only_width(ssa, span, input_bytes, users) -> int | None:
                     # escapa a ningun uso semantico adicional
                     # (`add w8,w1,#1; strh w8,[x0,#0x10]` con el
                     # `str w1,[x0]` directo -> `undefined4 param_2`).
-                    stack.append((user.output_value, aportado))
+                    widened = aportado
+                    if user.inputs and user.inputs[0].size_bits:
+                        widened = max(
+                            aportado,
+                            min(span.size, user.inputs[0].size_bits // 8),
+                        )
+                    stack.append((user.output_value, widened, True))
                 elif getattr(user, "opcode", None) in {
                     "INT_ZEXT",
                     "INT_SEXT",
                 } and user.output_value is not None:
-                    in_bits = size_of.get(value_id, 0)
+                    # El ancho de entrada es el del operando completo del
+                    # ZEXT/SEXT, no el del slice por el que se llego: un
+                    # ADD de 4 bytes consumido por slices de byte a traves
+                    # de su ZEXT a x8 aporta 4 (`atomic_add`: el param_2
+                    # del ADD viaja a un stlxr de 4 bytes -> `int`, no
+                    # `undefined1` por el slice de 8 bits).
+                    in_bits = (
+                        user.inputs[0].size_bits
+                        if user.inputs and user.inputs[0].size_bits
+                        else size_of.get(value_id, 0)
+                    )
                     stack.append(
                         (
                             user.output_value,
                             min(aportado, max(1, in_bits // 8))
                             if in_bits
                             else aportado,
+                            True,
                         )
                     )
                 elif getattr(user, "opcode", None) in {
@@ -1362,7 +1410,17 @@ def _integer_register_parameters(
             # se asignaba despues de su uso y petaba con
             # UnboundLocalError cuando la rama forwarded se tomaba).
             store_width = (
-                _store_only_width(ssa, span, input_bytes, ssa_users)
+                _store_only_width(
+                    ssa,
+                    span,
+                    input_bytes,
+                    ssa_users,
+                    primary_family=(
+                        convention.integer_return_registers[0]
+                        if convention.integer_return_registers
+                        else None
+                    ),
+                )
                 if ssa is not None
                 else None
             )
@@ -1995,7 +2053,19 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
                     continue
                 opcode = getattr(user, "opcode", None)
                 if opcode == "INT_ZEXT":
-                    has_zext = True
+                    # Un ZEXT de palabra completa (32 bits) hacia el
+                    # registro x es el ensanchado w->x del modelo SSA,
+                    # no un zext semantico de carga estrecha (`ldaxr
+                    # w8,[x0]` + `add w8,...`: sin evidencia unsigned,
+                    # el pointee es `int *` en vivo).  Los zext de
+                    # byte/half si son semanticos (`ldrb` -> `byte *`).
+                    in_bits = (
+                        user.inputs[0].size_bits
+                        if user.inputs and user.inputs[0].size_bits
+                        else 0
+                    )
+                    if in_bits < 32:
+                        has_zext = True
                     if user.output_value is not None:
                         walk.append(user.output_value)
                 elif opcode == "INT_SEXT":

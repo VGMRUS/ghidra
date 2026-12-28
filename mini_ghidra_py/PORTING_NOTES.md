@@ -2579,6 +2579,25 @@ ARM y suite completa contra la baseline 656P/23F).
   grupo diamante y el cast `(long)` del shift en vivo
   (`ulong uVar2; uVar2 = (long)param_1 >> 1;`).  Censo y suite
   identicos (29/47, 40/47, 30/47; 658P/23F/288; arm_print 33).
+- Inc. 16 (arm_infer): tres ajustes del rastreo *store-only* y del
+  pointee.  (1) El `aportado` tras un ZEXT/SEXT usa el ancho del
+  operando completo, no el del slice por el que se llega (un ADD de
+  4 bytes via su ZEXT a x8 aporta 4).  (2) Un valor derivado por
+  aritmetica que llega al snapshot del registro de retorno primario
+  aborta el patron store-only (`add w8,w1,#1; stlxr; mov x0,w8; ret`
+  -> `int param_2`, no `undefined1`); el byte del parametro tal cual
+  en su propio snapshot no aborta (storefields).  (3) Seguir una
+  COPY fija el aportado al ancho de su operando: las copias de
+  snapshot por byte recortan (el store vectorial del `dup` de
+  memset_fwd consume copias por byte del x1 -> `undefined1
+  param_2`) y el snapshot w/x completo lo restaura (store directo
+  de storefields -> `undefined4`).  Y en `_pointer_pointee_type` un
+  ZEXT de palabra completa (>=32 bits de entrada) es el ensanchado
+  w->x del modelo, no evidencia unsigned: el `ldaxr`+ADD de
+  atomic_add tipa `int *` (los zext de byte/half siguen contando:
+  strchr2 `byte *` intacto).  Firmas 42/47 (atomic_add y
+  memset_fwd nuevas); exactas/cuerpos y suite sin cambios
+  (29/47, 30/47; 658P/23F/288).
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini); (b) DCE fino de mkpair (ver
