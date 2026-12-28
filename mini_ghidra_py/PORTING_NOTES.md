@@ -2889,3 +2889,31 @@ ARM y suite completa contra la baseline 656P/23F).
   y el split de loads de memcpy (temporales) van con el frente 3
   (materializacion/reuso por localizacion). Censo intacto (40/47);
   suite identica al baseline (23/658/288).
+- Frente 3 (analisis, sin codigo todavia): pendientes tras inc.40.
+  (a) Reuso de variables por localizacion: en vivo el mismo registro
+  x10 es un solo `puVar4` en los tiers de 32B y 8B de memset (y el
+  x8 es `uVar1` en el join LAB con `uVar5` como copia local en el
+  tier de 8B); el mini nombra por grupo phi (puVar1/puVar5,
+  uVar6/uVar3) y la numeracion viva sigue el orden de creacion de
+  HighVariable en las acciones de merge, no el de primera
+  asignacion impresa. Igualarlo exige emular el merge por storage
+  con rangos disjuntos y ese orden de numeracion.
+  (b) Materializacion de comparaciones: `param_3 == (param_3 &
+  mask)` (mini) vs `param_3 == uVar1` (vivo): el operando es el
+  resultado del AND cuyo valor ya tiene asignacion por rama desde
+  inc.39; hay que renderizar la variable del grupo en los usos
+  dominados por la asignacion.
+  (c) Mitad alta del dup nombrada: `uVar6 = CONCAT17(...)` antes del
+  bucle y `puVar4[-1] = uVar6` / `puVar4[1] = uVar6` en vivo; el
+  mini repite la torre en las 4 mitades (inc.40). Y el split de
+  loads de 128b de memcpy (temporales `uVar9/uVar10/uVar11` y el
+  temporal de puntero `puVar1 = puVar7 + -1`): hacen falta
+  temporales declarados, infraestructura de materializacion.
+  (d) Lanes NEON de arrsum/dotp/fsum/u16sum/arrmax: en vivo los
+  loads de 128b se parten en mitades de 8b con temporales de
+  puntero (`puVar1 = puVar6 + -2`...) y cada mitad en lanes por
+  shifts (`(float)*puVar1 + (float)((ulong)*puVar1 >> 0x20)`,
+  `CONCAT24` en u16sum); el mini rinde torres de bytes extraidos
+  sobre `unsigned __int128`. Cortar esto por (b)/(c) sin (a) no
+  mueve el censo y arriesga regresiones: se ataca tras la
+  infraestructura de temporales/merge de (a).
