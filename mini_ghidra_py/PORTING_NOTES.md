@@ -2855,3 +2855,6 @@ ARM y suite completa contra la baseline 656P/23F).
   tres tiers con punteros; pendientes: split de accesos de 128 bits,
   torres CONCATn, estructura if/else por rama y numeracion/reuso de
   variables por localizacion. Suite identica (23/658/288).
+- Inc. 38 (parcial): etiquetas `LAB_xxxxxxxx` en PrintC para bases
+  ARM (goto y definicion), como en el corpus vivo; el resto conserva
+  `code_r0x...`. Censo intacto (40/47).

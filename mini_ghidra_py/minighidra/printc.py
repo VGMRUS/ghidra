@@ -2728,11 +2728,22 @@ class PrintC(PrintLanguage):
             return
         raw = PrintAddress("ram", address)
         self.emit.tag_label(
-            f"code_{raw.shortcut}{raw.print_raw()}",
+            self._address_label(address, raw),
             SyntaxHighlight.no_color,
             raw,
             address,
         )
+
+    def _address_label(self, address: int, raw: PrintAddress) -> str:
+        # Ghidra nombra las etiquetas por defecto `LAB_<hex>`; en el
+        # corpus ARM vivo: `LAB_01010a40`.  El resto de arquitecturas
+        # conserva el formato historico del mini (`code_r0x...`).
+        arch = str(
+            getattr(getattr(self.resolver, "database", None), "architecture", "") or ""
+        )
+        if arch.startswith(("arm", "aarch64")):
+            return f"LAB_{address:08x}"
+        return f"code_{raw.shortcut}{raw.print_raw()}"
 
     def emit_label(self, bl: Any) -> None:
         leaf = front_leaf(bl)
@@ -2741,7 +2752,7 @@ class PrintC(PrintLanguage):
             label = self.doc.labels.get(address)
             raw = PrintAddress("ram", address)
             self.emit.tag_label(
-                label if label is not None else f"code_{raw.shortcut}{raw.print_raw()}",
+                label if label is not None else self._address_label(address, raw),
                 SyntaxHighlight.no_color,
                 raw,
                 address,
