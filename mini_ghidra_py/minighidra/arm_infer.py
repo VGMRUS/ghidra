@@ -2115,6 +2115,87 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
                         walk.append(user.output_value)
                 elif opcode is not None:
                     terminals.add(opcode)
+    if width_bytes == 8 and not has_sext:
+        # La carga alcanza el retorno solo a traves de phi/copias/zext/
+        # subpieces y ningun sext la toca: el varnode cargado se unifica
+        # con el valor devuelto y, si este no lleva signo en ninguna
+        # otra parte, Ghidra lo deja `ulong` (arrmax: `*param_1`
+        # alimenta el acumulador que retorna `ulong`, pese a los
+        # compares con signo del tail escalar, que castean en el uso).
+        _phi_forward: dict[int, list[int]] = {}
+        for _phi in getattr(ssa, "phis", ()) or ():
+            for _blk, _inc in (_phi.incoming or ()):
+                _incs = _inc if isinstance(_inc, (list, tuple)) else (_inc,)
+                for _iv in _incs:
+                    _phi_forward.setdefault(_iv, []).append(_phi.output_value)
+        _returned_ids = _return_value_ids(ssa)
+        # El retorno debe estar tipado: si sus productores son solo
+        # LOADs y constantes, el retorno es `undefined8` y el pointee
+        # no hereda signo (early_ret: `phi(0, *p)` -> `undefined8 *`).
+        _defs_r: dict[int, object] = {}
+        for _op in ssa.operations:
+            if _op.output_value is not None:
+                _defs_r[_op.output_value] = _op
+            for _part in (_op.output_parts or ()):
+                _defs_r.setdefault(_part, _op)
+        _phi_incoming: dict[int, list[int]] = {}
+        for _phi in getattr(ssa, "phis", ()) or ():
+            for _blk, _inc in (_phi.incoming or ()):
+                _incs = _inc if isinstance(_inc, (list, tuple)) else (_inc,)
+                _phi_incoming.setdefault(_phi.output_value, []).extend(_incs)
+        _typed_return = False
+        _bstack = list(_returned_ids)
+        _bseen: set[int] = set()
+        while _bstack and not _typed_return:
+            _cur = _bstack.pop()
+            if _cur in _bseen:
+                continue
+            _bseen.add(_cur)
+            _val = ssa.value(_cur)
+            if _val is None:
+                continue
+            if _val.kind == "phi":
+                _bstack.extend(_phi_incoming.get(_cur, ()))
+                continue
+            if _val.kind == "slice" and _val.source is not None:
+                _bstack.append(_val.source)
+                continue
+            _op = _defs_r.get(_cur)
+            if _op is None:
+                continue
+            if _op.opcode in ("COPY", "INT_ZEXT", "SUBPIECE") and _op.inputs:
+                for _inp in _op.inputs:
+                    _bstack.extend(_inp.values or ())
+                continue
+            if _op.opcode == "LOAD":
+                continue
+            _typed_return = True
+        if _returned_ids and _typed_return:
+            for load in loads:
+                if load.output_value is None:
+                    continue
+                _stack = [load.output_value]
+                _seen_r: set[int] = set()
+                while _stack:
+                    _cur = _stack.pop()
+                    if _cur in _seen_r:
+                        continue
+                    _seen_r.add(_cur)
+                    if _cur in _returned_ids:
+                        return "ulong"
+                    _stack.extend(_phi_forward.get(_cur, ()))
+                    for _user in users.get(_cur, ()):
+                        if hasattr(_user, "source") and hasattr(
+                            _user, "identifier"
+                        ):
+                            _stack.append(_user.identifier)
+                        elif getattr(_user, "opcode", None) in {
+                            "COPY",
+                            "INT_ZEXT",
+                            "SUBPIECE",
+                        }:
+                            if _user.output_value is not None:
+                                _stack.append(_user.output_value)
     comparison_terminals = terminals & _COMPARISON_OPS
     if (
         comparison_terminals
