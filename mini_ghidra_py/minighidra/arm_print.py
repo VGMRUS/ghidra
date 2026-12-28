@@ -4617,6 +4617,57 @@ class ArmArtifactsBuilder:
                 return operation.instruction_address
         return None
 
+    def _loop_back_op(self, run):
+        """Op que define el valor de retroceso de un phi de bucle."""
+        for vid in run or ():
+            value = self.ssa.value(vid)
+            hops = 0
+            while (
+                value is not None
+                and value.kind == "slice"
+                and value.source is not None
+                and hops < 16
+            ):
+                value = self.ssa.value(value.source)
+                hops += 1
+            if value is None:
+                continue
+            operation = self._defs.get(value.identifier)
+            if operation is not None:
+                return operation
+        return None
+
+    def _loop_ultimate_op(self, run):
+        """Productor ultimo de un entrante, persiguiendo COPYs/slices.
+
+        Los entrantes de un diamante `csinc` cuelgan de los COPY del
+        select; la linea default representa al productor real
+        (el shift), no al COPY intermedio.
+        """
+        for vid in run or ():
+            value = self.ssa.value(vid)
+            hops = 0
+            while value is not None and hops < 32:
+                hops += 1
+                if value.kind == "slice" and value.source is not None:
+                    value = self.ssa.value(value.source)
+                    continue
+                operation = self._defs.get(value.identifier)
+                if operation is None:
+                    break
+                if operation.opcode == "COPY" and operation.inputs:
+                    nxt = None
+                    for operand in operation.inputs:
+                        if operand.values:
+                            nxt = operand.values[0]
+                            break
+                    if nxt is None:
+                        break
+                    value = self.ssa.value(nxt)
+                    continue
+                return operation
+        return None
+
     def _loop_phi_plan(self) -> dict:
         """Plan de eliminacion de phis de cabecera de bucle.
 
@@ -5399,6 +5450,7 @@ class ArmArtifactsBuilder:
             body.append(f"loc_{start:X}:")
             block_lines: list[str] = []
             call_records: list[CallRecord] = []
+            op_line_index: dict[int, int] = {}
             for ssa_block in ssa_blocks:
                 grouped_bytes = {
                     byte
@@ -5438,6 +5490,7 @@ class ArmArtifactsBuilder:
                         rendered = ", ".join(rendered_list)
                         block_lines.append(f"{group['name']} = phi({rendered});")
                 for operation in ssa_block.operations:
+                    op_line_index[operation.index] = len(block_lines)
                     self._operation_lines(operation, block_lines, call_records)
             for record in call_records:
                 self.calls.setdefault(record.address, []).append(record)
@@ -5449,11 +5502,71 @@ class ArmArtifactsBuilder:
                     rendered = entry["entry_text"]()
                     if rendered != entry["name"]():
                         block_lines.append(f"{entry['name']()} = {rendered};")
+            back_assignments = []
             for entry in loop_plan["order"]:
                 if entry["back"] in block_ids_here:
                     rendered = entry["back_text"]()
                     if rendered != entry["name"]():
-                        block_lines.append(f"{entry['name']()} = {rendered};")
+                        back_assignments.append(
+                            (entry, entry["name"](), rendered)
+                        )
+            for entry, name, rendered in back_assignments:
+                text = f"{name} = {rendered};"
+                # Ghidra imprime la asignacion de retroceso en la
+                # posicion de su op definidora dentro del latch (el
+                # orden de statements es el del pcode), no agrupada al
+                # final: `lVar1 = lVar1 + 1;` va entre el shift y el
+                # diamante en collatz_steps.  Solo si la asignacion es
+                # independiente de las demas del latch (ningun RHS
+                # referencia la variable de otra): las rotaciones con
+                # snapshot (fib) conservan el orden agrupado.
+                independent = all(
+                    other_name == name
+                    or (
+                        not re.search(rf"\b{re.escape(name)}\b", other_rendered)
+                        and not re.search(
+                            rf"\b{re.escape(other_name)}\b", rendered
+                        )
+                    )
+                    for _other, other_name, other_rendered in back_assignments
+                )
+                def_op = self._loop_back_op(entry["back_run"])
+                index = (
+                    op_line_index.get(def_op.index)
+                    if def_op is not None and independent
+                    else None
+                )
+                if index is None:
+                    block_lines.append(text)
+                else:
+                    # La linea default de un diamante de un bloque
+                    # posterior representa a su entrante (op anterior a
+                    # la definidora): la asignacion va tras ella
+                    # (`uVar2 = (long)param_1 >> 1; lVar1 = lVar1 + 1;`).
+                    while index < len(block_lines):
+                        line = block_lines[index]
+                        advanced = False
+                        for group in self._phi_groups:
+                            if any(
+                                (entrant_op := self._loop_ultimate_op(run))
+                                is not None
+                                and entrant_op.index < def_op.index
+                                for run in group["incoming"]
+                            ) and re.match(
+                                r"^(?:/\*\s*0x[0-9a-fA-F]+\s*\*/\s*)?"
+                                + re.escape(group["name"])
+                                + r" = ",
+                                line,
+                            ):
+                                index += 1
+                                advanced = True
+                                break
+                        if not advanced:
+                            break
+                    block_lines.insert(index, text)
+                    for key in list(op_line_index):
+                        if op_line_index[key] >= index:
+                            op_line_index[key] += 1
             block_lines = [self._symbolize_globals(line) for line in block_lines]
             if self.signature.return_type not in {"", "void"}:
                 # Un local de un solo uso que solo alimenta el return se
