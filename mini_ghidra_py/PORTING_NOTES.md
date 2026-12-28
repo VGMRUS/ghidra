@@ -2562,6 +2562,23 @@ ARM y suite completa contra la baseline 656P/23F).
   Suite identica a la baseline en cada incremento; ARM: 146 passed.
   Los batches b1-b8 no se re-ejecutaron en esta instancia (sus
   comparadores y binarios vivian en /tmp): la red es censo + tests.
+- Inc. 15: el tope de tamano de la propagacion implied
+  (`_apply_implied_size_cap`) se aplica tras recoger los grupos
+  phi/call, no dentro de `_collect_implied_values`.  Sin grupos, un
+  operando phi de bucle llega como ocho bytes phi distintos y su
+  torre `concat` inflaba el recuento sobre el tope (16): los
+  temporales del latch de collatz_steps/strlen2/fib
+  (`x << 1`, `x + x<<1`, `x & 1`, `x + 1`) se materializaban como
+  locales aunque su arbol impreso tiene 3 nodos.  Ademas, el mapa
+  de nombres de retroceso (`_loop_backedge_names`) ya no mapea los
+  retrocesos que son copia de un grupo phi diamante (la condicion
+  del latch lee la variable del diamante: `while (lVar2 != 1)`),
+  pela las cadenas COPY para alcanzar el valor calculado, y el
+  retorno lo consume como la condicion (`return lVar1`, no
+  `return lVar1 + 1`).  collatz_steps queda a solo el signo del
+  grupo diamante y el cast `(long)` del shift en vivo
+  (`ulong uVar2; uVar2 = (long)param_1 >> 1;`).  Censo y suite
+  identicos (29/47, 40/47, 30/47; 658P/23F/288; arm_print 33).
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini); (b) DCE fino de mkpair (ver

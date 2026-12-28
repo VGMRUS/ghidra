@@ -833,6 +833,7 @@ class ArmArtifactsBuilder:
         self._collect_implied_values()
         self._collect_phi_groups()
         self._collect_call_groups()
+        self._apply_implied_size_cap()
         self._rename_phi_groups()
         self._collect_cover_explicit_values()
 
@@ -1854,9 +1855,39 @@ class ArmArtifactsBuilder:
             if force_explicit:
                 self._implied.discard(vid)
 
-        # Size-capped propagation for pure expressions: a candidate is
-        # implied only while its expanded tree stays small.  The fixed point
-        # shrinks monotonically (dropping a candidate only shrinks trees).
+        # El tope de tamano de la propagacion
+        # (`_apply_implied_size_cap`) se aplica mas tarde, tras recoger
+        # los grupos phi/call: sin ellos, un operando phi de bucle llega
+        # como ocho bytes phi distintos y su torre `concat` infla el
+        # recuento por encima del tope aunque el arbol impreso sea
+        # minimo (`x << 1` de collatz_steps: 3 nodos con el grupo, mas
+        # de 16 sin el).
+        self._implied_candidates = candidates
+
+    def _apply_implied_size_cap(self) -> None:
+        """Size-capped propagation for pure expressions.
+
+        A candidate is implied only while its expanded tree stays small.
+        The fixed point shrinks monotonically (dropping a candidate only
+        shrinks trees).  Runs after the phi/call groups are collected so
+        the node count measures the tree that will actually print
+        (whole phi runs fold to the group variable).
+        """
+        candidates = getattr(self, "_implied_candidates", [])
+
+        def root(value_id: int) -> int:
+            value = self.ssa.value(value_id)
+            seen: set[int] = set()
+            while (
+                value.kind == "slice"
+                and value.source is not None
+                and value_id not in seen
+            ):
+                seen.add(value_id)
+                value_id = value.source
+                value = self.ssa.value(value_id)
+            return value_id
+
         def node_count(expression: _Expr) -> int:
             total = 1
             for argument in getattr(expression, "args", ()) or ():
@@ -4400,7 +4431,15 @@ class ArmArtifactsBuilder:
                     ret_width = min(self.bits, int(digits))
                 except ValueError:
                     ret_width = self.bits
-            expression = self._operand_expr(operand, ret_width)
+            # El retorno lee la variable de bucle, no la expresion de
+            # retroceso expandida (`return lVar1` tras el latch, no
+            # `return lVar1 + 1`): mismo mapa que la condicion del latch.
+            previous_refs = self._condition_refs
+            self._condition_refs = self._loop_backedge_names or None
+            try:
+                expression = self._operand_expr(operand, ret_width)
+            finally:
+                self._condition_refs = previous_refs
             if ret_type == "bool":
                 # Ghidra imprime los retornos bool sin la cadena de casts de
                 # ensanchado del registro (verdad Ghidra 12.2: `bool
@@ -4674,13 +4713,49 @@ class ArmArtifactsBuilder:
                 current = val.source
             return current
 
+        def _copy_input_roots(value_id: int) -> list[int]:
+            defining = self._defs.get(value_id)
+            if (
+                defining is None
+                or defining.opcode != "COPY"
+                or not defining.inputs
+            ):
+                return []
+            return [_slice_root(v) for v in defining.inputs[0].values]
+
         backedge_names: dict[int, str] = {}
         for entry in plan["order"]:
             if entry.get("exit_only"):
                 continue
             display = entry["name"]()
             for vid in entry["back_run"]:
-                backedge_names[_slice_root(vid)] = display
+                root_id = _slice_root(vid)
+                inputs = _copy_input_roots(root_id)
+                # Un retroceso que es copia de un grupo phi diamante se
+                # lee con el nombre del diamante en la condicion del
+                # latch (`while (uVar2 != 1)` de collatz_steps), no con
+                # el de la variable de bucle (`param_1`): el operando
+                # comparado es la instancia del join, y la asignacion
+                # `param_1 = uVar2` ya va en el cuerpo.
+                if root_id in self._phi_group_of_byte or (
+                    inputs
+                    and all(item in self._phi_group_of_byte for item in inputs)
+                ):
+                    continue
+                backedge_names[root_id] = display
+                # Las lecturas fuera del latch (el retorno) alcanzan el
+                # valor previo a la copia de snapshot del entrante del
+                # phi (`return lVar1`, no `return lVar1 + 1`): se pelan
+                # las cadenas COPY hasta el valor calculado.
+                stack = list(inputs)
+                seen: set[int] = set()
+                while stack:
+                    current = stack.pop()
+                    if current in seen:
+                        continue
+                    seen.add(current)
+                    backedge_names.setdefault(current, display)
+                    stack.extend(_copy_input_roots(current))
         self._loop_backedge_names = backedge_names
         return plan
 
