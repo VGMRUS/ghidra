@@ -2397,7 +2397,7 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   agrupado por bloques maquina del builder. Pendiente de evidencia
   (con Ghidra en vivo) antes de tocar el agrupado.
 
-## Hora ARM 6 (incs. 1-7)
+## Hora ARM 6 (incs. 1-9)
 
 Objetivo fijado tras la pregunta de brecha: portar las capas que
 separan ARM de x86 (desacople signo-store/firma, tabla de punteros de
@@ -2464,12 +2464,23 @@ ARM y suite completa contra la baseline 656P/23F).
   puntero o es constante cero, devuelve ese puntero (union de
   varnodes): firma exacta de strchr2 (`byte *` retorno), inc. 6 le
   habia dado pointee y param.
-- Censo ARM al inc. 7: 25/47 exactas, 37/47 firmas, 26/47 cuerpos
+- Inc. 8: sin prefijo `global::` con namespaces minimos.  La raiz
+  global nunca se cualifica en Ghidra (el prefijo solo nace de
+  namespaces intermedios, que el modelo de scopes de mini no crea):
+  `push_symbol_scope`/`emit_symbol_scope` dejan de cualificar el
+  scope global en la estrategia MINIMAL.
+- Inc. 9: retorno solo almacenado -> `void`.  Si los ids del
+  snapshot de retorno que consume un STORE no tienen ningun otro
+  uso real, el registro de retorno era un temporal del store
+  (`glob_inc`: el x0 que llega al RETURN es el ADD guardado en la
+  global; Ghidra declara `void`).  Contrastado en todo el corpus:
+  solo `glob_inc` cumple la guarda.  `glob_inc` exacta.
+- Censo ARM al inc. 9: 26/47 exactas, 38/47 firmas, 27/47 cuerpos
   (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
   i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
   signum, clz2, bswap32, clampi, absdiff, early_ret, divconst,
-  storefields, loadfields, call_ext; cuerpo OK ademas: mkpair;
-  firma OK ademas: call_fp, strchr2).
+  storefields, loadfields, call_ext, glob_inc; cuerpo OK ademas:
+  mkpair; firma OK ademas: call_fp, strchr2).
   Suite identica a la baseline en cada incremento; ARM: 144 passed.
   Los batches b1-b8 no se re-ejecutaron en esta instancia (sus
   comparadores y binarios vivian en /tmp): la red es censo + tests.
@@ -2477,9 +2488,7 @@ ARM y suite completa contra la baseline 656P/23F).
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini); (b) DCE fino de mkpair (ver
   inc. 3); (c) cuerpo de call_fp (argumentos solo con evidencia de
-  escritura y deref `(*param_1)`); (d) glob_inc: retorno void sin
-  regla localizada (x0 llega al RETURN) y namespace `global::` en
-  el LHS del store a un global con simbolo; (e) switchv: retorno
+  escritura y deref `(*param_1)`); (d) switchv: retorno
   `int` por union de varnodes y `0xffffffff` vs `-1`; (f) arrmax:
   pointee `ulong *` siguiendo evidencia a traves del trabajo NEON
   (los compares de indice no deben contar); (g) atomicas: el signo
