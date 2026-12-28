@@ -557,22 +557,24 @@ def infer_arm_signature(
         global_evidence.add("ssa-incomplete-cfg")
 
     # Register inputs created only by the ABI return-register snapshots do not
-    # prove a source read: count just values that flow into real operations or
-    # call-argument snapshots.
-    read_ids: set[int] = set()
-    for operation in ssa.operations:
-        for operand in operation.inputs:
-            read_ids.update(operand.values)
-        for _name, values in operation.call_argument_values:
-            read_ids.update(values)
-    input_bytes = {
-        value.storage.offset
-        for value in ssa.values
-        if value.kind == "input"
-        and value.identifier in read_ids
-        and value.storage is not None
-        and value.storage.space == "register"
-    }
+    # prove a source read, and neither do reads by dead computations:
+    # upstream's ActionDeadCode runs before ActionUnjustifiedParams
+    # (coreaction.cc), so only values read by surviving operations justify
+    # parameters (verdad Ghidra 12.2: `void mkpair(void)` -- el ADD a x1 es
+    # codigo muerto y el x0 del retorno es passthrough).
+    read_ids = _live_read_value_ids(ssa, convention)
+
+    def _input_bytes_for(ids: set[int]) -> set[int]:
+        return {
+            value.storage.offset
+            for value in ssa.values
+            if value.kind == "input"
+            and value.identifier in ids
+            and value.storage is not None
+            and value.storage.space == "register"
+        }
+
+    input_bytes = _input_bytes_for(read_ids)
 
     is_aarch64 = analyzer.image.bits == 64
     # AAPCS64: una lectura de ``[sp, #off]`` a la entrada es un slot de
@@ -580,9 +582,23 @@ def infer_arm_signature(
     # de stack; inventarlos ademas disparaba la extension de banco entero
     # (9 parametros fantasma en `str x0,[sp,#8]; ldr x0,[sp,#8]; ret`).
     # En ARM32 los argumentos de stack si son parametros reales.
-    stack_specs = (
-        [] if is_aarch64 else _stack_parameters(ssa, registers, input_bytes)
-    )
+    # La precondicion de sp intacto de _stack_parameters usa lecturas
+    # totales (no solo vivas): el modelo SSA del mini puede no encadenar
+    # el resultado de un LOAD de stack a su uso (la version en el sitio de
+    # uso sigue siendo el input de entrada), y la deteccion de slots es
+    # sintactica sobre los LOAD, no sobre la cascada de vivacidad.
+    if is_aarch64:
+        stack_specs = []
+    else:
+        _all_read_ids: set[int] = set()
+        for _operation in ssa.operations:
+            for _operand in _operation.inputs:
+                _all_read_ids.update(_operand.values)
+            for _name, _values in _operation.call_argument_values:
+                _all_read_ids.update(_values)
+        stack_specs = _stack_parameters(
+            ssa, registers, _input_bytes_for(_all_read_ids)
+        )
     parameter_specs: list[dict] = _integer_register_parameters(
         registers,
         input_bytes,
@@ -2517,6 +2533,172 @@ def _value_is_unsigned(
         ):
             return True
     return False
+
+
+_SSA_ROOT_OPCODES = {
+    "STORE",
+    "CALL",
+    "CALLIND",
+    "CALLOTHER",
+    "RETURN",
+    "CBRANCH",
+    "BRANCH",
+    "BRANCHIND",
+}
+
+
+def _value_has_real_definition(ssa: SSAFunction, value_id: int, users) -> bool:
+    """Espejo de ``_is_real_definition`` de ``_infer_return_type``: un slice
+    cuyo terminal es un input solo es definicion real si algun op (que no
+    sea el RETURN) consume el input o sus slices."""
+    value = ssa.value(value_id)
+    if value is None or value.kind == "input":
+        return False
+    if value.kind != "slice":
+        return True
+    terminal = value
+    hops = 0
+    while (
+        terminal.kind == "slice"
+        and terminal.source is not None
+        and hops < 16
+    ):
+        nxt = ssa.value(terminal.source)
+        if nxt is None:
+            break
+        terminal = nxt
+        hops += 1
+    if terminal.kind != "input":
+        return True
+    seen: set[int] = set()
+    frontier = [terminal.identifier]
+    while frontier:
+        cur = frontier.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for user in users.get(cur, ()):
+            if isinstance(user, SSAOperation):
+                if user.opcode != "RETURN":
+                    return True
+            elif isinstance(user, SSAValue) and user.identifier not in seen:
+                frontier.append(user.identifier)
+    return False
+
+
+def _live_read_value_ids(ssa: SSAFunction, convention) -> set[int]:
+    """Valores SSA leidos por ops vivas.
+
+    Puerto de la cascada ``ActionDeadCode`` -> ``ActionActiveParam`` /
+    ``ActionUnjustifiedParams`` de coreaction.cc/fspec.cc: el dead-code
+    marking raiz en los ops con efectos (stores, calls, branches, return)
+    y en los valores del registro de retorno primario con definicion real
+    (``ActionOutputPrototype`` solo justifica la salida primaria;
+    ``mkpair``: el ADD a x1 muere -- x1 no es salida AAPCS64 --, el x0 del
+    retorno es passthrough de input, y el parametro x0 se cae de la firma:
+    ``void mkpair(void)``).  Solo los inputs de registro leidos por ops
+    supervivientes justifican parametros.
+    """
+    users = _value_users(ssa)
+    live: set[int] = set()
+
+    def add_operand_values(operation, target: set[int]) -> None:
+        for operand in operation.inputs:
+            target.update(operand.values)
+        for _name, values in operation.call_argument_values:
+            target.update(values)
+        if operation.memory_write_address is not None:
+            target.update(operation.memory_write_address.values)
+        if operation.memory_write_value is not None:
+            target.update(operation.memory_write_value.values)
+        target.update(operation.memory_inputs)
+
+    def is_root(operation) -> bool:
+        return (
+            operation.opcode in _SSA_ROOT_OPCODES
+            or operation.memory_write_address is not None
+            or bool(operation.call_argument_values)
+            or (
+                operation.output_value is None
+                and operation.opcode != "IMARK"
+            )
+        )
+
+    for operation in ssa.operations:
+        if is_root(operation):
+            add_operand_values(operation, live)
+
+    primary_families: set[str] = set()
+    integer_returns = getattr(convention, "integer_return_registers", ()) or ()
+    if integer_returns:
+        primary_families.add(_family_of(integer_returns[0]))
+        # AAPCS32: r0:r1 es la pareja natural de 64 bits (como en
+        # _infer_return_type); en AAPCS64 x1 NO justifica salida.
+        if integer_returns[0].startswith("r") and len(integer_returns) > 1:
+            primary_families.add(_family_of(integer_returns[1]))
+    floating_returns = getattr(convention, "floating_return_registers", ()) or ()
+    if floating_returns:
+        primary_families.add(_family_of(floating_returns[0]))
+
+    for site in ssa.return_sites:
+        for family, operand in site.register_values:
+            if family not in primary_families:
+                continue
+            for value_id in operand.values:
+                if _value_has_real_definition(ssa, value_id, users):
+                    live.add(value_id)
+
+    changed = True
+    while changed:
+        changed = False
+        for operation in ssa.operations:
+            if (
+                operation.output_value in live
+                or operation.memory_output in live
+                or any(part in live for part in operation.output_parts)
+                or any(value in live for value in operation.call_effect_values)
+            ):
+                before = len(live)
+                add_operand_values(operation, live)
+                if len(live) != before:
+                    changed = True
+        for phi in ssa.phis:
+            if phi.output_value in live:
+                for _block, incoming_id in phi.incoming:
+                    if incoming_id not in live:
+                        live.add(incoming_id)
+                        changed = True
+        for value_id in list(live):
+            value = ssa.value(value_id)
+            if value is None or value.source is None or value.source in live:
+                continue
+            source = ssa.value(value.source)
+            # No propagar al input entero: un slice vivo de q0/d0 no prueba
+            # una lectura del banco vectorial completo (los ops NEON leen
+            # slices de lanes; el input entero solo cuenta si un op lo lee
+            # directamente, como en el conteo original de read_ids).
+            if source is not None and source.kind == "input":
+                continue
+            live.add(value.source)
+            changed = True
+
+    # Proyeccion final: solo los operandos directos de ops vivas cuentan
+    # como lecturas.  Los incoming de phi se propagaron para alcanzar a
+    # los productores, pero un input que solo entra por el borde de un
+    # phi (p. ej. el q0 de entrada bajo el acumulador NEON de `arrsum`,
+    # cuyo cero real produce un `eor` interno) no es una lectura de un
+    # parametro en el modelo de Ghidra (su MULTIEQUAL recibe el cero).
+    result: set[int] = set()
+    for operation in ssa.operations:
+        if (
+            is_root(operation)
+            or operation.output_value in live
+            or operation.memory_output in live
+            or any(part in live for part in operation.output_parts)
+            or any(value in live for value in operation.call_effect_values)
+        ):
+            add_operand_values(operation, result)
+    return result
 
 
 def _return_value_ids(ssa: SSAFunction) -> set[int]:

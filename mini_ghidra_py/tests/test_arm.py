@@ -4996,17 +4996,15 @@ class ArmSupportTests(unittest.TestCase):
             [piece.register for piece in signature.return_locations], ["x0"]
         )
 
-        # add x2, x2, x0 ; ret keeps the unread x1 slot as a positional gap.
+        # add x2, x2, x0 ; ret: el ADD escribe un registro que no es de
+        # retorno y cuyo valor no alcanza ningun uso -- ActionDeadCode lo
+        # elimina y ActionUnjustifiedParams (coreaction.cc) no justifica
+        # parametro alguno (verdad Ghidra 12.2 en el corpus:
+        # `void mkpair(void)` para el mismo patron con x1).
         gap = self.analyze(bytes.fromhex("4200008b c0035fd6"), "aarch64")
         gap_signature = gap.infer_prototype(0x1000)
-        self.assertEqual(
-            [parameter.name for parameter in gap_signature.parameters],
-            ["param_1", "param_2", "param_3"],
-        )
-        self.assertIn(
-            "positional-gap-retained-for-ABI-order",
-            gap_signature.parameters[1].evidence,
-        )
+        self.assertEqual(gap_signature.parameters, ())
+        self.assertEqual(gap_signature.return_type, "void")
 
         # fadd s0, s0, s1 writes only the low lane: float, not double.
         single = self.analyze(bytes.fromhex("0028201e c0035fd6"), "aarch64")
