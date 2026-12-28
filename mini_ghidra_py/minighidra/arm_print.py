@@ -3377,6 +3377,68 @@ class ArmArtifactsBuilder:
                     continue
                 break
             self._suppressed_phi_groups[id(group)] = root
+        # Grupos sin uso en funciones void: sus bytes solo sobreviven
+        # en el snapshot de registros del RETURN, que no se imprime
+        # (memset_fwd: el phi v0 `uVar10 = phi(...)` antes de cada
+        # `return;` de guardia; en Ghidra el varnode no existe).  Se
+        # propaga desde los bytes usados por ops reales a traves de
+        # los entrantes de phi; grupo sin bytes vivos -> suprimido.
+        if (self.signature.return_type or "") in ("", "void"):
+            used: set[int] = set()
+
+            def _collect_values(item) -> None:
+                # Los operandos SSA exponen `.values`; los efectos de
+                # llamada llegan como vids enteros.
+                if isinstance(item, int):
+                    used.add(item)
+                else:
+                    used.update(getattr(item, "values", ()) or ())
+
+            for _blk in self.ssa.blocks:
+                for _op in _blk.operations:
+                    for _operand in _op.inputs or ():
+                        _collect_values(_operand)
+                    for _operand in getattr(_op, "memory_inputs", ()) or ():
+                        _collect_values(_operand)
+                    for _operand in getattr(_op, "call_effect_values", ()) or ():
+                        _collect_values(_operand)
+            live_bytes = set(used)
+            changed = True
+            while changed:
+                changed = False
+                for _phi in self._phis:
+                    if _phi.output_value in live_bytes:
+                        for _bid, _vid in _phi.incoming:
+                            if _vid not in live_bytes:
+                                live_bytes.add(_vid)
+                                changed = True
+            for group in self._phi_groups:
+                if id(group) in self._suppressed_phi_groups:
+                    continue
+                if any(b in live_bytes for b in (group.get("bytes") or ())):
+                    continue
+                runs = [
+                    (blk, run)
+                    for blk, run in zip(
+                        group.get("incoming_blocks") or (), group["incoming"]
+                    )
+                ]
+                if not runs:
+                    continue
+                root = runs[0][1][0]
+                visited = set()
+                while root not in visited:
+                    visited.add(root)
+                    value = self.ssa.value(root)
+                    if (
+                        value is not None
+                        and value.kind == "slice"
+                        and value.source is not None
+                    ):
+                        root = value.source
+                        continue
+                    break
+                self._suppressed_phi_groups[id(group)] = root
 
     def _phi_run_expr(self, ids) -> _Expr | None:
         """Reassembly of one whole phi-group's bytes is the group variable."""

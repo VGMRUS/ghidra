@@ -2835,3 +2835,9 @@ ARM y suite completa contra la baseline 656P/23F).
   filler cero ignoradas, usos permitidos en ancestros del guard +
   guard + cuerpo, `RETURN` excluido como snapshot). Suite identica
   al baseline (23/658/288).
+- Inc. 35 (parcial, sin ganancia de censo): supresion por punto fijo
+  de grupos phi muertos en funciones `void` (bytes sin uso fuera del
+  snapshot de RETURN; memset_fwd: 7382 -> 1901 chars). Pendiente en
+  memset/memcpy: punteros locales con indice escalado (RulePtrArith),
+  render CONCATn del dup, polaridad de estructura if/else y
+  `(long)` vs `(int64_t)` en compares con signo.
