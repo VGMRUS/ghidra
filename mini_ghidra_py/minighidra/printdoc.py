@@ -953,7 +953,7 @@ class ExpressionConverter:
 
     def _subscript_address(
         self, pointer: Optional[PrintExpr], bits: int, op: Optional[PrintOp]
-    ) -> Optional[PrintExpr]:
+    ) -> tuple[Optional[PrintExpr], bool]:
         """``base + off`` sobre un parametro puntero tipado -> PTRADD.
 
         Espejo de ``PrintC::opPtradd``/``checkArrayDeref`` en printc.cc:
@@ -963,6 +963,22 @@ class ExpressionConverter:
         multiplo suyo (verdad Ghidra 12.2 ARM: `long *param_1` con
         `ldp` -> `*param_1 + param_1[1]`; con el parametro tipado `long`
         sin puntero -> `*(undefined8 *)(param_1 + 8)`).
+
+        Tabla completa sobre el pointee (opPtradd/opPtrsub, printc.cc
+        :899/:948; verdad 12.2 `int *param_1` en loadfields):
+
+        * load == elemento y offset multiplo: PTRADD absorbido como
+          subindice sin cast (`param_1[2]`);
+        * load < elemento y offset multiplo: PTRADD absorbido con cast
+          de valor sobre el subindice (`(short)param_1[4]`; devuelve
+          ``narrow=True`` para envolver el load en un trunc);
+        * load > elemento y offset multiplo: direccion escalada como
+          suma (`*(long *)(param_1 + 2)`);
+        * offset no multiplo: direccion en bytes con la base casteada
+          a long (`*(byte *)((long)param_1 + 0x12)`).
+
+        Las tres formas nuevas solo aplican a pointee con nombre real
+        (no `undefinedN *`, cuyo escalado ya cubre la ruta del builder).
         """
         if (
             pointer is None
@@ -970,42 +986,101 @@ class ExpressionConverter:
             or pointer.name != "add"
             or len(pointer.args) != 2
         ):
-            return pointer
+            return pointer, False
         first, second = pointer.args
         base = const_node = None
+        base_first = True
         if first.kind == "var" and second.kind == "const":
             base, const_node = first, second
         elif second.kind == "var" and first.kind == "const":
             base, const_node = second, first
+            base_first = False
         else:
-            return pointer
+            return pointer, False
         base_ct = getattr(base, "ctype", None)
         if base_ct is None or base_ct.metatype != METATYPE_PTR:
-            return pointer
+            return pointer, False
         target = base_ct.pointer_to
         elem = int(getattr(target, "size", 0) or 0) if target is not None else 0
         offset = int(getattr(const_node, "int_value", 0) or 0)
-        if (
-            elem <= 0
-            or offset <= 0
-            or offset % elem != 0
-            or bits != elem * 8
-        ):
-            return pointer
-        index = self._synth(
-            "const",
-            op=op,
-            ctype=getattr(const_node, "ctype", None),
-            bits=getattr(const_node, "bits", 0),
-            int_value=offset // elem,
+        if elem <= 0 or offset <= 0:
+            return pointer, False
+        named = not str(getattr(target, "name", "") or "").startswith("undefined")
+        ptr_op = pointer.op if pointer.op is not None else op
+
+        def rebuild(base_node: PrintExpr, const_value: int) -> PrintExpr:
+            index = self._synth(
+                "const",
+                op=op,
+                ctype=getattr(const_node, "ctype", None),
+                bits=getattr(const_node, "bits", 0),
+                int_value=const_value,
+            )
+            args = (base_node, index) if base_first else (index, base_node)
+            return self._synth(
+                "op",
+                op=ptr_op,
+                name="add",
+                args=args,
+                ctype=pointer.ctype,
+                bits=pointer.bits,
+            )
+
+        if offset % elem == 0:
+            index_value = offset // elem
+            if bits == elem * 8:
+                index = self._synth(
+                    "const",
+                    op=op,
+                    ctype=getattr(const_node, "ctype", None),
+                    bits=getattr(const_node, "bits", 0),
+                    int_value=index_value,
+                )
+                return (
+                    self._synth(
+                        "ptradd",
+                        op=ptr_op,
+                        args=(base, index),
+                        ctype=base_ct,
+                        bits=pointer.bits,
+                    ),
+                    False,
+                )
+            if not named:
+                return pointer, False
+            if bits > elem * 8:
+                return rebuild(base, index_value), False
+            # Load mas estrecho que el elemento: subindice con cast de
+            # valor (el caller envuelve el load en un trunc).
+            index = self._synth(
+                "const",
+                op=op,
+                ctype=getattr(const_node, "ctype", None),
+                bits=getattr(const_node, "bits", 0),
+                int_value=index_value,
+            )
+            return (
+                self._synth(
+                    "ptradd",
+                    op=ptr_op,
+                    args=(base, index),
+                    ctype=base_ct,
+                    bits=pointer.bits,
+                ),
+                True,
+            )
+        if not named:
+            return pointer, False
+        # Desplazamiento no multiplo del elemento: la direccion va en
+        # bytes con la base casteada a long (opPtrsub sin forma util).
+        long_base = self._synth(
+            "trunc",
+            op=ptr_op,
+            args=(base,),
+            ctype=self.resolver.from_spec("long"),
+            bits=64,
         )
-        return self._synth(
-            "ptradd",
-            op=pointer.op if pointer.op is not None else op,
-            args=(base, index),
-            ctype=base_ct,
-            bits=pointer.bits,
-        )
+        return rebuild(long_base, offset), False
 
     def _stack_slot_use(
         self, pointer: Optional[PrintExpr], bits: int
@@ -1239,6 +1314,18 @@ class ExpressionConverter:
             )
         if kind in {"zext", "sext", "trunc"}:
             operand = self.convert(args[0], op) if args else None
+            if (
+                kind == "zext"
+                and operand is not None
+                and operand.kind == "load"
+                and operand.bits == 8
+                and getattr(getattr(operand, "ctype", None), "name", "") == "char"
+            ):
+                # `ldrb` con consumidor sin signo (ZEXT): el tipo
+                # propagado al load es `byte`, no `char` (verdad 12.2:
+                # `*(byte *)((long)param_1 + 0x12)` en loadfields; un
+                # SEXT conserva `char`).
+                operand.ctype = self.resolver.from_spec("byte")
             signed = kind == "sext"
             # Un trunc al propio ancho del operando es identidad y no se
             # imprime (castStandard, cast.cc; verdad Ghidra 12.2: `if
@@ -1251,7 +1338,16 @@ class ExpressionConverter:
                     if operand_type is not None and getattr(operand_type, "size", None)
                     else 0
                 )
-                if operand_bits and operand_bits == bits:
+                # Un load absorbido como subindice por puntero tipado
+                # conserva su cast de valor aunque el trunc sea de
+                # identidad (`(short)param_1[4]`; el load absorbido no
+                # imprime cast propio).
+                subscript_load = (
+                    operand.kind == "load"
+                    and bool(operand.args)
+                    and operand.args[0].kind == "ptradd"
+                )
+                if operand_bits and operand_bits == bits and not subscript_load:
                     return operand
             ext_bits = bits or self.bits
             ext_ctype = self.resolver.integer(ext_bits, signed)
@@ -1266,6 +1362,20 @@ class ExpressionConverter:
                 }.get((ext_bits, signed))
                 if arm_name is not None:
                     ext_ctype = self.resolver.from_spec(arm_name)
+            if (
+                kind == "trunc"
+                and operand is not None
+                and operand.kind == "load"
+                and getattr(getattr(operand, "ctype", None), "name", "")
+                in {"char", "short", "int", "long"}
+            ):
+                # Trunc del builder sobre un load estrecho absorbido
+                # como subindice por puntero tipado: el cast de valor
+                # es el tipo firmado del load (`(short)param_1[4]`),
+                # no el entero generico (`(int16_t)`); el load
+                # absorbido ya no imprime cast propio (verdad 12.2
+                # sobre loadfields, opPtrsub con print_load_value).
+                ext_ctype = operand.ctype
             return PrintExpr(
                 kind=kind,
                 args=(operand,) if operand is not None else (),
@@ -1276,6 +1386,7 @@ class ExpressionConverter:
         if kind == "load":
             pointer = self.convert(args[0], op) if args else None
             load_bits = bits or self.bits
+            narrow_cast = False
             ctype = self.resolver.integer(load_bits, False)
             if self.undefined_loads:
                 # Memoria sin tipo conocido: cast ``undefinedN`` (verdad
@@ -1316,13 +1427,31 @@ class ExpressionConverter:
                         **common,
                     )
                 self._mark_nested_load_pointer(pointer)
-                pointer = self._subscript_address(pointer, load_bits, op)
-            return PrintExpr(
+                pointer, narrow_cast = self._subscript_address(
+                    pointer, load_bits, op
+                )
+            load_node = PrintExpr(
                 kind="load",
                 args=(pointer,) if pointer is not None else (),
                 ctype=ctype,
                 **common,
             )
+            if narrow_cast:
+                # Load mas estrecho que el elemento del puntero con
+                # offset multiplo: Ghidra absorbe el deref como
+                # subindice y aplica el tipo del load como cast de
+                # valor (`(short)param_1[4]`, opPtrsub con
+                # print_load_value; verdad 12.2 sobre loadfields).
+                wrapper = self._synth(
+                    "trunc",
+                    op=op,
+                    args=(load_node,),
+                    ctype=ctype,
+                    bits=load_bits,
+                )
+                wrapper.signed = bool(getattr(ctype, "signed", False))
+                return wrapper
+            return load_node
         if kind in {"ptradd", "ptrsub"}:
             # CPUI_PTRADD / CPUI_PTRSUB address expressions; the printer turns
             # them into ``base[index]`` / ``base + off`` (see PrintC::opPtradd).

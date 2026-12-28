@@ -1578,6 +1578,11 @@ class PrintC(PrintLanguage):
                 bool_operand
                 or getattr(operand, "kind", None) in {"var", "load"}
                 or (
+                    getattr(operand, "kind", None) == "trunc"
+                    and bool(getattr(operand, "args", ()))
+                    and getattr(operand.args[0], "kind", None) in {"var", "load"}
+                )
+                or (
                     getattr(operand, "kind", None) == "opaque"
                     and str(getattr(operand, "text", "") or "").startswith(
                         "in_stack_"
