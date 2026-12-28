@@ -1243,6 +1243,63 @@ class ExpressionConverter:
             if operand_unsigned_print:
                 operand_signed = False
             signed = signed or operand_signed
+            # Lectura de un parametro con cover `undefinedN` mas ancha que
+            # el op (ActionInputPrototype, coreaction.cc:5073): el slot
+            # estrecho castea al ancho del op (`(uint)param_1 & 0xff` en
+            # bitmask, castStandard) y el shift derecho sale a ancho de
+            # cover porque TypeOpIntRight::getOutputToken hereda el tipo
+            # de in0 (`((ulong)param_1 >> 8)`; el consumidor estrecha con
+            # `(uint)`).  Solo aplica a tipos `undefinedN`: un parametro
+            # tipado (`ulong`) ya llega con el trunc del builder.
+            if len(converted) == 2 and bits:
+                _cover_unsigned = {1: "uchar", 2: "ushort", 4: "uint", 8: "ulong"}
+                _cover_signed = {1: "char", 2: "short", 4: "int", 8: "long"}
+
+                def _cover_cast(arg, target_bits, signed_cast):
+                    cast_name = (
+                        _cover_signed if signed_cast else _cover_unsigned
+                    ).get(target_bits // 8)
+                    if cast_name is None:
+                        return arg
+                    self._next_index += 1
+                    return PrintExpr(
+                        kind="cast",
+                        args=(arg,),
+                        bits=target_bits,
+                        ctype=self.resolver.from_spec(cast_name),
+                        op=op,
+                        create_index=self._next_index,
+                    )
+
+                _adjusted = list(converted)
+                if operator in {"lshr", "ashr", ">>"}:
+                    _in0_type = getattr(_adjusted[0], "ctype", None)
+                    if (
+                        _in0_type is not None
+                        and str(getattr(_in0_type, "name", "")).startswith(
+                            "undefined"
+                        )
+                        and _in0_type.size * 8 > bits
+                    ):
+                        _adjusted[0] = _cover_cast(
+                            _adjusted[0], _in0_type.size * 8, operator == "ashr"
+                        )
+                for _pos, _arg in enumerate(_adjusted):
+                    _arg_type = getattr(_arg, "ctype", None)
+                    if _arg_type is None or _arg_type.size * 8 <= bits:
+                        continue
+                    if _arg.kind == "var" and str(
+                        getattr(_arg_type, "name", "")
+                    ).startswith("undefined"):
+                        _adjusted[_pos] = _cover_cast(_arg, bits, signed)
+                    elif (
+                        _arg.kind == "op"
+                        and _arg.name in {"lshr", "ashr", ">>"}
+                        and str(getattr(_arg_type, "name", ""))
+                        in {"uint64_t", "int64_t", "ulong", "long"}
+                    ):
+                        _adjusted[_pos] = _cover_cast(_arg, bits, signed)
+                converted = tuple(_adjusted)
             widths = []
             for arg in converted:
                 arg_type = getattr(arg, "ctype", None)
