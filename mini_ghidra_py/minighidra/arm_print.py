@@ -248,6 +248,28 @@ def _constant_fits(value: int, type_name: str) -> bool:
     return -limit <= value < limit
 
 
+def _respell_signed_literal(text: str, type_name: str) -> str:
+    """Grafia de un literal hex pelado segun el signo del destino.
+
+    `PrintC::pushConstant` imprime con el tipo del varnode destino:
+    en un destino con signo el patron negativo sale en decimal
+    (`iVar1 = -1` en switchv); en un `ulong` sale en hex
+    (`0xffffffffffffffff` en signum). Solo actua sobre literales
+    hex pelados y tipos enteros con signo; el resto pasa intacto.
+    """
+    sizes = {"char": 1, "short": 2, "int": 4, "long": 8}
+    size = sizes.get(type_name)
+    if size is None:
+        return text
+    match = re.fullmatch(r"0x([0-9a-fA-F]+)", text)
+    if match is None:
+        return text
+    value = int(match.group(1), 16)
+    if value < (1 << (8 * size - 1)):
+        return text
+    return str(value - (1 << (8 * size)))
+
+
 _IMPLIED_EXTENSION_TEXT_OPS = frozenset(
     {"add", "sub", "mul", "udiv", "and", "or", "xor", "eq", "ne",
      "ult", "ule", "slt", "sle"}
@@ -2504,6 +2526,14 @@ class ArmArtifactsBuilder:
             zero_match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*) != 0", cond_text)
             if zero_match is not None and default_text == zero_match.group(1):
                 default_text = "0"
+            # Grafia del literal segun el tipo del destino
+            # (pushConstant): `iVar1 = -1`, no `iVar1 = 0xffffffff`
+            # (switchv); en ulong/signum el hex queda intacto.
+            _decl = self._local_decl_type(
+                group["name"], group.get("size_bits") or self.bits
+            )
+            default_text = _respell_signed_literal(default_text, _decl)
+            branch_text = _respell_signed_literal(branch_text, _decl)
             # Coalescencia con el parametro entrante (union de
             # varnodes del original): si el entrante por defecto ES
             # un parametro y todos sus usos SSA estan en el bloque
@@ -3468,6 +3498,16 @@ class ArmArtifactsBuilder:
             name = "LZCOUNT" if expression.value == "lzcount" else "POPCOUNT"
             return f"{name}({self._render_expr(expression.args[0])})"
         rendered = self.engine._render(expression)
+        # Ghidra nunca viste un literal pelado con cast entero
+        # (`3 < param_1`, no `(ulong)3 < param_1`): el motor promueve
+        # el operando constante al ancho del otro lado del compare.
+        # Verdad Ghidra 12.2: cero casos de cast sobre literal numerico
+        # en el corpus vivo (los casts `(ulong)` van sobre variables).
+        rendered = re.sub(
+            r"\((?:ulong|long|uint|int)\)(\d+|0x[0-9a-fA-F]+)(?![\d(])",
+            r"\1",
+            rendered,
+        )
         # Ghidra: un LOAD de memoria sin tipo de dato conocido imprime el cast
         # undefinedN, no uintN_t (verdad Ghidra 12.2: `void a64_load_store(
         # undefined8 *param_1,long param_2) { *(undefined8 *)(param_2 +

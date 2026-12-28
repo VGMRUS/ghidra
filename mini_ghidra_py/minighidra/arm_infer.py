@@ -2501,6 +2501,62 @@ def _value_is_unsigned(
     producers = []
     seen_ids: set[int] = set()
     frontier = list(value_ids)
+
+    def _value_is_constant(vid: int, seen: frozenset) -> bool:
+        if vid in seen:
+            return False
+        seen = seen | {vid}
+        val = ssa.value(vid)
+        if val is not None and val.source is not None:
+            return _value_is_constant(val.source, seen)
+        node = defs_by_output.get(vid)
+        if node is None or node.opcode != "COPY":
+            return False
+        operands = list(node.inputs or ())
+        return bool(operands) and all(
+            _operand_is_constant(op) for op in operands
+        )
+
+    def _operand_is_constant(operand) -> bool:
+        if getattr(operand, "constant", None) is not None:
+            return True
+        values = getattr(operand, "values", ()) or ()
+        return bool(values) and all(
+            _value_is_constant(v, frozenset()) for v in values
+        )
+
+    def _input_from_bool(node) -> bool:
+        # INT_ZEXT de un valor bool (cset/csel): el metaout uint del ZEXT
+        # tipa ulong/uint en Ghidra (signum); atravesarlo hasta el
+        # BOOL_AND perderia esa evidencia. Solo actua para entradas bool;
+        # un ZEXT de >=2 bytes (artefacto w->x de pypcode) sigue siendo
+        # transparente y deja ver al ADD con signo (switchv).
+        stack = [
+            v
+            for inp in (node.inputs or ())
+            for v in (getattr(inp, "values", ()) or ())
+        ]
+        seen_bool: set[int] = set()
+        while stack:
+            vid = stack.pop()
+            if vid in seen_bool:
+                continue
+            seen_bool.add(vid)
+            val = ssa.value(vid)
+            if val is not None and val.source is not None:
+                stack.append(val.source)
+                continue
+            stack.extend(phi_incoming.get(vid, ()))
+            defn = defs_by_output.get(vid)
+            if defn is None:
+                continue
+            if defn.opcode in _BOOL_OUTPUT_OPCODES:
+                return True
+            if defn.opcode in {"COPY", "INT_ZEXT", "SUBPIECE"}:
+                for inp in defn.inputs or ():
+                    stack.extend(getattr(inp, "values", ()) or ())
+        return False
+
     while frontier:
         vid = frontier.pop()
         if vid in seen_ids:
@@ -2514,12 +2570,25 @@ def _value_is_unsigned(
         if node is None:
             continue
         if node.opcode in {"COPY", "INT_ZEXT", "INT_SEXT", "SUBPIECE"}:
+            if node.opcode == "INT_ZEXT" and _input_from_bool(node):
+                producers.append(node)
+                continue
             for inp in node.inputs or ():
                 frontier.extend(inp.values)
             continue
+        if node.opcode == "INT_NEGATE" and all(
+            _operand_is_constant(inp) for inp in (node.inputs or ())
+        ):
+            # ~constante: Ghidra pliega el INT_NEGATE a una constante de
+            # tipo undefinedN (getLocalType via el consumidor) que no
+            # impone unsigned; el signo lo decide la otra rama del phi
+            # (switchv: el ADD -> int). Sin esta excepcion el NEGATE era
+            # la unica evidencia uint de signum... y tambien la falsa
+            # de switchv; alli la cubre el ZEXT de bool de arriba.
+            continue
         producers.append(node)
     for node in producers:
-        if node.opcode not in _UINT_OUTPUT_OPCODES:
+        if node.opcode not in _UINT_OUTPUT_OPCODES | {"INT_ZEXT"}:
             continue
         if node.output_value is not None and excluded_ops and (
             node.output_value in excluded_ops
