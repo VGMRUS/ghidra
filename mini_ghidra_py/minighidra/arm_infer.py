@@ -492,7 +492,11 @@ def _known_arm_helper_signature(
 
 
 def infer_arm_signature(
-    analyzer, function: Function, *, ssa: SSAFunction | None = None
+    analyzer,
+    function: Function,
+    *,
+    ssa: SSAFunction | None = None,
+    _tail_depth: int = 0,
 ) -> FunctionSignature:
     """Return an unlocked AAPCS candidate signature for one function."""
     convention = calling_convention_for(analyzer, function)
@@ -515,6 +519,33 @@ def infer_arm_signature(
             raise RuntimeError(
                 f"No se pudo construir la SSA para inferir el prototipo: {exc}"
             ) from exc
+
+    # Tail-branch puro (`b ext_fn` sin retorno propio): los argumentos y
+    # el retorno atraviesan el salto, asi que la firma es la inferida del
+    # destino (verdad Ghidra 12.2: `long tail_wrap(long param_1)` con el
+    # cuerpo desplegado de ext_fn).  Acotado a un unico BRANCH sin return
+    # sites y a un destino que no sea la propia funcion.
+    if _tail_depth < 4 and not ssa.return_sites:
+        _real_ops = [op for op in ssa.operations if op.opcode != "IMARK"]
+        if (
+            len(_real_ops) == 1
+            and _real_ops[0].opcode == "BRANCH"
+            and _real_ops[0].inputs
+            and _real_ops[0].inputs[0].kind == "address"
+            and isinstance(_real_ops[0].inputs[0].address, int)
+            and _real_ops[0].inputs[0].address != function.address
+        ):
+            try:
+                _target = analyzer.function_at(_real_ops[0].inputs[0].address)
+            except Exception:
+                _target = None
+            if _target is not None and _target.address != function.address:
+                try:
+                    return infer_arm_signature(
+                        analyzer, _target, _tail_depth=_tail_depth + 1
+                    )
+                except Exception:
+                    pass
 
     global_evidence = {
         "parameters-from-ssa-live-in-evidence",
