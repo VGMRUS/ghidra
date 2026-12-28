@@ -2115,17 +2115,48 @@ class PrintC(PrintLanguage):
             self.push_op(PrintC.assignment, op)
             self.push_symbol(call.result_symbol, None, op)
         self.push_op(PrintC.function_call, op)
-        self._push_call_target(call, op)
         args = call.arguments
-        if args:
-            for _ in range(len(args) - 1):
-                self.push_op(PrintC.comma, op)
-            for index in range(len(args) - 1, -1, -1):
-                self.push_node(args[index], op, self.mods)
+        if call.indirect and call.target_expr is not None:
+            # Puerto de PrintC::opCallind (printc.cc): el orden de
+            # encolado manda porque recurse() consume la pila al reves.
+            # Con >1 parametros el objetivo va primero y el primer
+            # pushOp de coma dispara su emision bajo el dereference;
+            # con 1 parametro se encola el argumento y el objetivo va
+            # ultimo (sale primero); sin parametros, objetivo y vacio.
+            self.push_op(PrintC.dereference, op)
+            if len(args) > 1:
+                self.push_node(call.target_expr, op, self.mods)
+                for _ in range(len(args) - 1):
+                    self.push_op(PrintC.comma, op)
+                for index in range(len(args) - 1, -1, -1):
+                    self.push_node(args[index], op, self.mods)
+            elif len(args) == 1:
+                self.push_node(args[0], op, self.mods)
+                self.push_node(call.target_expr, op, self.mods)
+            else:
+                self.push_node(call.target_expr, op, self.mods)
+                self.push_atom(
+                    Atom(
+                        self.EMPTY_STRING,
+                        TagType.blanktoken,
+                        SyntaxHighlight.no_color,
+                    )
+                )
         else:
-            self.push_atom(
-                Atom(self.EMPTY_STRING, TagType.blanktoken, SyntaxHighlight.no_color)
-            )
+            self._push_call_target(call, op)
+            if args:
+                for _ in range(len(args) - 1):
+                    self.push_op(PrintC.comma, op)
+                for index in range(len(args) - 1, -1, -1):
+                    self.push_node(args[index], op, self.mods)
+            else:
+                self.push_atom(
+                    Atom(
+                        self.EMPTY_STRING,
+                        TagType.blanktoken,
+                        SyntaxHighlight.no_color,
+                    )
+                )
         self.recurse()
         if call.no_return:
             self.emit.spaces(1)

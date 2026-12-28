@@ -443,6 +443,26 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         self.assertIn("} while (param_1 != 0);", printed)
         self.assertNotIn("param_1 >> 1 != 0", printed)
 
+    def test_call_results_materialize(self) -> None:
+        # call_fp del corpus (`mov x8,x0; mov x0,x1; blr x8; lsl x0,x0,#1`):
+        # el resultado de la llamada se materializa en un local (los
+        # bytes `call_return` se agrupan como los grupos phi), el
+        # callee indirecto se dereferencia `(*param_1)` y solo el
+        # registro escrito es argumento (verdad Ghidra 12.2).
+        printed = self.analyze(
+            "fd7bbfa9fd030091e80300aae00301aa00013fd600f87fd3fd7bc1a8c0035fd6"
+        )
+        self.assertIn("lVar1 = (*param_1)(param_2);", printed)
+        self.assertIn("return lVar1 << 1;", printed)
+        self.assertNotIn("x2_in", printed)
+        # call_ext del corpus (`bl` sin preparar registros): la llamada
+        # directa imprime sin argumentos y su resultado tampoco se
+        # inlinea en el return.
+        printed = self.analyze("fd7bbfa9fd0300910400009400040091fd7bc1a8c0035fd6")
+        self.assertIn("lVar1 = loc_1018();", printed)
+        self.assertIn("return lVar1 + 1;", printed)
+        self.assertNotIn("x0_in", printed)
+
     def test_lzcount_is_not_dropped(self) -> None:
         # clz2 del corpus (`clz x0,x0; ret`): el LZCOUNT se imprime crudo
         # como en Ghidra 12.2 (`return LZCOUNT(param_1);`), no desaparece

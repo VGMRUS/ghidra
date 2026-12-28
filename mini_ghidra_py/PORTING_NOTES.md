@@ -2397,7 +2397,7 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   agrupado por bloques maquina del builder. Pendiente de evidencia
   (con Ghidra en vivo) antes de tocar el agrupado.
 
-## Hora ARM 6 (incs. 1-12)
+## Hora ARM 6 (incs. 1-13)
 
 Objetivo fijado tras la pregunta de brecha: portar las capas que
 separan ARM de x86 (desacople signo-store/firma, tabla de punteros de
@@ -2511,20 +2511,37 @@ ARM y suite completa contra la baseline 656P/23F).
   falta ordenacion topologica de asignaciones de retroceso con
   captura temporal en ciclos (el `orderTails` del original), no un
   reorden de fases.
-- Censo ARM al inc. 12: 26/47 exactas, 40/47 firmas, 27/47 cuerpos
-  (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
-  i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
-  signum, clz2, bswap32, clampi, absdiff, early_ret, divconst,
-  storefields, loadfields, call_ext, glob_inc; cuerpo OK ademas:
-  mkpair; firma OK ademas: call_fp, strchr2, tail_wrap, fsum).
-  Suite identica a la baseline en cada incremento; ARM: 145 passed.
+- Inc. 13: las llamadas imprimen como en Ghidra 12.2 (call_ext y
+  call_fp exactas).  Cuatro piezas: (1) los bytes `call_return` del
+  CALL/CALLIND se agrupan como los grupos phi (`_collect_call_groups`,
+  tras `_collect_implied_values` para no tocar el cap del latch): la
+  reensambladura completa pliega al local del resultado en vez de una
+  torre de bytes; (2) solo es argumento el slot cuyo varnode actual
+  esta escrito en el caller (`_call_slot_defined`: `ext_fn()` sin
+  argumentos pese al prototipo; el `mov x0, x1` de call_fp si), y los
+  `call_argument_values` cuentan como usos en `_collect_dead_code`
+  (sin eso el COPY que prepara el argumento se eliminaba);
+  (3) `art.calls` se clavea por direccion de instruccion, no de
+  bloque (printdoc nunca casaba el CallRecord y caia al texto crudo);
+  (4) los resultados de llamada no se pliegan al return
+  (`_fold_float_single_use_return` protegido) y `emit_call_statement`
+  sigue la secuencia de encolado de `opCallind` (printc.cc), que
+  resolvia el intercambio objetivo/argumento en indirectas.
+- Censo ARM al inc. 13: 28/47 exactas, 40/47 firmas, 29/47 cuerpos
+  (exactas: _start, absdiff, add3, bswap32, call_ext, call_fp,
+  clampi, clz2, d2f, divconst, early_ret, ext_fn, f2i, faddf,
+  fmuladdf, glob_get, glob_inc, i2f, loadfields, nested_if, sdivf,
+  shifts, signum, sremf, storefields, submix, udivf, umodf;
+  cuerpo OK ademas: mkpair; firma OK ademas: arrsum, collatz_steps,
+  dotp, fib, fsel, fsum, memcpy_fwd, popcnt, strchr2, strlen2,
+  tail_wrap, u16sum).
+  Suite identica a la baseline en cada incremento; ARM: 146 passed.
   Los batches b1-b8 no se re-ejecutaron en esta instancia (sus
   comparadores y binarios vivian en /tmp): la red es censo + tests.
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini); (b) DCE fino de mkpair (ver
-  inc. 3); (c) cuerpo de call_fp (argumentos solo con evidencia de
-  escritura y deref `(*param_1)`); (d) switchv: retorno
+  inc. 3); (d) switchv: retorno
   `int` por union de varnodes y `0xffffffff` vs `-1`; (f) arrmax:
   pointee `ulong *` siguiendo evidencia a traves del trabajo NEON
   (los compares de indice no deben contar); (g) atomicas: el signo

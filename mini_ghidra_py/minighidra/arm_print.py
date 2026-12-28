@@ -579,7 +579,9 @@ def _fold_empty_if_phi_return(body: list[str]) -> tuple[list[str], str | None, t
     return lines, new_return_type, removed
 
 
-def _fold_float_single_use_return(body: list[str]) -> list[str]:
+def _fold_float_single_use_return(
+    body: list[str], protected: frozenset[str] = frozenset()
+) -> list[str]:
     """Pliega ``vN = EXPR; return vN;`` a ``return EXPR;`` (retorno float).
 
     Ghidra no materializa un local float de un solo uso que solo
@@ -670,6 +672,9 @@ def _fold_float_single_use_return(body: list[str]) -> list[str]:
             r"(?:/\* 0x[0-9a-fA-F]+ \*/ )?([A-Za-z_][A-Za-z0-9_]*) = (.+);",
             lines[index].strip(),
         )
+        if assign_match is not None and assign_match.group(1) in protected:
+            index += 1
+            continue
         return_match = re.fullmatch(
             r"(/\* 0x[0-9a-fA-F]+ \*/ )?return ([A-Za-z_][A-Za-z0-9_]*);",
             lines[index + 1].strip(),
@@ -807,6 +812,10 @@ class ArmArtifactsBuilder:
                     self._return_uses[value_id] = self._return_uses.get(value_id, 0) + 1
         self._phi_groups: list[dict] = []
         self._phi_group_of_byte: dict[int, dict] = {}
+        self._call_groups: list[dict] = []
+        self._call_group_of_byte: dict[int, dict] = {}
+        self._call_primary_by_op: dict[int, dict] = {}
+        self._phi_output_ids: set[int] = set()
         self._implied: set[int] = set()
         self._loop_backedge_names: dict[int, str] = {}
         self._condition_refs: dict[int, str] | None = None
@@ -819,6 +828,7 @@ class ArmArtifactsBuilder:
         self._renaming_locals = False
         self._collect_implied_values()
         self._collect_phi_groups()
+        self._collect_call_groups()
         self._rename_phi_groups()
         self._collect_cover_explicit_values()
 
@@ -1496,6 +1506,16 @@ class ArmArtifactsBuilder:
                     # The merged condition text references these values.
                     for operand in operation.inputs:
                         used.update(operand.values)
+        # Los valores de argumento de una llamada son usos semanticos
+        # (`call_argument_values` no viaja en los inputs de la op): sin
+        # esto, el COPY que prepara un argumento (p. ej. el `mov x0, x1`
+        # de call_fp) se elimina como muerto y el argumento pierde su
+        # nombre aliasado.
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if operation.opcode in {"CALL", "CALLIND", "CALLOTHER"}:
+                    for _name, value_ids in operation.call_argument_values:
+                        used.update(value_ids)
         fixed = set(used)
         changed = True
         while changed:
@@ -2220,6 +2240,86 @@ class ArmArtifactsBuilder:
                 for value_id in group["bytes"]:
                     self._phi_group_of_byte[value_id] = group
 
+    def _collect_call_groups(self) -> None:
+        """Agrupa los bytes `call_return` de cada CALL/CALLIND.
+
+        El SSA crea piezas frescas por byte para los registros de
+        retorno tras la llamada (x0 y x1 en AAPCS64), sin op que las
+        defina: sin agrupar se imprimen como variables byte a byte.
+        Como los grupos phi, la reensambladura completa pliega al
+        nombre del grupo (el resultado de la llamada); el grupo
+        primario (registro de menor offset) es el resultado impreso.
+        """
+        self._phi_output_ids = {phi.output_value for phi in self._phis}
+        byte_register = getattr(self.renderer, "byte_register", {})
+        slice_children: dict[int, list[int]] = {}
+        for value in self.ssa.values:
+            if value.kind == "slice" and value.source is not None:
+                slice_children.setdefault(value.source, []).append(
+                    value.identifier
+                )
+
+        def _group_used(group: dict) -> bool:
+            seen: set[int] = set()
+            stack = list(group["bytes"])
+            while stack:
+                vid = stack.pop()
+                if vid in seen:
+                    continue
+                seen.add(vid)
+                if vid in self._uses or vid in self._return_uses:
+                    return True
+                stack.extend(slice_children.get(vid, ()))
+            return False
+
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if operation.opcode not in {"CALL", "CALLIND"}:
+                    continue
+                pieces = [
+                    vid
+                    for vid in (operation.call_effect_values or ())
+                    if self.ssa.value(vid).kind == "call_return"
+                ]
+                if not pieces:
+                    continue
+                by_register: dict[str, list[int]] = {}
+                for vid in pieces:
+                    value = self.ssa.value(vid)
+                    if value.storage is None or value.storage.space != "register":
+                        continue
+                    mapping = byte_register.get(value.storage.offset)
+                    reg_name = mapping[0] if mapping is not None else ""
+                    by_register.setdefault(reg_name, []).append(vid)
+                op_groups: list[dict] = []
+                for _reg_name, vids in by_register.items():
+                    vids.sort(key=lambda vid: self.ssa.value(vid).storage.offset)
+                    offsets = [
+                        self.ssa.value(v).storage.offset for v in vids
+                    ]
+                    if offsets != list(
+                        range(offsets[0], offsets[0] + len(offsets))
+                    ):
+                        continue
+                    group = {
+                        "name": self._resolve_alias(
+                            self.renderer.name_of(vids[0])
+                        ),
+                        "bytes": tuple(vids),
+                        "offset": offsets[0],
+                        "size_bits": 8 * len(vids),
+                        "incoming": (),
+                    }
+                    group["used"] = _group_used(group)
+                    self._call_groups.append(group)
+                    for vid in vids:
+                        self._call_group_of_byte[vid] = group
+                    op_groups.append(group)
+                if op_groups:
+                    self._call_primary_by_op[operation.index] = min(
+                        op_groups, key=lambda g: g["offset"]
+                    )
+
     def _phi_param_coalescible(
         self, group, pos_a: int, guard_block_id: int, param_name: str
     ) -> bool:
@@ -2430,7 +2530,7 @@ class ArmArtifactsBuilder:
         group = next(
             (
                 g
-                for g in self._phi_groups
+                for g in self._phi_groups + self._call_groups
                 if g["name"] == name or g.get("internal_name") == name
             ),
             None,
@@ -2464,7 +2564,7 @@ class ArmArtifactsBuilder:
         El orden es el del heritage (orden de bloques de `self._phis`),
         que es el orden de creacion de los varnodes de Ghidra.
         """
-        for group in self._phi_groups:
+        for group in self._phi_groups + self._call_groups:
             internal = group["name"]
             group["internal_name"] = internal
             group["name"] = self._assign_local_display(
@@ -2498,6 +2598,12 @@ class ArmArtifactsBuilder:
             )
         if value_id in self._phi_group_of_byte:
             group = self._phi_group_of_byte[value_id]
+            offset = 0
+            if value.storage is not None:
+                offset = value.storage.offset - group["offset"]
+            return _extract(_var(group["name"], group["size_bits"]), offset, bits)
+        if value_id in self._call_group_of_byte:
+            group = self._call_group_of_byte[value_id]
             offset = 0
             if value.storage is not None:
                 offset = value.storage.offset - group["offset"]
@@ -2551,6 +2657,10 @@ class ArmArtifactsBuilder:
         run = self._phi_run_expr(ids)
         if run is not None:
             return run
+        if ids:
+            call_group = self._call_group_of_byte.get(ids[0])
+            if call_group is not None and tuple(ids) == call_group["bytes"]:
+                return _var(call_group["name"], call_group["size_bits"])
         first = self.ssa.value(ids[0])
         if first.kind == "slice":
             source = self.ssa.value(first.source)
@@ -3275,6 +3385,35 @@ class ArmArtifactsBuilder:
     def _append_statement(self, block_lines: list, address: int, text: str) -> None:
         block_lines.append(f"/* {address:#x} */ {text}")
 
+    def _call_slot_defined(self, value_ids) -> bool:
+        """True si el varnode actual del slot esta escrito en el caller.
+
+        Verdad Ghidra 12.2: en `call_ext` se imprime `ext_fn()` sin
+        argumentos pese al prototipo `long ext_fn(long)`, porque ningun
+        registro de argumento fue escrito antes del `bl`; en `call_fp`
+        el `mov x0, x1` previo si es argumento.  Un slot cuyo valor solo
+        desciende de snapshots de entrada no cuenta.
+        """
+        for value_id in value_ids:
+            root_id = value_id
+            seen: set[int] = set()
+            while root_id not in seen:
+                seen.add(root_id)
+                value = self.ssa.value(root_id)
+                if value.kind == "slice" and value.source is not None:
+                    root_id = value.source
+                    continue
+                break
+            if (
+                root_id in self._defs
+                or root_id in self._phi_output_ids
+                or root_id in self._call_group_of_byte
+            ):
+                return True
+            if self.ssa.value(root_id).kind not in {"input", "memory_input"}:
+                return True
+        return False
+
     def _call_statement(self, operation, block_lines: list, records: list) -> None:
         opcode = operation.opcode
         inputs = operation.inputs
@@ -3305,7 +3444,7 @@ class ArmArtifactsBuilder:
                 target_text = f"sub_{int(operand.constant or 0):X}"
         arguments: list[_Expr] = []
         for _name, value_ids in getattr(operation, "call_argument_values", ()) or ():
-            if value_ids:
+            if value_ids and self._call_slot_defined(value_ids):
                 arguments.append(self._pieces_expr(value_ids, self.bits))
         result = None
         result_name = None
@@ -3314,6 +3453,11 @@ class ArmArtifactsBuilder:
                 self.renderer.name_of(operation.output_value)
             )
             result = _Expr("var", result_name, (), self.bits)
+        elif operation.index in self._call_primary_by_op:
+            group = self._call_primary_by_op[operation.index]
+            if group.get("used"):
+                result_name = group["name"]
+                result = _Expr("var", result_name, (), group["size_bits"])
         no_return = False
         if target_address is not None:
             target_function = self.analyzer.functions.get(target_address)
@@ -4635,8 +4779,8 @@ class ArmArtifactsBuilder:
                         block_lines.append(f"{group['name']} = phi({rendered});")
                 for operation in ssa_block.operations:
                     self._operation_lines(operation, block_lines, call_records)
-            if call_records:
-                self.calls.setdefault(start, []).extend(call_records)
+            for record in call_records:
+                self.calls.setdefault(record.address, []).append(record)
             # Init de entrada y asignacion de retroceso de los phis de
             # bucle cuyo bloque (entrada o latch) es este.
             block_ids_here = {b.identifier for b in ssa_blocks}
@@ -4657,7 +4801,17 @@ class ArmArtifactsBuilder:
                 # nested_if): Ghidra lo marca implied y no lo materializa
                 # (`return param_3 + lVar2;`), aunque su uso llegue por
                 # el COPY del snapshot y no cuente para ActionMarkImplied.
-                block_lines = _fold_float_single_use_return(block_lines)
+                # Los resultados de llamada nunca se pliegan al return:
+                # Ghidra imprime la llamada como statement siempre
+                # (`lVar1 = ext_fn(); return lVar1 + 1;`).
+                block_lines = _fold_float_single_use_return(
+                    block_lines,
+                    frozenset(
+                        str(record.result.value)
+                        for record in call_records
+                        if record.result is not None
+                    ),
+                )
             body.extend(block_lines)
             self._block_terminator(ssa_blocks, body, block_starts, next_start)
             statements_by_block[start] = [
@@ -4886,7 +5040,7 @@ class ArmArtifactsBuilder:
         group = next(
             (
                 g
-                for g in self._phi_groups
+                for g in self._phi_groups + self._call_groups
                 if g["name"] in {name, internal}
                 or g.get("internal_name") == internal
             ),
@@ -4957,6 +5111,11 @@ class ArmArtifactsBuilder:
             used.update(token.findall(text))
         widths: dict[str, int] = {}
         for group in self._phi_groups:
+            if group["name"] in used and group["name"] not in declared:
+                widths[group["name"]] = max(
+                    widths.get(group["name"], 0), group["size_bits"]
+                )
+        for group in self._call_groups:
             if group["name"] in used and group["name"] not in declared:
                 widths[group["name"]] = max(
                     widths.get(group["name"], 0), group["size_bits"]
