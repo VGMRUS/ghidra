@@ -1144,6 +1144,43 @@ def _integer_register_parameters(
                 width = slot_bytes
             unsigned = _value_is_unsigned(ssa, value_ids, defs_by_output)
             slot_type = _signed_type_name(width, not unsigned)
+            if width >= 8 and ssa is not None and value_ids:
+                # Estrechado a la primera lectura semantica: si el primer
+                # uso no-COPY del slot lee menos bytes que el registro
+                # (p. ej. el `smull x8,w0,w8` de divconst frente al
+                # `add x8,x0,...` posterior, cuyo resultado solo se
+                # consume truncado a 32 bits), DataTypeAnalysis tipa el
+                # parametro al ancho de esa lectura (`int param_1`),
+                # aunque la cobertura por bytes sea de 8.  Las lecturas
+                # posteriores mas anchas no ensanchan: sus bytes altos
+                # mueren en la truncacion siguiente.
+                direct_ops = []
+                seen_ops = set()
+                for value_id in value_ids:
+                    for user_op in ssa_users.get(value_id, ()):
+                        op_index = getattr(user_op, "index", None)
+                        if op_index is None or op_index in seen_ops:
+                            continue
+                        seen_ops.add(op_index)
+                        direct_ops.append(user_op)
+                for user_op in sorted(direct_ops, key=lambda item: item.index):
+                    if user_op.opcode in {
+                        "COPY",
+                        "SUBPIECE",
+                        "RETURN",
+                        "IMARK",
+                    }:
+                        continue
+                    read_sizes = [
+                        operand.size_bits
+                        for operand in user_op.inputs
+                        if operand.size_bits
+                        and value_ids.intersection(operand.values)
+                    ]
+                    if read_sizes and min(read_sizes) // 8 < width:
+                        width = min(read_sizes) // 8
+                        slot_type = _signed_type_name(width, not unsigned)
+                    break
             if width >= 8 and users and users <= {"LZCOUNT", "POPCOUNT"}:
                 # Solo consumidores de conteo de bits: sin evidencia de
                 # signo en ninguna aritmetica, Ghidra deja el parametro
