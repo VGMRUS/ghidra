@@ -2397,7 +2397,7 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   agrupado por bloques maquina del builder. Pendiente de evidencia
   (con Ghidra en vivo) antes de tocar el agrupado.
 
-## Hora ARM 6 (incs. 1-5)
+## Hora ARM 6 (incs. 1-7)
 
 Objetivo fijado tras la pregunta de brecha: portar las capas que
 separan ARM de x86 (desacople signo-store/firma, tabla de punteros de
@@ -2450,11 +2450,26 @@ ARM y suite completa contra la baseline 656P/23F).
   memset_fwd pasa de undefined16 a undefined8; el `undefined1`
   exacto exige la semantica del `dup` (su modelo pcode no extrae el
   byte), de backlog.  Neutro en el censo.
-- Censo ARM al inc. 5: 25/47 exactas, 36/47 firmas, 26/47 cuerpos
+- Inc. 6: igualdad contra INT_ZEXT tipa unsigned.  En
+  `_pointer_pointee_type`, los compares de solo igualdad tras un
+  ZEXT (sin SEXT) devuelven el pointee sin signo (`byte *` en
+  strchr2, antes `char *`).  En `_value_is_unsigned`, un
+  INT_EQUAL/NOTEQUAL directo o un compare por resta (SUB + flags,
+  el patron pypcode de `cmp`) contra un valor derivado de INT_ZEXT
+  --siguiendo COPYs, slices y phis de bucle-- marca sin signo
+  (`uint param_2`).
+- Inc. 7: retorno puntero.  `_infer_return_type` recibe los tipos
+  de los specs de parametro y, si todo valor devuelto deriva
+  (COPY/phi/slices/aritmetica con constante) de un unico parametro
+  puntero o es constante cero, devuelve ese puntero (union de
+  varnodes): firma exacta de strchr2 (`byte *` retorno), inc. 6 le
+  habia dado pointee y param.
+- Censo ARM al inc. 7: 25/47 exactas, 37/47 firmas, 26/47 cuerpos
   (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
   i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
   signum, clz2, bswap32, clampi, absdiff, early_ret, divconst,
-  storefields, loadfields, call_ext; cuerpo OK ademas: mkpair).
+  storefields, loadfields, call_ext; cuerpo OK ademas: mkpair;
+  firma OK ademas: call_fp, strchr2).
   Suite identica a la baseline en cada incremento; ARM: 144 passed.
   Los batches b1-b8 no se re-ejecutaron en esta instancia (sus
   comparadores y binarios vivian en /tmp): la red es censo + tests.
@@ -2471,7 +2486,7 @@ ARM y suite completa contra la baseline 656P/23F).
   de int* no tiene senal en el pcode (ldaxr/stlxr + add identicos
   para signed/unsigned); (h) bitmask: patron BFI de 4 instrucciones;
   (i) tail_wrap: Ghidra despliega ext_fn tras el tail-branch
-  (inlining interprocedural que mini no hace); (j) strchr2:
-  `byte *`/`uint` por compares de igualdad tras ZEXT (la rama de
-  compare de `_pointer_pointee_type` devuelve siempre firmado);
-  (k) popcnt `for` sigue sin evidencia nueva (slot b de la hora 5).
+  (inlining interprocedural que mini no hace); (j) strchr2: solo el
+  cuerpo (goto/do-while frente a estructurado; la firma ya es
+  exacta tras los incs. 6-7); (k) popcnt `for` sigue sin evidencia
+  nueva (slot b de la hora 5).
