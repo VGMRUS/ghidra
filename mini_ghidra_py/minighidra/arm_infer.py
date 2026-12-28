@@ -1547,6 +1547,21 @@ def _integer_register_parameters(
                         ssa, value_ids, ssa_users, direct_load
                     )
                     slot_type = f"{pointee or f'undefined{direct_load}'} *"
+        if (
+            ssa is not None
+            and value_ids
+            and locals().get("width", slot_bytes) < slot_bytes
+            and "slot_type" in locals()
+            and not slot_type.endswith(" *")
+            and not slot_type.startswith("undefined")
+            and _param_cover_widened_undefined(
+                ssa, ssa_users, value_ids, slot_bytes * 8
+            )
+        ):
+            # Cover disjunta mayor que la pieza leida: el parametro se
+            # tipa con el rango del registro (`undefined8` en bitmask),
+            # no con el ancho de las lecturas tipadas.
+            slot_type = f"undefined{slot_bytes}"
         if ssa is not None and value_ids and "CALLIND" in users:
             # El slot alimenta el blanco de una llamada indirecta:
             # Ghidra lo tipa `code *` (verdad 12.2: `code *param_1`
@@ -2227,6 +2242,125 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
     if has_zext and terminals - {"STORE", "RETURN"}:
         return _POINTEE_UNSIGNED[width_bytes]
     return None
+
+
+def _param_cover_widened_undefined(ssa, users, value_ids, reg_bits) -> bool:
+    """True si el cover del parametro cubre el registro entero.
+
+    Espejo acotado de `ActionInputPrototype` (coreaction.cc:5073) con
+    `findDisjointCover` (funcdata_varnode.cc:1643): cuando los
+    resultados de las lecturas del parametro se ensanchan al ancho del
+    registro (INT_ZEXT/INT_SEXT) y los valores anchos solo se consumen
+    recortados (COPY/SUBPIECE hacia ops de computo, nunca a ancho
+    completo ni solo hacia el RETURN), el rango disjunto del cover
+    supera a la pieza leida y el trial se tipa `undefinedN` del
+    registro (bitmask: lecturas w32 ensanchadas a x64 en la cadena
+    BFI -> `undefined8 param_1`, pese a los usos unsigned).
+    """
+
+    def op_users(vid):
+        return [
+            u
+            for u in users.get(vid, ())
+            if hasattr(u, "opcode") and hasattr(u, "output_value")
+        ]
+
+    def slice_children(vid):
+        return [
+            u.identifier
+            for u in users.get(vid, ())
+            if hasattr(u, "identifier") and hasattr(u, "source")
+        ]
+
+    consumers: set[int] = set()
+    widened_direct = False
+    seen = set(value_ids)
+    stack = list(value_ids)
+    while stack:
+        current = stack.pop()
+        for user in op_users(current):
+            if user.opcode in {"INT_ZEXT", "INT_SEXT"}:
+                widened_direct = True
+                continue
+            if (
+                user.opcode in {"COPY", "SUBPIECE"}
+                and user.output_value is not None
+                and user.output_value not in seen
+            ):
+                seen.add(user.output_value)
+                stack.append(user.output_value)
+                continue
+            if user.opcode == "RETURN" or user.output_value is None:
+                continue
+            consumers.add(user.output_value)
+            consumers.update(user.output_parts or ())
+    if widened_direct or not consumers:
+        return False
+    wide: set[int] = set()
+    seen2 = set(consumers)
+    stack = list(consumers)
+    while stack:
+        current = stack.pop()
+        for user in users.get(current, ()):
+            if hasattr(user, "identifier") and hasattr(user, "source"):
+                if user.identifier not in seen2:
+                    seen2.add(user.identifier)
+                    stack.append(user.identifier)
+                continue
+            if (
+                hasattr(user, "opcode")
+                and hasattr(user, "output_value")
+                and user.output_value is not None
+            ):
+                if user.opcode in {"COPY", "SUBPIECE"}:
+                    if user.output_value not in seen2:
+                        seen2.add(user.output_value)
+                        stack.append(user.output_value)
+                elif user.opcode in {"INT_ZEXT", "INT_SEXT"}:
+                    out = user.output_value
+                    value = ssa.value(out)
+                    if value is not None and (value.size_bits or 0) >= reg_bits:
+                        wide.add(out)
+                    if out not in seen2:
+                        seen2.add(out)
+                        stack.append(out)
+    if not wide:
+        return False
+    wide_all = set(wide)
+    stack = list(wide)
+    while stack:
+        current = stack.pop()
+        for child in slice_children(current):
+            if child not in wide_all:
+                wide_all.add(child)
+                stack.append(child)
+    passthrough: set[int] = set()
+    for wid in wide_all:
+        for user in op_users(wid):
+            if user.opcode not in {"COPY", "SUBPIECE"}:
+                return False
+            if user.output_value is not None:
+                passthrough.add(user.output_value)
+    seen3 = set(passthrough)
+    stack = list(passthrough)
+    while stack:
+        current = stack.pop()
+        for child in slice_children(current):
+            if child not in seen3:
+                seen3.add(child)
+                stack.append(child)
+        for user in op_users(current):
+            if (
+                user.opcode in {"COPY", "SUBPIECE"}
+                and user.output_value is not None
+                and user.output_value not in seen3
+            ):
+                seen3.add(user.output_value)
+                stack.append(user.output_value)
+                continue
+            if user.opcode != "RETURN":
+                return True
+    return False
 
 
 def _direct_store_bytes(ssa: SSAFunction, value_ids: set[int], users: dict[int, list]) -> int | None:
