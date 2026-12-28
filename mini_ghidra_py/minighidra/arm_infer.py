@@ -647,6 +647,29 @@ def _store_only_width(ssa, span, input_bytes, users) -> int | None:
     ]
     if not byte_ids:
         return None
+    def _snapshot_dead(value_id: int, seen: frozenset) -> bool:
+        # True si el valor solo muere en copias de snapshot (flags NZCV
+        # de pypcode sin uso semantico: ninguna rama llega a un STORE,
+        # RETURN o a un op con significado).
+        if value_id in seen:
+            return True
+        seen = seen | {value_id}
+        for user in users.get(value_id, ()):
+            if hasattr(user, "source") and hasattr(user, "identifier"):
+                if not _snapshot_dead(user.identifier, seen):
+                    return False
+            elif getattr(user, "opcode", None) in {
+                "COPY",
+                "SUBPIECE",
+                "INT_ZEXT",
+                "INT_SEXT",
+            } and user.output_value is not None:
+                if not _snapshot_dead(user.output_value, seen):
+                    return False
+            else:
+                return False
+        return True
+
     widths: set[int] = set()
     for start in byte_ids:
         stack = [start]
@@ -673,6 +696,42 @@ def _store_only_width(ssa, span, input_bytes, users) -> int | None:
                     # SUBPIECE es la extraccion al ancho del store
                     # (`strb` trunca w1 a su byte bajo via SUBPIECE).
                     stack.append(user.output_value)
+                elif getattr(user, "opcode", None) in {
+                    "INT_ADD",
+                    "INT_SUB",
+                    "INT_MULT",
+                    "INT_2COMP",
+                    "INT_NEGATE",
+                    "INT_CARRY",
+                    "INT_SCARRY",
+                    "INT_SBORROW",
+                    "INT_ZEXT",
+                    "INT_SEXT",
+                } and user.output_value is not None:
+                    # Aritmetica simple (y flags NZCV del snapshot, cuyos
+                    # outputs mueren en copias de snapshot) camino al
+                    # STORE: el valor no escapa a ningun uso semantico
+                    # adicional (`add w8,w1,#1; strh w8,[x0,#0x10]` con el
+                    # `str w1,[x0]` directo -> `undefined4 param_2`).
+                    stack.append(user.output_value)
+                elif getattr(user, "opcode", None) in {
+                    "INT_EQUAL",
+                    "INT_NOTEQUAL",
+                    "INT_LESS",
+                    "INT_SLESS",
+                    "INT_LESSEQUAL",
+                    "INT_SLESSEQUAL",
+                    "INT_GREATER",
+                    "INT_SGREATER",
+                } and user.output_value is not None and _snapshot_dead(
+                    user.output_value, frozenset()
+                ):
+                    # Compare de flags (resultflags del ADD) cuyo output
+                    # solo muere en el snapshot NZCV: plomeria sin uso
+                    # semantico, no aborta el rastreo al STORE.  Un
+                    # compare con uso real (condicion, retorno) no es
+                    # snapshot-dead y sigue abortando via el else.
+                    continue
                 else:
                     return None
         if not reached_store:

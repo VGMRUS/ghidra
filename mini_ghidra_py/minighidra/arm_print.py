@@ -3405,7 +3405,7 @@ class ArmArtifactsBuilder:
                     store_type = "undefined4"
                 else:
                     store_type = "undefined8"
-                if self._expr_is_signed(value):
+                if self._store_value_signed(value, store_bits):
                     # Valor con signo (p.ej. trunc de un `int`): Ghidra
                     # tipa el destino con el nombre con signo
                     # (`*(short *)(param_1 + 4) = (short)param_2 + 1`,
@@ -3523,6 +3523,48 @@ class ArmArtifactsBuilder:
                 }
             stack.extend(expr.args or ())
         return False
+
+    def _store_value_signed(self, expression: _Expr, store_bits: int) -> bool:
+        """Signo del valor almacenado, desacoplado del tipo de la firma.
+
+        El tipo del parametro (``undefined4`` en storefields) es el del
+        HighVariable; el tipo del varnode almacenado sale de la
+        propagacion de `TypeOpSubpiece::propagateType` (typeop.cc:2291):
+        truncar un entero (salida de un ADD tipado `int`) a 2 bytes da
+        `short` aunque el parametro sea `undefined4`.  Si el primer var
+        del arbol no tiene signo ni lo niega (tipo `undefinedN`) y el
+        arbol contiene una truncacion, el store se tipa con signo.  Un
+        primer var con tipo sin signo explicito (``uint``/``ulong``)
+        conserva el cast sin signo.
+        """
+        if self._expr_is_signed(expression):
+            return True
+        type_map = self._variable_type_map()
+        stack = [expression]
+        first_var_type = None
+        has_trunc = False
+        while stack:
+            expr = stack.pop()
+            if expr is None or expr.kind == "load":
+                continue
+            if expr.kind == "var" and first_var_type is None:
+                first_var_type = type_map.get(str(expr.value))
+            elif expr.kind == "trunc":
+                has_trunc = True
+            stack.extend(expr.args or ())
+        if not has_trunc or first_var_type is None:
+            return False
+        first_type = str(first_var_type)
+        if not first_type.startswith("undefined"):
+            return False
+        try:
+            first_bits = int(first_type.removeprefix("undefined")) * 8
+        except ValueError:
+            return False
+        # Solo si el var es mas ancho que el store (truncacion real):
+        # un parametro ya estrechado al ancho del store (`undefined1`
+        # con `strb`) se imprime sin cast ni tipo con signo.
+        return first_bits > store_bits
 
     def _store_signed_cast(self, value: _Expr, store_bits: int) -> _Expr:
         """Cast con signo del valor almacenado, empujado a traves de un
