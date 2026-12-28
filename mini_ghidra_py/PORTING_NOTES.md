@@ -3048,3 +3048,25 @@ Pendiente: puntos de corte del pretty-printer a ancho 100 (Ghidra corta
 tras `CONCAT13(`, tras `CONCAT13(param_2` y antes de los paréntesis de
 cierre según el caso; mini corta menos). `memcpy_fwd`: split de loads de
 128b, copia `uVar8 = uVar2;` y numeración.
+
+## Inc.46 — torres CONCAT como llamadas reales en la ruta PrintC (41/47)
+
+`memset_fwd` pasa a exacta (censo **41/47**, firmas 47/47; suite idéntica
+23/658/288). Los 3 cortes de wrap restantes se resolvieron imprimiendo la
+torre como lo que es en upstream — una cadena de llamadas
+`TypeOpPiece`/`CONCAT{hi}{lo}` (typeop.cc) — en vez de texto opaque:
+
+- `arm_print._render_expr` registra la torre en `render_catalog` (antes el
+  texto no tenía entrada y `_expr_from_text` caía a opaque).
+- El conversor de `printdoc` convierte una torre pura de bytes
+  (`_byte_tower_shape`, espejo de `_render_concat_tower`) en nodo
+  `func` `CONCAT{hi}{lo}` recursivo; el resto de CONCAT sigue el camino
+  or-tree de siempre. Los breaks pasan a ser los de postsurround de
+  upstream (tras `CONCAT13(`, tras `CONCAT13(param_2`, antes de
+  `,CONCAT12` y de los paréntesis de cierre).
+- `_statement` reclasifica `*ptr = CONCAT...;` como `assign` (antes `raw`,
+  ininterrumpible) cuando el RHS resuelve a un func CONCAT.
+
+Pendientes: `memcpy_fwd` (split de loads de 128b en temporales
+`undefined8`, copia `uVar8 = uVar2;`, numeración desplazada) y las NEON
+(`arrsum`, `dotp`, `fsum`, `arrmax`, `u16sum`).

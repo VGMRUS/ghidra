@@ -5449,6 +5449,14 @@ class ArmArtifactsBuilder:
         if expression.kind == "concat":
             tower = self._render_concat_tower(expression)
             if tower is not None:
+                # La ruta PrintC re-asocia el texto con el arbol via el
+                # catalogo: la torre se imprime como llamada CONCAT
+                # anidada (typeop.cc TypeOpPiece), con sus breaks.
+                _catalog = getattr(
+                    getattr(self, "engine", None), "_render_catalog", None
+                )
+                if _catalog is not None:
+                    _catalog.setdefault(tower, expression)
                 return tower
         if expression.kind == "pcode_builtin" and expression.value in {
             "lzcount",

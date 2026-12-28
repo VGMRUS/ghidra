@@ -829,6 +829,29 @@ _FP_CONDITION_FORMS = {
 }
 
 
+def _byte_tower_shape(node):
+    """(hi, lo, total_bits, lo_bits) si `node` es un concat en torre
+    pura de bytes (hi de 8 bits, lo recursivamente torre u hoja de
+    8 bits), espejo de `_render_concat_tower` de la capa ARM."""
+    if getattr(node, "kind", None) != "concat":
+        return None
+    _args = getattr(node, "args", ()) or ()
+    if len(_args) != 2:
+        return None
+    hi, lo = _args
+    if (getattr(hi, "bits", 0) or 0) != 8:
+        return None
+    lo_bits = int(getattr(node, "value", 0) or 0)
+    if (getattr(lo, "bits", 0) or 0) != lo_bits:
+        return None
+    total = 8 + lo_bits
+    if getattr(node, "bits", None) and int(node.bits) != total:
+        return None
+    if lo_bits != 8 and _byte_tower_shape(lo) is None:
+        return None
+    return (hi, lo, total, lo_bits)
+
+
 class ExpressionConverter:
     """Convert backend ``_Expr`` nodes into normalized :class:`PrintExpr`."""
 
@@ -1871,6 +1894,22 @@ class ExpressionConverter:
             if form is not None and len(converted) == 2:
                 return self._fp_condition(form, converted, op)
         if kind == "concat":
+            # Torre pura de bytes (dup NEON): TypeOpPiece se imprime como
+            # llamada anidada `CONCAT{hi}{lo}(...)` (typeop.cc), con los
+            # breaks de postsurround de upstream, no como or-tree.
+            _tower = _byte_tower_shape(expr)
+            if _tower is not None:
+                _hi_node, _lo_node, _total, _lo_bits = _tower
+                return self._func(
+                    f"CONCAT1{_lo_bits // 8}",
+                    (
+                        self.convert(_hi_node, op),
+                        self.convert(_lo_node, op),
+                    ),
+                    self.resolver.integer(_total, False),
+                    op,
+                    bits=_total,
+                )
             # CPUI_PIECE: the backend widens the high part and ors the low part
             # in; both operands become real tokens instead of one opaque blob.
             converted = tuple(self.convert(arg, op) for arg in args)
@@ -1962,6 +2001,7 @@ _ASSIGN_RE = re.compile(
     r"^(?P<dst>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*"
     r"|->[A-Za-z_][A-Za-z0-9_]*|\[[^\]]*\])*) = (?P<rhs>.+);$"
 )
+_DEREF_ASSIGN_RE = re.compile(r"^(?P<lhs>\*.+) = (?P<rhs>.+);$")
 
 
 def split_arguments(text: str) -> list[str]:
@@ -2232,6 +2272,26 @@ class DocumentBuilder:
                 out_name=name,
                 expression=self._expr_from_text(assignment.group("rhs"), op),
             )
+
+        deref_assign = _DEREF_ASSIGN_RE.match(text)
+        if deref_assign is not None:
+            # Store por deref con RHS torre CONCAT: misma ruta assign
+            # que `puVar4[-2] = ...` (la torre va como llamada real,
+            # no como texto raw ininterrumpible).
+            rhs_expr = self._expr_from_text(deref_assign.group("rhs"), op)
+            if rhs_expr.kind == "func" and str(rhs_expr.name or "").startswith(
+                "CONCAT"
+            ):
+                name = deref_assign.group("lhs")
+                symbol = self.symbols.lookup(name) or self.symbols.anonymous(name)
+                return PrintStatement(
+                    kind="assign",
+                    op=op,
+                    text=text,
+                    out_symbol=symbol,
+                    out_name=name,
+                    expression=rhs_expr,
+                )
 
         if _IF_BLOCK_RE.match(text):
             return PrintStatement(kind="if_block", op=op, text=text)
