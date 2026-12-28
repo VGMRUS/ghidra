@@ -2598,6 +2598,14 @@ ARM y suite completa contra la baseline 656P/23F).
   strchr2 `byte *` intacto).  Firmas 42/47 (atomic_add y
   memset_fwd nuevas); exactas/cuerpos y suite sin cambios
   (29/47, 30/47; 658P/23F/288).
+- Inc. 17: seguimiento de thunks ARM en `print_function` (modo
+  texto): una funcion cuya unica instruccion es una rama
+  incondicional a otra funcion (`b ext_fn`) imprime el cuerpo del
+  destino con la firma propia (con renombre posicional de
+  parametros si difieren), con tope de profundidad 8 para cadenas
+  y ciclos; markup/packed y x86 conservan la ruta normal.
+  tail_wrap pasa a exacta (30/47 exactas, 31/47 cuerpos; suite
+  identica 658P/23F/288).
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini); (b) DCE fino de mkpair (ver

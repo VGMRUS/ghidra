@@ -2527,6 +2527,8 @@ class Analyzer:
         labels: str = "goto",
         for_loops: bool = True,
         packed: bool = False,
+        _follow_thunks: bool = True,
+        _thunk_depth: int = 0,
     ) -> str | bytes:
         """Emit a whole function through the ported Ghidra printing engine.
 
@@ -2558,6 +2560,102 @@ class Analyzer:
             raise NotImplementedError(
                 f"La impresión de {self.image.architecture} todavía no está portada."
             )
+        # Thunks ARM de una sola rama (`b ext_fn`): Ghidra sigue el
+        # thunk y despliega el cuerpo del destino con la firma propia
+        # (`long tail_wrap(long param_1) { return param_1 * 3 + 1; }`,
+        # verdad Ghidra 12.2), no una llamada `return ext_fn();`.
+        # Solo en modo texto; las cadenas siguen el thunk con tope de
+        # profundidad y los ciclos caen en la ruta normal.
+        if (
+            _follow_thunks
+            and _thunk_depth < 8
+            and not markup
+            and not packed
+            and self.image.architecture
+            in {"arm", "arm_be", "arm_thumb", "arm_thumb_be", "aarch64", "aarch64_be"}
+        ):
+            _fn = function
+            if isinstance(_fn, int):
+                _fn = self.functions.get(_fn)
+            if _fn is not None:
+                _ins = list(getattr(_fn, "instructions", ()) or ())
+                if (
+                    len(_ins) == 1
+                    and _ins[0].is_jump
+                    and not _ins[0].is_conditional_jump
+                    and not _ins[0].is_call
+                    and not _ins[0].is_return
+                    and _ins[0].branch_target is not None
+                    and _ins[0].branch_target != _fn.address
+                ):
+                    _target = self.functions.get(_ins[0].branch_target)
+                    if _target is not None:
+                        _own_text = self.print_function(
+                            _fn,
+                            document=document,
+                            max_line_size=max_line_size,
+                            indent_increment=indent_increment,
+                            flat=flat,
+                            comment_style=comment_style,
+                            integer_format=integer_format,
+                            casts=casts,
+                            convention=convention,
+                            brace=brace,
+                            labels=labels,
+                            for_loops=for_loops,
+                            _follow_thunks=False,
+                        )
+                        _target_text = self.print_function(
+                            _target,
+                            document=document,
+                            max_line_size=max_line_size,
+                            indent_increment=indent_increment,
+                            flat=flat,
+                            comment_style=comment_style,
+                            integer_format=integer_format,
+                            casts=casts,
+                            convention=convention,
+                            brace=brace,
+                            labels=labels,
+                            for_loops=for_loops,
+                            _thunk_depth=_thunk_depth + 1,
+                        )
+                        if isinstance(_own_text, str) and isinstance(
+                            _target_text, str
+                        ):
+                            _own_brace = _own_text.find("{\n")
+                            _target_brace = _target_text.find("{\n")
+                            if _own_brace >= 0 and _target_brace >= 0:
+                                _body = _target_text[_target_brace:]
+                                try:
+                                    _own_sig = self.infer_prototype(_fn)
+                                    _target_sig = self.infer_prototype(_target)
+                                    _rename = {
+                                        _tp.name: _op.name
+                                        for _op, _tp in zip(
+                                            _own_sig.parameters,
+                                            _target_sig.parameters,
+                                        )
+                                        if _tp.name != _op.name
+                                    }
+                                except Exception:
+                                    _rename = {}
+                                if _rename:
+                                    import re as _re
+
+                                    _body = _re.sub(
+                                        r"\b("
+                                        + "|".join(
+                                            _re.escape(k)
+                                            for k in sorted(
+                                                _rename, key=len, reverse=True
+                                            )
+                                        )
+                                        + r")\b",
+                                        lambda m: _rename[m.group(1)],
+                                        _body,
+                                    )
+                                return _own_text[:_own_brace] + _body
         import io
 
         from .decompiler import SemanticDecompiler
