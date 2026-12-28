@@ -3104,3 +3104,57 @@ va antes del LOAD.
   (`puVar3` en x8 antes que `puVar6` en x10), sin tocar el resto.
 
 Pendientes: las NEON (`arrsum`, `dotp`, `fsum`, `arrmax`, `u16sum`).
+
+## Inc. 48–50 — fsum exacta (43/47)
+
+Objetivo del tramo: 43/47 manteniendo 42/47 y la suite en baseline
+(23/658/288). Cambios en `arm_print.py`:
+
+- Signo residual en `_local_decl_type`: un local cuyo productor es
+  `input − X` con `X` alcanzando un `INT_AND` directo o vía phis de
+  unión se declara `long` (`lVar5` en fsum) sin tocar los contadores
+  de memcpy/memset. La expansión por phis en `_producer_signedness`
+  se probó antes y se revirtió: rompía ambos contadores (42→40).
+- Punteros a float: `_float_pointer_internals` en
+  `_detect_pointer_locals` + `float *`/`pfVar` en `_local_decl_type`,
+  `_local_kind` y `_pointer_rewrite_line` (cola escalar de fsum:
+  `pfVar7 = (float *)(param_1 + uVar4 * 4)`).
+- Lane-split de cargas vectoriales (`_collect_lane_split`,
+  `_assign_lane_temps`, `_lane_root_offset`, `_lane_pieces_expr`):
+  par de LOAD128 en el mismo bloque e instrucción, misma base raíz
+  con `_pointer_info==8` y offsets a 16B, cuyos usos son solo
+  COPYs de lane y `FLOAT_ADD` en el slot 1 (las 8 lanes). Es el
+  `ldp q1,q2,[x9,#-0x10]` de fsum leído como 4 cargas de 8B:
+  addrtemps de puntero antes de `_rename_phi_groups` (display vía
+  `_assign_local_display`, tipo `undefined8 *`), temporal
+  `undefined8` de la mitad baja de la 2ª carga tras la numeración
+  (`uVar10`), cadena `FLOAT_ADD` + COPYs de lane marcados
+  `_implied`, grupos 128b/64b/lane-copy suprimidos y acumuladores
+  32b de mismo storage fusionados por la fuerza. Intercept en
+  `_operation_lines` (rol 1: `addr_lo=*lo; addr_hi=*hi;`; rol 2:
+  `addr_hi2=*hi; temp=*lo;`). Overrides de numeración (`first_byte`
+  = vid definidor, emula el seqnum de `VarnodeCompareLocDef`) y de
+  bloque de entrada al bloque de la op definidora (el `movi d0,0`
+  va en su propio bloque: `fVar9 = 0.0`, con la constante renderizada
+  `0.0` para grupos declarados float vía `_group_entry_text`).
+  `_lane_pieces_expr` imprime los lanes como `(float)*p` /
+  `(float)((ulong)*p >> 0x20)`.
+- Entradas de bucle: una entrada cuyo op definidor es COPY en un
+  bloque join distinto del bloque de entrada se imprime tras las
+  definiciones aritméticas (el `SUB` de `lVar5` antes que el CAST de
+  `pfVar7` en el preheader de la cola; el orden por dirección solo
+  conservaba 42/47). Retrocesos dependientes del latch: quien lee
+  `*P` va antes que el bump `P = P + c` solo si el LOAD usa el
+  puntero viejo (la raíz de su dirección es un byte del phi); si la
+  dirección es la salida del bump, manda el orden natural
+  (strchr2: `param_1 = param_1 + 1; uVar1 = (uint)*param_1;`).
+- Elisión de casts: el cast a `ulong` bajo un shift se conserva
+  sobre LOADs y sobre variables declaradas `undefinedN` (el mapa de
+  `_variable_type_map` se extiende con los locales `undefined*` y
+  con `_stack_var_types`, cacheado por tamaño de `_local_display`).
+  Un grupo alimentado por ops `FLOAT_*` se declara `float`
+  (`fVar9`, no `uint`).
+
+Resultado: **43/47 exactas** (`fsum` cierra el bucle NEON de
+suma de floats). Pendientes: `arrsum`, `dotp`, `arrmax`, `u16sum`
+(mismo patrón de lanes con saddw/blend y reducciones horizontales).
