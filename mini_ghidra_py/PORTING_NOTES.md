@@ -2816,3 +2816,22 @@ ARM y suite completa contra la baseline 656P/23F).
   del phi para lecturas en condicion/retorno tras la asignacion de
   retroceso (strlen2 ademas cast `char *` y `'\0'`); (j) ~~strchr2 cuerpo~~ hecho en inc. 22 (return-split acotado +
   pliegue del LOAD de retroceso).
+- Inc. 34 `fsel` exacta (40/47): (1) arista SSA a `inst_next` con ops
+  restantes via `_instruction_entry` (diamante FCSEL real);
+  (2) ancho FP: `_is_filler_byte` antes del bucle `family_widths`
+  (bytes altos del snapshot eran phis de COPY #0 contados como ancho
+  16 -> `double`); (3) condensacion NaN equivalente a `RuleIgnoreNan`
+  (phi de condicion `(0, FLOAT_LESS)` en `_collect_condensed_conditions`)
+  + compares float en `_CONDENSABLE_OPS`/`_PURE_OPS` y flip
+  `fp_compare` en `_negate_condition` espejo `get_booleanflip`
+  (`lt<->le` con reordenacion); (4) negacion del diamante en
+  `_diamond_phi_lines` via flip float (el `!(...)` bloqueaba la
+  emision) y desenrollado de `boolnot` en la emision por bloque
+  (atomic_* sin doble negacion); (5) render escalar del grupo
+  snapshot: re-render de las primeras 4/8 piezas cuando el entrante
+  vestido de casts es un parametro, prefijo de grupo phi =
+  truncacion en `_pieces_expr`, y `_phi_param_coalescible`
+  reescrito (fuentes por cierre hacia atras COPY/slice, raices
+  filler cero ignoradas, usos permitidos en ancestros del guard +
+  guard + cuerpo, `RETURN` excluido como snapshot). Suite identica
+  al baseline (23/658/288).

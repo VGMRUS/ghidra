@@ -42,6 +42,8 @@ from .decompiler import (
     _concat,
     _const,
     _extract,
+    _fp_compare,
+    _negate_condition,
     _parameter_declaration,
     _sign_extend,
     _unary,
@@ -166,6 +168,13 @@ _PURE_OPS = {
     "FLOAT_FLOAT2FLOAT",
     "FLOAT_INT2FLOAT",
     "FLOAT_TRUNC",
+    # Comparaciones float: puras; los bytes de flags que nadie lee
+    # (ZR/CY tras condensar la condicion NG) caen por dead-code como
+    # las comparaciones enteras.
+    "FLOAT_LESS",
+    "FLOAT_LESSEQUAL",
+    "FLOAT_EQUAL",
+    "FLOAT_NOTEQUAL",
     # Contadores de bits (`clz`/`cnt`): puros; el motor los baja a
     # `__builtin_clzll`/`popcountll` (Ghidra imprime el builtin crudo
     # `LZCOUNT(param_1)`, divergencia conocida del renderizador compartido).
@@ -181,7 +190,15 @@ _IMPLIED_DEF_OPS = _PURE_OPS - {"MULTIEQUAL"}
 # Expression ops printable inline as a branch condition (Ghidra's
 # branch-condition merge generalises from compares to boolean expressions:
 # `if (!(x == 0))`, `if (x & 1)`, ...).
-_CONDENSABLE_OPS = _IMPLIED_DEF_OPS | set(_BINARY_OPS) | set(_UNARY_OPS)
+# Las comparaciones float se condensan igual que las enteras: PrintC
+# expande la definicion de la condicion (`param_1 < param_2`), nunca
+# imprime el temporal de la comparacion.
+_CONDENSABLE_OPS = (
+    _IMPLIED_DEF_OPS
+    | set(_BINARY_OPS)
+    | set(_UNARY_OPS)
+    | {"FLOAT_LESS", "FLOAT_LESSEQUAL", "FLOAT_EQUAL", "FLOAT_NOTEQUAL"}
+)
 
 # Cap on the expanded node count of one implied expression (the flat model
 # mirrors Ghidra's expression trees; unbounded DAG expansion must not feed
@@ -1574,6 +1591,118 @@ class ArmArtifactsBuilder:
                 return base + const
         return None
 
+    def _nan_tree(self, vid, combiner):
+        """Entradas de los FLOAT_NAN bajo un arbol BOOL_OR/BOOL_AND."""
+        op = self._defs.get(vid)
+        if op is None:
+            return None
+        if op.opcode == "FLOAT_NAN":
+            if not op.inputs:
+                return []
+            return [tuple(op.inputs[0].values)]
+        if op.opcode == combiner and len(op.inputs) == 2:
+            out = []
+            for operand in op.inputs:
+                if len(operand.values) != 1:
+                    return None
+                sub = self._nan_tree(operand.values[0], combiner)
+                if sub is None:
+                    return None
+                out.extend(sub)
+            return out
+        return None
+
+    def _nan_guard_form(self, cond_values):
+        """``RuleIgnoreNan::testForComparison``: forma de la guardia
+        NaN como (entradas FLOAT_NAN, constante esperada). La forma
+        positiva (BOOL_OR o FLOAT_NAN directo) toma constante 0; la
+        negada BOOL_NEGATE(BOOL_AND(...)) toma constante 1."""
+        if len(cond_values) != 1:
+            return None
+        top = self._defs.get(cond_values[0])
+        if top is None:
+            return None
+        if (
+            top.opcode == "BOOL_NEGATE"
+            and len(top.inputs) == 1
+            and len(top.inputs[0].values) == 1
+        ):
+            inputs = self._nan_tree(top.inputs[0].values[0], "BOOL_AND")
+            if inputs is None:
+                return None
+            return inputs, 1
+        inputs = self._nan_tree(cond_values[0], "BOOL_OR")
+        if inputs is None:
+            return None
+        return inputs, 0
+
+    def _nan_guarded_cmp(self, phi_vid: int) -> int | None:
+        """``RuleIgnoreNan`` (ruleaction.cc:9721), caso CBRANCH: un phi
+        ``(constante, cmp)`` cuyo entrante constante llega por una
+        guardia CBRANCH sobre ``FLOAT_NAN`` de los operandos de ``cmp``
+        se reduce a ``cmp`` (la rama NaN se asume no tomada, como en
+        Ghidra con ``nan_ignore_compare`` por defecto). Devuelve el vid
+        de la comparacion o None."""
+        value = self.ssa.value(phi_vid)
+        if value is None or value.kind != "phi" or len(value.incoming) != 2:
+            return None
+        const_vid = cmp_vid = const_block = const_value = None
+        for block_id, incoming_vid in value.incoming:
+            if incoming_vid is None:
+                return None
+            cval = self._const_value_of_value(incoming_vid)
+            if cval in (0, 1) and const_vid is None:
+                const_vid, const_block, const_value = (
+                    incoming_vid,
+                    block_id,
+                    cval,
+                )
+            elif cmp_vid is None:
+                cmp_vid = incoming_vid
+            else:
+                return None
+        if const_vid is None or cmp_vid is None or const_block is None:
+            return None
+        cmp_def = self._defs.get(cmp_vid)
+        if (
+            cmp_def is None
+            or cmp_def.opcode
+            not in {
+                "FLOAT_LESS",
+                "FLOAT_LESSEQUAL",
+                "FLOAT_EQUAL",
+                "FLOAT_NOTEQUAL",
+                "FLOAT_GREATER",
+                "FLOAT_GREATEREQUAL",
+            }
+            or len(cmp_def.inputs) != 2
+        ):
+            return None
+        blocks = {block.identifier: block for block in self.ssa.blocks}
+        guard_block = blocks.get(const_block)
+        target_block = blocks.get(value.block_id)
+        if guard_block is None or target_block is None:
+            return None
+        if value.block_id not in guard_block.successors:
+            return None
+        if not guard_block.operations:
+            return None
+        guard_op = guard_block.operations[-1]
+        if guard_op.opcode != "CBRANCH" or len(guard_op.inputs) < 2:
+            return None
+        if guard_op.inputs[0].address != target_block.instruction_address:
+            return None
+        form = self._nan_guard_form(guard_op.inputs[1].values)
+        if form is None:
+            return None
+        nan_inputs, expected_const = form
+        if const_value != expected_const:
+            return None
+        cmp_operands = {tuple(inp.values) for inp in cmp_def.inputs}
+        if not any(tuple(vals) in cmp_operands for vals in nan_inputs):
+            return None
+        return cmp_vid
+
     def _collect_condensed_conditions(self) -> None:
         """Merge compare-only boolean varnodes into their CBRANCH condition.
 
@@ -1583,6 +1712,7 @@ class ArmArtifactsBuilder:
         single-use ``COPY`` chain the flag lowering inserts.
         """
         self._condition_by_cbranch: dict[tuple[int, int], int] = {}
+        self._nan_ignored_phis: dict[int, int] = {}
         for block in self.ssa.blocks:
             for operation in block.operations:
                 if operation.opcode != "CBRANCH" or len(operation.inputs) < 2:
@@ -1596,6 +1726,14 @@ class ArmArtifactsBuilder:
                     uses = self._uses.get(value_id, ())
                     if len(uses) != 1:
                         break
+                    phi_value = self.ssa.value(value_id)
+                    if phi_value is not None and phi_value.kind == "phi":
+                        cmp_vid = self._nan_guarded_cmp(value_id)
+                        if cmp_vid is None:
+                            break
+                        self._nan_ignored_phis[value_id] = cmp_vid
+                        value_id = cmp_vid
+                        continue
                     defining = self._defs.get(value_id)
                     if defining is None:
                         break
@@ -2825,20 +2963,64 @@ class ArmArtifactsBuilder:
 
         run = group["incoming"][pos_a]
         roots = {root(value_id) for value_id in run}
+        # Los bytes altos del snapshot vectorial son relleno constante
+        # cero (`zext_zs` del FCSEL, ceros del snapshot): no cuentan
+        # como raices del parametro (fsel: 3 raices, 2 de relleno).
+        def _is_zero_root(vid) -> bool:
+            op = self._defs.get(vid)
+            if op is None or op.opcode != "COPY" or not op.inputs:
+                return False
+            return all(
+                operand.kind == "constant" and (operand.constant or 0) == 0
+                for operand in op.inputs
+            )
+
+        roots = {r for r in roots if not _is_zero_root(r)}
         if len(roots) != 1:
             return False
         param_root = next(iter(roots))
-        guard = ssa.block_by_id.get(guard_block_id)
-        if guard is None:
+        if ssa.block_by_id.get(guard_block_id) is None:
             return False
-        guard_start = guard.machine_block_start
         group_bytes = set(group["bytes"])
+        # Fuentes del parametro: el entrante llega como COPY de
+        # snapshot aguas abajo (en clampi, la raiz 30 solo alimenta
+        # el phi), mientras que los usos posteriores del parametro
+        # leen los valores input originales.  Se cierra hacia atras
+        # por COPY/slice hasta esas fuentes y la familia se siembra
+        # con ellas; sin esto, el segundo guard de clampi
+        # (`param_2 <= param_1`) pasaba inadvertido porque
+        # `machine_block_start` es el mismo en toda la funcion.
+        sources: set[int] = set()
+        stack = [param_root]
+        seen_back: set[int] = set()
+        while stack:
+            vid = stack.pop()
+            if vid in seen_back:
+                continue
+            seen_back.add(vid)
+            value = ssa.value(vid)
+            if (
+                value is not None
+                and value.kind == "slice"
+                and value.source is not None
+            ):
+                stack.append(value.source)
+                continue
+            op = self._defs.get(vid)
+            if op is not None and op.opcode == "COPY" and op.inputs:
+                vals = [v for operand in op.inputs for v in operand.values]
+                if vals:
+                    stack.extend(root(v) for v in vals)
+                    continue
+            sources.add(vid)
+        if not sources:
+            return False
         # Familia del valor por cadenas COPY: cada bloque vuelve a
         # copiar los registros vivos (snapshot), asi que los usos
         # posteriores del parametro llegan como valores nuevos cuya
         # COPY de origen esta en la familia.  Sin cerrar por COPY,
         # el chequeo veria solo los usos del primer snapshot.
-        family = {param_root}
+        family = set(sources)
         changed = True
         while changed:
             changed = False
@@ -2858,22 +3040,45 @@ class ArmArtifactsBuilder:
                     if in_roots and in_roots <= family:
                         family.add(out_root)
                         changed = True
+        # Usos permitidos: los ancestros del guard (en fsel, el fcmp
+        # y el FLOAT_LESS condensado viven en los bloques 0/1, antes
+        # del CBRANCH del bloque 2), el guard y el cuerpo del
+        # diamante; cualquier uso posterior al join bloquea la union
+        # porque leeria el parametro ya mutado por la asignacion.
+        allowed_blocks = {guard_block_id}
+        incoming_blocks = group.get("incoming_blocks") or ()
+        if len(incoming_blocks) == 2 and 0 <= pos_a < 2:
+            allowed_blocks.add(incoming_blocks[1 - pos_a])
+        _stack = [guard_block_id]
+        _seen_anc: set[int] = set()
+        while _stack:
+            _bid = _stack.pop()
+            if _bid in _seen_anc:
+                continue
+            _seen_anc.add(_bid)
+            allowed_blocks.add(_bid)
+            _blk = ssa.block_by_id.get(_bid)
+            if _blk is not None:
+                _stack.extend(_blk.predecessors)
         for block in ssa.blocks:
+            if block.identifier in allowed_blocks:
+                continue
             for operation in block.operations:
-                if operation.opcode == "COPY":
+                # RETURN se excluye como los COPY: su operando es el
+                # snapshot completo de registros, que siempre menciona
+                # los bytes input del parametro (fsel) sin leerlos.
+                if operation.opcode in ("COPY", "RETURN"):
                     continue
                 for operand in operation.inputs:
                     if family & {root(v) for v in operand.values}:
-                        if block.machine_block_start != guard_start:
-                            return False
+                        return False
         for phi in self._phis:
             if phi.output_value in group_bytes:
                 continue
             for bid, value_id in phi.incoming:
                 if root(value_id) not in family:
                     continue
-                pred = ssa.block_by_id.get(bid)
-                if pred is None or pred.machine_block_start != guard_start:
+                if bid not in allowed_blocks:
                     return False
         return True
 
@@ -2924,10 +3129,17 @@ class ArmArtifactsBuilder:
                 continue
             condition = self._cbranch_condition(cbranch)
             if fallthrough == b_id:
-                # A->B es fallthrough: condicion negada.
-                condition = self._collapse_bool(
-                    _Expr("unary", "boolnot", (condition,), condition.bits)
-                )
+                # A->B es fallthrough: condicion negada. Para una
+                # comparacion float, get_booleanflip voltea con
+                # reordenacion (`param_2 <= param_1`); el `!(...)`
+                # resultante haria fallar la guarda de emision de
+                # abajo y el diamante se imprimiria como phi crudo.
+                if condition.kind == "fp_compare":
+                    condition = _negate_condition(condition)
+                else:
+                    condition = self._collapse_bool(
+                        _Expr("unary", "boolnot", (condition,), condition.bits)
+                    )
             cond_text = self._render_expr(condition)
             if "!(" in cond_text:
                 continue
@@ -2964,9 +3176,39 @@ class ArmArtifactsBuilder:
             param_names = {
                 parameter.name for parameter in self.signature.parameters
             }
+            # Entrantes vestidos de casts de ensanchado sobre
+            # parametros (`(ulong)(ulong)param_2`): el grupo es el
+            # snapshot vectorial completo pero solo se lee la vista
+            # escalar baja; si re-renderizar las primeras piezas da
+            # el parametro pelado, se usa esa grafia (`param_2 =
+            # param_3;` en fsel, donde ambas ramas son parametros).
+            _cast_re = re.compile(r"^(?:\([^()]*\))+([A-Za-z_][A-Za-z0-9_]*)$")
+            _m_def = _cast_re.match(default_text)
+            _m_br = _cast_re.match(branch_text)
+            if (
+                _m_def is not None
+                and _m_br is not None
+                and _m_def.group(1) in param_names
+                and _m_br.group(1) in param_names
+                and _m_def.group(1) != _m_br.group(1)
+            ):
+                _run_a = group["incoming"][pos_a]
+                _run_b = group["incoming"][1 - pos_a]
+                for _nbytes, _nbits in ((4, 32), (8, 64)):
+                    if len(_run_a) < _nbytes or len(_run_b) < _nbytes:
+                        continue
+                    _low_def = self._render_expr(
+                        self._pieces_expr(list(_run_a[:_nbytes]), _nbits)
+                    )
+                    _low_br = self._render_expr(
+                        self._pieces_expr(list(_run_b[:_nbytes]), _nbits)
+                    )
+                    if _low_def == _m_def.group(1) and _low_br == _m_br.group(1):
+                        default_text, branch_text = _low_def, _low_br
+                        break
             if (
                 default_text in param_names
-                and branch_text not in param_names
+                and branch_text != default_text
                 and group["name"] != default_text
             ):
                 try:
@@ -3090,7 +3332,21 @@ class ArmArtifactsBuilder:
         de `atomic_cas`).  Alias: id(grupo) -> vid raiz del primer
         entrante vivo (o del primero)."""
         self._suppressed_phi_groups: dict[int, int] = {}
+        nan_ignored = getattr(self, "_nan_ignored_phis", {}) or {}
         for group in self._phi_groups:
+            nan_cmp = next(
+                (
+                    nan_ignored[byte_vid]
+                    for byte_vid in (group.get("bytes") or ())
+                    if byte_vid in nan_ignored
+                ),
+                None,
+            )
+            if nan_cmp is not None:
+                # RuleIgnoreNan: la guardia NaN fija la rama constante
+                # del phi en la condicion; el grupo no se emite.
+                self._suppressed_phi_groups[id(group)] = nan_cmp
+                continue
             if self._group_diamond_shaped(group):
                 continue
             live = self._group_live_runs(group)
@@ -3373,6 +3629,21 @@ class ArmArtifactsBuilder:
         folded = self._folded_pieces(ids)
         if folded is not None:
             return folded
+        # Prefijo propio de los bytes de un grupo phi: el valor es la
+        # parte baja de la variable del grupo (el retorno escalar lee
+        # los 4 bytes bajos del snapshot de 16); sin esto caeria a la
+        # torre de slices.  Solo cuando el ancho pedido es exactamente
+        # el de las piezas presentes.
+        if ids and bits == 8 * len(ids):
+            _group = self._phi_group_of_byte.get(ids[0])
+            if (
+                _group is not None
+                and len(ids) < len(_group["bytes"])
+                and tuple(ids) == _group["bytes"][: len(ids)]
+            ):
+                _base = self._phi_run_expr(_group["bytes"])
+                if _base is not None and (_base.bits or 0) > bits:
+                    return _Expr("trunc", None, (_base,), bits)
         current = self._value_ref(ids[0])
         accumulated = current.bits or 8
         for value_id in ids[1:]:
@@ -3848,6 +4119,27 @@ class ArmArtifactsBuilder:
             else:
                 target = "double" if out_bits >= 64 else "float"
             return _Expr("cast", target, (inner,), out_bits)
+        if (
+            opcode
+            in {
+                "FLOAT_LESS",
+                "FLOAT_LESSEQUAL",
+                "FLOAT_EQUAL",
+                "FLOAT_NOTEQUAL",
+            }
+            and len(inputs) >= 2
+        ):
+            comparison = {
+                "FLOAT_LESS": "lt",
+                "FLOAT_LESSEQUAL": "le",
+                "FLOAT_EQUAL": "eq",
+                "FLOAT_NOTEQUAL": "ne",
+            }[opcode]
+            return _fp_compare(
+                comparison,
+                self._operand_expr(inputs[0], bits),
+                self._operand_expr(inputs[1], bits),
+            )
         if opcode == "FLOAT_ADD" and len(inputs) >= 2:
             sibling = self._fmadd_sibling(operation)
             if sibling is not None:
@@ -6672,9 +6964,17 @@ class ArmArtifactsBuilder:
                         and _body_block.operations[0].index == _cb_op.index + 1
                     )
                     if _is_fallthrough:
-                        _cond_expr = self._collapse_bool(
-                            _Expr("unary", "boolnot", (_cond_expr,), _cond_expr.bits)
-                        )
+                        # Negacion estilo Ghidra (get_booleanflip): una
+                        # comparacion se voltea con reordenacion
+                        # (`param_2 <= param_1`), no `!(...)`; un
+                        # BOOL_NEGATE en cabeza se desenrolla (atomic_*).
+                        if _cond_expr.kind == "unary" and str(
+                            _cond_expr.value
+                        ) in {"boolnot", "not"}:
+                            _cond_expr = _cond_expr.args[0]
+                        else:
+                            _cond_expr = _negate_condition(_cond_expr)
+                        _cond_expr = self._collapse_bool(_cond_expr)
                     _cond_text = self._render_expr(_cond_expr)
                     _cond_text = re.sub(
                         r"\((?:ulong|long|uint|int)\)0(?![\d(])", "0", _cond_text

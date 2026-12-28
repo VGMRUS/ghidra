@@ -3055,6 +3055,30 @@ def _infer_return_type(
             node = defs_by_output.get(source)
         return width > 0 and value.offset_bits >= width
 
+    def _is_filler_byte(value_id: int, seen: set[int] | None = None) -> bool:
+        # Byte sin ancho semantico: filler directo (constante o slice
+        # mas alla del ancho ensanchado) o phi cuyos entrantes lo son
+        # todos (p. ej. los bytes altos de v0 tras un fcsel: phi de
+        # slices de COPY #0 en ambas ramas).
+        if seen is None:
+            seen = set()
+        if value_id in seen:
+            return False
+        seen.add(value_id)
+        value = ssa.value(value_id)
+        if value is None:
+            return False
+        if value.kind == "phi":
+            incomings = [
+                incoming_id
+                for _block, incoming_id in value.incoming
+                if incoming_id is not None
+            ]
+            return bool(incomings) and all(
+                _is_filler_byte(incoming_id, seen) for incoming_id in incomings
+            )
+        return value_id in constant_fillers or zext_filler_slice(value_id)
+
     _snapshot_users = _value_users(ssa)
 
     def _is_real_definition(value_id: int) -> bool:
@@ -3111,7 +3135,9 @@ def _infer_return_type(
             informative = [
                 value_id
                 for value_id in defined
-                if value_id not in constant_fillers and not zext_filler_slice(value_id)
+                if value_id not in constant_fillers
+                and not zext_filler_slice(value_id)
+                and not _is_filler_byte(value_id)
             ]
             family_widths[family] = max(
                 family_widths.get(family, 0),
@@ -3553,26 +3579,6 @@ def _infer_return_type(
         # relleno del ensanchado w0->x0 (mismo concepto que
         # zext_filler_slice; verdad Ghidra 12.2: `int tb_loop(undefined8
         # param_1,int param_2)`).
-        def _is_filler_byte(value_id: int, seen: set[int] | None = None) -> bool:
-            if seen is None:
-                seen = set()
-            if value_id in seen:
-                return False
-            seen.add(value_id)
-            value = ssa.value(value_id)
-            if value is None:
-                return False
-            if value.kind == "phi":
-                incomings = [
-                    incoming_id
-                    for _block, incoming_id in value.incoming
-                    if incoming_id is not None
-                ]
-                return bool(incomings) and all(
-                    _is_filler_byte(incoming_id, seen) for incoming_id in incomings
-                )
-            return value_id in constant_fillers or zext_filler_slice(value_id)
-
         if any(
             ssa.value(value_id) is not None and ssa.value(value_id).kind == "phi"
             for value_id in semantic_ids

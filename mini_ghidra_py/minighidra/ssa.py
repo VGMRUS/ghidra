@@ -956,8 +956,18 @@ class SSAHeritage:
                 self._add_continuations(item)
                 return
             if target.offset == instruction.next_address:
-                self._add_continuations(item)
-                return
+                pcode = item.sleigh.ops if item.sleigh is not None else ()
+                if operation_index + 1 >= len(pcode):
+                    # Salto a la siguiente instruccion sin ops restantes
+                    # en esta: es el fallthrough natural.
+                    self._add_continuations(item)
+                    return
+                # Quedan ops tras el salto dentro de la misma instruccion
+                # (el `goto inst_next` de ftestNAN/fcsel de AARCH64): el
+                # destino es el bloque de la siguiente instruccion; las
+                # ops restantes son el segmento fallthrough, que el
+                # llamador enlaza aparte. flow.cc (collectEdges) siempre
+                # crea la arista al destino del CBRANCH.
             destination = self._instruction_entry.get(target.offset)
             if destination is None:
                 destination = self._machine_entry.get(target.offset)

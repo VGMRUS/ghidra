@@ -13360,6 +13360,23 @@ def _negate_condition(expression: _Expr) -> _Expr:
     ``if`` cuyo cuerpo es la caida: la condicion impresa ya es la de la
     rama estructurada.
     """
+    if expression.kind == "fp_compare" and len(expression.args) == 2:
+        # get_booleanflip (opcodes.cc:94) para comparaciones float:
+        # LESS<->LESSEQUAL con reordenacion; EQUAL<->NOTEQUAL sin ella.
+        flip = {
+            "lt": ("le", True),
+            "le": ("lt", True),
+            "eq": ("ne", False),
+            "ne": ("eq", False),
+        }
+        fp_op = str(expression.value)
+        if fp_op in flip:
+            new_op, reorder = flip[fp_op]
+            left, right = expression.args
+            if reorder:
+                left, right = right, left
+            return _fp_compare(new_op, left, right)
+        return _unary("not", expression, 1)
     if expression.kind != "op" or len(expression.args) != 2:
         return _unary("not", expression, 1)
     op = str(expression.value)
