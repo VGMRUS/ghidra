@@ -4335,6 +4335,18 @@ class ArmArtifactsBuilder:
                 _first_byte(min(ms, key=_first_byte)),
             ),
         )
+        # El apilado por storage exige el mismo tipo declarado
+        # (punteros a distinto elemento no comparten local: el
+        # puntero byte de LAB en memcpy no es el de 8 bytes).
+        _decl_of_root: dict[int, str] = {}
+        for _rid, _mems in members.items():
+            _rep = min(_mems, key=_first_byte)
+            try:
+                _decl_of_root[_rid] = self._local_decl_type(
+                    _rep["internal_name"], _rep["size_bits"]
+                )
+            except Exception:
+                _decl_of_root[_rid] = ""
         stack: list[dict] = []
         for mems in roots:
             rep = _gfind(mems[0])
@@ -4342,6 +4354,10 @@ class ArmArtifactsBuilder:
             for root in stack:
                 rm = members[id(root)]
                 if any(m["size_bits"] != mems[0]["size_bits"] for m in rm):
+                    continue
+                if _decl_of_root.get(id(root), "") != _decl_of_root.get(
+                    id(rep), ""
+                ):
                     continue
                 gst = storages.get(id(mems[0]))
                 if gst is None or any(storages.get(id(m)) != gst for m in rm):
@@ -7440,13 +7456,27 @@ class ArmArtifactsBuilder:
             if _cur is None or _op.instruction_address < _cur:
                 _def_addr_by_internal[_nm] = _op.instruction_address
 
+        _entry_addr_by_name: dict[str, int] = {}
+        try:
+            for _entry in self._loop_phi_plan()["order"]:
+                _eop = self._loop_back_op(_entry.get("entry_run"))
+                if _eop is not None and _eop.instruction_address is not None:
+                    _entry_addr_by_name[_entry["name"]()] = (
+                        _eop.instruction_address
+                    )
+        except Exception:
+            pass
+
         def _record_op_addr(_rec):
             if _rec.address is not None:
                 return _rec.address
             _am = assign_re.match(_rec.text.strip())
             if _am is None:
                 return None
-            _internal = self._local_display_reverse.get(_am.group(1))
+            _disp = _am.group(1)
+            if _disp in _entry_addr_by_name:
+                return _entry_addr_by_name[_disp]
+            _internal = self._local_display_reverse.get(_disp)
             if _internal is None:
                 return None
             return _def_addr_by_internal.get(_internal)
@@ -7621,8 +7651,6 @@ class ArmArtifactsBuilder:
                 changed = True
             if changed:
                 block_lines[join_start] = tuple(kept)
-
-
     def _inline_return_goto_blocks(self) -> None:
         """Inlinea en el cuerpo del `if` el bloque de retorno al que
         salta un `BlockGoto` (espejo del `finalTransform` de Ghidra
@@ -8275,7 +8303,32 @@ class ArmArtifactsBuilder:
                     else:
                         rendered = ", ".join(rendered_list)
                         block_lines.append(f"{group['name']} = phi({rendered});")
-                for operation in ssa_block.operations:
+                _print_ops = list(ssa_block.operations)
+                # Store post-indexado (`str d0,[x10],#8`): el pcode de
+                # Ghidra emite el STORE antes que el ADD/COPY del
+                # incremento (la direccion usa el base previo); el
+                # orden SSA local los deja tras el incremento.
+                _grouped_ops = []
+                _i = 0
+                while _i < len(_print_ops):
+                    _addr = _print_ops[_i].instruction_address
+                    _j = _i + 1
+                    while _j < len(_print_ops) and (
+                        _print_ops[_j].instruction_address == _addr
+                    ):
+                        _j += 1
+                    _grp = _print_ops[_i:_j]
+                    if (
+                        _addr is not None
+                        and len(_grp) > 1
+                        and any(_o.opcode == "STORE" for _o in _grp)
+                    ):
+                        _grp = [o for o in _grp if o.opcode == "STORE"] + [
+                            o for o in _grp if o.opcode != "STORE"
+                        ]
+                    _grouped_ops.extend(_grp)
+                    _i = _j
+                for operation in _grouped_ops:
                     op_line_index[operation.index] = len(block_lines)
                     self._operation_lines(operation, block_lines, call_records)
                 if ssa_block.identifier in _diamond_open:
@@ -8344,6 +8397,19 @@ class ArmArtifactsBuilder:
                 _entry_lines_here.sort(
                     key=lambda entry: entry["rotation_entry_key"]
                 )
+            elif _entry_lines_here:
+                # Orden pcode de las definiciones de entrada (el SUB
+                # de `lVar3` en LAB va antes que el ADD de `puVar2`).
+                def _entry_def_addr(_entry):
+                    _op = self._loop_back_op(_entry.get("entry_run"))
+                    return (
+                        _op.instruction_address
+                        if _op is not None and _op.instruction_address is not None
+                        else 1 << 62
+                    )
+
+                if len(_entry_lines_here) > 1:
+                    _entry_lines_here.sort(key=_entry_def_addr)
             for entry in _entry_lines_here:
                 rendered = entry["entry_text"]()
                 if rendered != entry["name"]():

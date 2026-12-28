@@ -2985,3 +2985,31 @@ ARM y suite completa contra la baseline 656P/23F).
   de latch 8B/1B y LAB, sentencia mov `uVar5 = uVar1`, posición de la
   línea de entrada de bucle uVar5, y espaciado de torres (saltos del
   pretty-printer a 80 col aplanados en el corpus).
+
+## Inc.44 — orden STORE-primero, orden de entradas por addr, gate de tipo declarado en fase 2
+
+Tres parches sin cambio neto de censo (40/47, firmas 47/47, suite 23/658/288
+idéntica al baseline de inc.43):
+
+- **STORE primero por instrucción** (`arm_print.py`, al imprimir
+  `ssa_block.operations`): las ops de una misma `instruction_address` se
+  reagrupan poniendo `STORE` primero. En `str d0,[x10],#8` el pcode emite
+  el STORE antes que el ADD/COPY del incremento post-indexado; el orden SSA
+  local lo invertía y el latch del bucle salía con el incremento antes que
+  el store. Ahora `*puVar4 = <torre>; puVar4 = puVar4 + 1;` como en vivo.
+- **F2**: en `_entry_lines_here`, sin `rotation_entry_key` las líneas de
+  entrada de bucle se ordenan por la addr de la op definidora de su
+  `entry_run` (`_loop_back_op(...).instruction_address`).
+- **Gate de tipo declarado en fase 2** (`_rename_phi_groups`): el apilado
+  por storage exige el mismo `_local_decl_type` del representante; un
+  puntero `undefined1*` y uno `undefined8*` ya no comparten local (partición
+  de `memcpy_fwd`).
+
+Pendiente (medido con diff por tokens estilo censo en `memset_fwd`):
+materializar la torre repetida como `undefined8 uVar6` (solo las mitades
+altas de los stores de 128b reutilizan el temporal; las bajas van inline),
+la copia `uVar5 = uVar1;` tras el bucle de 32B, el orden del preludio
+(`uVar1 AND`, `puVar4`, `uVar5 AND` por addr definidora: las líneas
+insertadas llevan hoy addr gruesa 0xf0) y el espaciado de los wraps.
+En `memcpy_fwd`: split de loads de 128b (`uVar9/uVar10/uVar11`), la copia
+`uVar8 = uVar2;` y la numeración desplazada.
