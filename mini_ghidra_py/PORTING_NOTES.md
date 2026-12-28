@@ -3208,3 +3208,34 @@ Resultado: **44/47 exactas** (`arrsum`). Pendientes: `dotp`
 (lanes de 16b con `& 0xffff`), `arrmax` (blend NEON y
 `NEON_ext`, fuera del patrón de lanes 32b). Suite en baseline:
 23 failed / 658 passed / 288 subtests.
+
+## Inc. 52 — lane-split con productos (dotp): 45/47
+
+- `_collect_lane_split` admite varios planes (dos pares de
+  `LOAD128` en bloques distintos, uno por array): se quita el
+  corte tras el primer plan. Los `INT_ADD` acumuladores con
+  `MULT(sext, sext)` cuentan como acumuladores lane (el MULT
+  queda implied); los grupos sintéticos se crean una sola vez y
+  se comparten entre planes vía caché por storage, pero la
+  cadena x8 solo se ancla en el primer plan (el segundo tiene
+  otra base). Displays de addrtemp diferidos tras la detección:
+  con dos planes enteros el orden es entrelazado
+  (`lo1,lo2,hi1,hi2,hi2_2,hi2_1`, el orden de offsets `unique`
+  de upstream). Temporales lane en orden inverso de plan
+  (`uVar21` es el del segundo par).
+- Intercept de producto: `acc + (long)(int)lane1 * (long)(int)lane2`
+  con cast interno de 32b real (con 64b el externo se elide).
+  Los grupos sintéticos se registran al crearlos: el bucle de
+  supresión de snapshots del segundo plan no debe suprimirlos.
+- `_operation_expr` colapsa `sext(trunc(sext(x)))` al ancho de x
+  (identidad del `ldrsw` escalar): la cola imprime
+  `(long)*piVar12 * (long)*piVar14`, no
+  `(long)(int)(uint)(long)*p`. Las semillas del walk implied de
+  la cadena x8 ya no exigen storage de acumulador lane (el ADD
+  de cola con MULT quedaba sin implied y su statement salía con
+  temporal huérfano).
+
+Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
+(lanes de 16b, tres fases, CONCAT24 de upstream) y `arrmax`
+(variables 128b como arrays `undefined1 [16]`, blend y
+`NEON_ext`). Suite en baseline: 23/658/288.

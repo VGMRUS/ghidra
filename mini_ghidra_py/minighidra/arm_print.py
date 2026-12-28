@@ -5425,7 +5425,21 @@ class ArmArtifactsBuilder:
         if opcode == "INT_ZEXT" and inputs:
             return _zero_extend(self._operand_expr(inputs[0], 0), bits)
         if opcode == "INT_SEXT" and inputs:
-            return _sign_extend(self._operand_expr(inputs[0], 0), bits)
+            _sext_operand = self._operand_expr(inputs[0], 0)
+            # `sext(trunc(sext(x)))` con el trunc al ancho de x es la
+            # identidad (`ldrsw` de la cola de dotp: LOAD + SEXT +
+            # pieza de 32b + SEXT); sin colapsar, printc materializa
+            # `(long)(int)(uint)(long)*p` en vez de `(long)*p`.
+            while (
+                _sext_operand.kind == "trunc"
+                and _sext_operand.args
+                and _sext_operand.args[0].kind == "sext"
+                and _sext_operand.args[0].args
+                and (_sext_operand.bits or 0)
+                == (_sext_operand.args[0].args[0].bits or 0)
+            ):
+                _sext_operand = _sext_operand.args[0].args[0]
+            return _sign_extend(_sext_operand, bits)
         if opcode == "SUBPIECE" and len(inputs) >= 2:
             source = self._operand_expr(inputs[0], 0)
             offset = self._operand_expr(inputs[1], 32)
@@ -5964,10 +5978,7 @@ class ArmArtifactsBuilder:
                     loads.append(op)
         if len(loads) < 2:
             return
-        done = False
         for i1, l1 in enumerate(loads):
-            if done:
-                break
             for l2 in loads[i1 + 1:]:
                 if l2.block_id != l1.block_id or l2.index <= l1.index:
                     continue
@@ -6042,8 +6053,7 @@ class ArmArtifactsBuilder:
                 for key in ("addr_lo1", "addr_hi1", "addr_hi2"):
                     internal = f"laneaddr{plan['idx']}_{key}"
                     self._pointer_info[internal] = 8
-                    plan[key] = self._assign_local_display(internal, 64)
-                    self._stack_var_types[plan[key]] = "undefined8 *"
+                    plan[key] = internal
                 self._lane_split_loads[l1.index] = (plan, 1)
                 self._lane_split_loads[l2.index] = (plan, 2)
                 self._implied.discard(l1.output_value)
@@ -6251,6 +6261,7 @@ class ArmArtifactsBuilder:
                         if op.opcode == "COPY" and op.output_value is not None:
                             self._implied.add(op.output_value)
                     _sext_outs = {op.output_value: op for op in sext_ops}
+                    _own_sx_idx = {op.index for op in sext_ops}
                     acc_adds = []
                     for blk in self.ssa.blocks:
                         for op in blk.operations:
@@ -6264,14 +6275,51 @@ class ArmArtifactsBuilder:
                             )
                             if _sx is not None:
                                 acc_adds.append((op, _sx))
+                                continue
+                            _md = self._defs.get(
+                                self._lane_root_offset(_in1[0])[0]
+                            )
+                            if (
+                                _md is None
+                                or _md.opcode != "INT_MULT"
+                                or len(_md.inputs) != 2
+                            ):
+                                continue
+                            _minfos = []
+                            _okm = True
+                            for _mi in _md.inputs:
+                                _mv = getattr(_mi, "values", ()) or ()
+                                if not _mv:
+                                    _okm = False
+                                    break
+                                _msx = self._defs.get(
+                                    self._lane_root_offset(_mv[0])[0]
+                                )
+                                if (
+                                    _msx is None
+                                    or _msx.opcode != "INT_SEXT"
+                                ):
+                                    _okm = False
+                                    break
+                                _minfos.append(_msx)
+                            if _okm and any(
+                                _m.index in _own_sx_idx for _m in _minfos
+                            ):
+                                if _md.output_value is not None:
+                                    self._implied.add(_md.output_value)
+                                acc_adds.append((op, _minfos[0]))
                     plan["acc_adds"] = acc_adds
                     _acc_sts = []
                     for _aop, _sx in acc_adds:
                         _ast = _op_storage(_aop)
                         if _ast is not None and _ast not in _acc_sts:
                             _acc_sts.append(_ast)
-                    synth_by_st = {}
+                    synth_by_st = dict(
+                        getattr(self, "_lane_synth_by_st_cache", None) or {}
+                    )
                     for g in list(self._phi_groups):
+                        if id(g) in self._suppressed_phi_groups:
+                            continue
                         if g.get("block_id") != l1.block_id:
                             continue
                         if g.get("size_bits") != 128:
@@ -6307,6 +6355,12 @@ class ArmArtifactsBuilder:
                                 "incoming_blocks": g["incoming_blocks"],
                             }
                             self._phi_groups.append(_synth)
+                            _lsgc = getattr(
+                                self, "_lane_synth_group_ids", None
+                            )
+                            if _lsgc is None:
+                                _lsgc = self._lane_synth_group_ids = set()
+                            _lsgc.add(id(_synth))
                             for _bv in _byts:
                                 self._phi_group_of_byte[_bv] = _synth
                             synth_by_st[
@@ -6316,6 +6370,7 @@ class ArmArtifactsBuilder:
                             g["bytes"][:8]
                         )[0]
                     plan["synth_by_st"] = synth_by_st
+                    self._lane_synth_by_st_cache = synth_by_st
                     for _aop, _sx in acc_adds:
                         _synth = synth_by_st.get(_op_storage(_aop))
                         if _synth is None:
@@ -6333,6 +6388,10 @@ class ArmArtifactsBuilder:
                         if g.get("block_id") == l1.block_id:
                             continue
                         if id(g) in self._suppressed_phi_groups:
+                            continue
+                        if id(g) in getattr(
+                            self, "_lane_synth_group_ids", set()
+                        ):
                             continue
                         _gst = _storage_of(g)
                         if _gst is None:
@@ -6368,6 +6427,10 @@ class ArmArtifactsBuilder:
                     )
                     _x8acc = []
                     _x8_st = None
+                    if getattr(self, "_lane_x8_done", False):
+                        _bst = None
+                    else:
+                        self._lane_x8_done = True
                     if _bst is not None:
                         _x8_st = (_bst.space, _bst.offset)
                         for g in self._phi_groups:
@@ -6423,11 +6486,7 @@ class ArmArtifactsBuilder:
                                     continue
                                 _rr, _ro = self._lane_root_offset(run[0])
                                 _d = self._defs.get(_rr)
-                                if (
-                                    _d is not None
-                                    and _d.opcode == "INT_ADD"
-                                    and _op_storage(_d) in _acc_sts
-                                ):
+                                if _d is not None and _d.opcode == "INT_ADD":
                                     _stack.append(_d)
                         _seen = set()
                         while _stack:
@@ -6579,13 +6638,37 @@ class ArmArtifactsBuilder:
                                         self.renderer.name_of(_pv)
                                     ] = _rep_grp["name"]
                 self._lane_split_plans.append(plan)
-                done = True
-                break
+
+        _int_plans = [
+            p for p in self._lane_split_plans if p.get("kind") == "int"
+        ]
+        if len(_int_plans) == 2:
+            _disp_order = [
+                (_int_plans[0], "addr_lo1"),
+                (_int_plans[1], "addr_lo1"),
+                (_int_plans[0], "addr_hi1"),
+                (_int_plans[1], "addr_hi1"),
+                (_int_plans[1], "addr_hi2"),
+                (_int_plans[0], "addr_hi2"),
+            ]
+        else:
+            _disp_order = [
+                (p, k)
+                for p in self._lane_split_plans
+                for k in ("addr_lo1", "addr_hi1", "addr_hi2")
+            ]
+        for _p, _k in _disp_order:
+            _disp = self._assign_local_display(_p[_k], 64)
+            _p[_k] = _disp
+            self._stack_var_types[_disp] = "undefined8 *"
 
     def _assign_lane_temps(self) -> None:
         """Temporal de la mitad baja de la 2a carga lane, tras numerar
         los grupos (en fsum es el numero 10)."""
-        for plan in getattr(self, "_lane_split_plans", ()) or ():
+        _lane_plans = list(getattr(self, "_lane_split_plans", ()) or ())
+        if len(_lane_plans) > 1:
+            _lane_plans.reverse()
+        for plan in _lane_plans:
             internal = f"lanetemp{plan['idx']}"
             self._stack_var_types[internal] = "undefined8"
             display = self._assign_local_display(internal, 64)
@@ -6610,7 +6693,7 @@ class ArmArtifactsBuilder:
             ):
                 _sx_root = self._lane_root_offset(_d8.inputs[1].values[0])[0]
                 _sd = self._defs.get(_sx_root)
-                if _sd is not None and _sd.opcode == "INT_SEXT":
+                if _sd is not None and _sd.opcode in ("INT_SEXT", "INT_MULT"):
                     _synth_ids = (
                         getattr(self, "_lane_synth_group_ids", None) or set()
                     )
@@ -6621,6 +6704,44 @@ class ArmArtifactsBuilder:
                         for _g in self._phi_groups
                     ):
                         return None
+                    if _sd.opcode == "INT_MULT":
+                        _terms = []
+                        for _mi in _sd.inputs:
+                            _mv = list(getattr(_mi, "values", ()) or ())
+                            _msx = (
+                                self._defs.get(
+                                    self._lane_root_offset(_mv[0])[0]
+                                )
+                                if _mv
+                                else None
+                            )
+                            if _msx is None or _msx.opcode != "INT_SEXT":
+                                _terms = None
+                                break
+                            _ml = self._lane_pieces_expr(
+                                list(_msx.inputs[0].values or ()), 32
+                            )
+                            if _ml is None:
+                                _terms = None
+                                break
+                            _terms.append(
+                                _Expr(
+                                    "cast",
+                                    "long",
+                                    (_Expr("cast", "int", (_ml,), 32),),
+                                    64,
+                                )
+                            )
+                        if _terms is None:
+                            return None
+                        return _binary(
+                            "add",
+                            self._pieces_expr(
+                                list(_d8.inputs[0].values or ()), 64
+                            ),
+                            _binary("mul", _terms[0], _terms[1], 64),
+                            64,
+                        )
                     _lane = self._lane_pieces_expr(
                         list(_sd.inputs[0].values or ()), 32
                     )
