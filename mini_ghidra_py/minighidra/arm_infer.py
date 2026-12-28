@@ -568,7 +568,15 @@ def infer_arm_signature(
         analyzer, function, convention, parameter_specs, global_evidence
     )
     return_type, return_confidence, return_evidence = _infer_return_type(
-        ssa, convention, registers
+        ssa,
+        convention,
+        registers,
+        parameter_types={
+            spec["register"]: spec["type_name"]
+            for spec in parameter_specs
+            if spec.get("register") and str(spec.get("type_name", "")).endswith(" *")
+        }
+        or None,
     )
     confidences = [parameter.confidence or 0.0 for parameter in parameters]
     confidences.append(return_confidence)
@@ -2396,7 +2404,7 @@ def _return_value_ids(ssa: SSAFunction) -> set[int]:
 
 
 def _infer_return_type(
-    ssa: SSAFunction, convention, registers=None
+    ssa: SSAFunction, convention, registers=None, parameter_types=None
 ) -> tuple[str, float, set[str]]:
     evidence: set[str] = set()
     family_defined: dict[str, list[bool]] = {}
@@ -2587,6 +2595,74 @@ def _infer_return_type(
                 for value_id in operand.values:
                     if ssa.value(value_id).kind != "input":
                         returned_ids.add(value_id)
+        # Retorno puntero: si todo valor devuelto deriva (COPY/phi/
+        # slices/aritmetica con constante) de un unico parametro
+        # puntero, o es constante cero, el retorno es ese puntero
+        # (`byte *` en strchr2: el puntero del bucle o NULL).
+        if parameter_types and returned_ids and registers is not None:
+
+            def _pointer_origin(value_id, slot_ids, seen):
+                if value_id in seen:
+                    return True
+                seen = seen | {value_id}
+                if value_id in slot_ids:
+                    return True
+                value = ssa.value(value_id)
+                if value is not None and value.source is not None:
+                    return _pointer_origin(value.source, slot_ids, seen)
+                if value is not None and getattr(value, "kind", None) == "phi":
+                    for phi in getattr(ssa, "phis", ()) or ():
+                        if phi.output_value == value_id:
+                            return all(
+                                _pointer_origin(inc, slot_ids, seen)
+                                for _blk, inc in phi.incoming
+                            )
+                    return False
+                node = defs_by_output.get(value_id)
+                if node is None:
+                    return False
+                if node.opcode == "COPY":
+                    if node.inputs and node.inputs[0].kind == "constant":
+                        return node.inputs[0].constant == 0
+                    return any(
+                        _pointer_origin(iv, slot_ids, seen)
+                        for inp in (node.inputs or ())
+                        for iv in inp.values
+                    )
+                if node.opcode in {"INT_ADD", "INT_SUB"}:
+                    ok = False
+                    for inp in node.inputs or ():
+                        if inp.kind == "constant":
+                            continue
+                        if any(
+                            _pointer_origin(iv, slot_ids, seen) for iv in inp.values
+                        ):
+                            ok = True
+                        else:
+                            return False
+                    return ok
+                return False
+
+            for register_name, type_name in parameter_types.items():
+                slot_span = registers.get(register_name)
+                if slot_span is None:
+                    continue
+                slot_ids = {
+                    value.identifier
+                    for value in ssa.values
+                    if value.kind == "input"
+                    and value.storage is not None
+                    and value.storage.space == "register"
+                    and slot_span.offset
+                    <= value.storage.offset
+                    < slot_span.offset + slot_span.size
+                }
+                if slot_ids and all(
+                    _pointer_origin(vid, slot_ids, frozenset())
+                    for vid in returned_ids
+                ):
+                    evidence.add("return-pointer-parameter")
+                    return type_name, confidence, evidence
         # El ensanchado del registro de retorno (INT_ZEXT/INT_SEXT hacia x0)
         # es un artefacto del modelado del IR, no semantica: Ghidra devuelve
         # el valor semantico directamente (`int negadd_w(int param_1) {
