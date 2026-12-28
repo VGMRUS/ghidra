@@ -2397,7 +2397,7 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   agrupado por bloques maquina del builder. Pendiente de evidencia
   (con Ghidra en vivo) antes de tocar el agrupado.
 
-## Hora ARM 6 (incs. 1-11)
+## Hora ARM 6 (incs. 1-12)
 
 Objetivo fijado tras la pregunta de brecha: portar las capas que
 separan ARM de x86 (desacople signo-store/firma, tabla de punteros de
@@ -2487,13 +2487,37 @@ ARM y suite completa contra la baseline 656P/23F).
   los entrantes (FLOAT_ADD de 32 bits -> `float`) en vez del span
   de familia (que daba `double`).  Sin cadenas float, fallback
   intacto (`fsel`, `memcpy_fwd` sin cambio).
-- Censo ARM al inc. 11: 26/47 exactas, 40/47 firmas, 27/47 cuerpos
+- Inc. 12: la condicion del latch lee la variable del phi.
+  `_loop_phi_plan` registra backedge->nombre visible del phi y
+  `_value_ref` lo consulta solo dentro de `_cbranch_condition`: el
+  varnode fusionado de Ghidra manda sobre la expresion inline del
+  entrante de retroceso (`while (param_1 != 0)` en popcnt, no
+  `param_1 >> 1 != 0`; `1 < uVar2` en fib; `uVar2 != 0` en strchr2).
+  Neutro en el censo; test nuevo en test_arm_print.
+  Experimentos revertidos con diagnostico (no reintentar tal cual):
+  (1) fold textual if+do-while->for sobre `artifacts.text` tras
+  estructurar: la ruta impresa real (`print_function` -> documento
+  printable -> PrintC) no consume ese texto, asi que el `for` debe
+  nacer en `printc._for_loop_form` (ya portado para WhileDo en la
+  ruta catalogo) generalizado al patron If(BlockDoWhile), o en la
+  rotacion de `collapse.rule_block_while_do` (blockaction.cc:1526,
+  que en mini no forma WhileDo para popcnt: clause.size_in()==2);
+  (2) recoger `_phi_groups` antes de `_collect_implied_values` para
+  que el cap de tamano pliegue operandos phi: inlinea bien los
+  temporales de bucle pero rompe la evaluacion simultanea del latch
+  (fib/popcnt leen el valor nuevo de otro phi; strlen2 mete la
+  carga tras el incremento en la condicion; collatz devuelve
+  contador+1 ya incrementado; a64_loop pierde su inline).  Hace
+  falta ordenacion topologica de asignaciones de retroceso con
+  captura temporal en ciclos (el `orderTails` del original), no un
+  reorden de fases.
+- Censo ARM al inc. 12: 26/47 exactas, 40/47 firmas, 27/47 cuerpos
   (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
   i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
   signum, clz2, bswap32, clampi, absdiff, early_ret, divconst,
   storefields, loadfields, call_ext, glob_inc; cuerpo OK ademas:
   mkpair; firma OK ademas: call_fp, strchr2, tail_wrap, fsum).
-  Suite identica a la baseline en cada incremento; ARM: 144 passed.
+  Suite identica a la baseline en cada incremento; ARM: 145 passed.
   Los batches b1-b8 no se re-ejecutaron en esta instancia (sus
   comparadores y binarios vivian en /tmp): la red es censo + tests.
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
@@ -2509,5 +2533,8 @@ ARM y suite completa contra la baseline 656P/23F).
   (i) tail_wrap: Ghidra despliega ext_fn tras el tail-branch
   (inlining interprocedural que mini no hace); (j) strchr2: solo el
   cuerpo (goto/do-while frente a estructurado; la firma ya es
-  exacta tras los incs. 6-7); (k) popcnt `for` sigue sin evidencia
-  nueva (slot b de la hora 5).
+  exacta tras los incs. 6-7); (k) popcnt `for`: evidencia leida en
+  block.cc (`findLoopVariable`/`testIterateForm`/`finalizePrinting`)
+  y printc.cc:3109 (`emitForLoop`); pendiente el punto de insercion
+  correcto (ruta documento, ver inc. 12) mas la captura temporal de
+  fib/popcnt (ordenacion de tails).
