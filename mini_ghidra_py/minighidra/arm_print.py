@@ -970,6 +970,7 @@ class ArmArtifactsBuilder:
         self._detect_pointer_locals()
         self._rename_phi_groups()
         self._collect_cover_explicit_values()
+        self._collect_tower_temps()
 
     # -- branch-condition condensation -----------------------------------
 
@@ -3722,6 +3723,43 @@ class ArmArtifactsBuilder:
             )
         return _var(group["name"], group["size_bits"])
 
+    def _group_entry_text(self, run, group):
+        """Texto de la linea de entrada de un phi de bucle agrupado.
+
+        Si la raiz del entrante es un AND aliasado a ESTE grupo, la
+        linea lleva su expresion (`uVar5 = param_3 & ...`), no el
+        nombre del grupo: la definicion del varnode se imprime en
+        su sitio (el mismo truco de alias que en redistribute)."""
+        aliases = getattr(self, "_and_alias_vids", set())
+        discard = None
+        if aliases and run:
+            root = run[0]
+            seen = set()
+            while root not in seen:
+                seen.add(root)
+                val = self.ssa.value(root)
+                if (
+                    val is None
+                    or val.source is None
+                    or val.kind not in ("slice", "snapshot")
+                ):
+                    break
+                root = val.source
+            owner = getattr(self, "_merge_type_virtuals", {}).get(root)
+            if owner is group and root in aliases:
+                discard = root
+        if discard is not None:
+            aliases.discard(discard)
+            try:
+                return self._render_expr(
+                    self._pieces_expr(list(run), group["size_bits"])
+                )
+            finally:
+                aliases.add(discard)
+        return self._render_expr(
+            self._pieces_expr(list(run), group["size_bits"])
+        )
+
     # -- value -> _Expr ---------------------------------------------------
 
     def _resolve_alias(self, name: str, assign: bool = True) -> str:
@@ -4347,6 +4385,7 @@ class ArmArtifactsBuilder:
                 )
             except Exception:
                 _decl_of_root[_rid] = ""
+
         stack: list[dict] = []
         for mems in roots:
             rep = _gfind(mems[0])
@@ -5544,6 +5583,111 @@ class ArmArtifactsBuilder:
             )
         )
 
+    def _collect_tower_temps(self) -> None:
+        """Temporales para mitades altas de stores de 128 bits repetidos.
+
+        Cuando el mismo valor de 16 bytes se almacena dos o mas veces
+        a traves de un puntero de elemento 8, la mitad alta de la
+        cadena CONCAT es un varnode intermedio usado varias veces:
+        Ghidra lo materializa como local (`undefined8 uVar6` en
+        memset_fwd, definido en el bloque de sus hojas) y las
+        mitades bajas se imprimen inline."""
+        self._tower_temps: dict[tuple, tuple] = {}
+        self._tower_defs_done: set = set()
+        self._pending_tower_defs: list = []
+
+        def _value(vid):
+            try:
+                return self.ssa.value(vid)
+            except Exception:
+                return None
+
+        def _chase(vid):
+            seen = set()
+            while vid is not None and vid not in seen:
+                seen.add(vid)
+                val = _value(vid)
+                if (
+                    val is None
+                    or val.source is None
+                    or val.kind not in ("slice", "snapshot")
+                ):
+                    break
+                vid = val.source
+            return vid
+
+        groups: dict[tuple, list] = {}
+        _all_ops = [
+            _op for _blk in self.ssa.blocks for _op in _blk.operations
+        ]
+        for operation in _all_ops:
+            if operation.opcode != "STORE" or len(operation.inputs) < 3:
+                continue
+            _vals = tuple(getattr(operation.inputs[2], "values", ()) or ())
+            if len(_vals) != 16:
+                continue
+            if any(
+                (_value(v).size_bits if _value(v) is not None else None) != 8
+                for v in _vals
+            ):
+                continue
+            _pvals = getattr(operation.inputs[1], "values", ()) or ()
+            if not _pvals:
+                continue
+            _proot = _chase(_pvals[0])
+            _offset = 0
+            _seen_p = set()
+            while _proot is not None and _proot not in _seen_p:
+                _seen_p.add(_proot)
+                _pdef = self._defs.get(_proot)
+                if _pdef is None or _pdef.opcode not in ("INT_ADD", "INT_SUB"):
+                    break
+                _next = None
+                for _inp in _pdef.inputs:
+                    _c = getattr(_inp, "constant", None)
+                    if _c is not None:
+                        _offset += int(_c) if _pdef.opcode == "INT_ADD" else -int(_c)
+                    elif getattr(_inp, "values", None):
+                        _next = _inp.values[0]
+                if _next is None:
+                    break
+                _proot = _chase(_next)
+            if _offset % 8:
+                continue
+            _internal = self.renderer.name_of(_proot) if _proot is not None else ""
+            _display = self._local_display.get(_internal, _internal)
+            _internal2 = self._local_display_reverse.get(_display, _display)
+            if (
+                self._pointer_info.get(_internal2) != 8
+                and self._pointer_info.get(_display) != 8
+            ):
+                continue
+            groups.setdefault(_vals, []).append(operation)
+        _idx = 0
+        for _vals, _ops in groups.items():
+            if len(_ops) < 2:
+                continue
+            _temp = self._assign_local_display(f"tower{_idx}", 64)
+            _idx += 1
+            _stack_types = getattr(self, "_stack_var_types", None)
+            if _stack_types is not None:
+                _stack_types[_temp] = "undefined8"
+            _def_block = None
+            _def_addr = None
+            for _leaf in _vals:
+                _op = self._defs.get(_chase(_leaf))
+                if _op is None:
+                    continue
+                if _op.instruction_address is not None and (
+                    _def_addr is None or _op.instruction_address < _def_addr
+                ):
+                    _def_addr = _op.instruction_address
+                if _def_block is None:
+                    _blk = self.ssa.block_by_id.get(_op.block_id)
+                    if _blk is not None:
+                        _def_block = self._ssa_block_start(_blk)
+            self._tower_temps[_vals] = (_temp, _def_block, _def_addr)
+
     def _split_store_halves(self, pointer, value):
         """Mitades (alta, baja) de un valor de 128 bits en bytes para
         un STORE a traves de un puntero local de 8 bytes, o ``None``.
@@ -5702,6 +5846,28 @@ class ArmArtifactsBuilder:
                 # memset_fwd: `puVar4[-1] = ...; puVar4[-2] = ...;`).
                 split_halves = self._split_store_halves(pointer, value)
                 if split_halves is not None:
+                    _tower_key = tuple(
+                        getattr(operation.inputs[2], "values", ()) or ()
+                    )
+                    _tower = getattr(self, "_tower_temps", {}).get(_tower_key)
+                    if _tower is not None:
+                        _temp_name, _def_block, _def_addr = _tower
+                        _hi_ptr, _hi_val = split_halves[0]
+                        _done = getattr(self, "_tower_defs_done", None)
+                        if _done is not None and _temp_name not in _done:
+                            _done.add(_temp_name)
+                            self._pending_tower_defs.append(
+                                (
+                                    _temp_name,
+                                    self._render_expr(_hi_val),
+                                    _def_block,
+                                    _def_addr,
+                                )
+                            )
+                        split_halves = (
+                            (_hi_ptr, _var(_temp_name, 64)),
+                            split_halves[1],
+                        )
                     for _ptr, _val in split_halves:
                         _pt = self._scale_store_pointer(_ptr)
                         if _pt is None:
@@ -6743,8 +6909,8 @@ class ArmArtifactsBuilder:
                 "entry_run": list(entry_run),
                 "back_run": list(back_run),
                 "entry_text": (
-                    lambda run=tuple(entry_run), g=group: self._render_expr(
-                        self._pieces_expr(list(run), g["size_bits"])
+                    lambda run=tuple(entry_run), g=group: (
+                        self._group_entry_text(list(run), g)
                     )
                 ),
                 "back_text": (
@@ -7570,6 +7736,55 @@ class ArmArtifactsBuilder:
                     if run in seen_runs:
                         continue
                     seen_runs.add(run)
+                    # Entrante cross-high: la raiz pertenece a otro
+                    # HighVariable nombrado; upstream
+                    # (calcMultiequals) se imprime como copia al
+                    # final del bloque predecesor
+                    # (`uVar5 = uVar1;` tras el bucle de 32B).
+                    _croot = run[0] if run else None
+                    _seen_c = set()
+                    while _croot is not None and _croot not in _seen_c:
+                        _seen_c.add(_croot)
+                        _cv = self.ssa.value(_croot)
+                        if (
+                            _cv is None
+                            or _cv.source is None
+                            or _cv.kind not in ("slice", "snapshot")
+                        ):
+                            break
+                        _croot = _cv.source
+                    _owner = None
+                    if _croot is not None:
+                        _og = self._phi_group_of_byte.get(_croot)
+                        if _og is not None:
+                            _owner = _og.get("name")
+                        if _owner is None:
+                            _vg = getattr(
+                                self, "_merge_type_virtuals", {}
+                            ).get(_croot)
+                            if _vg is not None:
+                                _owner = _vg.get("name")
+                    if _owner is not None and _owner != name:
+                        _src = self.ssa.block_by_id.get(src_block)
+                        _tgt = (
+                            self._ssa_block_start(_src) if _src else None
+                        )
+                        if (
+                            _tgt is not None
+                            and _tgt != join_start
+                            and _tgt not in loop_body_starts
+                            and _tgt not in targets
+                        ):
+                            targets.add(_tgt)
+                            plans.append(
+                                (
+                                    _tgt,
+                                    record.address,
+                                    True,
+                                    f"{name} = {_owner};",
+                                )
+                            )
+                            continue
                     target, addr, at_end = defining_start(run)
                     if target is None and not at_end:
                         ok = False
@@ -7651,6 +7866,27 @@ class ArmArtifactsBuilder:
                 changed = True
             if changed:
                 block_lines[join_start] = tuple(kept)
+        # Definiciones pendientes de temporales de torre: la linea va
+        # al bloque definidor de las hojas, en posicion por addr.
+        for _temp, _tower_text, _def_block, _def_addr in getattr(
+            self, "_pending_tower_defs", ()
+        ):
+            if _def_block is None or _def_block not in block_lines:
+                continue
+            _line = f"{_temp} = {_tower_text};"
+            _recs = list(block_lines.get(_def_block) or ())
+            if any(_r.text.strip() == _line for _r in _recs):
+                continue
+            _index = 0
+            for _pos, _rec in enumerate(_recs):
+                _ra = _record_op_addr(_rec)
+                if _ra is not None and _def_addr is not None and _ra <= _def_addr:
+                    _index = _pos + 1
+            _recs.insert(
+                _index, StatementRecord(text=_line, address=_def_addr)
+            )
+            block_lines[_def_block] = tuple(_recs)
+
     def _inline_return_goto_blocks(self) -> None:
         """Inlinea en el cuerpo del `if` el bloque de retorno al que
         salta un `BlockGoto` (espejo del `finalTransform` de Ghidra

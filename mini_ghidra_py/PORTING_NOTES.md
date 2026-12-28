@@ -3013,3 +3013,38 @@ la copia `uVar5 = uVar1;` tras el bucle de 32B, el orden del preludio
 insertadas llevan hoy addr gruesa 0xf0) y el espaciado de los wraps.
 En `memcpy_fwd`: split de loads de 128b (`uVar9/uVar10/uVar11`), la copia
 `uVar8 = uVar2;` y la numeración desplazada.
+
+## Inc.45 — copias cross-high, entry_text con alias AND, temporales de torre
+
+Censo sin cambio (40/47, firmas 47/47) y suite idéntica (23/658/288), pero
+`memset_fwd` queda a solo 3 puntos de espaciado de wrap de ser exacta:
+
+- **Copias cross-high en redistribute** (`calcMultiequals` upstream): si la
+  raíz de un entrante pertenece a otro HighVariable nombrado (grupo phi o
+  virtual de mergeType), la asignación se imprime como copia al final del
+  bloque predecesor (`uVar5 = uVar1;` tras el bucle de 32B de `memset_fwd`)
+  en vez de la expresión en el bloque definidor. Esto además deja de
+  colisionar por dedupe con la línea de entrada homónima.
+- **`_group_entry_text`**: si la raíz del entrante de entrada es un AND
+  aliasado a ESTE grupo, la línea lleva la expresión
+  (`uVar5 = param_3 & ...e0;`) y no el nombre del grupo (el truco de
+  descarte de `_and_alias_vids` de redistribute, aplicado también a las
+  líneas de entrada de bucle; antes el render==nombre hacía saltar la
+  línea en la asamblea).
+- **Temporales de torre** (`_collect_tower_temps`, tras el renombrado): el
+  mismo valor de 16 bytes almacenado ≥2 veces vía puntero de elemento 8
+  materializa su mitad alta como local (`undefined8 uVar6` en `memset_fwd`),
+  con la definición insertada en el bloque de las hojas por addr al final
+  de redistribute; las mitades bajas van inline (la cadena CONCAT de
+  Ghidra: la mitad alta es un intermedio real, la baja no). La declaración
+  sale por `_stack_var_types` (`undefined8`).
+
+Experimento revertido: gate must-link por entrante compartido en fases
+1.5/2 — la partición de `memset_fwd` (blk22 ∈ uVar5, blk32 ∈ uVar1) ya era
+la de Ghidra; blk22/blk32 comparten el AND 249 pero son HighVariables
+distintos (el entrante de blk22 desde blk21 es la copia cross-high).
+
+Pendiente: puntos de corte del pretty-printer a ancho 100 (Ghidra corta
+tras `CONCAT13(`, tras `CONCAT13(param_2` y antes de los paréntesis de
+cierre según el caso; mini corta menos). `memcpy_fwd`: split de loads de
+128b, copia `uVar8 = uVar2;` y numeración.
