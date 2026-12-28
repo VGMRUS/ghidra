@@ -2606,6 +2606,14 @@ ARM y suite completa contra la baseline 656P/23F).
   y ciclos; markup/packed y x86 conservan la ruta normal.
   tail_wrap pasa a exacta (30/47 exactas, 31/47 cuerpos; suite
   identica 658P/23F/288).
+- Inc. 18 (arm_infer): `_store_only_width` devuelve `(ancho,
+  truncado)`; el recorte a `undefinedN` solo se impone con
+  truncacion real bajo la clase de cobertura (store o SUBPIECE mas
+  estrechos que la cobertura), y sin ella el parametro conserva el
+  tipo por cobertura (`stlxr` de atomic_cas -> `int param_3`).  El
+  ancho sigue disponible para los bloques forwarded/passthrough
+  (`str w0,[sp]; ldr x0,[sp]` -> `undefined4` intacto).  Suite y
+  censo sin cambios (30/47, 42/47, 31/47; 658P/23F/288).
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini); (b) DCE fino de mkpair (ver

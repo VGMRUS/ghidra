@@ -664,7 +664,7 @@ def _defs_by_output(ssa: SSAFunction) -> dict[int, object]:
     return defs
 
 
-def _store_only_width(ssa, span, input_bytes, users, primary_family=None) -> int | None:
+def _store_only_width(ssa, span, input_bytes, users, primary_family=None) -> tuple[int | None, bool]:
     """Ancho del parametro si todo byte leido del registro termina en un
     STORE (tras COPYs/slices), o None si algun uso escapa a otra cosa.
 
@@ -672,9 +672,21 @@ def _store_only_width(ssa, span, input_bytes, users, primary_family=None) -> int
     que sobrevive): `strb w1, [x0, #3]; ret` -> `undefined1 param_2`, no
     `int`, aunque el registro se lea como w1 de 32 bits. El ancho es el
     del store destino (memory_write_bits), maximo sobre los bytes.
+
+    Si ningun camino trunca por debajo de la clase de cobertura (todo
+    store y toda SUBPIECE al ancho de cobertura), no hay recorte que
+    imponer: el parametro conserva el tipo firmado/sin signo de la
+    cobertura (`stlxr w2` de atomic_cas -> `int param_3`, no
+    `undefined4`); el recorte `undefinedN` solo aparece con truncacion
+    real (storefields: strh/strb sobre el mismo parametro).
     """
     if span is None or ssa is None:
-        return None
+        return (None, False)
+    _cov = _span_read(span, input_bytes)
+    cov_class = (
+        1 if _cov <= 1 else 2 if _cov == 2 else 4 if _cov <= 4 else span.size
+    )
+    truncated = False
     byte_ids = [
         value.identifier
         for value in ssa.values
@@ -685,7 +697,7 @@ def _store_only_width(ssa, span, input_bytes, users, primary_family=None) -> int
         and value.storage.offset in input_bytes
     ]
     if not byte_ids:
-        return None
+        return (None, False)
     def _snapshot_dead(value_id: int, seen: frozenset) -> bool:
         # True si el valor solo muere en copias de snapshot (flags NZCV
         # de pypcode sin uso semantico: ninguna rama llega a un STORE,
@@ -749,7 +761,7 @@ def _store_only_width(ssa, span, input_bytes, users, primary_family=None) -> int
         while stack:
             value_id, aportado, derived = stack.pop()
             if derived and value_id in return_ids:
-                return None
+                return (None, False)
             if best.get((value_id, derived), -1) >= aportado:
                 continue
             best[(value_id, derived)] = aportado
@@ -760,14 +772,18 @@ def _store_only_width(ssa, span, input_bytes, users, primary_family=None) -> int
                 elif getattr(user, "opcode", None) == "STORE":
                     written = user.memory_write_value
                     if written is None or value_id not in written.values:
-                        return None
+                        return (None, False)
                     store_bytes = max(1, (user.memory_write_bits or 8) // 8)
+                    if store_bytes < cov_class:
+                        truncated = True
                     widths.add(min(store_bytes, aportado))
                     reached_store = True
                 elif getattr(user, "opcode", None) == "SUBPIECE" and (
                     user.output_value is not None
                 ):
                     out_bits = size_of.get(user.output_value, 0)
+                    if out_bits and out_bits // 8 < cov_class:
+                        truncated = True
                     stack.append(
                         (
                             user.output_value,
@@ -851,10 +867,10 @@ def _store_only_width(ssa, span, input_bytes, users, primary_family=None) -> int
                     # snapshot-dead y sigue abortando via el else.
                     continue
                 else:
-                    return None
+                    return (None, False)
         if not reached_store:
-            return None
-    return max(widths) if widths else None
+            return (None, False)
+    return (max(widths) if widths else None, truncated)
 
 
 def _sext_only_width(ssa, span, input_bytes, users) -> int | None:
@@ -1409,7 +1425,7 @@ def _integer_register_parameters(
             # consultan (el bloque forwarded de abajo lo recorta; antes
             # se asignaba despues de su uso y petaba con
             # UnboundLocalError cuando la rama forwarded se tomaba).
-            store_width = (
+            store_width, store_truncated = (
                 _store_only_width(
                     ssa,
                     span,
@@ -1422,7 +1438,7 @@ def _integer_register_parameters(
                     ),
                 )
                 if ssa is not None
-                else None
+                else (None, False)
             )
             forwarded_typed = False
             if forwarded_semantic and forwarded_semantic <= {
@@ -1447,8 +1463,10 @@ def _integer_register_parameters(
                     effective = min(effective, store_width)
                 slot_type = _signed_type_name(effective, not folded_unsigned)
                 forwarded_typed = True
-            if store_width is not None and not forwarded_typed:
-                # Recorte al ancho del store (ver _store_only_width).
+            if store_width is not None and store_truncated and not forwarded_typed:
+                # Recorte al ancho del store (ver _store_only_width):
+                # solo con truncacion real; sin ella manda el tipo por
+                # cobertura (atomic_cas: `int param_3`).
                 slot_type = f"undefined{store_width}"
             sext_width = (
                 _sext_only_width(ssa, span, input_bytes, ssa_users)
