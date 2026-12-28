@@ -7185,6 +7185,154 @@ class SemanticDecompiler:
                 else:
                     stack.append(child)
 
+    def _return_block_splittable(self, start) -> bool:
+        """``ActionReturnSplit::isSplittable`` (blockaction.cc:2246) sobre
+        las líneas ya impresas: el bloque RETURN solo puede contener
+        ``return`` y MULTIEQUAL (líneas ``x = phi(...);``). Los COPY de
+        Ghidra no se distinguen en texto; una asignación ordinaria hace
+        el bloque no divisible (conservador)."""
+        import re
+
+        lines = getattr(self, "_block_lines", {}).get(start) or ()
+        if not lines:
+            return False
+        for line in lines:
+            text = str(getattr(line, "text", line)).strip()
+            if re.match(r"return(\s|;|$)", text):
+                # Un phi dentro del retorno se resuelve por arista en la
+                # capa ARM (strchr2: `return phi(param_1, 0);`); al
+                # duplicar la hoja con el mismo start la resolución se
+                # pierde y ambos clones imprimirían el phi crudo. En
+                # Ghidra el clon reescribe los inputs del MULTIEQUAL;
+                # aquí ese bloque no se parte.
+                if "phi(" in text:
+                    return False
+                continue
+            if re.match(r".*=\s*phi\(", text):
+                continue
+            return False
+        return True
+
+    def _return_split(self, graph, source_blocks):
+        """``ActionReturnSplit`` (blockaction.cc:2209) +
+        ``Funcdata::nodeSplit`` (funcdata_block.cc:864).
+
+        Por cada bloque RETURN con más de una arista entrante, marca los
+        ``BlockGoto``/``BlockIfGoto`` de la primera estructura que saltan
+        a ese bloque y duplica el bloque básico por cada arista marcada
+        (salvo una). Sobre el grafo plano ya partido, el equivalente a
+        ``structureReset`` reconstruye la estructura: las guardias se
+        cierran como ``BlockIfNoExit`` y cada clon imprime su propio
+        ``return;``. Devuelve el grafo reestructurado o ``None`` si no
+        hay nada que partir.
+        """
+        from .block import (
+            BlockBasic,
+            BlockGoto,
+            BlockGraph,
+            BlockIfGoto,
+            F_ENTRY_POINT,
+        )
+        from .collapse import CollapseStructure
+
+        terms = getattr(self, "_terminators", None) or {}
+        if not terms:
+            return None
+        leaf_by_start = {}
+        stack = [graph]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, BlockBasic):
+                leaf_by_start.setdefault(cur.start_addr, cur)
+            stack.extend(getattr(cur, "blocks", ()) or ())
+
+        def first_leaf(bl):
+            while bl is not None and not isinstance(bl, BlockBasic):
+                bl = bl.sub_block(0)
+            return bl
+
+        def chain_contains(leaf, marked):
+            node = leaf
+            while node is not None:
+                if id(node) in marked:
+                    return True
+                node = getattr(node, "parent", None)
+            return False
+
+        flat = BlockGraph()
+        flat.build_copy(source_blocks)
+        splits = []
+        for parent in list(flat.blocks):
+            if not isinstance(parent, BlockBasic):
+                continue
+            start = parent.start_addr
+            rec = terms.get(start)
+            if rec is None or getattr(rec, "kind", None) != "return":
+                continue
+            if parent.size_in() <= 1:
+                continue
+            if not self._return_block_splittable(start):
+                continue
+            ret_leaf = leaf_by_start.get(start)
+            if ret_leaf is None:
+                continue
+            marked = set()
+            for pred in parent.in_edges:
+                node = leaf_by_start.get(pred.start_addr)
+                while node is not None:
+                    target = None
+                    if isinstance(node, BlockIfGoto):
+                        target = node.get_goto_target()
+                    elif isinstance(node, BlockGoto) and node.goto_prints():
+                        target = node.get_goto_target()
+                    if target is not None and first_leaf(target) is ret_leaf:
+                        marked.add(id(node))
+                    node = getattr(node, "parent", None)
+            if not marked:
+                continue
+            parent_splits = []
+            for i in range(parent.size_in() - 1, -1, -1):
+                leaf = leaf_by_start.get(parent.in_edges[i].start_addr)
+                if leaf is not None and chain_contains(leaf, marked):
+                    parent_splits.append(i)
+            if len(parent_splits) == parent.size_in():
+                parent_splits.pop()
+            splits.extend((parent, i) for i in parent_splits)
+        if not splits:
+            return None
+        for parent, i in splits:
+            pred = parent.in_edges[i]
+            clone = BlockBasic(parent.start_addr)
+            clone.name = getattr(parent, "name", "")
+            clone.statement_count = getattr(parent, "statement_count", 1)
+            clone.last_instruction = getattr(parent, "last_instruction", None)
+            clone.leaf_count = 1
+            clone.index = parent.index
+            clone.flags |= getattr(parent, "flags", 0)
+            if hasattr(parent, "complexity_check"):
+                clone.complexity_check = parent.complexity_check
+            flat.add_block(clone)
+            pred._replace_out_edge(parent.in_rev[i], clone)
+        # structureReset: índices en orden post-inverso y dominadores
+        # sobre el grafo ya partido.
+        rootlist = flat.structure_loops()
+        flat.calc_forward_dominator(rootlist)
+        flat.clear_visit_count()
+        if rootlist:
+            rootlist[0]._set_flag(F_ENTRY_POINT)
+        flat.edge_size = sum(len(bl.out_edges) for bl in flat.blocks)
+        self._install_switch_defaults(flat)
+        self._attach_complexity(flat)
+        self._stamp_halt_types(flat)
+        collapse = CollapseStructure(flat)
+        collapse.collapse_all()
+        flat.order_blocks()
+        flat.finalize_printing()
+        flat.scope_break(-1, -1)
+        flat.mark_unstructured()
+        flat.mark_label_bump_up(False)
+        return flat
+
     def _structure_control_flow(self, body: list[str]) -> list[str]:
         from .block import (
             BlockGraph,
@@ -7240,8 +7388,9 @@ class SemanticDecompiler:
 
         # Build graph
         graph = BlockGraph()
+        source_blocks = self._prune_constant_branch_blocks() or self._blocks
         try:
-            graph.build_copy(self._prune_constant_branch_blocks() or self._blocks)
+            graph.build_copy(source_blocks)
             self._install_switch_defaults(graph)
             self._attach_complexity(graph)
             self._stamp_halt_types(graph)
@@ -7254,6 +7403,12 @@ class SemanticDecompiler:
             graph.scope_break(-1, -1)
             graph.mark_unstructured()
             graph.mark_label_bump_up(False)
+            # ActionReturnSplit (blockaction.cc:2209): si hay guardias con
+            # goto a un RETURN compartido, nodeSplit duplica el bloque y
+            # se re-estructura el grafo partido (structureReset).
+            split_graph = self._return_split(graph, source_blocks)
+            if split_graph is not None:
+                graph = split_graph
         except (StructureError, RecursionError):
             # Ghidra lanza LowlevelError cuando no puede terminar de colapsar la
             # estructura; aquí se vuelve a la impresion plana con etiquetas/goto

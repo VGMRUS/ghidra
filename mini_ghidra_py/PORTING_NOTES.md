@@ -2772,6 +2772,23 @@ ARM y suite completa contra la baseline 656P/23F).
   `PrintC.op_arithmetic`.
   Censo 39/47 exactas, 47/47 firmas, 39/47 cuerpos; suite identica
   al baseline (conjunto de fallos vacio por diff).
+- Inc. 33: `ActionReturnSplit` (blockaction.cc:2209) +
+  `Funcdata::nodeSplit` (funcdata_block.cc:864) portados a
+  `decompiler.py` (`_return_split`): tras la primera estructura, los
+  `BlockGoto`/`BlockIfGoto` que saltan a un RETURN compartido marcan
+  sus aristas y el bloque RETURN se duplica en el grafo plano (salvo
+  una arista); al re-estructurar (equivalente a `structureReset`)
+  las guardias cierran como `BlockIfNoExit` con su `return;`.
+  `isSplittable` acotado a líneas de texto: solo `return...;` sin
+  `phi(` y asignaciones `x = phi(...);` (los COPY de Ghidra no se
+  distinguen en texto). El `return phi(...)` de strchr2 no se parte:
+  su resolución por arista vive en arm_print y la hoja duplicada con
+  el mismo `start` la perdía (regresión detectada por el censo y
+  acotada). Censo sin cambio neto: 39/47 exactas, 47/47 firmas;
+  memcpy_fwd y memset_fwd mejoran de estructura (guardias con
+  retorno propio) pero siguen pendientes por recuperación de
+  punteros e indexado, coalescencia de phis y CONCAT; suite
+  idéntica al baseline.
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini; memset_fwd ya tiene firma
