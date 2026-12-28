@@ -3057,6 +3057,65 @@ def _infer_return_type(
         ):
             evidence.add("return-value-only-stored")
             return "void", confidence, evidence
+        # ActionOutputPrototype (coreaction.cc:5123): la salida se vacia
+        # si el primer RETURN no lleva varnode de salida.  En el modelo
+        # del mini eso es un retorno cuyo valor es un phi de bucle cuyas
+        # unicas hojas son constantes (copias w de flags temporales
+        # subidas con ZEXT, sin ninguna hoja producida por un op:
+        # atomic_cas devuelve `phi(zext(1), zext(0), <ciclo>)` y Ghidra
+        # declara `void`).  Una constante directa sin phi
+        # (`mov x0,#1; ret` -> `undefined8`) o cualquier hoja de op
+        # (LOAD, aritmetica, llamada, input) tipa el retorno.
+        _leaves: set[str] = set()
+        _saw_phi = False
+        _phi_cycle = False
+        _leaf_stack = list(returned_ids)
+        _leaf_seen: set[int] = set()
+        while _leaf_stack:
+            _vid = _leaf_stack.pop()
+            if _vid in _leaf_seen:
+                _phi_cycle = True
+                continue
+            _leaf_seen.add(_vid)
+            _value = ssa.value(_vid)
+            if _value is None:
+                _leaves.add("none")
+                continue
+            if _value.kind == "input":
+                _leaves.add("input")
+                continue
+            if _value.kind == "phi":
+                _saw_phi = True
+                for _blk, _inc in (_value.incoming or ()):
+                    if isinstance(_inc, (list, tuple)):
+                        _leaf_stack.extend(_inc)
+                    else:
+                        _leaf_stack.append(_inc)
+                continue
+            if _value.kind == "slice" and _value.source is not None:
+                _leaf_stack.append(_value.source)
+                continue
+            _node = defs_by_output.get(_vid)
+            if (
+                _node is not None
+                and _node.opcode == "COPY"
+                and _node.inputs
+                and _node.inputs[0].kind == "constant"
+            ):
+                _leaves.add("const")
+                continue
+            if (
+                _node is not None
+                and _node.opcode in ("COPY", "INT_ZEXT", "INT_SEXT")
+                and _node.inputs
+            ):
+                for _inp in _node.inputs:
+                    _leaf_stack.extend(_inp.values or ())
+                continue
+            _leaves.add(_node.opcode if _node is not None else _value.kind)
+        if _leaves == {"const"} and _saw_phi and _phi_cycle:
+            evidence.add("return-value-loop-phi-const")
+            return "void", confidence, evidence
         # El ensanchado del registro de retorno (INT_ZEXT/INT_SEXT hacia x0)
         # es un artefacto del modelado del IR, no semantica: Ghidra devuelve
         # el valor semantico directamente (`int negadd_w(int param_1) {
