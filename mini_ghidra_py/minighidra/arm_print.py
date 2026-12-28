@@ -5553,6 +5553,216 @@ class ArmArtifactsBuilder:
                 return []
             return [_slice_root(v) for v in defining.inputs[0].values]
 
+        # Rotacion de latch con snapshot (fib): dos phis de grupo de la
+        # misma cabecera A/B donde B.back = COPY(ARITH(...B..., ~A~)) y
+        # A.back = COPY(~B~) definida en un bloque propio del cuerpo,
+        # y una salida del bucle lee A.back.  En el original el cover
+        # del varnode de B solapa en rango el del resultado de la
+        # aritmetica (B se lee en el cuerpo para A mientras se calcula
+        # el nuevo B), asi que heritage no fusiona el retroceso en el
+        # high de B: imprime la aritmetica sobre un local nuevo, el
+        # snapshot del valor previo de B (que alimenta A y la salida)
+        # y las copias de fusion al final del latch
+        # (`lVar3 = lVar5; lVar1 = lVar5 + lVar2; lVar2 = lVar5;
+        # lVar5 = lVar1;`).  La numeracion sigue el orden de
+        # `ActionNameVars::linkSymbols` (coreaction.cc:3085): por
+        # espacio (el resultado de la aritmetica vive en el espacio
+        # unique, antes que register), offset y definicion.
+        def _reaches_phi_bytes(value_id: int, phi_bytes: set) -> bool:
+            seen_ids: set[int] = set()
+            current = _slice_root(value_id)
+            while current not in seen_ids:
+                seen_ids.add(current)
+                if current in phi_bytes:
+                    return True
+                defining = self._defs.get(current)
+                if (
+                    defining is None
+                    or defining.opcode != "COPY"
+                    or not defining.inputs
+                    or not defining.inputs[0].values
+                ):
+                    return False
+                current = _slice_root(defining.inputs[0].values[0])
+            return False
+
+        _rotation_applied = None
+        _group_entries = [
+            _entry
+            for _entry in plan["order"]
+            if _entry["kind"] == "group" and not _entry.get("exit_only")
+        ]
+        _rotations_found = []
+        for _entry_b in _group_entries:
+            _group_b = _entry_b["group"]
+            _bytes_b = set(_group_b["bytes"])
+            _back_root_b = _slice_root(_entry_b["back_run"][0])
+            _def_b = self._defs.get(_back_root_b)
+            if _def_b is None or _def_b.opcode != "COPY":
+                continue
+            _arith_roots = {_slice_root(v) for v in _copy_input_roots(_back_root_b)}
+            if len(_arith_roots) != 1:
+                continue
+            _arith_root = next(iter(_arith_roots))
+            _def_arith = self._defs.get(_arith_root)
+            if _def_arith is None or _def_arith.opcode not in {"INT_ADD", "INT_SUB"}:
+                continue
+            _arith_values = [
+                _vid
+                for _inp in (_def_arith.inputs or ())
+                for _vid in (_inp.values or ())
+            ]
+            if not any(_reaches_phi_bytes(_vid, _bytes_b) for _vid in _arith_values):
+                continue
+            for _entry_a in _group_entries:
+                if _entry_a is _entry_b:
+                    continue
+                _group_a = _entry_a["group"]
+                if _group_a["block_id"] != _group_b["block_id"]:
+                    continue
+                _bytes_a = set(_group_a["bytes"])
+                if not any(
+                    _reaches_phi_bytes(_vid, _bytes_a) for _vid in _arith_values
+                ):
+                    continue
+                _back_root_a = _slice_root(_entry_a["back_run"][0])
+                _def_a = self._defs.get(_back_root_a)
+                if _def_a is None or _def_a.opcode != "COPY":
+                    continue
+                if _def_a.block_id in {_group_b["block_id"], _def_arith.block_id}:
+                    continue
+                if not (
+                    _copy_input_roots(_back_root_a)
+                    and _def_a.inputs
+                    and all(
+                        _reaches_phi_bytes(_vid, _bytes_b)
+                        for _vid in _def_a.inputs[0].values
+                    )
+                ):
+                    continue
+                if not any(
+                    not reaches(_site.block_id, _group_b["block_id"])
+                    and any(
+                        _slice_root(_vid) == _back_root_a
+                        for _reg_name, _reg_operand in _site.register_values
+                        for _vid in (_reg_operand.values or ())
+                    )
+                    for _site in (getattr(self.ssa, "return_sites", ()) or ())
+                ):
+                    continue
+                _rotations_found.append(
+                    (_entry_a, _entry_b, _back_root_a, _back_root_b, _arith_root)
+                )
+                break
+        if len(_rotations_found) == 1:
+            _entry_a, _entry_b, _back_root_a, _back_root_b, _arith_root = (
+                _rotations_found[0]
+            )
+            _header_block = _entry_b["group"]["block_id"]
+            _header_entries = [
+                _entry
+                for _entry in _group_entries
+                if _entry["group"]["block_id"] == _header_block
+            ]
+            _header_groups = [_entry["group"] for _entry in _header_entries]
+            _header_internals = [
+                self.renderer.name_of(_group["bytes"][0]) for _group in _header_groups
+            ]
+            _param_names_now = {p.name for p in self.signature.parameters}
+            if set(self._local_display) <= set(_header_internals) and not any(
+                self._local_display.get(_internal) in _param_names_now
+                for _internal in _header_internals
+            ):
+
+                def _rep_key(_space, _offset, _def_op):
+                    _rank = 0 if _space == "unique" else 1
+                    _seq = (
+                        (_def_op.instruction_address or 0, _def_op.sequence or 0)
+                        if _def_op is not None
+                        else (0, 0)
+                    )
+                    return (_rank, _offset or 0, _seq)
+
+                def _value_space_offset(_vid):
+                    _val = self.ssa.value(_vid)
+                    if _val is None or _val.storage is None:
+                        return None, 0
+                    return _val.storage.space, _val.storage.offset
+
+                _locals = []
+                for _group in _header_groups:
+                    _internal = self.renderer.name_of(_group["bytes"][0])
+                    _space, _offset = _value_space_offset(_group["bytes"][0])
+                    _locals.append(
+                        (
+                            _rep_key(_space, _offset, self._defs.get(_group["bytes"][0])),
+                            _internal,
+                            _group["size_bits"],
+                            _group,
+                        )
+                    )
+                _snap_internal = self.renderer.name_of(_back_root_a)
+                _space, _offset = _value_space_offset(_entry_a["back_run"][0])
+                _locals.append(
+                    (
+                        _rep_key(_space, _offset, self._defs.get(_back_root_a)),
+                        _snap_internal,
+                        _entry_b["group"]["size_bits"],
+                        None,
+                    )
+                )
+                _new_internal = self.renderer.name_of(_back_root_b)
+                _def_arith2 = self._defs.get(_arith_root)
+                _new_space, _new_offset = "unique", 0
+                if _def_arith2 is not None and getattr(
+                    _def_arith2, "output_parts", ()
+                ):
+                    _new_space, _new_offset = _value_space_offset(
+                        _def_arith2.output_parts[0]
+                    )
+                    if _new_space is None:
+                        _new_space = "unique"
+                _locals.append(
+                    (
+                        _rep_key(_new_space, _new_offset, _def_arith2),
+                        _new_internal,
+                        _entry_b["group"]["size_bits"],
+                        None,
+                    )
+                )
+                for _internal in _header_internals:
+                    _disp = self._local_display.pop(_internal, None)
+                    if _disp is not None:
+                        self._local_display_reverse.pop(_disp, None)
+                if not self._local_display_reverse:
+                    self._local_counter = 0
+                    _locals.sort(key=lambda _item: _item[0])
+                    _assigned = {}
+                    for _key, _internal, _width, _group in _locals:
+                        _assigned[_internal] = self._assign_local_display(
+                            _internal, _width
+                        )
+                        if _group is not None:
+                            _group["name"] = _assigned[_internal]
+                    for _entry in _header_entries:
+                        _root_entry = _slice_root(_entry["entry_run"][0])
+                        _def_entry = self._defs.get(_root_entry)
+                        _sp, _off = _value_space_offset(_entry["entry_run"][0])
+                        _entry["rotation_entry_key"] = (
+                            0
+                            if (_def_entry is None or _def_entry.opcode != "COPY")
+                            else 1,
+                            _off or 0,
+                        )
+                        _entry["rotation_header"] = _header_block
+                    _entry_b["rotation_snap"] = _assigned[_snap_internal]
+                    _entry_b["rotation_new"] = _assigned[_new_internal]
+                    _entry_b["rotation_a_entry"] = _entry_a
+                    _rotation_applied = (
+                        _back_root_a,
+                        _assigned[_snap_internal],
+                    )
+
         # Snapshot de latch (`lVar2 = lVar1; lVar1 = lVar2 + 1;` en
         # strlen2): si el retroceso es COPY(arith(phi)) con COPY
         # explicita en el latch, el phi se lee en el cuerpo ademas de
@@ -5711,6 +5921,11 @@ class ArmArtifactsBuilder:
                     backedge_names.setdefault(current, display)
                     stack.extend(_copy_input_roots(current))
         self._loop_backedge_names = backedge_names
+        if _rotation_applied is not None:
+            # La salida lee el snapshot (el valor previo de B que el
+            # latch dejo en el registro de retorno), no el retroceso
+            # calculado: `return lVar3` y no el nombre de B.
+            backedge_names[_rotation_applied[0]] = _rotation_applied[1]
         return plan
 
     def _redistribute_empty_diamond_ifs(self) -> None:
@@ -6490,11 +6705,25 @@ class ArmArtifactsBuilder:
             # Init de entrada y asignacion de retroceso de los phis de
             # bucle cuyo bloque (entrada o latch) es este.
             block_ids_here = {b.identifier for b in ssa_blocks}
-            for entry in loop_plan["order"]:
-                if entry["entry"] in block_ids_here:
-                    rendered = entry["entry_text"]()
-                    if rendered != entry["name"]():
-                        block_lines.append(f"{entry['name']()} = {rendered};")
+            _entry_lines_here = [
+                entry
+                for entry in loop_plan["order"]
+                if entry["entry"] in block_ids_here
+            ]
+            if _entry_lines_here and all(
+                "rotation_entry_key" in entry for entry in _entry_lines_here
+            ):
+                # Rotacion de latch (fib): el orden de los inits de
+                # entrada sigue la localidad de los varnodes de
+                # entrada (el resultado aritmetico en unique va antes
+                # que las copias a registro).
+                _entry_lines_here.sort(
+                    key=lambda entry: entry["rotation_entry_key"]
+                )
+            for entry in _entry_lines_here:
+                rendered = entry["entry_text"]()
+                if rendered != entry["name"]():
+                    block_lines.append(f"{entry['name']()} = {rendered};")
             back_assignments = []
             for entry in loop_plan["order"]:
                 if entry["back"] in block_ids_here:
@@ -6503,7 +6732,24 @@ class ArmArtifactsBuilder:
                         back_assignments.append(
                             (entry, entry["name"](), rendered)
                         )
+            _rotation_entry_b = next(
+                (
+                    entry
+                    for entry, _nm, _rd in back_assignments
+                    if entry.get("rotation_new")
+                ),
+                None,
+            )
+            _rotation_entry_a = (
+                _rotation_entry_b.get("rotation_a_entry")
+                if _rotation_entry_b is not None
+                else None
+            )
             for entry, name, rendered in back_assignments:
+                if entry is _rotation_entry_b or entry is _rotation_entry_a:
+                    # La rotacion emite sus asignaciones agrupadas tras
+                    # los independientes del latch (ver mas abajo).
+                    continue
                 text = f"{name} = {rendered};"
                 snap_name = entry.get("snapshot_name")
                 prefix_lines = [f"{snap_name} = {name};"] if snap_name else []
@@ -6564,6 +6810,31 @@ class ArmArtifactsBuilder:
                     for key in list(op_line_index):
                         if op_line_index[key] >= index:
                             op_line_index[key] += len(prefix_lines) + 1
+            if _rotation_entry_b is not None:
+                # Rotacion de latch (fib): snapshot del valor previo
+                # de B, aritmetica del retroceso sobre un local nuevo
+                # y copias de fusion de A y B al final del latch.
+                _b_rendered = next(
+                    (
+                        rendered
+                        for _entry_b2, _nm, rendered in back_assignments
+                        if _entry_b2 is _rotation_entry_b
+                    ),
+                    None,
+                )
+                if _b_rendered is not None:
+                    _b_name = _rotation_entry_b["name"]()
+                    _a_name = _rotation_entry_a["name"]()
+                    block_lines.append(
+                        f"{_rotation_entry_b['rotation_snap']} = {_b_name};"
+                    )
+                    block_lines.append(
+                        f"{_rotation_entry_b['rotation_new']} = {_b_rendered};"
+                    )
+                    block_lines.append(f"{_a_name} = {_b_name};")
+                    block_lines.append(
+                        f"{_b_name} = {_rotation_entry_b['rotation_new']};"
+                    )
             block_lines = [self._symbolize_globals(line) for line in block_lines]
             if self.signature.return_type not in {"", "void"}:
                 # Un local de un solo uso que solo alimenta el return se

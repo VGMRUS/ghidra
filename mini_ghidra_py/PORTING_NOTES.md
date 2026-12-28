@@ -2737,6 +2737,41 @@ ARM y suite completa contra la baseline 656P/23F).
   varnode escrito más temprano del high).  Censo 38/47 exactas,
   47/47 firmas; suite idéntica al baseline (conjunto de fallos
   vacío por diff).
+- Inc. 32 (printc + block/collapse/decompiler + arm_print): cuerpo de
+  `fib` exacto. Tres defectos acotados:
+  (1) Complemento preferido de la guardia: puerto de
+  `ActionPreferComplement::apply` (blockaction.cc:2148) en mini como
+  `BlockGraph.prefer_complements` (BFS sobre el arbol, espejo de
+  `BlockIfNoExit::preferComplement` block.cc:3200: comparacion depth
+  -> basicCount -> haltType -> `flipInPlaceTest`, con los bits de
+  halt de op.hh:96-100 sellados en `decompiler._stamp_halt_types`
+  desde los terminadores `return`/`noreturn_call`).
+  Gancho unico en `CollapseStructure.collapse_all` (lo cubren los
+  dos caminos de `blockaction.py` y el de `decompiler.py`).
+  `BlockIfElse::preferComplement` (block.cc:3169, siempre invierte si
+  el test pasa) queda sin portar en base.
+  (2) Rotacion de latch con snapshot: dos phis de grupo A/B de la
+  misma cabecera con B.back = COPY(ARITH(...B..., ~A~)) y
+  A.back = COPY(~B~) en bloque propio del cuerpo, con uso de salida
+  leyendo A.back: el cover de B solapa en rango el de la aritmetica,
+  heritage no fusiona el retroceso en el high de B y emite snapshot
+  del valor previo, aritmetica sobre un local nuevo y copias de
+  fusion al final del latch (`lVar3 = lVar5; lVar1 = lVar5 + lVar2;
+  lVar2 = lVar5; lVar5 = lVar1;`).  La numeracion sigue el orden de
+  `ActionNameVars::linkSymbols` (coreaction.cc:3085: por espacio --
+  el resultado de la aritmetica vive en unique, antes que register
+  en la iteracion --, offset y definicion), y el orden de los inits
+  de entrada sigue la localidad del varnode de entrada (el ADD en
+  unique va primero: `uVar4 = param_1 + 1; lVar2 = 0; lVar5 = 1;`).
+  La salida lee el snapshot via `_loop_backedge_names` sobre la raiz
+  de A.back.  Deteccion acotada a un unico par y a que solo los
+  grupos de la cabecera tengan nombre asignado (si no, sin cambio).
+  (3) La conversion `sub(x,c)` -> `add(x,-c)` de `RuleSub2Add` se
+  revierte en impresion salvo constante uint con el cuarto superior
+  a unos (`RuleAddUnsigned`): `uVar4 = uVar4 - 1`, espejado en
+  `PrintC.op_arithmetic`.
+  Censo 39/47 exactas, 47/47 firmas, 39/47 cuerpos; suite identica
+  al baseline (conjunto de fallos vacio por diff).
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini; memset_fwd ya tiene firma
@@ -2758,8 +2793,9 @@ ARM y suite completa contra la baseline 656P/23F).
   casts del parametro; falta la unificacion de tamano de Cover de
   merge.cc (el varnode x0 de 8 bytes leido por RETURN se fusiona con
   los usos w0 de 4: parametro `undefined8` y shift impreso a 64 bits
-  `(ulong)param_1 >> 8`); (i) snapshots de
-  latch de strlen2/fib: variable copia de la instancia de entrada
+  `(ulong)param_1 >> 8`); (i) ~~snapshots de
+  latch de strlen2/fib~~: strlen2 hecho en inc. 27 y fib en inc. 32
+  (rotacion con snapshot); variable copia de la instancia de entrada
   del phi para lecturas en condicion/retorno tras la asignacion de
   retroceso (strlen2 ademas cast `char *` y `'\0'`); (j) ~~strchr2 cuerpo~~ hecho en inc. 22 (return-split acotado +
   pliegue del LOAD de retroceso).

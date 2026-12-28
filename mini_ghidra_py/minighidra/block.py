@@ -528,6 +528,20 @@ class FlowBlock:
     def get_structure_depth(self) -> int:
         return self.structure_depth
 
+    def get_split_point(self) -> Optional["FlowBlock"]:
+        """``FlowBlock::getSplitPoint`` (block.hh:250): base sin punto."""
+        return None
+
+    def get_halt_type(self) -> int:
+        """``FlowBlock::getHaltType`` (block.hh:363): tipo de halt de la
+        última op; sin p-code en el mini devuelve 0 salvo en los
+        ``BlockBasic`` sellados desde los registros del motor."""
+        return 0
+
+    def prefer_complement(self) -> bool:
+        """``FlowBlock::preferComplement`` (block.hh:251): base no-op."""
+        return False
+
     def set_visit_count(self, i: int) -> None:
         self.visit_count = i
 
@@ -907,6 +921,30 @@ class BlockBasic(FlowBlock):
         """``BlockBasic::lastOp`` (block.hh:508): la última instrucción."""
         return self.last_instruction
 
+    def get_split_point(self) -> Optional[FlowBlock]:
+        """``BlockBasic::getSplitPoint`` (block.cc:2379)."""
+        if self.size_out() != 2:
+            return None
+        return self
+
+    def flip_in_place_test(self) -> int:
+        """``BlockBasic::flipInPlaceTest`` (block.cc:2386): el mini no
+        reescribe ops; un bloque con dos salidas se puede voltear
+        (resultado 0) y el resto devuelve 2 (no volteable)."""
+        if self.size_out() != 2:
+            return 2
+        return 0
+
+    def flip_in_place_execute(self) -> None:
+        """``BlockBasic::flipInPlaceExecute``: en el mini basta invertir
+        el orden de las aristas (``negate_condition``)."""
+        self.negate_condition(True)
+
+    def get_halt_type(self) -> int:
+        """``FlowBlock::getHaltType``: lo sella el estructurador del
+        motor desde el registro de terminador (bits de ``PcodeOp``)."""
+        return getattr(self, "halt_type", 0)
+
     def is_complex(self) -> bool:
         """``BlockBasic::isComplex`` (block.cc:2417). El análisis se ata a la
         capa SSA con ``complexity_check`` (ver ``statement_complexity``)."""
@@ -940,6 +978,12 @@ class _BlockContainer(FlowBlock):
 
     def get_block(self, i: int) -> FlowBlock:
         return self.blocks[i]
+
+    def get_halt_type(self) -> int:
+        """El último hijo manda (``lastOp`` del contenedor)."""
+        if not self.blocks:
+            return 0
+        return self.blocks[-1].get_halt_type()
 
     def sub_block(self, i: int) -> Optional[FlowBlock]:
         if 0 <= i < len(self.blocks):
@@ -1060,6 +1104,12 @@ class BlockList(_BlockContainer):
         if not self.blocks:
             return None
         return self.blocks[-1].get_exit_leaf()
+
+    def get_split_point(self) -> Optional[FlowBlock]:
+        """``BlockList::getSplitPoint`` (block.cc:3038)."""
+        if not self.blocks:
+            return None
+        return self.blocks[-1].get_split_point()
 
 
 class BlockCondition(_BlockContainer):
@@ -1221,6 +1271,42 @@ class BlockIfNoExit(_BlockContainer):
             self.blocks[1].scope_break(follow_index, curloopexit)
         if follow is not None:
             follow.scope_break(curexit, curloopexit)
+
+    def prefer_complement(self) -> bool:
+        """``BlockIfNoExit::preferComplement`` (block.cc:3200): si el
+        primer cuerpo es más profundo (o tiene más básicos, o su tipo
+        de halt es menor) que el segundo, se voltea el test y se
+        intercambian los cuerpos, para que el ``if`` cubra la rama
+        pequeña (la guardia de ``fib``: `if (param_1 < 1) { return 0; }`)."""
+        if len(self.blocks) < 3:
+            return False
+        body1 = self.blocks[1]
+        body2 = self.blocks[2]
+        diff = body1.get_structure_depth() - body2.get_structure_depth()
+        if diff < 0:
+            return False
+        if diff == 0:
+            diff = body1.get_basic_count() - body2.get_basic_count()
+            if diff < 0:
+                return False
+            if diff == 0:
+                halt1 = body1.get_halt_type()
+                halt2 = body2.get_halt_type()
+                if halt1 > halt2:
+                    return False
+                if halt1 < halt2:
+                    diff = 1
+        split = self.blocks[0].get_split_point()
+        if split is None:
+            return False
+        test_result = split.flip_in_place_test()
+        if test_result == 2:
+            return False
+        if diff == 0 and test_result != 0:
+            return False
+        split.flip_in_place_execute()
+        self.blocks[1], self.blocks[2] = self.blocks[2], self.blocks[1]
+        return True
 
 
 class BlockIfGoto(BlockIf):
@@ -1587,6 +1673,22 @@ class BlockGraph(_BlockContainer):
     def __init__(self) -> None:
         super().__init__("graph")
         self.edge_size = 0
+
+    def prefer_complements(self) -> None:
+        """``ActionPreferComplement::apply`` (blockaction.cc:2148): BFS
+        sobre los subgrafos aplicando ``prefer_complement`` a cada nodo."""
+        vec = [self]
+        pos = 0
+        while pos < len(vec):
+            cur = vec[pos]
+            pos += 1
+            for i in range(cur.get_size()):
+                child = cur.get_block(i)
+                if child.block_type in ("basic", "copy"):
+                    continue
+                if isinstance(child, _BlockContainer):
+                    vec.append(child)
+            cur.prefer_complement()
 
     # -- utilidades de grafo (block.cc:871-1250) ---------------------------
     def identify_internal(self, ident: _BlockContainer, nodes: list[FlowBlock]) -> None:

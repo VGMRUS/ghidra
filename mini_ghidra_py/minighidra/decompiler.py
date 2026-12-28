@@ -7162,6 +7162,29 @@ class SemanticDecompiler:
             blocks[:] = result
         return result or None
 
+    def _stamp_halt_types(self, graph) -> None:
+        """Sella `halt_type` (bits de `PcodeOp`) en los `BlockBasic` del
+        grafo desde los registros de terminador, para el desempate de
+        `BlockIfNoExit::preferComplement` (`FlowBlock::getHaltType`)."""
+        terms = self._terminators or {}
+        if not terms:
+            return
+        from .block import BlockBasic
+
+        stack = [graph]
+        while stack:
+            cur = stack.pop()
+            for child in getattr(cur, "blocks", ()):
+                if isinstance(child, BlockBasic):
+                    rec = terms.get(getattr(child, "start_addr", None))
+                    kind = getattr(rec, "kind", None)
+                    if kind == "return":
+                        child.halt_type = 0x200000  # PcodeOp::halt
+                    elif kind == "noreturn_call":
+                        child.halt_type = 0x1000000  # PcodeOp::noreturn
+                else:
+                    stack.append(child)
+
     def _structure_control_flow(self, body: list[str]) -> list[str]:
         from .block import (
             BlockGraph,
@@ -7221,6 +7244,7 @@ class SemanticDecompiler:
             graph.build_copy(self._prune_constant_branch_blocks() or self._blocks)
             self._install_switch_defaults(graph)
             self._attach_complexity(graph)
+            self._stamp_halt_types(graph)
             collapse = CollapseStructure(graph)
             collapse.collapse_all()
             # ActionFinalStructure::apply (blockaction.cc:2195): orden

@@ -1369,19 +1369,34 @@ class PrintC(PrintLanguage):
             # a constant c is printed as INT_ADD(x, -c); the add inherits sign
             # from the constant, so push_constant prints it as a signed
             # negative (`param_1 + -0x10`, verified against Ghidra 12.2).
+            # RuleAddUnsigned (cleanup, ruleaction.cc) convierte el ADD de
+            # vuelta a SUB cuando el tipo leido por la constante es UINT
+            # (en la practica: el del otro operando) y el cuarto superior
+            # de bits de la constante negada esta todo a 1: `uVar4 - 1`
+            # (fib, uint) frente a `lVar7 + -1` (long) o `puVar5 + -2`
+            # (puntero), que conservan la forma ADD.
             constant = node.args[1]
             size_bits = constant.bits or node.bits or 32
             mask = (1 << size_bits) - 1
             negated = (-int(constant_value(constant))) & mask
-            token = PrintC.binary_plus
-            node = PrintExpr(
-                kind="op",
-                name="add",
-                args=(node.args[0], _negated_constant_node(constant, negated, size_bits)),
-                bits=node.bits,
-                ctype=node.ctype,
-                op=node.op,
+            other_type = getattr(node.args[0], "ctype", None)
+            shift = (size_bits // 8) * 6
+            quarter = ((mask >> shift) << shift) if shift < size_bits else mask
+            add_unsigned = (
+                other_type is not None
+                and getattr(other_type, "metatype", None) == METATYPE_UINT
+                and (negated & quarter) == quarter
             )
+            if not add_unsigned:
+                token = PrintC.binary_plus
+                node = PrintExpr(
+                    kind="op",
+                    name="add",
+                    args=(node.args[0], _negated_constant_node(constant, negated, size_bits)),
+                    bits=node.bits,
+                    ctype=node.ctype,
+                    op=node.op,
+                )
         self.op_binary_token(token, node, op)
 
     def op_comparison(self, node: PrintExpr, op: Any) -> None:
