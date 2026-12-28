@@ -2616,17 +2616,31 @@ ARM y suite completa contra la baseline 656P/23F).
   censo sin cambios (30/47, 42/47, 31/47; 658P/23F/288).
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
-  escalar con tipos __int128 en mini); (b) DCE fino de mkpair (ver
-  inc. 3; vivacidad inversa en infer descartada con evidencia en dos
-  intentos — firmas 40->26 aun cruzando phis: el renombrado por
-  bloque no enlaza los snapshots con la entrada; exige reparar los
-  enlaces SSA entre bloques antes de reintentar); (d) switchv: retorno
-  `int` por union de varnodes y `0xffffffff` vs `-1`; (f) arrmax:
-  pointee `ulong *` siguiendo evidencia a traves del trabajo NEON
-  (los compares de indice no deben contar); (g) atomicas: el signo
-  de int* no tiene senal en el pcode (ldaxr/stlxr + add identicos
-  para signed/unsigned); (h) bitmask: patron BFI de 4 instrucciones;
-  (i) tail_wrap: Ghidra despliega ext_fn tras el tail-branch
-  (inlining interprocedural que mini no hace); (j) strchr2: solo el
-  cuerpo (goto/do-while frente a estructurado; la firma ya es
-  exacta tras los incs. 6-7).
+  escalar con tipos __int128 en mini; memset_fwd ya tiene firma
+  exacta); (b) DCE fino de mkpair (ver inc. 3; vivacidad inversa en
+  infer descartada con evidencia en dos intentos — firmas 40->26
+  aun cruzando phis: el renombrado por bloque no enlaza los snapshots
+  con la entrada; exige reparar los enlaces SSA entre bloques antes
+  de reintentar); (d) switchv: retorno `int` por union de varnodes
+  (entrantes ~(x+10) via ADD y -1 via NEGATE(0); signum devuelve
+  `ulong` con el mismo NEGATE(0): la union inconsistente de tipos
+  compartidos hace el caso contradictorio para el productor simple)
+  y `0xffffffff` vs `-1` en el cuerpo; (e) collatz_steps: cuerpo a
+  dos diffs — el signo del grupo diamante (`ulong uVar2`: un intento
+  de signo-por-input en `_producer_signedness` rompia early_ret y un
+  fixture de suite, revertido) y el cast `(long)` del shift (tipos
+  por instancia de Ghidra, sin modelo en mini); (f) arrmax: pointee
+  `ulong *` siguiendo evidencia a traves del trabajo NEON (los
+  compares de indice no deben contar); (g) atomic_cas: retorno
+  `void` (x0 mezcla el input con el byte de estado del stlxr via
+  ZEXT en el phi de salida; la union inconsistente lo anula en
+  vivo; el chase de snapshots no basta); firma ya solo falla por
+  eso; (h) bitmask: patron BFI de 4 instrucciones (el cuerpo pliega
+  torres AND/OR de la expansion por bytes; el parametro queda
+  `undefined8` en vivo pese a la cobertura de 4); (i) snapshots de
+  latch de strlen2/fib: variable copia de la instancia de entrada
+  del phi para lecturas en condicion/retorno tras la asignacion de
+  retroceso (strlen2 ademas cast `char *` y `'\0'`); (j) strchr2:
+  solo el cuerpo (goto a la salida con `return phi(...)` frente a
+  `return param_1;` dentro del bucle + `return (byte *)0x0;`); la
+  firma ya es exacta tras los incs. 6-7.
