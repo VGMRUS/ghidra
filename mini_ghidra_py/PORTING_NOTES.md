@@ -2397,7 +2397,7 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   agrupado por bloques maquina del builder. Pendiente de evidencia
   (con Ghidra en vivo) antes de tocar el agrupado.
 
-## Hora ARM 6 (incs. 1-9)
+## Hora ARM 6 (incs. 1-11)
 
 Objetivo fijado tras la pregunta de brecha: portar las capas que
 separan ARM de x86 (desacople signo-store/firma, tabla de punteros de
@@ -2475,12 +2475,24 @@ ARM y suite completa contra la baseline 656P/23F).
   (`glob_inc`: el x0 que llega al RETURN es el ADD guardado en la
   global; Ghidra declara `void`).  Contrastado en todo el corpus:
   solo `glob_inc` cumple la guarda.  `glob_inc` exacta.
-- Censo ARM al inc. 9: 26/47 exactas, 38/47 firmas, 27/47 cuerpos
+- Inc. 10: tail-branch puro.  Una funcion de un unico BRANCH sin
+  return sites adopta la firma inferida del destino (los argumentos
+  y el retorno atraviesan el salto): `long tail_wrap(long param_1)`
+  (el cuerpo sigue siendo `return ext_fn( )` frente al desplegado
+  del vivo; inlining de backlog).
+- Inc. 11: ancho float desde los entrantes del phi.  Si la caminata
+  desde el snapshot FP de retorno solo alcanza phis de bucle
+  (`fsum`: 32 valores phi, ningun FLOAT directo), el ancho escalar
+  sale del primer FLOAT aritmetico de las cadenas slice/COPY de
+  los entrantes (FLOAT_ADD de 32 bits -> `float`) en vez del span
+  de familia (que daba `double`).  Sin cadenas float, fallback
+  intacto (`fsel`, `memcpy_fwd` sin cambio).
+- Censo ARM al inc. 11: 26/47 exactas, 40/47 firmas, 27/47 cuerpos
   (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
   i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
   signum, clz2, bswap32, clampi, absdiff, early_ret, divconst,
   storefields, loadfields, call_ext, glob_inc; cuerpo OK ademas:
-  mkpair; firma OK ademas: call_fp, strchr2).
+  mkpair; firma OK ademas: call_fp, strchr2, tail_wrap, fsum).
   Suite identica a la baseline en cada incremento; ARM: 144 passed.
   Los batches b1-b8 no se re-ejecutaron en esta instancia (sus
   comparadores y binarios vivian en /tmp): la red es censo + tests.
