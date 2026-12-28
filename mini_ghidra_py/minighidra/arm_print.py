@@ -940,6 +940,7 @@ class ArmArtifactsBuilder:
         self._renaming_locals = False
         self._collect_implied_values()
         self._collect_phi_groups()
+        self._compute_suppressed_phi_groups()
         self._collect_call_groups()
         self._apply_implied_size_cap()
         self._rename_phi_groups()
@@ -2524,8 +2525,16 @@ class ArmArtifactsBuilder:
                 roots = operand_roots(operand)
                 if any(item in self._defs for item in roots):
                     continue
+                # Sin asignar: esta pasada de analisis corre en
+                # `__init__`, antes de la emision; si resolviera con
+                # asignacion, el orden de numeracion seguiria el
+                # recorrido del analisis y no el de primera emision
+                # (en Ghidra la numeracion sigue el orden de creacion
+                # de los varnodes, que la emision refleja).
                 names = {
-                    self._resolve_alias(self.renderer.name_of(item))
+                    self._resolve_alias(
+                        self.renderer.name_of(item), assign=False
+                    )
                     for item in operand.values
                 }
                 if len(names) != 1:
@@ -2976,6 +2985,143 @@ class ArmArtifactsBuilder:
             ]
         return None
 
+    def _dead_succ_cached(self) -> dict[int, set[int]]:
+        cached = getattr(self, "_dead_succ_cache", None)
+        if cached is None:
+            cached = self._dead_branch_successors()
+            self._dead_succ_cache = cached
+        return cached
+
+    def _reachable_ssa_blocks(self, dead) -> set[int]:
+        blocks = {b.identifier: b for b in self.ssa.blocks}
+        targeted: set[int] = set()
+        for block in self.ssa.blocks:
+            for succ in block.successors or ():
+                if succ not in dead.get(block.identifier, ()):
+                    targeted.add(succ)
+        stack = [bid for bid in blocks if bid not in targeted]
+        if not stack and blocks:
+            stack = [next(iter(blocks))]
+        reachable: set[int] = set()
+        while stack:
+            current = stack.pop()
+            if current in reachable or current not in blocks:
+                continue
+            reachable.add(current)
+            block = blocks[current]
+            for succ in block.successors or ():
+                if succ not in dead.get(current, ()):
+                    stack.append(succ)
+        return reachable
+
+    def _group_live_runs(self, group) -> list:
+        """Entrantes (bloque, run) vivos de un grupo phi: bloque
+        alcanzable y arista al join no muerta por rama constante."""
+        dead = self._dead_succ_cached()
+        reachable = getattr(self, "_reachable_cache", None)
+        if reachable is None:
+            reachable = self._reachable_ssa_blocks(dead)
+            self._reachable_cache = reachable
+        join_id = group["block_id"]
+        live = []
+        for blk, run in zip(
+            group.get("incoming_blocks") or (), group["incoming"]
+        ):
+            if blk is None or blk not in reachable:
+                continue
+            if join_id in dead.get(blk, ()):
+                continue
+            live.append((blk, run))
+        return live
+
+    def _run_is_const(self, run, seen_groups) -> bool:
+        """True si el run reensamblado es constante evidente o un
+        grupo phi suprimible cuyos entrantes vivos son constantes."""
+        if not run:
+            return False
+        root = run[0]
+        visited = set()
+        while root not in visited:
+            visited.add(root)
+            value = self.ssa.value(root)
+            if value is not None and value.kind == "slice" and value.source is not None:
+                root = value.source
+                continue
+            break
+        if self._const_value_of_value(root) is not None:
+            return True
+        other = self._phi_group_of_byte.get(run[0])
+        if other is not None and id(other) not in seen_groups:
+            live = self._group_live_runs(other)
+            return bool(live) and all(
+                self._run_is_const(r, seen_groups | {id(other)})
+                for _b, r in live
+            )
+        return False
+
+    def _group_diamond_shaped(self, group) -> bool:
+        """Forma estructural de diamante (guard/cuerpo/join) que
+        `_diamond_phi_lines` imprimiria como default+if: esos grupos
+        nunca se suprimen."""
+        blocks = group.get("incoming_blocks") or ()
+        if len(blocks) != 2:
+            return False
+        join_block = self.ssa.block_by_id.get(group["block_id"])
+        if join_block is None or set(join_block.predecessors or ()) != set(blocks):
+            return False
+        for a_id, b_id in ((blocks[0], blocks[1]), (blocks[1], blocks[0])):
+            a_block = self.ssa.block_by_id.get(a_id)
+            b_block = self.ssa.block_by_id.get(b_id)
+            if a_block is None or b_block is None:
+                continue
+            if set(a_block.successors or ()) != {group["block_id"], b_id}:
+                continue
+            if group["block_id"] not in (b_block.successors or ()):
+                continue
+            if a_block.operations and a_block.operations[-1].opcode == "CBRANCH":
+                return True
+        return False
+
+    def _compute_suppressed_phi_groups(self) -> None:
+        """Grupos phi que nunca se imprimen: todos sus entrantes
+        vivos son <= 1 (las demas aristas llegan por ramas constantes
+        podadas, `ActionDeadCode`) o constantes evidentes.  En el
+        original el plegado de ramas elimina esos phi (los grupos x0
+        de `atomic_cas`).  Alias: id(grupo) -> vid raiz del primer
+        entrante vivo (o del primero)."""
+        self._suppressed_phi_groups: dict[int, int] = {}
+        for group in self._phi_groups:
+            if self._group_diamond_shaped(group):
+                continue
+            live = self._group_live_runs(group)
+            runs = live if live else [
+                (blk, run)
+                for blk, run in zip(
+                    group.get("incoming_blocks") or (), group["incoming"]
+                )
+            ]
+            if not runs:
+                continue
+            if len(live) > 1 and not all(
+                self._run_is_const(run, {id(group)}) for _b, run in live
+            ):
+                continue
+            first_run = runs[0][1]
+            root = first_run[0]
+            visited = set()
+            while root not in visited:
+                visited.add(root)
+                value = self.ssa.value(root)
+                if (
+                    value is not None
+                    and value.kind == "slice"
+                    and value.source is not None
+                ):
+                    root = value.source
+                    continue
+                break
+            self._suppressed_phi_groups[id(group)] = root
+
     def _phi_run_expr(self, ids) -> _Expr | None:
         """Reassembly of one whole phi-group's bytes is the group variable."""
         if not ids:
@@ -2986,11 +3132,19 @@ class ArmArtifactsBuilder:
         snap = self._snapshot_refs.get(ids[0])
         if snap is not None:
             return _var(snap, group["size_bits"])
+        _suppressed = getattr(self, "_suppressed_phi_groups", None) or {}
+        if id(group) in _suppressed:
+            return _var(
+                self._resolve_alias(
+                    self.renderer.name_of(_suppressed[id(group)])
+                ),
+                group["size_bits"],
+            )
         return _var(group["name"], group["size_bits"])
 
     # -- value -> _Expr ---------------------------------------------------
 
-    def _resolve_alias(self, name: str) -> str:
+    def _resolve_alias(self, name: str, assign: bool = True) -> str:
         seen: set[str] = set()
         while name in self._alias and name not in seen:
             seen.add(name)
@@ -2999,7 +3153,7 @@ class ArmArtifactsBuilder:
             display = self._local_display.get(name)
             if display is not None:
                 return display
-            if name.startswith("v") and name[1:].isdigit():
+            if assign and name.startswith("v") and name[1:].isdigit():
                 return self._assign_local_display(
                     name, self._local_width_for_name(name)
                 )
@@ -3108,6 +3262,11 @@ class ArmArtifactsBuilder:
                 group["name"] = param_name
                 self._local_display[internal] = param_name
                 self._local_display_reverse[param_name] = internal
+                continue
+            if id(group) in (getattr(self, "_suppressed_phi_groups", None) or {}):
+                # Grupo suprimido: nunca se declara ni se emite; en
+                # Ghidra los phis sin simbolo (memoria, muertos tras
+                # la poda) no consumen numeracion de locales.
                 continue
             group["name"] = self._assign_local_display(
                 internal, group["size_bits"]
@@ -5633,6 +5792,62 @@ class ArmArtifactsBuilder:
         if root is not None:
             visit(root)
 
+    def _inline_return_goto_blocks(self) -> None:
+        """Inlinea en el cuerpo del `if` el bloque de retorno al que
+        salta un `BlockGoto` (espejo del `finalTransform` de Ghidra
+        para el goto a bloque de salida: en `atomic_cas` la rama de
+        fallo termina en el `return;` compartido tras el bucle y se
+        imprime `return;` dentro del `if`, como en vivo).  Solo si el
+        destino es un `BlockBasic` cuyas lineas son un unico
+        `return...` y el goto se imprime de verdad."""
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        if graph is None or not block_lines:
+            return
+        from .block import BlockBasic, BlockGoto, BlockIf, BlockList
+
+        def is_return_basic(node) -> bool:
+            if not isinstance(node, BlockBasic):
+                return False
+            lines = block_lines.get(getattr(node, "start_addr", None)) or ()
+            texts = [getattr(s, "text", s).strip() for s in lines]
+            return len(texts) == 1 and texts[0].startswith("return")
+
+        def visit(node) -> None:
+            children = getattr(node, "blocks", None)
+            if not children:
+                return
+            for child in list(children):
+                visit(child)
+            if (
+                not isinstance(node, BlockIf)
+                or getattr(node, "block_type", None) != "if"
+                or len(node.blocks) != 2
+            ):
+                return
+            body = node.blocks[1]
+            if not isinstance(body, BlockGoto):
+                return
+            target = getattr(body, "gototarget", None)
+            if target is None or not is_return_basic(target):
+                return
+            try:
+                if not body.goto_prints():
+                    return
+            except Exception:
+                return
+            inner = list(body.blocks or ())
+            if len(inner) == 1 and isinstance(inner[0], BlockList):
+                inner = list(inner[0].blocks or ())
+            new_body = BlockList(list(inner) + [target])
+            for child in inner:
+                child.parent = new_body
+            node.blocks[1] = new_body
+
+        root = graph.get_block(0) if hasattr(graph, "get_block") else None
+        if root is not None:
+            visit(root)
+
     def _fold_guarded_do_while_to_while(self) -> None:
         """Fusiona la guarda y el latch duplicados (``ConditionalJoin``).
 
@@ -6215,6 +6430,10 @@ class ArmArtifactsBuilder:
                         continue
                     if id(group) in loop_plan["groups"]:
                         continue
+                    if id(group) in getattr(
+                        self, "_suppressed_phi_groups", {}
+                    ):
+                        continue
                     rendered_list = [
                         self._render_expr(self._pieces_expr(run, group["size_bits"]))
                         for run in group["incoming"]
@@ -6380,6 +6599,7 @@ class ArmArtifactsBuilder:
         self._redistribute_empty_diamond_ifs()
         self._fold_guarded_do_while_to_while()
         self._split_return_gotos()
+        self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
         if folded_return_type is not None:
             from dataclasses import replace as _replace
@@ -6700,6 +6920,81 @@ class ArmArtifactsBuilder:
                     return result
         return None
 
+    def _load_pointee_type(self, operation, width: int):
+        """Tipo pointee de un LOAD cuyo direccionamiento raiza en un
+        parametro puntero tipado (`int *param_2` -> `int` para
+        `iVar1 = *param_2` en atomic_cas, cuyo retorno `void` no da
+        evidencia de signo por la via habitual)."""
+        if operation is None or operation.opcode != "LOAD" or not operation.inputs:
+            return None
+        pointee_bytes = {
+            "char": 1,
+            "byte": 1,
+            "bool": 1,
+            "short": 2,
+            "ushort": 2,
+            "int": 4,
+            "uint": 4,
+            "float": 4,
+            "long": 8,
+            "ulong": 8,
+            "double": 8,
+        }
+        ultimates: set[int] = set()
+
+        def collect(vid, seen):
+            if vid in seen:
+                return
+            seen.add(vid)
+            value = self.ssa.value(vid)
+            if value is None:
+                ultimates.add(vid)
+                return
+            if value.kind == "slice" and value.source is not None:
+                collect(value.source, seen)
+                return
+            defining = self._defs.get(vid)
+            if (
+                defining is not None
+                and defining.opcode == "COPY"
+                and defining.inputs
+                and (defining.inputs[-1].values or ())
+            ):
+                for sub in defining.inputs[-1].values:
+                    collect(sub, seen)
+                return
+            ultimates.add(vid)
+
+        for vid in operation.inputs[-1].values or ():
+            collect(vid, set())
+        for vid in ultimates:
+            value = self.ssa.value(vid)
+            if (
+                value is None
+                or value.kind != "input"
+                or value.storage is None
+                or value.storage.space != "register"
+            ):
+                continue
+            mapping = getattr(self.renderer, "byte_register", {}).get(
+                value.storage.offset
+            )
+            if not mapping:
+                continue
+            register = mapping[0]
+            for parameter in getattr(self.signature, "parameters", ()) or ():
+                for location in getattr(parameter, "locations", ()) or ():
+                    if getattr(location, "register", None) != register:
+                        continue
+                    type_name = getattr(parameter, "type_name", "") or ""
+                    if not type_name.endswith(" *"):
+                        continue
+                    pointee = type_name[:-2].strip()
+                    size = pointee_bytes.get(pointee)
+                    if size is not None and (not width or size * 8 == width):
+                        return pointee
+        return None
+
     def _local_decl_type(self, name: str, width: int) -> str:
         """Tipo de declaracion Ghidra (BuiltIn) para un local `vN`/phi.
 
@@ -6784,6 +7079,10 @@ class ArmArtifactsBuilder:
                     break
             if operation is not None and operation.opcode.startswith("FLOAT_"):
                 return "float" if width <= 32 else "double"
+            if operation is not None and operation.opcode == "LOAD":
+                _pointee = self._load_pointee_type(operation, width)
+                if _pointee is not None:
+                    return _pointee
             signed = self._producer_signedness(vid)
         if signed is None:
             ret = self.signature.return_type or ""

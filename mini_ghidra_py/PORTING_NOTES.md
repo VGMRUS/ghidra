@@ -2712,6 +2712,31 @@ ARM y suite completa contra la baseline 656P/23F).
   pendiente: el `BlockGoto` al retorno compartido, los grupos phi
   x0 de las rutas muertas y la numeración asociada.  Censo sin
   cambios 37/47 exactas, 47/47 firmas; suite idéntica.
+- Inc. 31b (arm_print + decompiler): cuerpo de `atomic_cas` exacto.
+  Tipo pointee del LOAD (`_load_pointee_type`): si la def es LOAD y
+  la cadena de direccionamiento (slices/COPY) raíz en parámetro
+  `T *` de tamaño coincidente con el ancho del LOAD, la declaración
+  adopta `T` (`int iVar1` vía `int *param_2`).  Supresión de grupos
+  phi sin diamante (`_compute_suppressed_phi_groups`): entrantes
+  vivos ≤1 (el resto por aristas muertas) o constantes evidentes →
+  el grupo no se emite y las referencias se aliasan a la raíz del
+  entrante vivo (chase de slices); desaparecen `uVar1 = phi(1,0)` y
+  el `if (1) goto` (el `TerminatorRecord` podado se degrada a
+  `kind="none"`).  Inlining del bloque de retorno
+  (`_inline_return_goto_blocks`, espejo del `finalTransform` de
+  `BlockIf`): un `BlockIf` con cuerpo `BlockGoto` a un `BlockBasic`
+  de único `return` incrusta el destino en el cuerpo y el bloque de
+  salida compartido sale del grafo y de `_blocks` (que alimenta
+  `emit_uncovered_blocks`); sin `return;` duplicado ni `goto`
+  final.  Numeración: los grupos suprimidos no consumen contador
+  (`_rename_phi_groups`) y la pasada cover resuelve alias sin
+  asignar (`assign=False` en `_resolve_alias`), de modo que los
+  nombres siguen el orden de primera emisión (`iVar1` LOAD →
+  `cVar2` phi → `bVar3` CALLOTHER), como en Ghidra el orden de
+  creación del varnode representante (`compareName` prefiere el
+  varnode escrito más temprano del high).  Censo 38/47 exactas,
+  47/47 firmas; suite idéntica al baseline (conjunto de fallos
+  vacío por diff).
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini; memset_fwd ya tiene firma
@@ -2727,13 +2752,9 @@ ARM y suite completa contra la baseline 656P/23F).
   fixture de suite, revertido) y el cast `(long)` del shift (tipos
   por instancia de Ghidra, sin modelo en mini); (f) arrmax: pointee
   `ulong *` siguiendo evidencia a traves del trabajo NEON (los
-  compares de indice no deben contar); (g) atomic_cas: retorno
-  `void` (x0 mezcla el input con el byte de estado del stlxr via
-  ZEXT en el phi de salida; la union inconsistente lo anula en
-  vivo; el chase de snapshots no basta); firma ya solo falla por
-  eso (firma ya exacta desde inc. 23; cuerpo pendiente: userop 26
-  en la rama de fallo, phi de memoria `mem_in_*` en la entrada y
-  cast `(uint)` en la condición del bucle); (h) bitmask: cuerpo ya en forma viva tras inc. 20 salvo los
+  compares de indice no deben contar); (g) ~~atomic_cas~~ hecho en inc. 31b (firma desde inc. 23;
+  cuerpo: supresión de grupos phi muertos, inlining del retorno
+  compartido y numeración por primera emisión); (h) bitmask: cuerpo ya en forma viva tras inc. 20 salvo los
   casts del parametro; falta la unificacion de tamano de Cover de
   merge.cc (el varnode x0 de 8 bytes leido por RETURN se fusiona con
   los usos w0 de 4: parametro `undefined8` y shift impreso a 64 bits

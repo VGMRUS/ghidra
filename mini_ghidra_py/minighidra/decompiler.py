@@ -7099,6 +7099,30 @@ class SemanticDecompiler:
             return None
         from dataclasses import replace as _dc_replace
 
+        # El terminador de un bloque podado deja de ser una rama: con
+        # un solo sucesor vivo el impresor no debe emitir su
+        # `if (1) goto ...` (en Ghidra la rama constante ya no existe
+        # tras `ActionDeadCode`).
+        if self._terminators is not None:
+            for start, dead_targets in dead.items():
+                record = self._terminators.get(start)
+                if record is None:
+                    continue
+                remaining = [
+                    s
+                    for s in (record.targets or ())
+                    if s not in dead_targets
+                ]
+                self._terminators[start] = _dc_replace(
+                    record,
+                    kind="none",
+                    condition=None,
+                    text=(),
+                    targets=tuple(remaining),
+                    true_target=remaining[0] if remaining else None,
+                    fallthrough=None,
+                )
+
         pruned = []
         succ_by_start: dict[int, list[int]] = {}
         for raw in blocks:
@@ -7112,10 +7136,17 @@ class SemanticDecompiler:
                 raw = _dc_replace(raw, successors=tuple(succs))
             pruned.append(raw)
         starts = {b.start for b in pruned}
-        targeted = {s for succs in succ_by_start.values() for s in succs}
-        stack = [s for s in starts if s not in targeted] or (
-            [pruned[0].start] if pruned else []
-        )
+        # La alcanzabilidad se mide desde el bloque de entrada (como
+        # `ActionUnreachable`): un bloque cuya unica arista entrante
+        # era la muerta queda huerfano aunque no tenga predecesores.
+        func_addr = getattr(getattr(self, "_function", None), "address", None)
+        if func_addr in starts:
+            entry_start = func_addr
+        elif pruned:
+            entry_start = pruned[0].start
+        else:
+            entry_start = None
+        stack = [entry_start] if entry_start is not None else []
         reachable: set[int] = set()
         while stack:
             current = stack.pop()
@@ -7124,6 +7155,11 @@ class SemanticDecompiler:
             reachable.add(current)
             stack.extend(succ_by_start.get(current, ()))
         result = [b for b in pruned if b.start in reachable]
+        # `_blocks` alimenta el documento de printc
+        # (`emit_uncovered_blocks`): los bloques inalcanzables por la
+        # poda no deben salir ni alli ni como destino de un goto.
+        if len(result) < len(pruned) and blocks:
+            blocks[:] = result
         return result or None
 
     def _structure_control_flow(self, body: list[str]) -> list[str]:
