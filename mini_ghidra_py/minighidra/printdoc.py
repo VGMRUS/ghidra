@@ -1145,18 +1145,20 @@ class ExpressionConverter:
                 if arg.kind == "load":
                     arg.ctype = long_type
 
-    def convert(self, expr: Any, op: Optional[PrintOp] = None) -> Optional[PrintExpr]:
+    def convert(
+        self, expr: Any, op: Optional[PrintOp] = None, _parent: Any = None
+    ) -> Optional[PrintExpr]:
         if expr is None:
             return None
         key = id(expr)
         cached = self._memo.get(key)
         if cached is not None:
             return cached
-        result = self._convert(expr, op)
+        result = self._convert(expr, op, _parent)
         self._memo[key] = result
         return result
 
-    def _convert(self, expr: Any, op: Optional[PrintOp]) -> PrintExpr:
+    def _convert(self, expr: Any, op: Optional[PrintOp], _parent: Any = None) -> PrintExpr:
         kind = str(getattr(expr, "kind", ""))
         value = getattr(expr, "value", None)
         args = tuple(getattr(expr, "args", ()) or ())
@@ -1214,7 +1216,9 @@ class ExpressionConverter:
             )
         if kind == "op":
             operator = str(value)
-            converted = tuple(self.convert(arg, op) for arg in args)
+            converted = tuple(
+                self.convert(arg, op, _parent=operator) for arg in args
+            )
             signed = operator in _SIGNED_COMPARISONS or operator in {"sdiv", "srem", "ashr"}
             # arithmeticOutputStandard de Ghidra: el tipo del resultado sigue
             # al de los operandos (con las constantes promovidas), sin que el
@@ -1320,6 +1324,10 @@ class ExpressionConverter:
                 and operand.kind == "load"
                 and operand.bits == 8
                 and getattr(getattr(operand, "ctype", None), "name", "") == "char"
+                # Bajo una igualdad el zext es el ensanchado implicado de
+                # `cbnz` tras un `ldrb`: Ghidra conserva `char`
+                # (`*(char *)(...) != '\0'` en strlen2), no `byte`.
+                and _parent not in {"eq", "ne"}
             ):
                 # `ldrb` con consumidor sin signo (ZEXT): el tipo
                 # propagado al load es `byte`, no `char` (verdad 12.2:

@@ -2048,7 +2048,16 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
                 if user.identifier not in closure:
                     closure.add(user.identifier)
                     stack.append(user.identifier)
-            elif getattr(user, "opcode", None) in {"COPY", "INT_ADD", "INT_SUB"}:
+            elif getattr(user, "opcode", None) in {"COPY", "INT_ADD", "INT_SUB"} or (
+                getattr(user, "opcode", None) == "INT_LEFT"
+                and len(getattr(user, "inputs", ()) or ()) >= 2
+                and getattr(user.inputs[1], "kind", None) == "constant"
+                and (getattr(user.inputs[1], "constant", None) or 0) == 0
+            ):
+                # `INT_LEFT(x, 0)` es el shift de escala del offset de una
+                # carga (`param_1 + idx<<0` en strlen2): no es aritmetica
+                # semantica del puntero, solo propaga la derivacion de
+                # direccion hacia el LOAD.
                 out = user.output_value
                 if out is not None and out not in closure:
                     closure.add(out)

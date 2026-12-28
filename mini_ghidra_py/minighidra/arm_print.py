@@ -895,6 +895,9 @@ class ArmArtifactsBuilder:
         self._phi_output_ids: set[int] = set()
         self._implied: set[int] = set()
         self._loop_backedge_names: dict[int, str] = {}
+        # Snapshot de latch (strlen2): bytes del phi contador -> nombre
+        # del snapshot; los lee `_value_ref` antes que el grupo.
+        self._snapshot_refs: dict[int, str] = {}
         self._condition_refs: dict[int, str] | None = None
         # Renombrado de locales estilo Ghidra (`iVar1`, `uVar2`, ...):
         # contador global en orden de creacion (grupos phi primero, en
@@ -1478,7 +1481,20 @@ class ArmArtifactsBuilder:
             "INT_EQUAL", "INT_NOTEQUAL", "RETURN",
         }
         bad = terminals - signed_evidence - ignored
-        return bool(signed_evidence) and not bad
+        if signed_evidence and not bad:
+            return True
+        # `ldrb` + `cbnz` (strlen2): la carga de 1 byte solo alimenta
+        # (via ZEXT) una igualdad contra constante; Ghidra tipa el
+        # varnode del load como `char` (`*(char *)(...) != '\0'`).
+        if not bad and terminals and terminals <= {"INT_EQUAL", "INT_NOTEQUAL"}:
+            out_value = (
+                self.ssa.value(operation.output_value)
+                if operation.output_value is not None
+                else None
+            )
+            if out_value is not None and (out_value.size_bits or 0) == 8:
+                return True
+        return False
 
     def _stack_use_for_expr(self, address, width_bytes: int) -> str | None:
         """Texto ``in_stack_*``/``local_*``/``unaff_*`` si la direccion
@@ -2623,6 +2639,9 @@ class ArmArtifactsBuilder:
         group = self._phi_group_of_byte.get(ids[0])
         if group is None or tuple(ids) != group["bytes"]:
             return None
+        snap = self._snapshot_refs.get(ids[0])
+        if snap is not None:
+            return _var(snap, group["size_bits"])
         return _var(group["name"], group["size_bits"])
 
     # -- value -> _Expr ---------------------------------------------------
@@ -2804,6 +2823,8 @@ class ArmArtifactsBuilder:
             if value.offset_bits == 0 and (source.bits or bits) == bits:
                 return source
             return _extract(source, value.offset_bits, bits)
+        if value_id in self._snapshot_refs:
+            return _var(self._snapshot_refs[value_id], bits)
         if self._condition_refs and value_id in self._condition_refs:
             return _Expr(
                 "var",
@@ -3386,6 +3407,21 @@ class ArmArtifactsBuilder:
                     total &= (1 << bits) - 1
                 left = left.args[0]
                 right = _const(total, bits)
+            # (x + c) - c -> x, (x - c) + c -> x: cancelacion de la
+            # constante sobre la misma base (el `sub x0,x8,#1` tras el
+            # snapshot de strlen2 lee el valor previo, no `x + 1 - 1`).
+            if (
+                opcode in {"INT_SUB", "INT_ADD"}
+                and left.kind == "op"
+                and len(left.args) == 2
+                and left.value
+                == _BINARY_OPS["INT_ADD" if opcode == "INT_SUB" else "INT_SUB"]
+                and left.args[1].kind in {"const", "const_unsigned"}
+                and right.kind in {"const", "const_unsigned"}
+                and int(left.args[1].value or 0) == int(right.value or 0)
+                and left.args[0].kind != "const"
+            ):
+                return left.args[0]
             if opcode in {"INT_SUB", "INT_ADD"}:
                 # `x - 4*x` -> `x * -3`, `x + 2*x` -> `x * 3` (y los casos
                 # simetricos): Ghidra distribuye suma/resta sobre el
@@ -4919,9 +4955,133 @@ class ArmArtifactsBuilder:
                 return []
             return [_slice_root(v) for v in defining.inputs[0].values]
 
+        # Snapshot de latch (`lVar2 = lVar1; lVar1 = lVar2 + 1;` en
+        # strlen2): si el retroceso es COPY(arith(phi)) con COPY
+        # explicita en el latch, el phi se lee en el cuerpo ademas de
+        # en la aritmetica y el valor de retroceso se consume fuera
+        # del bucle, Ghidra materializa el valor previo como variable
+        # propia (el snapshot) y el phi se imprime con su nombre
+        # dentro del cuerpo/latch; el retroceso lee el snapshot.
+        _phi_by_output = {phi.output_value: phi for phi in self._phis}
+        for entry in plan["order"]:
+            if entry.get("exit_only"):
+                continue
+            if entry["kind"] == "group":
+                _group = entry["group"]
+                _phi_roots = set(_group["bytes"])
+                _header = _group["block_id"]
+                _width = _group["size_bits"]
+            else:
+                _phi_obj = _phi_by_output.get(entry["output"])
+                if _phi_obj is None:
+                    continue
+                _phi_roots = {entry["output"]}
+                _header = _phi_obj.block_id
+                _out_val = self.ssa.value(entry["output"])
+                _width = _out_val.size_bits if _out_val is not None else self.bits
+            _back_root = _slice_root(entry["back_run"][0])
+            _copy_op = self._defs.get(_back_root)
+            if _copy_op is None or _copy_op.opcode != "COPY":
+                continue
+            _arith_roots = {_slice_root(v) for v in _copy_input_roots(_back_root)}
+            if len(_arith_roots) != 1:
+                continue
+            _arith_root = next(iter(_arith_roots))
+            _arith_op = self._defs.get(_arith_root)
+            if _arith_op is None or _arith_op.opcode not in {"INT_ADD", "INT_SUB"}:
+                continue
+            _arith_inputs = {
+                _slice_root(v)
+                for _inp in (_arith_op.inputs or ())
+                for v in (_inp.values or ())
+            }
+            if not (_arith_inputs & _phi_roots):
+                continue
+            _back_block = entry["back"]
+            _loop_blocks = {
+                b
+                for b in succ
+                if reaches(_header, b) and reaches(b, _back_block)
+            } | {_header, _back_block}
+            _body_use = any(
+                getattr(u, "opcode", None) is not None
+                and u is not _arith_op
+                # Ni el modelado de flags de la propia aritmetica
+                # (INT_CARRY/INT_SCARRY del `add` de collatz_steps) ni
+                # usos en el mismo bloque que la aritmetica cuentan
+                # como lectura del cuerpo (en strlen2 el LOAD de la
+                # cabecera lee el phi desde otro bloque).
+                and getattr(u, "opcode", None)
+                not in {
+                    "MULTIEQUAL",
+                    "INT_CARRY",
+                    "INT_SCARRY",
+                    "INT_SBORROW",
+                    "INT_SLESS",
+                    "INT_SLESSEQUAL",
+                    "INT_LESS",
+                    "INT_LESSEQUAL",
+                    "INT_SGREATER",
+                    "INT_SGREATEREQUAL",
+                    "INT_GREATER",
+                    "INT_GREATEREQUAL",
+                    "INT_EQUAL",
+                    "INT_NOTEQUAL",
+                }
+                and getattr(u, "block_id", None) in _loop_blocks
+                and getattr(u, "block_id", None) != _arith_op.block_id
+                for _root in _phi_roots
+                for u in self._uses.get(_root, ())
+            )
+            if not _body_use:
+                continue
+            _exit_use = any(
+                getattr(u, "opcode", None) is not None
+                and getattr(u, "block_id", None) not in _loop_blocks
+                for _root in set(entry["back_run"]) | {_back_root, _arith_root}
+                for u in self._uses.get(_root, ())
+            )
+            if not _exit_use:
+                continue
+            _snap_internal = self.renderer.name_of(_arith_root)
+            _counter_match = re.search(r"Var(\d+)$", entry["name"]())
+            _prefix = self._local_kind(
+                _snap_internal, _width or self.bits
+            )[1]
+            _snap_num = (
+                int(_counter_match.group(1)) + 1 if _counter_match else 0
+            )
+            _snap_candidate = f"{_prefix}{_snap_num}" if _snap_num else None
+            if (
+                _snap_candidate is not None
+                and self._local_display_reverse.get(_snap_candidate)
+                in {None, _snap_internal}
+            ):
+                # El contador del snapshot sigue al del contador del
+                # bucle: la numeracion global ya consumio numeros con
+                # los bytes individuales del phi (`v1`..`v7` en
+                # _collect_cover_explicit_values), pero Ghidra crea el
+                # snapshot justo tras su contador (`lVar2` en strlen2).
+                _snap = _snap_candidate
+                self._local_display[_snap_internal] = _snap
+                self._local_display_reverse[_snap] = _snap_internal
+                self._local_counter = max(self._local_counter, _snap_num)
+            else:
+                _snap = self._assign_local_display(
+                    _snap_internal, _width or self.bits
+                )
+            entry["snapshot_name"] = _snap
+            for _root in _phi_roots:
+                self._snapshot_refs[_root] = _snap
+
         backedge_names: dict[int, str] = {}
         for entry in plan["order"]:
             if entry.get("exit_only"):
+                continue
+            if entry.get("snapshot_name"):
+                # Con snapshot, el valor previo se expande hasta el
+                # nombre del snapshot (`(lVar2 + 1) - 1` pliega a
+                # `lVar2`), no se cortocircuita al contador.
                 continue
             display = entry["name"]()
             for vid in entry["back_run"]:
@@ -5512,6 +5672,8 @@ class ArmArtifactsBuilder:
                         )
             for entry, name, rendered in back_assignments:
                 text = f"{name} = {rendered};"
+                snap_name = entry.get("snapshot_name")
+                prefix_lines = [f"{snap_name} = {name};"] if snap_name else []
                 # Ghidra imprime la asignacion de retroceso en la
                 # posicion de su op definidora dentro del latch (el
                 # orden de statements es el del pcode), no agrupada al
@@ -5537,6 +5699,7 @@ class ArmArtifactsBuilder:
                     else None
                 )
                 if index is None:
+                    block_lines.extend(prefix_lines)
                     block_lines.append(text)
                 else:
                     # La linea default de un diamante de un bloque
@@ -5563,10 +5726,11 @@ class ArmArtifactsBuilder:
                                 break
                         if not advanced:
                             break
-                    block_lines.insert(index, text)
+                    for _offset, _line in enumerate(prefix_lines + [text]):
+                        block_lines.insert(index + _offset, _line)
                     for key in list(op_line_index):
                         if op_line_index[key] >= index:
-                            op_line_index[key] += 1
+                            op_line_index[key] += len(prefix_lines) + 1
             block_lines = [self._symbolize_globals(line) for line in block_lines]
             if self.signature.return_type not in {"", "void"}:
                 # Un local de un solo uso que solo alimenta el return se
