@@ -730,7 +730,10 @@ class PrintC(PrintLanguage):
     def push_symbol_scope(self, symbol: PrintSymbol) -> None:
         """Push the namespace elements needed to resolve a symbol."""
         if self.namespc_strategy == NamespaceStrategy.MINIMAL_NAMESPACES:
-            scopedepth = 1 if symbol.scope.is_global and self.curscope is not None else 0
+            # El scope global es visible desde cualquier funcion: Ghidra
+            # nunca lo cualifica (`global::` solo nace de namespaces
+            # intermedios, que el modelo de scopes de mini no crea).
+            scopedepth = 0
         elif self.namespc_strategy == NamespaceStrategy.ALL_NAMESPACES:
             scopedepth = 0 if symbol.scope is self.curscope else 1
         else:
@@ -748,7 +751,9 @@ class PrintC(PrintLanguage):
 
     def emit_symbol_scope(self, symbol: PrintSymbol) -> None:
         if self.namespc_strategy == NamespaceStrategy.MINIMAL_NAMESPACES:
-            scopedepth = 1 if symbol.scope.is_global and self.curscope is not None else 0
+            # Sin namespaces intermedios en el modelo de scopes: el
+            # scope global se resuelve sin cualificar (ver push_symbol_scope).
+            scopedepth = 0
         elif self.namespc_strategy == NamespaceStrategy.ALL_NAMESPACES:
             scopedepth = 0 if symbol.scope is self.curscope else 1
         else:
