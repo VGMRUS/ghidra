@@ -2691,6 +2691,27 @@ ARM y suite completa contra la baseline 656P/23F).
   para el `*param_1` del STORE. atomic_add pasa a exacta.
   Censo 37/47 exactas, 47/47 firmas, 37/47 cuerpos; suite
   idéntica 658P/23F/288 (lista de fallos byte a byte).
+- Inc. 31 (arm_print + decompiler): cover por bloques para el LOAD
+  (`Cover::rebuild`/`addRefPoint`, cover.cc:477/503): el cover
+  sigue consumidores implícitos, cada bloque de referencia nuevo
+  rellena hacia atrás por predecesores hasta cover existente (el
+  bloque de la definición ya existe y corta), y el LOAD queda
+  explícito si un STORE posiblemente alias (`isPossibleAlias`: misma
+  raíz tras COPYs o dos punteros de entrada) o un CALL cae en el
+  interior estricto (`contain(op,2)`).  Sustituye a la regla lineal
+  de inc. 30 sin perder `atomic_add`.  Infra de ramas constantes:
+  `_const_value_of_value/_operand` (plegado acotado de cadenas
+  COPY/ZEXT/aritmética) y `_dead_branch_successors` (SSA) y poda de
+  aristas constantes en el grafo del motor
+  (`_prune_constant_branch_blocks`, espejo de `ActionDeadCode`/
+  `ActionUnreachable`: el bloque `0x1010cdc` de `atomic_cas`
+  desaparece del grafo).  Además: phis de memoria fuera del plan de
+  bucle (sin `mem_in_*`) y tipo `char`/`bool` del status/pass de las
+  exclusivas también para phis single.  `atomic_cas` mejora (sin
+  basura `mem_in`, `if (1) goto` casi resuelto) pero el cuerpo sigue
+  pendiente: el `BlockGoto` al retorno compartido, los grupos phi
+  x0 de las rutas muertas y la numeración asociada.  Censo sin
+  cambios 37/47 exactas, 47/47 firmas; suite idéntica.
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini; memset_fwd ya tiene firma

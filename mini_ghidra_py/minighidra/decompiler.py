@@ -7068,6 +7068,64 @@ class SemanticDecompiler:
 
             fb.complexity_check = check
 
+    def _prune_constant_branch_blocks(self):
+        """Copias de los bloques basicos sin las aristas muertas por
+        ramas de condicion constante y sin los bloques inalcanzables
+        resultantes (espejo de `ActionDeadCode` + `ActionUnreachable`
+        de Ghidra: el bloque `ram,0x1010cdc` de atomic_cas desaparece
+        porque el `tbz` sobre el `mov w0,#0` es constante).  Devuelve
+        None si no hay nada que podar (el grafo se construye de los
+        bloques originales)."""
+        terminators = self._terminators or {}
+        blocks = getattr(self, "_blocks", None) or []
+        dead: dict[int, set[int]] = {}
+        for raw in blocks:
+            term = terminators.get(getattr(raw, "start", None))
+            if term is None or term.kind != "cbranch":
+                continue
+            cond = term.condition
+            if cond is None or cond.kind != "const":
+                continue
+            succs = list(getattr(raw, "successors", ()) or ())
+            if term.true_target is None or len(succs) < 2:
+                continue
+            if int(cond.value or 0):
+                dead_targets = {s for s in succs if s != term.true_target}
+            else:
+                dead_targets = {term.true_target}
+            if dead_targets:
+                dead[raw.start] = dead_targets
+        if not dead:
+            return None
+        from dataclasses import replace as _dc_replace
+
+        pruned = []
+        succ_by_start: dict[int, list[int]] = {}
+        for raw in blocks:
+            succs = [
+                s
+                for s in (getattr(raw, "successors", ()) or ())
+                if s not in dead.get(raw.start, ())
+            ]
+            succ_by_start[raw.start] = succs
+            if raw.start in dead:
+                raw = _dc_replace(raw, successors=tuple(succs))
+            pruned.append(raw)
+        starts = {b.start for b in pruned}
+        targeted = {s for succs in succ_by_start.values() for s in succs}
+        stack = [s for s in starts if s not in targeted] or (
+            [pruned[0].start] if pruned else []
+        )
+        reachable: set[int] = set()
+        while stack:
+            current = stack.pop()
+            if current in reachable:
+                continue
+            reachable.add(current)
+            stack.extend(succ_by_start.get(current, ()))
+        result = [b for b in pruned if b.start in reachable]
+        return result or None
+
     def _structure_control_flow(self, body: list[str]) -> list[str]:
         from .block import (
             BlockGraph,
@@ -7124,7 +7182,7 @@ class SemanticDecompiler:
         # Build graph
         graph = BlockGraph()
         try:
-            graph.build_copy(self._blocks)
+            graph.build_copy(self._prune_constant_branch_blocks() or self._blocks)
             self._install_switch_defaults(graph)
             self._attach_complexity(graph)
             collapse = CollapseStructure(graph)

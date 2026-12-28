@@ -1670,6 +1670,171 @@ class ArmArtifactsBuilder:
                     self._dropped_statements.add(operation.index)
                     changed = True
 
+    def _const_value_of_value(self, value_id: int, seen=None):
+        """Valor constante (ya enmascarado a la salida) de un valor SSA
+        plano, o None si no es constante evidente.  Solo sigue cadenas
+        COPY/ZEXT/SEXT/slices y aritmetica/comparaciones de constantes
+        (p. ej. el `tbnz` sobre el `mov w0,#1` de `atomic_cas`):
+        espejo acotado del plegado de `RuleConstant`."""
+        if seen is None:
+            seen = set()
+        if value_id in seen:
+            return None
+        seen = seen | {value_id}
+        value = self.ssa.value(value_id)
+        if value is None:
+            return None
+        if value.kind == "slice" and value.source is not None:
+            return self._const_value_of_value(value.source, seen)
+        operation = self._defs.get(value_id)
+        if operation is None or not operation.inputs:
+            return None
+
+        def operand_value(index):
+            if index >= len(operation.inputs):
+                return None
+            return self._const_value_of_operand(operation.inputs[index], seen)
+
+        out_bits = value.size_bits or 0
+        mask = (1 << out_bits) - 1 if out_bits else None
+
+        def finish(result):
+            if result is None:
+                return None
+            return result & mask if mask is not None else result
+
+        opcode = operation.opcode
+        if opcode == "COPY":
+            return finish(operand_value(len(operation.inputs) - 1))
+        if opcode in {"INT_ZEXT", "INT_SEXT"}:
+            return finish(operand_value(0))
+        if opcode == "BOOL_NEGATE":
+            inner = operand_value(0)
+            return finish(None if inner is None else (0 if inner else 1))
+        if opcode == "INT_NOT":
+            inner = operand_value(0)
+            return finish(None if inner is None else ~inner)
+        if opcode in {"INT_AND", "INT_OR", "INT_XOR", "INT_ADD", "INT_SUB", "INT_MULT"}:
+            a = operand_value(0)
+            b = operand_value(1)
+            if a is None or b is None:
+                return None
+            if opcode == "INT_AND":
+                return finish(a & b)
+            if opcode == "INT_OR":
+                return finish(a | b)
+            if opcode == "INT_XOR":
+                return finish(a ^ b)
+            if opcode == "INT_ADD":
+                return finish(a + b)
+            if opcode == "INT_SUB":
+                return finish(a - b)
+            return finish(a * b)
+        if opcode in {"INT_LEFT", "INT_RIGHT", "INT_SRIGHT"}:
+            a = operand_value(0)
+            b = operand_value(1)
+            if a is None or b is None:
+                return None
+            if opcode == "INT_LEFT":
+                return finish(a << b)
+            if opcode == "INT_RIGHT":
+                return finish(a >> b)
+            in_bits = operation.inputs[0].size_bits or out_bits
+            if in_bits and a >= (1 << (in_bits - 1)):
+                a -= 1 << in_bits
+            return finish(a >> b)
+        if opcode in {
+            "INT_EQUAL",
+            "INT_NOTEQUAL",
+            "INT_LESS",
+            "INT_LESSEQUAL",
+            "INT_SLESS",
+            "INT_SLESSEQUAL",
+        }:
+            a = operand_value(0)
+            b = operand_value(1)
+            if a is None or b is None:
+                return None
+            if opcode == "INT_EQUAL":
+                return finish(1 if a == b else 0)
+            if opcode == "INT_NOTEQUAL":
+                return finish(1 if a != b else 0)
+            in_bits = operation.inputs[0].size_bits or out_bits
+            if opcode.startswith("INT_S") and in_bits:
+                if a >= (1 << (in_bits - 1)):
+                    a -= 1 << in_bits
+                if b >= (1 << (in_bits - 1)):
+                    b -= 1 << in_bits
+            if opcode in {"INT_LESS", "INT_SLESS"}:
+                return finish(1 if a < b else 0)
+            return finish(1 if a <= b else 0)
+        return None
+
+    def _const_value_of_operand(self, operand, seen=None):
+        """Constante de un operando SSA: literal, valor unico o trozos
+        (slices) de un mismo valor constante reensamblados."""
+        if operand is None:
+            return None
+        size_bits = operand.size_bits or 0
+        mask = (1 << size_bits) - 1 if size_bits else None
+        if operand.constant is not None:
+            return operand.constant & mask if mask is not None else operand.constant
+        values = operand.values or ()
+        if not values:
+            return None
+        if len(values) == 1:
+            result = self._const_value_of_value(values[0], seen)
+            return result & mask if (result is not None and mask is not None) else result
+        roots = []
+        for vid in values:
+            current = vid
+            visited = set()
+            while current not in visited:
+                visited.add(current)
+                v = self.ssa.value(current)
+                if v is not None and v.kind == "slice" and v.source is not None:
+                    current = v.source
+                    continue
+                break
+            roots.append(current)
+        if len(set(roots)) == 1:
+            result = self._const_value_of_value(roots[0], seen)
+            return result & mask if (result is not None and mask is not None) else result
+        return None
+
+    def _dead_branch_successors(self) -> dict[int, set[int]]:
+        """Sucesores SSA muertos por condicion constante
+        (`ActionDeadCode`: la rama `tbnz` sobre un `mov` constante de
+        `atomic_cas` no alcanza el bloque siguiente).  Mapa
+        bloque -> {sucesores inalcanzables}."""
+        dead: dict[int, set[int]] = {}
+        addr_to_block: dict[int, int] = {}
+        for block in self.ssa.blocks:
+            if block.operations:
+                addr = block.operations[0].instruction_address
+                if addr is not None:
+                    addr_to_block.setdefault(addr, block.identifier)
+        for block in self.ssa.blocks:
+            if not block.operations:
+                continue
+            terminator = block.operations[-1]
+            if terminator.opcode != "CBRANCH" or len(block.successors or ()) != 2:
+                continue
+            target = terminator.inputs[0] if terminator.inputs else None
+            cond = terminator.inputs[1] if len(terminator.inputs or ()) > 1 else None
+            if target is None or cond is None:
+                continue
+            target_addr = target.address if target.address is not None else target.constant
+            taken_block = addr_to_block.get(target_addr)
+            if taken_block is None or taken_block not in block.successors:
+                continue
+            cond_value = self._const_value_of_operand(cond)
+            if cond_value is None:
+                continue
+            fallthrough = next(s for s in block.successors if s != taken_block)
+            dead[block.identifier] = {fallthrough if cond_value else taken_block}
+        return dead
+
     def _collect_implied_values(self) -> None:
         """Port of Ghidra's ``ActionMarkImplied`` for the flat SSA model.
 
@@ -1783,28 +1948,81 @@ class ArmArtifactsBuilder:
         self._implied.update(out for out, _operation in candidates)
 
         # Decision de los LOAD (ActionMarkImplied::checkImpliedCover,
-        # coreaction.cc:3518): el varnode queda explicito si un STORE a
-        # una direccion posiblemente alias o un CALL/CALLOTHER cae
-        # estrictamente dentro de su cover -- el rango desde su
-        # definicion hasta el ultimo uso de la cadena implicada que lo
-        # consume (en atomic_add el STORE de `stlxr` queda dentro del
-        # rango del valor cargado, que se re-lee en el return:
-        # `iVar1 = *param_1; ... return iVar1 + param_2;`).  La
-        # posicion es el orden lineal de bloques/ops del SSA; el uso
-        # que es el propio STORE final no cuenta (glob_inc:
-        # `ext_counter = ext_counter + 1;`).
+        # coreaction.cc:3518, sobre `Cover::rebuild`, cover.cc:477): el
+        # cover del varnode sigue a sus consumidores a traves de
+        # salidas implicitas; cada bloque de referencia nuevo ocupa
+        # desde el inicio del bloque hasta la referencia y rellena
+        # hacia atras por predecesores hasta topar con cover ya
+        # existente (el bloque de la definicion, preexistente, corta
+        # el relleno: por eso el LOAD del compare de atomic_cas no
+        # alcanza los STORE del cuerpo, pero el del esperado si).
+        # El LOAD queda explicito si un STORE posiblemente alias
+        # (`isPossibleAlias`: misma raiz tras COPYs o dos punteros de
+        # entrada) o un CALL/CALLOTHER cae en el interior estricto
+        # del cover (`contain(op,2)`).
         if load_candidates:
             op_position: dict[int, int] = {}
+            block_span: dict[int, tuple[int, int]] = {}
             _position = 0
             for _block in self.ssa.blocks:
+                _start = _position
                 for _op in _block.operations:
                     op_position[_op.index] = _position
                     _position += 1
+                block_span[_block.identifier] = (_start, _position - 1)
+            by_id = self.ssa.block_by_id
+            ssa = self.ssa
 
-            def _addr_roots(operand) -> set[int]:
-                return {root(v) for v in (operand.values or ())}
+            def _base_roots(operand) -> set[int]:
+                roots: set[int] = set()
+                for v in operand.values or ():
+                    current = v
+                    seen = set()
+                    while current not in seen:
+                        seen.add(current)
+                        value = ssa.value(current)
+                        if value is None:
+                            break
+                        if value.kind == "slice" and value.source is not None:
+                            current = value.source
+                            continue
+                        defining = self._defs.get(current)
+                        if (
+                            defining is not None
+                            and defining.opcode == "COPY"
+                            and defining.inputs
+                            and len(defining.inputs[0].values or ()) == 1
+                        ):
+                            current = defining.inputs[0].values[0]
+                            continue
+                        break
+                    roots.add(current)
+                return roots
 
-            clobber_positions: list[tuple[int, object]] = []
+            def _addr_may_alias(load_op, store_op) -> bool:
+                load_operand = load_op.inputs[-1] if load_op.inputs else None
+                store_operand = (
+                    store_op.inputs[1]
+                    if len(store_op.inputs or ()) >= 3
+                    else (store_op.inputs[0] if store_op.inputs else None)
+                )
+                if load_operand is None or store_operand is None:
+                    return True
+                if load_operand.kind == "constant" or store_operand.kind == "constant":
+                    return False
+                load_roots = _base_roots(load_operand)
+                store_roots = _base_roots(store_operand)
+                if load_roots & store_roots:
+                    return True
+                def _is_input(r: int) -> bool:
+                    v = ssa.value(r)
+                    return v is not None and v.kind == "input"
+                return bool(load_roots) and bool(store_roots) and all(
+                    _is_input(r) for r in load_roots | store_roots
+                )
+
+            dead_successors = self._dead_branch_successors()
+            clobber_positions: list[tuple[int, int, object]] = []
             for _block in self.ssa.blocks:
                 for _op in _block.operations:
                     if _op.opcode != "STORE" and _op.opcode not in {
@@ -1813,46 +2031,72 @@ class ArmArtifactsBuilder:
                         "CALLOTHER",
                     }:
                         continue
-                    clobber_positions.append((op_position[_op.index], _op))
+                    clobber_positions.append(
+                        (op_position[_op.index], _block.identifier, _op)
+                    )
 
             for operation in load_candidates:
                 out = operation.output_value
                 addresses = use_addresses.get(out, [])
                 if not addresses:
                     continue
-                if crosses_clobber(operation, max(addresses)):
-                    continue
-                load_addr_operand = operation.inputs[-1] if operation.inputs else None
-                load_roots = (
-                    _addr_roots(load_addr_operand) if load_addr_operand else set()
-                )
                 def_pos = op_position[operation.index]
-                last_pos = def_pos
+                ranges: dict[int, list[int]] = {
+                    operation.block_id: [def_pos, def_pos]
+                }
+                refs: list[tuple[int, int]] = []
                 seen_values = {out}
                 stack = [out, *(operation.output_parts or ())]
                 while stack:
                     current = stack.pop()
                     for user in self._uses.get(current, ()):
                         if not hasattr(user, "opcode"):
+                            _bspan = block_span.get(user.block_id)
+                            if _bspan is not None:
+                                refs.append((user.block_id, _bspan[0]))
                             continue
-                        last_pos = max(last_pos, op_position.get(user.index, last_pos))
+                        refs.append(
+                            (user.block_id, op_position.get(user.index, def_pos))
+                        )
                         nxt = getattr(user, "output_value", None)
                         if nxt is not None and nxt in self._implied and nxt not in seen_values:
                             seen_values.add(nxt)
                             stack.append(nxt)
                             stack.extend(user.output_parts or ())
-                explicit = False
-                for pos, clobber in clobber_positions:
-                    if not (def_pos < pos < last_pos):
-                        continue
-                    if clobber.opcode == "STORE":
-                        store_operand = (
-                            clobber.inputs[1]
-                            if len(clobber.inputs or ()) >= 3
-                            else clobber.inputs[0]
-                        )
-                        if not (load_roots & _addr_roots(store_operand)):
+                queue: list[int] = []
+                for _bid, _pos in refs:
+                    if _bid in ranges:
+                        if _pos < ranges[_bid][0]:
+                            ranges[_bid][0] = _pos
+                        if _pos > ranges[_bid][1]:
+                            ranges[_bid][1] = _pos
+                    else:
+                        ranges[_bid] = [block_span[_bid][0], _pos]
+                        queue.append(_bid)
+                while queue:
+                    _bid = queue.pop()
+                    _blk = by_id.get(_bid)
+                    for _pred in ((_blk.predecessors or ()) if _blk else ()):
+                        if _bid in dead_successors.get(_pred, ()):
+                            # Arista muerta por rama constante: el
+                            # relleno no la cruza (en Ghidra el bloque
+                            # es inalcanzable y se elimina antes de
+                            # marcar implicados).
                             continue
+                        if _pred in ranges:
+                            continue
+                        _ps, _pe = block_span.get(_pred, (0, 0))
+                        ranges[_pred] = [_ps, _pe]
+                        queue.append(_pred)
+                explicit = False
+                for pos, _bid, clobber in clobber_positions:
+                    _range = ranges.get(_bid)
+                    if _range is None or not (_range[0] < pos < _range[1]):
+                        continue
+                    if clobber.opcode == "STORE" and not _addr_may_alias(
+                        operation, clobber
+                    ):
+                        continue
                     explicit = True
                     break
                 if not explicit:
@@ -4990,6 +5234,15 @@ class ArmArtifactsBuilder:
         for phi in self._phis:
             if phi.output_value in grouped_outputs:
                 continue
+            _phi_value = self.ssa.value(phi.output_value)
+            if (
+                _phi_value is not None
+                and _phi_value.storage is not None
+                and _phi_value.storage.space == "__memory__"
+            ):
+                # El estado de memoria de la herencia nunca es una
+                # variable de bucle (`uVar4 = mem_in_37` en atomic_cas).
+                continue
             incoming = list(phi.incoming)
             if len(incoming) != 2:
                 continue
@@ -6488,6 +6741,47 @@ class ArmArtifactsBuilder:
                 # `check:1 = ExclusiveMonitorPass(...)` (AARCH64base.sinc):
                 # el varnode de salida es bool (`bool bVar3;`).
                 return "bool"
+            if (
+                operation is not None
+                and operation.opcode == "CALLOTHER"
+                and operation.inputs
+                and operation.inputs[0].constant == 64
+            ):
+                # `status:1 = ExclusiveMonitorsStatus()` (AARCH64base.sinc):
+                # el varnode de salida es char (`char cVar2;`).
+                return "char"
+            if operation is None:
+                # Phi single cuyo entrante es el status/pass de la
+                # exclusiva: el tipo del phi es el del userop
+                # (`char cVar2` en atomic_cas, `bool` si el entrante es
+                # el pass de un `ldaxr`).
+                for _phi in self._phis:
+                    if _phi.output_value != vid:
+                        continue
+                    for _src_block, _inc_value in _phi.incoming:
+                        _root = _inc_value
+                        _seen = set()
+                        while _root not in _seen:
+                            _seen.add(_root)
+                            _root_value = self.ssa.value(_root)
+                            if (
+                                _root_value is None
+                                or _root_value.kind != "slice"
+                                or _root_value.source is None
+                            ):
+                                break
+                            _root = _root_value.source
+                        _defining = self._defs.get(_root)
+                        if (
+                            _defining is not None
+                            and _defining.opcode == "CALLOTHER"
+                            and _defining.inputs
+                        ):
+                            if _defining.inputs[0].constant == 63:
+                                return "bool"
+                            if _defining.inputs[0].constant == 64:
+                                return "char"
+                    break
             if operation is not None and operation.opcode.startswith("FLOAT_"):
                 return "float" if width <= 32 else "double"
             signed = self._producer_signedness(vid)
