@@ -4752,6 +4752,48 @@ class ArmArtifactsBuilder:
             return f"((long){variable} + {rest})"
         return rendered
 
+    def _render_concat_tower(self, expression) -> str | None:
+        """``CONCATn`` para una torre de piezas de 1 byte (verdad
+        Ghidra 12.2: el `dup` de memset_fwd).  Devuelve ``None`` si la
+        expresión no es una torre pura de bytes de profundidad >= 2:
+        cada nivel debe tener la parte alta de 8 bits y una parte baja
+        cuyo ancho (``value``) coincide con sus bits, terminando en
+        una pieza de 8 bits."""
+
+        def depth(node) -> int:
+            count = 0
+            while getattr(node, "kind", None) == "concat":
+                count += 1
+                node = node.args[1] if len(node.args or ()) == 2 else None
+                if node is None:
+                    return -1
+            return count
+
+        if depth(expression) < 2:
+            return None
+
+        def render(node) -> str | None:
+            if getattr(node, "kind", None) != "concat":
+                if (node.bits or 0) != 8:
+                    return None
+                return self._render_expr(node)
+            if len(node.args or ()) != 2:
+                return None
+            high, low = node.args
+            low_bits = int(node.value or 0)
+            if (high.bits or 0) != 8 or (low.bits or 0) != low_bits:
+                return None
+            if node.bits and node.bits != 8 + low_bits:
+                return None
+            high_text = render(high)
+            low_text = render(low)
+            if high_text is None or low_text is None:
+                return None
+            return f"CONCAT{8 // 8}{low_bits // 8}({high_text},{low_text})"
+
+        return render(expression)
+
+
     def _render_expr(self, expression: _Expr) -> str:
         # castStandard de Ghidra (cast.cc) aplica a toda expresion, no solo al
         # retorno: los casts redundantes no se imprimen (verdad Ghidra 12.2:
@@ -4767,6 +4809,16 @@ class ArmArtifactsBuilder:
             )
             if stack_use is not None:
                 return stack_use
+        # Torres de bytes (`dup` NEON): una cadena `concat` byte a byte
+        # es la cadena de PIECE del p-code, que Ghidra imprime como
+        # `CONCAT17(param_2,CONCAT16(param_2,...))` (typeop.cc
+        # TypeOpPiece::getOperatorName: "CONCAT" + size(hi) + size(lo)
+        # en bytes), no como torre de shifts.  Solo en la ruta ARM; el
+        # render compartido (x86) conserva la torre de shifts.
+        if expression.kind == "concat":
+            tower = self._render_concat_tower(expression)
+            if tower is not None:
+                return tower
         if expression.kind == "pcode_builtin" and expression.value in {
             "lzcount",
             "popcount",
@@ -4900,6 +4952,89 @@ class ArmArtifactsBuilder:
             )
         )
 
+    def _split_store_halves(self, pointer, value):
+        """Mitades (alta, baja) de un valor de 128 bits en bytes para
+        un STORE a traves de un puntero local de 8 bytes, o ``None``.
+        La cadena `concat` se aplana en sus 16 piezas de 1 byte y se
+        reconstruye cada mitad como su propia cadena (que el render
+        ARM imprime como torre CONCAT)."""
+        if (value.bits or 0) != 128:
+            return None
+
+        def flatten(node, out):
+            if getattr(node, "kind", None) == "concat" and len(node.args or ()) == 2:
+                if not flatten(node.args[1], out):
+                    return False
+                out.append(node.args[0])
+                return True
+            out.append(node)
+            return True
+
+        leaves: list = []
+        if not flatten(value, leaves) or len(leaves) != 16:
+            return None
+        if any((leaf.bits or 0) != 8 for leaf in leaves):
+            return None
+        expr = pointer
+        while (
+            expr is not None
+            and expr.kind in ("cast", "trunc", "sext", "zext")
+            and expr.args
+        ):
+            expr = expr.args[0]
+        if expr is None:
+            return None
+        offset_node = None
+        base = expr
+        if expr.kind == "op" and expr.value == "add" and len(expr.args or ()) == 2:
+            base, offset_node = expr.args
+            while (
+                base is not None
+                and base.kind in ("cast", "trunc", "sext", "zext")
+                and base.args
+            ):
+                base = base.args[0]
+            if offset_node.kind not in ("const", "const_unsigned"):
+                return None
+        if base is None or base.kind != "var":
+            return None
+        display = str(base.value)
+        internal = self._local_display_reverse.get(display, display)
+        pointee = self._pointer_info.get(internal) or self._pointer_info.get(
+            display
+        )
+        if pointee != 8:
+            return None
+        offset = int(offset_node.value or 0) if offset_node is not None else 0
+        if offset % 8:
+            return None
+
+        def chain(pieces):
+            result = pieces[0]
+            for piece in pieces[1:]:
+                result = _concat(piece, result, result.bits or 8)
+            return result
+
+        high_pointer = _Expr(
+            "op",
+            "add",
+            (
+                base,
+                _Expr(
+                    offset_node.kind if offset_node else "const",
+                    offset + 8,
+                    (),
+                    offset_node.bits if offset_node else self.bits,
+                ),
+            ),
+            self.bits,
+        )
+        return (
+            (high_pointer, chain(leaves[8:])),
+            (pointer, chain(leaves[:8])),
+        )
+
+
     def _operation_lines(self, operation, block_lines: list, call_records: list) -> None:
         opcode = operation.opcode
         if opcode in {"IMARK", "MULTIEQUAL", "BRANCH", "CBRANCH", "BRANCHIND"}:
@@ -4968,6 +5103,31 @@ class ArmArtifactsBuilder:
                     return
                 pointer = self._operand_expr(inputs[1], self.bits)
                 value = self._operand_expr(inputs[2], 0)
+                # Split de un STORE de 128 bits a traves de un puntero
+                # local de elemento 8 (``RuleSplitStore``/splitpointer):
+                # dos stores de 8 bytes, primero la mitad alta y luego
+                # la baja (verdad Ghidra 12.2 sobre el `stp q0,q0` de
+                # memset_fwd: `puVar4[-1] = ...; puVar4[-2] = ...;`).
+                split_halves = self._split_store_halves(pointer, value)
+                if split_halves is not None:
+                    for _ptr, _val in split_halves:
+                        _pt = self._scale_store_pointer(_ptr)
+                        if _pt is None:
+                            _pt = self._cast_pointer_arithmetic(
+                                self._render_expr(_ptr)
+                            )
+                        if _pt.startswith("((long)"):
+                            _text = (
+                                f"*(undefined8 *){_pt}"
+                                f" = {self._render_expr(_val)};"
+                            )
+                        else:
+                            _text = (
+                                f"*(undefined8 *)({_pt})"
+                                f" = {self._render_expr(_val)};"
+                            )
+                        self._append_statement(block_lines, address, _text)
+                    return
                 # Ghidra: un STORE a memoria sin tipo de dato conocido imprime
                 # el cast undefinedN, no uintN_t (verdad Ghidra 12.2: `void
                 # a64_load_store(undefined8 *param_1,long param_2) {

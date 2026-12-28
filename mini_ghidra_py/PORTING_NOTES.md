@@ -2877,3 +2877,15 @@ ARM y suite completa contra la baseline 656P/23F).
   idéntica a la viva salvo nombres (frente 3), torres del `dup`
   (frente 2) y `param_3 == (param_3 & mask)` vs `param_3 == uVar1`.
   Censo intacto (40/47); suite idéntica al baseline (23/658/288).
+- Inc. 40 (parcial, sin ganancia de censo; frente 2 de
+  memset/memcpy): (a) torres CONCATn en arm_print: una cadena
+  `concat` de piezas de 1 byte se imprime como
+  `CONCAT17(param_2,CONCAT16(...))` (TypeOpPiece::getOperatorName),
+  no como shifts; el store del tier de 8B de memset ya es la torre
+  viva exacta. (b) Split de STORE de 128 bits a traves de puntero
+  local de 8 bytes en mitades de 8B (alta primero, como el
+  splitpointer vivo): memset imprime `puVar1[-1]`, `[-2]`, `[1]`,
+  `*puVar1` con torres. Pendiente: la mitad alta nombrada (`uVar6`)
+  y el split de loads de memcpy (temporales) van con el frente 3
+  (materializacion/reuso por localizacion). Censo intacto (40/47);
+  suite identica al baseline (23/658/288).
