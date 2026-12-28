@@ -1329,7 +1329,7 @@ class ExpressionConverter:
                     while base.kind in {"zext", "sext", "trunc"} and base.args:
                         base = base.args[0]
                     if (
-                        base.kind == "load"
+                        base.kind in {"load", "var"}
                         and base is not arg
                         and arg.ctype is not None
                         and base.ctype is not None
@@ -1348,7 +1348,7 @@ class ExpressionConverter:
                 for position, arg in enumerate(converted):
                     other = converted[1 - position]
                     if (
-                        arg.kind == "load"
+                        arg.kind in {"load", "var"}
                         and arg.ctype is not None
                         and arg.ctype.size == 1
                         and arg.ctype.name in {"char", "signed char"}

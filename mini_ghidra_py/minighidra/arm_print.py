@@ -248,6 +248,38 @@ def _constant_fits(value: int, type_name: str) -> bool:
     return -limit <= value < limit
 
 
+def _char_literal_text(value: int) -> str:
+    """Literal char estilo `PrintC::pushCharConstant`/`printUnicode`
+    (printc.cc) para valores 0..0x7f: el cero sale como escape nulo,
+    los controles con su escape de una letra, los imprimibles tal
+    cual y el resto con escape hexadecimal de dos digitos
+    (en atomic_add: el literal del 1). Fuera de rango devuelve el
+    decimal pelado (el original imprime entero para valores >= 0x80
+    en un char de 1 byte sin displayFormat forzado)."""
+    if not 0 <= value < 0x80:
+        return str(value)
+    escapes = {
+        0: "\\0",
+        7: "\\a",
+        8: "\\b",
+        9: "\\t",
+        10: "\\n",
+        11: "\\v",
+        12: "\\f",
+        13: "\\r",
+        92: "\\\\",
+        34: '\\"',
+        39: "\\'",
+    }
+    if value in escapes:
+        body = escapes[value]
+    elif 32 <= value < 127:
+        body = chr(value)
+    else:
+        body = f"\\x{value:02x}"
+    return f"'{body}'"
+
+
 def _respell_signed_literal(text: str, type_name: str) -> str:
     """Grafia de un literal hex pelado segun el signo del destino.
 
@@ -1730,6 +1762,7 @@ class ArmArtifactsBuilder:
             return index < len(clobbers) and clobbers[index] < high
 
         candidates: list[tuple[int, object]] = []
+        load_candidates: list = []
         for block in self.ssa.blocks:
             for operation in block.operations:
                 out = operation.output_value
@@ -1740,23 +1773,90 @@ class ArmArtifactsBuilder:
                 if use_count.get(out, 0) == 0:
                     continue
                 if operation.opcode == "LOAD":
-                    # Ghidra's ActionMarkImplied marks a varnode implied by
-                    # DEFAULT and keeps it explicit only when checkImpliedCover
-                    # fails: a store or call inside the varnode's cover, or an
-                    # input cover intersection.  In particular there is NO
-                    # single-use requirement -- the defining expression is
-                    # inlined at every read site (Ghidra prints `param_1 + 2U`
-                    # at each use of the value).
-                    addresses = use_addresses.get(out, [])
-                    if not addresses:
-                        continue
-                    if crosses_clobber(operation, max(addresses)):
-                        continue
-                    self._implied.add(out)
+                    # La decision de implicado de un LOAD espera a la
+                    # cadena transitiva (checkImpliedCover,
+                    # coreaction.cc:3518): se difiere al bloque de abajo.
+                    load_candidates.append(operation)
                     continue
                 candidates.append((out, operation))
 
         self._implied.update(out for out, _operation in candidates)
+
+        # Decision de los LOAD (ActionMarkImplied::checkImpliedCover,
+        # coreaction.cc:3518): el varnode queda explicito si un STORE a
+        # una direccion posiblemente alias o un CALL/CALLOTHER cae
+        # estrictamente dentro de su cover -- el rango desde su
+        # definicion hasta el ultimo uso de la cadena implicada que lo
+        # consume (en atomic_add el STORE de `stlxr` queda dentro del
+        # rango del valor cargado, que se re-lee en el return:
+        # `iVar1 = *param_1; ... return iVar1 + param_2;`).  La
+        # posicion es el orden lineal de bloques/ops del SSA; el uso
+        # que es el propio STORE final no cuenta (glob_inc:
+        # `ext_counter = ext_counter + 1;`).
+        if load_candidates:
+            op_position: dict[int, int] = {}
+            _position = 0
+            for _block in self.ssa.blocks:
+                for _op in _block.operations:
+                    op_position[_op.index] = _position
+                    _position += 1
+
+            def _addr_roots(operand) -> set[int]:
+                return {root(v) for v in (operand.values or ())}
+
+            clobber_positions: list[tuple[int, object]] = []
+            for _block in self.ssa.blocks:
+                for _op in _block.operations:
+                    if _op.opcode != "STORE" and _op.opcode not in {
+                        "CALL",
+                        "CALLIND",
+                        "CALLOTHER",
+                    }:
+                        continue
+                    clobber_positions.append((op_position[_op.index], _op))
+
+            for operation in load_candidates:
+                out = operation.output_value
+                addresses = use_addresses.get(out, [])
+                if not addresses:
+                    continue
+                if crosses_clobber(operation, max(addresses)):
+                    continue
+                load_addr_operand = operation.inputs[-1] if operation.inputs else None
+                load_roots = (
+                    _addr_roots(load_addr_operand) if load_addr_operand else set()
+                )
+                def_pos = op_position[operation.index]
+                last_pos = def_pos
+                seen_values = {out}
+                stack = [out, *(operation.output_parts or ())]
+                while stack:
+                    current = stack.pop()
+                    for user in self._uses.get(current, ()):
+                        if not hasattr(user, "opcode"):
+                            continue
+                        last_pos = max(last_pos, op_position.get(user.index, last_pos))
+                        nxt = getattr(user, "output_value", None)
+                        if nxt is not None and nxt in self._implied and nxt not in seen_values:
+                            seen_values.add(nxt)
+                            stack.append(nxt)
+                            stack.extend(user.output_parts or ())
+                explicit = False
+                for pos, clobber in clobber_positions:
+                    if not (def_pos < pos < last_pos):
+                        continue
+                    if clobber.opcode == "STORE":
+                        store_operand = (
+                            clobber.inputs[1]
+                            if len(clobber.inputs or ()) >= 3
+                            else clobber.inputs[0]
+                        )
+                        if not (load_roots & _addr_roots(store_operand)):
+                            continue
+                    explicit = True
+                    break
+                if not explicit:
+                    self._implied.add(out)
 
         # --- ActionMarkExplicit (coreaction.cc:3381 apply; defaults
         # architecture.cc:1421) -------------------------------------
@@ -3563,8 +3663,23 @@ class ArmArtifactsBuilder:
 
     def _pointer_parameters(self) -> dict[str, int]:
         """Mapa nombre -> bytes del puntero para los parametros tipados como
-        puntero ``undefinedN *`` (p. ej. ``undefined8 *param_1`` -> 8)."""
+        puntero ``undefinedN *`` (``undefined8 *param_1`` -> 8) y para
+        punteros tipados por la inferencia (`int *param_1` -> 4: el STORE de
+        `atomic_add` imprime `*param_1 = ...` sin cast, como el LOAD)."""
         result: dict[str, int] = {}
+        element_bytes = {
+            "char": 1,
+            "byte": 1,
+            "bool": 1,
+            "short": 2,
+            "ushort": 2,
+            "int": 4,
+            "uint": 4,
+            "float": 4,
+            "long": 8,
+            "ulong": 8,
+            "double": 8,
+        }
         try:
             parameters = tuple(self.signature.parameters)
         except Exception:
@@ -3575,6 +3690,10 @@ class ArmArtifactsBuilder:
                 digits = type_name[len("undefined"):-2]
                 if digits.isdigit():
                     result[parameter.name] = int(digits)
+            elif type_name.endswith(" *"):
+                element = element_bytes.get(type_name[:-2].strip())
+                if element is not None:
+                    result[parameter.name] = element
         return result
 
     def _strip_typed_pointer_load(self, rendered: str, bits: int) -> str:
@@ -3802,10 +3921,18 @@ class ArmArtifactsBuilder:
             if expression.kind == "var":
                 self._alias[raw_name] = str(expression.value)
                 return
+            _rhs_text = self._render_expr(expression)
+            if expression.kind in {"const", "const_unsigned"} and (
+                self._local_decl_type(output_name, expression.bits or 8)
+                == "char"
+            ):
+                # `pushConstant` con el tipo char del destino
+                # (`cVar2 = '\x01';` en atomic_add).
+                _rhs_text = _char_literal_text(int(expression.value or 0))
             self._append_statement(
                 block_lines,
                 address,
-                f"{output_name} = {self._render_expr(expression)};",
+                f"{output_name} = {_rhs_text};",
             )
             return
         if opcode == "STORE":
@@ -3899,6 +4026,44 @@ class ArmArtifactsBuilder:
                 text = "/* store */;"
             self._append_statement(block_lines, address, text)
             return
+        if opcode == "CALLOTHER":
+            # Exclusivas AARCH64 (AARCH64base.sinc, patrones stlxr/ldaxr):
+            # el token del SLEIGH mapea al userop de Ghidra y se imprime
+            # como llamada (`(bool)ExclusiveMonitorPass(param_1,0x10)`:
+            # el cast bool es el tipo del varnode de salida del userop).
+            _exclusive_names = {
+                63: "ExclusiveMonitorPass",
+                64: "ExclusiveMonitorsStatus",
+                26: "ClearExclusiveLocal",
+            }
+            _token = (
+                operation.inputs[0].constant
+                if operation.inputs
+                else None
+            )
+            _exclusive_name = _exclusive_names.get(_token)
+            if _exclusive_name is not None:
+                _arguments = [
+                    self._render_expr(self._operand_expr(item, 0))
+                    for item in operation.inputs[1:]
+                ]
+                # Ghidra no imprime espacio tras la coma en las llamadas
+                # (`ExclusiveMonitorPass(param_1,0x10)`).
+                _call_text = f"{_exclusive_name}({','.join(_arguments)})"
+                if operation.output_value is not None:
+                    _raw_name = self.renderer.name_of(operation.output_value)
+                    _output = self._resolve_alias(_raw_name)
+                    _cast = "(bool)" if _token == 63 else ""
+                    self._append_statement(
+                        block_lines,
+                        address,
+                        f"{_output} = {_cast}{_call_text};",
+                    )
+                else:
+                    self._append_statement(
+                        block_lines, address, f"{_call_text};"
+                    )
+                return
         if operation.output_value is not None:
             raw_name = self.renderer.name_of(operation.output_value)
             output = self._resolve_alias(raw_name)
@@ -3916,10 +4081,21 @@ class ArmArtifactsBuilder:
                 # snapshot en clz2/fsel): Ghidra nunca la imprime; el
                 # valor ya vive en esa variable.
                 return
+            _rhs_text = self._render_expr(expression)
+            if expression.kind in {"const", "const_unsigned"}:
+                _decl_type = self._local_decl_type(
+                    output, expression.bits or 8
+                )
+                if _decl_type == "char":
+                    # `pushConstant` con tipo char del destino:
+                    # `cVar2 = '\x01';` en atomic_add.
+                    _rhs_text = _char_literal_text(
+                        int(expression.value or 0)
+                    )
             self._append_statement(
                 block_lines,
                 address,
-                f"{output} = {self._render_expr(expression)};",
+                f"{output} = {_rhs_text};",
             )
             return
         arguments = [self._operand_expr(item, 0) for item in operation.inputs]
@@ -4068,7 +4244,13 @@ class ArmArtifactsBuilder:
             return None
         pointee = self._pointer_parameters().get(str(base.value))
         off = int(offset.value or 0)
-        if not pointee or off == 0 or off % pointee != 0:
+        if not pointee:
+            return None
+        if off == 0:
+            # STORE `*param_1 = ...` sin cast cuando el puntero esta tipado
+            # (`*(int *)(param_1) = ...` -> `*param_1 = ...`, atomic_add).
+            return self._render_expr(base), bytes_
+        if off % pointee != 0:
             return None
         index = off // pointee
         index_text = str(index) if index < 10 else hex(index)
@@ -4277,6 +4459,10 @@ class ArmArtifactsBuilder:
         # RuleBoolNegate: !(cmp) -> flipped cmp (operand swap when needed).
         if op_is(node, "boolnot") and len(args) == 1:
             inner = bool_inner(args[0])
+            if op_is(inner, "boolnot") and len(inner.args or ()) == 1:
+                # RuleBoolNegate aplicada dos veces (`!!bVar3` del guard
+                # de `stlxr` en atomic_add -> `bVar3`).
+                return inner.args[0]
             flip = None
             if inner.kind in ("op", "unary"):
                 flip = self._BOOLNEGATE_FLIP.get(inner.value)
@@ -5611,7 +5797,133 @@ class ArmArtifactsBuilder:
             block_lines: list[str] = []
             call_records: list[CallRecord] = []
             op_line_index: dict[int, int] = {}
+            # Diamantes single (p. ej. el estado de `stlxr` en
+            # atomic_add): los entrantes tienen ops definidoras en el
+            # bloque guard y en el cuerpo; se aliasan al nombre del phi
+            # aqui para que sus statements naturales (`cVar2 = 1;` del
+            # COPY de init, `cVar2 = ExclusiveMonitorsStatus();`) salgan
+            # ya con el nombre final y la estructura la forme el
+            # CBRANCH del guard, sin statement `phi(...)` en el join.
+            _diamond_singles: set[int] = set()
+            _diamond_open: dict[int, tuple] = {}
+            _diamond_close_bodies: set[int] = set()
+            _diamond_pending: dict[int, str] = {}
+            _grouped_all = {
+                byte
+                for group in self._phi_groups
+                for byte in group["bytes"]
+                if group["block_id"] in {b.identifier for b in ssa_blocks}
+            }
+            for _ssa_block in ssa_blocks:
+                for _phi in self.ssa.phi_by_block.get(_ssa_block.identifier, ()):
+                    if _phi.output_value in _grouped_all:
+                        continue
+                    if _phi.output_value in loop_plan["singles"]:
+                        continue
+                    if len(_phi.incoming or ()) != 2:
+                        continue
+                    _phi_value = self.ssa.value(_phi.output_value)
+                    if (
+                        _phi_value is None
+                        or _phi_value.storage is None
+                        or _phi_value.storage.space == "__memory__"
+                    ):
+                        continue
+                    _blocks_in = tuple(b for b, _v in _phi.incoming)
+                    _join = self.ssa.block_by_id.get(_phi.block_id)
+                    if _join is None or set(_join.predecessors or ()) != set(
+                        _blocks_in
+                    ):
+                        continue
+                    _matched = False
+                    _guard_id = None
+                    _body_id = None
+                    _cbranch_op = None
+                    for _a_id, _b_id in (
+                        (_blocks_in[0], _blocks_in[1]),
+                        (_blocks_in[1], _blocks_in[0]),
+                    ):
+                        _a_block = self.ssa.block_by_id.get(_a_id)
+                        _b_block = self.ssa.block_by_id.get(_b_id)
+                        if _a_block is None or _b_block is None:
+                            continue
+                        if set(_a_block.successors or ()) != {
+                            _phi.block_id,
+                            _b_id,
+                        }:
+                            continue
+                        if _phi.block_id not in (_b_block.successors or ()):
+                            continue
+                        if not _a_block.operations:
+                            continue
+                        if _a_block.operations[-1].opcode != "CBRANCH":
+                            continue
+                        _matched = True
+                        _guard_id = _a_id
+                        _body_id = _b_id
+                        _cbranch_op = _a_block.operations[-1]
+                        break
+                    if not _matched:
+                        continue
+                    # Sin resolver el nombre aqui: la numeracion de
+                    # locales sigue el orden de primera emision
+                    # (LOAD -> init -> pass en atomic_add:
+                    # `iVar1`, `cVar2`, `bVar3`).
+                    _phi_name = self.renderer.name_of(_phi.output_value)
+                    _diamond_singles.add(_phi.output_value)
+                    _roots: dict[int, int] = {}
+                    for _src_block, _inc_value in _phi.incoming:
+                        _root = _inc_value
+                        _seen_roots = set()
+                        while _root not in _seen_roots:
+                            _seen_roots.add(_root)
+                            _root_value = self.ssa.value(_root)
+                            if (
+                                _root_value is None
+                                or _root_value.kind != "slice"
+                                or _root_value.source is None
+                            ):
+                                break
+                            _root = _root_value.source
+                        _roots[_src_block] = _root
+                        _defining = self._defs.get(_root)
+                        if (
+                            _defining is not None
+                            and _defining.block_id == _src_block
+                        ):
+                            self._alias[self.renderer.name_of(_root)] = _phi_name
+                    # Plan del `if`: guard, cuerpo y join en el mismo
+                    # chunk maquina y un solo phi por par guard/cuerpo.
+                    _chunk_ids = {b.identifier for b in ssa_blocks}
+                    if (
+                        _guard_id in _chunk_ids
+                        and _body_id in _chunk_ids
+                        and _phi.block_id in _chunk_ids
+                        and _guard_id not in _diamond_open
+                    ):
+                        _diamond_open[_guard_id] = (_cbranch_op, _body_id)
+                        _diamond_close_bodies.add(_body_id)
+                        _guard_root = _roots.get(_guard_id)
+                        _guard_def = (
+                            self._defs.get(_guard_root)
+                            if _guard_root is not None
+                            else None
+                        )
+                        if (
+                            _guard_def is not None
+                            and _guard_def.opcode == "COPY"
+                            and _guard_root in self._implied
+                        ):
+                            # El init del diamante (`cVar2 = '\x01';`)
+                            # se emite como statement en el guard, no
+                            # inline en el phi suprimido.
+                            self._implied.discard(_guard_root)
             for ssa_block in ssa_blocks:
+                _diamond_body_start = (
+                    len(block_lines)
+                    if ssa_block.identifier in _diamond_pending
+                    else None
+                )
                 grouped_bytes = {
                     byte
                     for group in self._phi_groups
@@ -5620,6 +5932,17 @@ class ArmArtifactsBuilder:
                 }
                 for phi in self.ssa.phi_by_block.get(ssa_block.identifier, ()):
                     if phi.output_value in grouped_bytes:
+                        continue
+                    if phi.output_value in _diamond_singles:
+                        continue
+                    _phi_value = self.ssa.value(phi.output_value)
+                    if (
+                        _phi_value is not None
+                        and _phi_value.storage is not None
+                        and _phi_value.storage.space == "__memory__"
+                    ):
+                        # Phi de estado de memoria del heritage: nunca
+                        # se imprime (`phi(mem_in_3,...)` en atomic_add).
                         continue
                     if phi.output_value in loop_plan["singles"]:
                         # Registra el display del local del phi (o su
@@ -5652,6 +5975,44 @@ class ArmArtifactsBuilder:
                 for operation in ssa_block.operations:
                     op_line_index[operation.index] = len(block_lines)
                     self._operation_lines(operation, block_lines, call_records)
+                if ssa_block.identifier in _diamond_open:
+                    _cb_op, _body_blk_id = _diamond_open[ssa_block.identifier]
+                    _cond_expr = self._cbranch_condition(_cb_op)
+                    _body_block = self.ssa.block_by_id.get(_body_blk_id)
+                    _is_fallthrough = (
+                        _body_block is not None
+                        and bool(_body_block.operations)
+                        and _body_block.operations[0].index == _cb_op.index + 1
+                    )
+                    if _is_fallthrough:
+                        _cond_expr = self._collapse_bool(
+                            _Expr("unary", "boolnot", (_cond_expr,), _cond_expr.bits)
+                        )
+                    _cond_text = self._render_expr(_cond_expr)
+                    _cond_text = re.sub(
+                        r"\((?:ulong|long|uint|int)\)0(?![\d(])", "0", _cond_text
+                    )
+                    if "!(" not in _cond_text:
+                        _diamond_pending[_body_blk_id] = _cond_text
+                if ssa_block.identifier in _diamond_pending:
+                    _cond_text = _diamond_pending.pop(ssa_block.identifier)
+                    _start = _diamond_body_start
+                    if _start is not None and len(block_lines) > _start:
+                        _body_lines = block_lines[_start:]
+                        del block_lines[_start:]
+                        block_lines.append(
+                            f"if ({_cond_text}) {{ {' '.join(_body_lines)} }}"
+                        )
+                        _delta = len(_body_lines) - 1
+                        if _delta:
+                            for _op_idx in list(op_line_index):
+                                _line_no = op_line_index[_op_idx]
+                                if _line_no >= _start:
+                                    op_line_index[_op_idx] = (
+                                        _start
+                                        if _line_no < _start + len(_body_lines)
+                                        else _line_no - _delta
+                                    )
             for record in call_records:
                 self.calls.setdefault(record.address, []).append(record)
             # Init de entrada y asignacion de retroceso de los phis de
@@ -6118,6 +6479,15 @@ class ArmArtifactsBuilder:
         elif internal.startswith("v") and internal[1:].isdigit():
             vid = int(internal[1:])
             operation = self._defs.get(vid)
+            if (
+                operation is not None
+                and operation.opcode == "CALLOTHER"
+                and operation.inputs
+                and operation.inputs[0].constant == 63
+            ):
+                # `check:1 = ExclusiveMonitorPass(...)` (AARCH64base.sinc):
+                # el varnode de salida es bool (`bool bVar3;`).
+                return "bool"
             if operation is not None and operation.opcode.startswith("FLOAT_"):
                 return "float" if width <= 32 else "double"
             signed = self._producer_signedness(vid)
@@ -6155,6 +6525,7 @@ class ArmArtifactsBuilder:
             "ushort": "uVar",
             "char": "cVar",
             "byte": "bVar",
+            "bool": "bVar",
             "float": "fVar",
             "double": "fVar",
         }.get(decl, "uVar")

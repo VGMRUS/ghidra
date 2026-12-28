@@ -2664,6 +2664,33 @@ ARM y suite completa contra la baseline 656P/23F).
   `*(param_1 + 1)` / `param_1[1]`).  strchr2 pasa a exacta.
   Censo 33/47 exactas, 44/47 firmas, 33/47 cuerpos; suite
   identica 658P/23F/288.
+- Inc. 30 (arm_print + printdoc): exclusivas atómicas AARCH64
+  (`ldaxr`/`stlxr`, patrones de `AARCH64base.sinc`): (1) la decisión
+  de implied de un LOAD se difiere a la cadena transitiva de
+  consumidores ya implícitos y queda explícito si un STORE alias o
+  un CALL/CALLOTHER cae estrictamente dentro del rango
+  def..último-uso (adaptación posicional de
+  `ActionMarkImplied::checkImpliedCover`, coreaction.cc:3518; el
+  STORE final no cuenta: `glob_inc`), así `iVar1 = *param_1` se
+  materializa; (2) userops tipados 63/64/26 →
+  `ExclusiveMonitorPass`/`ExclusiveMonitorsStatus`/
+  `ClearExclusiveLocal` con cast `(bool)` y tipo `bool` del
+  resultado (varnode de salida de 1 byte); (3) diamantes single
+  intra-instrucción: los phis de un mechero guard/cuerpo/join se
+  aliasan al nombre del phi sin resolverlo (la numeración sigue el
+  orden de emisión), se suprimen los phis del espacio `__memory__`,
+  el entrante COPY de init se emite como statement y el cuerpo se
+  envuelve en `if (cond) { ...; }` en una línea (con doble
+  negación eliminada en `_collapse_bool`); (4) `printdoc`: la
+  extensión implícita (`isExtensionCastImplied`, cast.cc:249)
+  también desenvuelve una var (no solo un load) y la constante
+  frente a una var `char` toma tipo char (`cVar2 != '\0'`); (5)
+  literal char en la asignación de init (`cVar2 = '\x01'`, respell
+  en arm_print según el tipo declarado construible, espejo de
+  `pushCharConstant`) y punteros tipados en `_pointer_parameters`
+  para el `*param_1` del STORE. atomic_add pasa a exacta.
+  Censo 37/47 exactas, 47/47 firmas, 37/47 cuerpos; suite
+  idéntica 658P/23F/288 (lista de fallos byte a byte).
 - Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
   dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
   escalar con tipos __int128 en mini; memset_fwd ya tiene firma
@@ -2683,7 +2710,9 @@ ARM y suite completa contra la baseline 656P/23F).
   `void` (x0 mezcla el input con el byte de estado del stlxr via
   ZEXT en el phi de salida; la union inconsistente lo anula en
   vivo; el chase de snapshots no basta); firma ya solo falla por
-  eso; (h) bitmask: cuerpo ya en forma viva tras inc. 20 salvo los
+  eso (firma ya exacta desde inc. 23; cuerpo pendiente: userop 26
+  en la rama de fallo, phi de memoria `mem_in_*` en la entrada y
+  cast `(uint)` en la condición del bucle); (h) bitmask: cuerpo ya en forma viva tras inc. 20 salvo los
   casts del parametro; falta la unificacion de tamano de Cover de
   merge.cc (el varnode x0 de 8 bytes leido por RETURN se fusiona con
   los usos w0 de 4: parametro `undefined8` y shift impreso a 64 bits
