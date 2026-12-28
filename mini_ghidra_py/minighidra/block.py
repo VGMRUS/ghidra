@@ -905,6 +905,63 @@ class FlowBlock:
                 raise StructureError("Outofthis label mismatch")
 
 
+
+def _flip_in_place_test(expr: Any, allow_op_removal: bool = True) -> int:
+    """``Funcdata::opFlipInPlaceTest`` (funcdata_op.cc:1192) sobre un
+    ``_Expr`` de condición ya normalizado (``replaceLessequal`` y
+    ``RuleBoolNegate`` aplicados en el backend)."""
+
+    def peel(node: Any) -> Any:
+        while (
+            getattr(node, "kind", None) in ("zext", "trunc", "sext")
+            and len(getattr(node, "args", ()) or ()) == 1
+        ):
+            node = node.args[0]
+        return node
+
+    def is_const(node: Any) -> bool:
+        return peel(node).kind in ("const", "const_unsigned", "fp_const")
+
+    expr = peel(expr)
+    kind = getattr(expr, "kind", None)
+    value = str(getattr(expr, "value", "") or "")
+    args = getattr(expr, "args", ()) or ()
+    if kind == "unary" and value in ("boolnot", "not"):
+        return 0 if allow_op_removal else 2
+    if kind == "fp_compare" and len(args) == 2:
+        if value == "eq":
+            return 1
+        if value == "ne":
+            return 0
+        if value == "lt":
+            return 0 if is_const(args[0]) else 1
+        if value == "le":
+            return 1 if is_const(args[1]) else 0
+        return 2
+    if kind == "op" and len(args) == 2:
+        if value == "eq":
+            return 1
+        if value == "ne":
+            return 0
+        if value in ("ult", "slt"):
+            return 0 if is_const(args[0]) else 1
+        if value in ("ule", "sle"):
+            return 1 if is_const(args[1]) else 0
+        if value in ("ugt", "sgt"):
+            return 0 if is_const(args[1]) else 1
+        if value in ("uge", "sge"):
+            return 1 if is_const(args[0]) else 0
+        if value in ("land", "lor"):
+            sub1 = _flip_in_place_test(args[0], allow_op_removal)
+            if sub1 == 2:
+                return 2
+            sub2 = _flip_in_place_test(args[1], allow_op_removal)
+            if sub2 == 2:
+                return 2
+            return sub1
+    return 2
+
+
 class BlockBasic(FlowBlock):
     """Bloque básico (``BlockBasic`` de Ghidra)."""
 
@@ -916,29 +973,49 @@ class BlockBasic(FlowBlock):
         self.statement_count = 1
         # Última instrucción del bloque (para ``lastOp``/compareFinalOrder).
         self.last_instruction: Optional[Any] = None
+        # Condición del CBRANCH terminal (``_Expr`` del backend), sellada
+        # desde los registros de terminador antes de estructurar; es el
+        # operando de la op que alimenta al CBRANCH para
+        # ``flipInPlaceTest``.  ``None`` = sin sello (test heredado).
+        self.branch_condition: Optional[Any] = None
 
     def last_op(self) -> Optional[Any]:
         """``BlockBasic::lastOp`` (block.hh:508): la última instrucción."""
         return self.last_instruction
 
     def get_split_point(self) -> Optional[FlowBlock]:
-        """``BlockBasic::getSplitPoint`` (block.cc:2379)."""
-        if self.size_out() != 2:
+        """``BlockBasic::getSplitPoint`` (block.cc:2379).  Tras la
+        estructuración las hojas pueden haber perdido sus aristas
+        (`size_out` 0 en el bloque de condición absorbido en lista);
+        la condición sellada garantiza que era un CBRANCH de dos
+        salidas, así que también califica."""
+        if self.size_out() != 2 and getattr(self, "branch_condition", None) is None:
             return None
         return self
 
-    def flip_in_place_test(self) -> int:
-        """``BlockBasic::flipInPlaceTest`` (block.cc:2386): el mini no
-        reescribe ops; un bloque con dos salidas se puede voltear
-        (resultado 0) y el resto devuelve 2 (no volteable)."""
-        if self.size_out() != 2:
-            return 2
-        return 0
+    def flip_in_place_test(self, allow_op_removal: bool = True) -> int:
+        """``BlockBasic::flipInPlaceTest`` (block.cc:2386) +
+        ``Funcdata::opFlipInPlaceTest`` (funcdata_op.cc:1192) sobre el
+        árbol de condición sellado: EQUAL->1, NOTEQUAL->0,
+        (S)LESS->0 si in0 es constante si no 1, (S)LESSEQUAL->1 si in1
+        es constante si no 0, BOOL_NEGATE->0 (2 sin remoción),
+        BOOL_AND/OR recursivo con resultado del primer operando, el
+        resto 2.  Sin sello se conserva el comportamiento previo (0)."""
+        condition = getattr(self, "branch_condition", None)
+        if condition is None:
+            if self.size_out() != 2:
+                return 2
+            return 0
+        return _flip_in_place_test(condition, allow_op_removal)
 
     def flip_in_place_execute(self) -> None:
         """``BlockBasic::flipInPlaceExecute``: en el mini basta invertir
-        el orden de las aristas (``negate_condition``)."""
-        self.negate_condition(True)
+        el orden de las aristas (``negate_condition``).  Si la hoja ya
+        perdió sus aristas en la estructuración (condición absorbida en
+        lista), el volteo efectivo es el intercambio de las ramas en el
+        contenedor, que hace el llamador."""
+        if self.size_out() == 2:
+            self.negate_condition(True)
 
     def get_halt_type(self) -> int:
         """``FlowBlock::getHaltType``: lo sella el estructurador del
@@ -1229,6 +1306,47 @@ class BlockIfElse(BlockIf):
             self.blocks[1].scope_break(curexit, curloopexit)
         if len(self.blocks) > 2:
             self.blocks[2].scope_break(curexit, curloopexit)
+
+    def prefer_complement(self, allow_op_removal: bool = True) -> bool:
+        """``BlockIfElse::preferComplement`` (block.cc:3169): si el test
+        de volteo da 0, se voltea el test del bloque de condición y se
+        intercambian las ramas, para que el `if` cubra la rama del
+        fallthrough (`param_3 < 8` con el tier trivial en el cuerpo y
+        el grande en el `else`, no `7 < param_3`)."""
+        if len(self.blocks) < 3:
+            return False
+        split = self.blocks[0].get_split_point()
+        if split is None:
+            return False
+        # Sin condición sellada no hay test posible (grafos sintéticos):
+        # se conserva la orientación (``test_diamond_..._polarity``).
+        condition = getattr(split, "branch_condition", None)
+        if condition is None:
+            return False
+        if split.flip_in_place_test(allow_op_removal) != 0:
+            return False
+        # Las formas con signo (``slt(10, edi)`` del `jg` x86 verificado
+        # con Ghidra 12.2: el `if` cubre la rama tomada sin voltear) no
+        # voltean en la síntesis del mini; el caso corpus es siempre la
+        # tier sin signo (`ult(7, param)` -> `param < 8`).
+        node = condition
+        while getattr(node, "kind", None) in ("zext", "trunc", "sext") and len(
+            getattr(node, "args", ()) or ()
+        ) == 1:
+            node = node.args[0]
+        op_name = str(getattr(node, "value", "") or "")
+        if getattr(node, "kind", None) == "fp_compare" and op_name in ("lt", "le"):
+            return False
+        if getattr(node, "kind", None) == "op" and op_name in (
+            "slt",
+            "sle",
+            "sgt",
+            "sge",
+        ):
+            return False
+        split.flip_in_place_execute()
+        self.blocks[1], self.blocks[2] = self.blocks[2], self.blocks[1]
+        return True
 
 
 class BlockIfNoExit(_BlockContainer):

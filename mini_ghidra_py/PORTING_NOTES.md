@@ -2858,3 +2858,22 @@ ARM y suite completa contra la baseline 656P/23F).
 - Inc. 38 (parcial): etiquetas `LAB_xxxxxxxx` en PrintC para bases
   ARM (goto y definicion), como en el corpus vivo; el resto conserva
   `code_r0x...`. Censo intacto (40/47).
+- Inc. 39 (parcial, sin ganancia de censo; frente 1 de
+  memset/memcpy): polaridad if/else y asignaciones por rama.
+  (a) `BlockIfElse::preferComplement` (block.cc:3169) portado en
+  block.py: `flipInPlaceTest` real (`opFlipInPlaceTest`,
+  funcdata_op.cc:1192) sobre la condición de terminador sellada en
+  cada `BlockBasic` (`_stamp_halt_types` también sella
+  `branch_condition`); voltea e intercambia ramas solo con test 0,
+  condición sellada y forma no firmada (`ult(7, param)` ->
+  `param_3 < 8`; la forma firmada `slt(10, edi)` del `jg` x86
+  verificado no voltea, y sin sello tampoco). (b) Redistribución de
+  joins en arm_print (`_redistribute_join_phi_assignments`): las
+  líneas crudas `VAR = phi(...)` de grupos cuyo join no es cabecera
+  de bucle se convierten en asignaciones en el bloque definidor de
+  cada entrante (MULTIEQUAL no impreso, como en vivo). memset_fwd y
+  memcpy_fwd quedan con 0 `phi(`, estructura `if (param_3 < 8) {
+  contador = 0; } else { if (param_3 < 0x20) {...} else {...} ... }`
+  idéntica a la viva salvo nombres (frente 3), torres del `dup`
+  (frente 2) y `param_3 == (param_3 & mask)` vs `param_3 == uVar1`.
+  Censo intacto (40/47); suite idéntica al baseline (23/658/288).

@@ -7163,9 +7163,12 @@ class SemanticDecompiler:
         return result or None
 
     def _stamp_halt_types(self, graph) -> None:
-        """Sella `halt_type` (bits de `PcodeOp`) en los `BlockBasic` del
-        grafo desde los registros de terminador, para el desempate de
-        `BlockIfNoExit::preferComplement` (`FlowBlock::getHaltType`)."""
+        """Sella `halt_type` (bits de `PcodeOp`) y la condicion del
+        terminador en los `BlockBasic` del grafo desde los registros de
+        terminador: el primero para el desempate de
+        `BlockIfNoExit::preferComplement` (`FlowBlock::getHaltType`) y la
+        segunda para `flipInPlaceTest` (`Funcdata::opFlipInPlaceTest`
+        sobre la op que alimenta al CBRANCH)."""
         terms = self._terminators or {}
         if not terms:
             return
@@ -7182,6 +7185,8 @@ class SemanticDecompiler:
                         child.halt_type = 0x200000  # PcodeOp::halt
                     elif kind == "noreturn_call":
                         child.halt_type = 0x1000000  # PcodeOp::noreturn
+                    if rec is not None and getattr(rec, "condition", None) is not None:
+                        child.branch_condition = rec.condition
                 else:
                     stack.append(child)
 

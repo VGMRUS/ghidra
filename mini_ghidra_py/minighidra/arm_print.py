@@ -6623,6 +6623,176 @@ class ArmArtifactsBuilder:
         if root is not None:
             visit(root)
 
+    def _redistribute_join_phi_assignments(self) -> None:
+        """Redistribuye los ``VAR = phi(...)`` crudos de un join como
+        asignaciones por rama (estilo Ghidra: el MULTIEQUAL no se
+        imprime y cada entrante es la asignación de su bloque
+        definidor renombrada a la variable del phi).
+
+        Solo actúa sobre líneas ``phi(...)`` de grupos que el
+        estructurador dejó en un bloque de unión que no es cabecera de
+        bucle (los phis de bucle y de diamante ya tienen su tratamiento
+        y no imprimen esa línea).  Cada entrante se coloca en el bloque
+        de la op que define su valor raíz (siguiendo las slices), o al
+        final del bloque predecesor si la raíz es una entrada; se
+        exige que ningún destino sea el propio join ni un cuerpo de
+        bucle, que dos entrantes distintos no compartan bloque destino
+        y que ningún entrante se referencie a sí mismo.  En
+        ``memset_fwd`` esto convierte
+        ``uVar6 = phi(0, param_3 & ...e0, param_3 & ...f8)`` en
+        ``uVar6 = 0;`` en la rama pequeña, ``uVar6 = param_3 & ...e0;``
+        antes del bucle de 32B y ``uVar6 = param_3 & ...f8;`` en el
+        tier de 8B, como en vivo.
+        """
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        if graph is None or not block_lines:
+            return
+        from .block import BlockBasic, BlockDoWhile, BlockInfLoop, BlockWhileDo
+
+        def leaves(node):
+            if isinstance(node, BlockBasic):
+                yield node
+                return
+            for child in getattr(node, "blocks", ()) or ():
+                yield from leaves(child)
+
+        loop_body_starts: set = set()
+        stack = [graph]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (BlockDoWhile, BlockWhileDo, BlockInfLoop)):
+                body = getattr(cur, "body_block", None)
+                if body is None and getattr(cur, "blocks", None):
+                    body = cur.blocks[0]
+                if body is not None:
+                    for leaf in leaves(body):
+                        loop_body_starts.add(getattr(leaf, "start_addr", None))
+            stack.extend(getattr(cur, "blocks", ()) or ())
+
+        def defining_start(run):
+            """(machine_start, instruction_address|None, at_end) del
+            bloque donde vive el valor raíz del entrante."""
+            root = run[0] if run else None
+            seen = set()
+            while root is not None and root not in seen:
+                seen.add(root)
+                value = self.ssa.value(root)
+                if value is None or value.kind != "slice" or value.source is None:
+                    break
+                root = value.source
+            defining = self._defs.get(root) if root is not None else None
+            if defining is not None:
+                blk = self.ssa.block_by_id.get(defining.block_id)
+                if blk is not None:
+                    start = self._ssa_block_start(blk)
+                    if start is not None:
+                        return start, defining.instruction_address, False
+            return None, None, True
+
+        groups_by_name = {}
+        for group in self._phi_groups:
+            groups_by_name.setdefault(group.get("name"), group)
+
+        phi_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = phi\((.*)\);$")
+        assign_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[.*\])? = ")
+
+        def split_top_level(text):
+            parts = []
+            depth = 0
+            current = []
+            for ch in text:
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth -= 1
+                if ch == "," and depth == 0:
+                    parts.append("".join(current).strip())
+                    current = []
+                else:
+                    current.append(ch)
+            parts.append("".join(current).strip())
+            return parts
+
+        for join_start in list(block_lines.keys()):
+            records = list(block_lines.get(join_start) or ())
+            changed = False
+            kept = []
+            for record in records:
+                text = record.text.strip()
+                match = phi_re.match(text)
+                group = groups_by_name.get(match.group(1)) if match else None
+                if group is None:
+                    kept.append(record)
+                    continue
+                phi_block = self.ssa.block_by_id.get(group.get("block_id"))
+                if phi_block is None or self._ssa_block_start(phi_block) != join_start:
+                    kept.append(record)
+                    continue
+                name = group["name"]
+                rendered = split_top_level(match.group(2))
+                incoming = group.get("incoming") or ()
+                src_blocks = group.get("incoming_blocks") or ()
+                if len(rendered) != len(incoming) or len(incoming) < 2:
+                    kept.append(record)
+                    continue
+                if any(
+                    re.search(r"\b" + re.escape(name) + r"\b", item)
+                    for item in rendered
+                ):
+                    kept.append(record)
+                    continue
+                plans = []
+                seen_runs = set()
+                targets = set()
+                ok = True
+                for run, text_in, src_block in zip(
+                    incoming, rendered, src_blocks + (None,) * len(incoming)
+                ):
+                    if run in seen_runs:
+                        continue
+                    seen_runs.add(run)
+                    target, addr, at_end = defining_start(run)
+                    if target is None and not at_end:
+                        ok = False
+                        break
+                    if target is None:
+                        src = self.ssa.block_by_id.get(src_block)
+                        target = self._ssa_block_start(src) if src else None
+                        addr = record.address
+                    if (
+                        target is None
+                        or target == join_start
+                        or target in loop_body_starts
+                        or target in targets
+                    ):
+                        ok = False
+                        break
+                    targets.add(target)
+                    plans.append((target, addr, at_end, f"{name} = {text_in};"))
+                if not ok:
+                    kept.append(record)
+                    continue
+                for target, addr, at_end, line in plans:
+                    target_records = list(block_lines.get(target) or ())
+                    if at_end:
+                        index = len(target_records)
+                    else:
+                        refs = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", line))
+                        index = 0
+                        for pos, rec in enumerate(target_records):
+                            am = assign_re.match(rec.text.strip())
+                            if am is not None and am.group(1) in refs:
+                                index = pos + 1
+                    target_records.insert(
+                        index, StatementRecord(text=line, address=addr)
+                    )
+                    block_lines[target] = tuple(target_records)
+                changed = True
+            if changed:
+                block_lines[join_start] = tuple(kept)
+
+
     def _inline_return_goto_blocks(self) -> None:
         """Inlinea en el cuerpo del `if` el bloque de retorno al que
         salta un `BlockGoto` (espejo del `finalTransform` de Ghidra
@@ -7494,6 +7664,7 @@ class ArmArtifactsBuilder:
         body = [self._pointer_rewrite_line(line) for line in body]
         body = self.engine._structure_control_flow(body)
         self._redistribute_empty_diamond_ifs()
+        self._redistribute_join_phi_assignments()
         self._fold_guarded_do_while_to_while()
         self._split_return_gotos()
         self._inline_return_goto_blocks()
