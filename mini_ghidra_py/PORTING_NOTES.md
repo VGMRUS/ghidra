@@ -2396,3 +2396,82 @@ Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
   pcode (flow.cc `splitBasic`/translate), que en mini sustituye el
   agrupado por bloques maquina del builder. Pendiente de evidencia
   (con Ghidra en vivo) antes de tocar el agrupado.
+
+## Hora ARM 6 (incs. 1-5)
+
+Objetivo fijado tras la pregunta de brecha: portar las capas que
+separan ARM de x86 (desacople signo-store/firma, tabla de punteros de
+printc.cc, firmas por evidencia viva) con commits por incremento y
+validacion completa en cada uno (censo del corpus adversarial, tests
+ARM y suite completa contra la baseline 656P/23F).
+
+- Inc. 1: desacople del signo del STORE respecto del tipo de la
+  firma.  `_store_only_width` (arm_infer) traza ahora a traves de
+  aritmetica simple y de compares de flags snapshot-dead (el output
+  solo muere en el snapshot NZCV de pypcode) hasta el STORE, y el
+  builder tipa el valor almacenado desde el varnode (truncacion de un
+  `undefinedN` mas ancho que el store -> tipo con signo, espejo de
+  `TypeOpSubpiece::propagateType`, typeop.cc:2291) en vez de desde la
+  firma (`_store_value_signed`).  `storefields` exacta
+  (`undefined4 param_2` con stores `short`/`char`).
+- Inc. 2: tabla `opPtradd`/`opPtrsub` (printc.cc:899/948) en el
+  CONVERSOR (printdoc), que es quien re-renderiza desde el arbol en
+  la ruta impresa.  Un pase textual equivalente en el builder se
+  probo y se retiro: contaminaba los textos intermedios reutilizados
+  (casts `undefinedN` en vez de `long`/`short`).  En
+  `_subscript_address`: load == elemento -> PTRADD absorbido sin
+  cast (previo); load < elemento -> subindice con cast de valor
+  (`(short)param_1[4]`, wrapper trunc + excepcion en
+  `_extension_cast` para operandos trunc(var/load)); load > elemento
+  -> direccion escalada como suma (`*(long *)(param_1 + 2)`);
+  desplazamiento no multiplo -> bytes con base a `(long)`
+  (`*(byte *)((long)param_1 + 0x12)`).  Y `ldrb` con consumidor ZEXT
+  tipa `byte`, no `char`.  Solo sobre pointee con nombre real (los
+  `undefinedN *` ya los escala la ruta del builder).  `loadfields`
+  exacta.
+- Inc. 3: slots de registro sin ningun uso en ops reales fuera de
+  la firma (los snapshots de argumentos de llamada del banco
+  completo no son usuarios formales en ssa_users): `call_ext`
+  exacta, y call_fp pierde los slots 2..7 residuales.  Un predicado
+  fino de vivacidad observable (BFS def-use hasta raices) se probo y
+  se revertio: el grafo `ssa_users` de infer esta incompleto entre
+  bloques (el LOAD de early_ret queda sin usuarios; la conectividad
+  real con phis vive en el builder) y descartaba parametros reales
+  (early_ret param_2, bancos flotantes).  El DCE fino de lecturas
+  muertas (`mkpair`: `add x1,x0,#1; ret`) queda de backlog con esa
+  causa.
+- Inc. 4: el slot que alimenta el blanco de una CALLIND se tipa
+  `code *` en infer (call_fp: firma ya exacta; el cuerpo con
+  argumentos fantasma queda de backlog).  Alta del builtin `code`
+  en typesys como entero nombrado (un FUNCTION se imprime como
+  declarador de prototipo).
+- Inc. 5: `_store_only_width` propaga el ancho aportado por camino
+  (SUBPIECE recorta a su salida, ZEXT/SEXT al ancho de entrada):
+  memset_fwd pasa de undefined16 a undefined8; el `undefined1`
+  exacto exige la semantica del `dup` (su modelo pcode no extrae el
+  byte), de backlog.  Neutro en el censo.
+- Censo ARM al inc. 5: 25/47 exactas, 36/47 firmas, 26/47 cuerpos
+  (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
+  i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
+  signum, clz2, bswap32, clampi, absdiff, early_ret, divconst,
+  storefields, loadfields, call_ext; cuerpo OK ademas: mkpair).
+  Suite identica a la baseline en cada incremento; ARM: 144 passed.
+  Los batches b1-b8 no se re-ejecutaron en esta instancia (sus
+  comparadores y binarios vivian en /tmp): la red es censo + tests.
+- Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
+  dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
+  escalar con tipos __int128 en mini); (b) DCE fino de mkpair (ver
+  inc. 3); (c) cuerpo de call_fp (argumentos solo con evidencia de
+  escritura y deref `(*param_1)`); (d) glob_inc: retorno void sin
+  regla localizada (x0 llega al RETURN) y namespace `global::` en
+  el LHS del store a un global con simbolo; (e) switchv: retorno
+  `int` por union de varnodes y `0xffffffff` vs `-1`; (f) arrmax:
+  pointee `ulong *` siguiendo evidencia a traves del trabajo NEON
+  (los compares de indice no deben contar); (g) atomicas: el signo
+  de int* no tiene senal en el pcode (ldaxr/stlxr + add identicos
+  para signed/unsigned); (h) bitmask: patron BFI de 4 instrucciones;
+  (i) tail_wrap: Ghidra despliega ext_fn tras el tail-branch
+  (inlining interprocedural que mini no hace); (j) strchr2:
+  `byte *`/`uint` por compares de igualdad tras ZEXT (la rama de
+  compare de `_pointer_pointee_type` devuelve siempre firmado);
+  (k) popcnt `for` sigue sin evidencia nueva (slot b de la hora 5).
