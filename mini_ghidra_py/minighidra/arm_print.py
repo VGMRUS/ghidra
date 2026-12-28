@@ -3826,31 +3826,257 @@ class ArmArtifactsBuilder:
         return None
 
     def _rename_phi_groups(self) -> None:
-        """Nombra los grupos phi como locales Ghidra (contador global).
+        """Merge de heritage + numeración por localización estilo upstream.
 
-        El orden es el del heritage (orden de bloques de `self._phis`),
-        que es el orden de creacion de los varnodes de Ghidra.  Un grupo
-        coalescido con un parametro adopta su nombre sin consumir
-        contador (popcnt: el phi de `param_1` no desplaza al acumulador,
-        que es `iVar1`).
+        Los HighVariable de Ghidra se forman fusionando varnodes
+        (merge.cc): primero los merges requeridos por COPY/MULTIEQUAL
+        cuando no hay intersección de covers, y después merges
+        especulativos entre varnodes de la misma localización con covers
+        disjuntos (mergeLinear).  Aquí se emula sobre los grupos
+        phi/de llamada del mini:
+
+        * Dos grupos cuyos phis comparten un mismo varnode entrante
+          son el mismo HighVariable (mergeOpcode(MULTIEQUAL): ambos
+          merges van contra el high de ese varnode).
+        * Grupos con igual (espacio, offset, tamaño) y covers disjuntos
+          (sin solapar ni tocarse en bloques) también se fusionan.
+        * Un grupo numerado en el mismo componente y con el mismo
+          storage que un grupo coalescido con un parámetro ES el
+          parámetro (strchr2: el phi interno de x0 es param_1).
+        * La numeración sigue el orden de localización de
+          VarnodeCompareLocDef (linkSymbols): (espacio, offset, tamaño,
+          primer vid), con el espacio register antes que unique.
         """
-        for group in self._phi_groups + self._call_groups:
-            internal = group["name"]
-            group["internal_name"] = internal
+        groups = self._phi_groups + self._call_groups
+        for group in groups:
+            group["internal_name"] = group["name"]
+        suppressed_ids = set(getattr(self, "_suppressed_phi_groups", None) or {})
+        param_of: dict[int, str] = {}
+        for group in groups:
             param_name = self._phi_group_param_coalesce(group)
             if param_name is not None:
+                param_of[id(group)] = param_name
                 group["name"] = param_name
-                self._local_display[internal] = param_name
-                self._local_display_reverse[param_name] = internal
+                self._local_display[group["internal_name"]] = param_name
+                self._local_display_reverse[param_name] = group["internal_name"]
+
+        def _value_of(vid):
+            try:
+                return self.ssa.value(vid)
+            except KeyError:
+                return None
+
+        def _storage_of(group):
+            for byt in group.get("bytes", ()):
+                val = _value_of(byt)
+                st = getattr(val, "storage", None) if val is not None else None
+                if st is not None:
+                    return (st.space, st.offset)
+            return None
+
+        storages = {id(g): _storage_of(g) for g in groups}
+        useblk: dict[int, set[int]] = {}
+        for _op in self._defs.values():
+            for _inp in _op.inputs:
+                for _byt in getattr(_inp, "values", ()) or ():
+                    useblk.setdefault(_byt, set()).add(_op.block_id)
+        for _phi in self._phis:
+            for _blk, _iv in _phi.incoming:
+                useblk.setdefault(_iv, set()).add(_blk)
+
+        def _interval_of(group):
+            lo = hi = None
+            for byt in group.get("bytes", ()):
+                val = _value_of(byt)
+                blk = getattr(val, "block_id", None) if val is not None else None
+                if blk is not None:
+                    lo = blk if lo is None else min(lo, blk)
+                    hi = blk if hi is None else max(hi, blk)
+                for blk in useblk.get(byt, ()):
+                    lo = blk if lo is None else min(lo, blk)
+                    hi = blk if hi is None else max(hi, blk)
+            if lo is None:
+                blk = group.get("block_id") or 0
+                return (blk, blk)
+            return (lo, hi)
+
+        intervals = {id(g): _interval_of(g) for g in groups}
+        bparent: dict[int, int] = {}
+
+        def _bfind(x):
+            root = x
+            while bparent.get(root, root) != root:
+                root = bparent[root]
+            while bparent.get(x, x) != root:
+                bparent[x], x = root, bparent[x]
+            return root
+
+        def _bunion(a, b):
+            ra, rb = _bfind(a), _bfind(b)
+            if ra != rb:
+                bparent[ra] = rb
+
+        for _phi in self._phis:
+            for _blk, _iv in _phi.incoming:
+                _bunion(_phi.output_value, _iv)
+        for _op in self._defs.values():
+            if _op.opcode == "COPY" and len(_op.inputs) == 1:
+                _ivals = getattr(_op.inputs[0], "values", ()) or ()
+                for _i, _ob in enumerate(_op.output_parts or ()):
+                    if _i < len(_ivals):
+                        _bunion(_ob, _ivals[_i])
+        comp = {id(g): {_bfind(b) for b in g.get("bytes", ())} for g in groups}
+        numbered = [
+            g
+            for g in groups
+            if id(g) not in param_of and id(g) not in suppressed_ids
+        ]
+        param_groups = [g for g in groups if id(g) in param_of]
+
+        def _absorbing_param(group):
+            gst = storages.get(id(group))
+            if gst is None:
+                return None
+            for pg in param_groups:
+                if (
+                    storages.get(id(pg)) == gst
+                    and pg["size_bits"] == group["size_bits"]
+                    and comp[id(group)] & comp[id(pg)]
+                ):
+                    return param_of[id(pg)]
+            return None
+
+        def _first_byte(group):
+            byts = group.get("bytes", ())
+            return byts[0] if byts else 0
+
+        absorbed: dict[int, str] = {}
+        for group in numbered:
+            _pname = _absorbing_param(group)
+            if _pname is not None:
+                absorbed[id(group)] = _pname
+        parent: dict[int, dict] = {id(g): g for g in numbered}
+
+        def _gfind(group):
+            root = group
+            while parent[id(root)] is not root:
+                root = parent[id(root)]
+            return root
+
+        def _gunion(a, b):
+            ra, rb = _gfind(a), _gfind(b)
+            if ra is not rb:
+                parent[id(ra)] = rb
+
+        # Fase 1 (mergeOpcode MULTIEQUAL upstream): dos grupos cuyos
+        # phis comparten un mismo varnode entrante son el mismo
+        # HighVariable (ambos merges van contra el high de ese varnode).
+        owner: dict[int, dict] = {}
+        for g in groups:
+            for byt in g.get("bytes", ()):
+                owner[byt] = g
+        incoming_of: dict[int, set] = {}
+        for _phi in self._phis:
+            og = owner.get(_phi.output_value)
+            if og is None:
                 continue
-            if id(group) in (getattr(self, "_suppressed_phi_groups", None) or {}):
-                # Grupo suprimido: nunca se declara ni se emite; en
-                # Ghidra los phis sin simbolo (memoria, muertos tras
-                # la poda) no consumen numeracion de locales.
-                continue
-            group["name"] = self._assign_local_display(
-                internal, group["size_bits"]
+            sset = incoming_of.setdefault(id(og), set())
+            for _blk, _iv in _phi.incoming:
+                sset.add(_iv)
+        live = [g for g in numbered if id(g) not in absorbed]
+        for _i, a in enumerate(live):
+            for bgrp in live[_i + 1:]:
+                if a["size_bits"] != bgrp["size_bits"]:
+                    continue
+                if incoming_of.get(id(a), set()) & incoming_of.get(
+                    id(bgrp), set()
+                ):
+                    _gunion(a, bgrp)
+        # Fase 2 (mergeLinear especulativo upstream): super-grupos con
+        # igual (espacio, offset, tamaño) y covers disjuntos se fusionan.
+        members: dict[int, list] = {}
+        span: dict[int, tuple[int, int]] = {}
+        for g in live:
+            members.setdefault(id(_gfind(g)), []).append(g)
+        for rid, mems in members.items():
+            span[rid] = (
+                min(intervals[id(m)][0] for m in mems),
+                max(intervals[id(m)][1] for m in mems),
             )
+        roots = sorted(
+            members.values(),
+            key=lambda ms: (
+                min(intervals[id(m)][0] for m in ms),
+                min(intervals[id(m)][1] for m in ms),
+                _first_byte(min(ms, key=_first_byte)),
+            ),
+        )
+        stack: list[dict] = []
+        for mems in roots:
+            rep = _gfind(mems[0])
+            placed = None
+            for root in stack:
+                rm = members[id(root)]
+                if any(m["size_bits"] != mems[0]["size_bits"] for m in rm):
+                    continue
+                gst = storages.get(id(mems[0]))
+                if gst is None or any(storages.get(id(m)) != gst for m in rm):
+                    continue
+                if any(storages.get(id(m)) != gst for m in mems):
+                    continue
+                lo1, hi1 = span[id(root)]
+                lo2, hi2 = span[id(rep)]
+                if hi1 >= lo2 - 1 and hi2 >= lo1 - 1:
+                    continue
+                placed = root
+                break
+            if placed is None:
+                stack.append(rep)
+            else:
+                parent[id(rep)] = placed
+                members[id(placed)].extend(mems)
+                lo1, hi1 = span[id(placed)]
+                lo2, hi2 = span[id(rep)]
+                span[id(placed)] = (min(lo1, lo2), max(hi1, hi2))
+                del members[id(rep)]
+        supers: dict[int, list] = {}
+        for group in numbered:
+            if id(group) in absorbed:
+                continue
+            supers.setdefault(id(_gfind(group)), []).append(group)
+        space_rank = {"register": 0, "unique": 1}
+
+        def _sort_key(mems):
+            rep = min(mems, key=_first_byte)
+            st = storages.get(id(rep)) or ("", 0)
+            return (
+                space_rank.get(st[0], 2),
+                st[0],
+                st[1],
+                rep["size_bits"],
+                _first_byte(rep),
+            )
+
+        for root_id in sorted(supers, key=lambda r: _sort_key(supers[r])):
+            mems = supers[root_id]
+            rep = min(mems, key=_first_byte)
+            display = self._assign_local_display(
+                rep["internal_name"], rep["size_bits"]
+            )
+            for m in mems:
+                m["name"] = display
+                self._local_display[m["internal_name"]] = display
+        for group in numbered:
+            if id(group) in absorbed:
+                # Absorbido por un parámetro: su HighVariable ES el
+                # parámetro, así que no consume numeración en el orden
+                # de localización.  El display se asigna al final, tras
+                # los super-grupos numerados, para preservar el estado
+                # de _local_display previo (el plan de bucle fija el
+                # nombre del parámetro sobre group["name"]).
+                group["name"] = self._assign_local_display(
+                    group["internal_name"], group["size_bits"]
+                )
         self._renaming_locals = True
 
     def _backedge_var_expr(self, operand) -> _Expr | None:
@@ -6852,7 +7078,7 @@ class ArmArtifactsBuilder:
 
         groups_by_name = {}
         for group in self._phi_groups:
-            groups_by_name.setdefault(group.get("name"), group)
+            groups_by_name.setdefault(group.get("name"), []).append(group)
 
         phi_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = phi\((.*)\);$")
         assign_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[.*\])? = ")
@@ -6881,12 +7107,14 @@ class ArmArtifactsBuilder:
             for record in records:
                 text = record.text.strip()
                 match = phi_re.match(text)
-                group = groups_by_name.get(match.group(1)) if match else None
+                group = None
+                if match:
+                    for _cand in groups_by_name.get(match.group(1), ()):
+                        _blk = self.ssa.block_by_id.get(_cand.get("block_id"))
+                        if _blk is not None and self._ssa_block_start(_blk) == join_start:
+                            group = _cand
+                            break
                 if group is None:
-                    kept.append(record)
-                    continue
-                phi_block = self.ssa.block_by_id.get(group.get("block_id"))
-                if phi_block is None or self._ssa_block_start(phi_block) != join_start:
                     kept.append(record)
                     continue
                 name = group["name"]
@@ -6935,6 +7163,8 @@ class ArmArtifactsBuilder:
                     continue
                 for target, addr, at_end, line in plans:
                     target_records = list(block_lines.get(target) or ())
+                    if any(r.text.strip() == line for r in target_records):
+                        continue
                     if at_end:
                         index = len(target_records)
                     else:

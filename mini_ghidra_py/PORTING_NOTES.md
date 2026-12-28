@@ -2917,3 +2917,42 @@ ARM y suite completa contra la baseline 656P/23F).
   sobre `unsigned __int128`. Cortar esto por (b)/(c) sin (a) no
   mueve el censo y arriesga regresiones: se ataca tras la
   infraestructura de temporales/merge de (a).
+- Inc. 42 (parcial, sin ganancia de censo; infraestructura de merge
+  por storage previa a los frentes 2/3): `_rename_phi_groups`
+  reescrito siguiendo merge.cc/linkSymbols de upstream. (Fase 1,
+  `mergeOpcode(MULTIEQUAL)`): dos grupos cuyos phis comparten un
+  mismo varnode entrante son un solo HighVariable — en memset une
+  el x8 de los tiers (G2+G5, entrante compartido del AND e0), en
+  memcpy el x8 analogo. (Fase 2, `mergeLinear` especulativo):
+  super-grupos con igual (espacio, offset, tamano) y covers
+  disjuntos-sin-tocar se fusionan por storage — en memset x10
+  (puVar4 tiers 32B+8B), x9 (lVar3 8B+bytes); en memcpy x9/x10/x11.
+  El puntero de bytes x8 NO se fusiona con el contador x8: sus
+  covers se tocan en el bloque LAB (33|34). (Absorcion): un grupo
+  numerado en el mismo componente UF (aristas phi+COPY) y con el
+  mismo storage que un grupo coalescido con un parametro ES el
+  parametro (strchr2: el phi interno de x0); no consume numeracion
+  en el orden de localizacion y su display se asigna tras los
+  super-grupos (el plan de bucle fija el nombre del parametro).
+  Numeracion por orden de localizacion `VarnodeCompareLocDef`
+  ((espacio, offset, tamano, primer vid), register antes que
+  unique; el contador se comparte con los temporales perezosos de
+  `_resolve_alias` como upstream con assignDefaultNames). En
+  memset las declaraciones ya coinciden con vivo salvo el prefijo
+  de signo de lVar3 y el temporal uVar6 de la torre (frente 3).
+  Ajustes colaterales: `_redistribute_join_phi_assignments`
+  resuelve el grupo por (nombre, bloque de join) — dos grupos
+  fusionados comparten nombre — y deduplica lineas identicas al
+  insertar (la misma asignacion redistribuida desde dos phis del
+  mismo HighVariable). El componente UF generico NO fusiona por
+  si solo: fib (COPY de rotacion con covers solapados) y
+  nested_if (entrante por cadena COPY, covers solapados en el
+  bloque de retorno) quedan separados como en vivo; collatz
+  (param_1/uVar2 por COPY) tambien. Censo intacto (40/47 exactas,
+  47/47 firmas); suite identica al baseline (23/658/288).
+  Pendiente sobre esta infraestructura: (b) materializar el AND
+  en comparaciones (`param_3 == uVar1`, y la copia `uVar5 = uVar1`
+  del tier de 8B, y el `uVar5 = 0` del tier <0x20 que en vivo va
+  al contador x11 y no al x8), (c) temporal de la torre del dup
+  (`uVar6 = CONCAT17(...)` pre-bucle, reutilizado en [-1]/[1]) y
+  split de loads 128b de memcpy con temporales, (d) lanes NEON.
