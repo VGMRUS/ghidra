@@ -3070,3 +3070,37 @@ torre como lo que es en upstream — una cadena de llamadas
 Pendientes: `memcpy_fwd` (split de loads de 128b en temporales
 `undefined8`, copia `uVar8 = uVar2;`, numeración desplazada) y las NEON
 (`arrsum`, `dotp`, `fsum`, `arrmax`, `u16sum`).
+
+## Inc.47 — split de LOAD128/STORE128 por `<prefersplit>` + escalado addrtemp (42/47)
+
+`memcpy_fwd` pasa a exacta (censo **42/47**, firmas 47/47; suite idéntica
+23/658/288). El mecanismo es el `prefersplit inhalf` de AARCH64.cspec
+(q0–q30): Ghidra parte los varnodes q en mitades de 8B tras sleigh, que
+emite el LOAD128 entero (`AARCH64neon.sinc` ldp FPR128 =
+LOAD128×2+zext). El split upstream (`splitLoad` en prefersplit.cc)
+inserta ADD(ptr+8), LOAD-hi, LOAD-lo; el writeback post-index de sleigh
+va antes del LOAD.
+
+- Detección emparejada (`_collect_load_split_addr`, antes de
+  `_rename_phi_groups`): LOAD128→STORE128 en el mismo bloque, misma
+  base raíz tras INT_ADD/SUB, offsets a 16B, bases con `_pointer_info==8`.
+  La dirección de la mitad alta se reserva como local puntero
+  (`_assign_local_display` antes de numerar grupos: consume el nº1,
+  `puVar1` en memcpy) y se suprimen los grupos phi 128b colgantes.
+  `_assign_load_split_temps` (tras `_collect_tower_temps`) nombra
+  `lo0,lo1,hi1`. Render: `addrtemp = hi_addr; lo0 = *lo_addr; ...`;
+  store alto vía `*addrtemp` primero, luego bajo.
+- Reorden de retrocesos de bucle: los back-assignments independientes se
+  particionan en standalones (orden por `op_line_index` de la def) y
+  writebacks de patrón (def en bloque con LOAD/STORE a la misma
+  `instruction_address`; al final por storage del grupo:
+  register<unique, espacio, offset`); dependientes al final.
+- Escalado en `_pointer_rewrite_line`: `puVar1 = puVar7 + -8` ->
+  `puVar7 + -1` (aritmética de punteros tipados, opPtradd). El regex de
+  asignación ahora tolera y preserva el prefijo `/* addr */` (las líneas
+  de `_operation_lines` lo llevan; las de backedge no).
+- Entradas COPY de bucle en bloques join con goto (LAB de memcpy_fwd):
+  se reordenan entre sus posiciones por storage del HighVariable
+  (`puVar3` en x8 antes que `puVar6` en x10), sin tocar el resto.
+
+Pendientes: las NEON (`arrsum`, `dotp`, `fsum`, `arrmax`, `u16sum`).

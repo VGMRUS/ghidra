@@ -968,9 +968,11 @@ class ArmArtifactsBuilder:
         # Deteccion de punteros antes del renombrado: el prefijo
         # puVar/piVar del nombre visible sale de `_local_kind`.
         self._detect_pointer_locals()
+        self._collect_load_split_addr()
         self._rename_phi_groups()
         self._collect_cover_explicit_values()
         self._collect_tower_temps()
+        self._assign_load_split_temps()
 
     # -- branch-condition condensation -----------------------------------
 
@@ -3677,9 +3679,12 @@ class ArmArtifactsBuilder:
             deref_repl,
             text,
         )
-        assign = re.match(r"^((?:puVar|piVar)\d+) = (.+);$", text)
+        assign = re.match(
+            r"^((?:/\* [^*]* \*/ )?)((?:puVar|piVar)\d+) = (.+);$", text
+        )
         if assign is not None:
-            lhs, rhs = assign.group(1), assign.group(2)
+            _addr_prefix = assign.group(1)
+            lhs, rhs = assign.group(2), assign.group(3)
             pointee = pointee_of(lhs)
             if pointee is not None:
                 self_ref = re.match(
@@ -3692,7 +3697,7 @@ class ArmArtifactsBuilder:
                     if offset % pointee == 0:
                         index = offset // pointee
                         sign_text = index_text(index) if index < 0 else str(index) if index < 10 else hex(index)
-                        text = f"{lhs} = {lhs} + {sign_text};"
+                        text = f"{_addr_prefix}{lhs} = {lhs} + {sign_text};"
                 elif not rhs.startswith("(") and not rhs.startswith("*"):
                     bare_var = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", rhs)
                     other_pointer = re.fullmatch(
@@ -3700,7 +3705,29 @@ class ArmArtifactsBuilder:
                     )
                     if bare_var is None and other_pointer is None:
                         type_name = self._POINTEE_TYPE[pointee]
-                        text = f"{lhs} = ({type_name} *)({rhs});"
+                        text = f"{_addr_prefix}{lhs} = ({type_name} *)({rhs});"
+                    elif other_pointer is not None:
+                        # `puVar1 = puVar7 + -8` -> `puVar7 + -1`: la
+                        # aritmetica de punteros tipados se escala por
+                        # el pointee de la base (opPtradd de Ghidra).
+                        _om = re.fullmatch(
+                            r"((?:puVar|piVar)\d+) \+ (-?(?:0x[0-9a-fA-F]+|\d+))",
+                            rhs,
+                        )
+                        if _om is not None:
+                            _opointee = pointee_of(_om.group(1))
+                            if _opointee:
+                                _off = int(_om.group(2), 0)
+                                if _off % _opointee == 0:
+                                    _idx = _off // _opointee
+                                    _st = (
+                                        index_text(_idx)
+                                        if _idx < 0
+                                        else str(_idx)
+                                        if _idx < 10
+                                        else hex(_idx)
+                                    )
+                                    text = f"{_addr_prefix}{lhs} = {_om.group(1)} + {_st};"
         return text
 
     def _phi_run_expr(self, ids) -> _Expr | None:
@@ -5696,6 +5723,233 @@ class ArmArtifactsBuilder:
                         _def_block = self._ssa_block_start(_blk)
             self._tower_temps[_vals] = (_temp, _def_block, _def_addr)
 
+    def _load_split_root(self, vid):
+        """Raiz de un valor SSA persiguiendo slices/snapshots y COPYs."""
+        seen = set()
+        while vid is not None and vid not in seen:
+            seen.add(vid)
+            try:
+                val = self.ssa.value(vid)
+            except Exception:
+                break
+            if val is None:
+                break
+            if val.kind in ("slice", "snapshot") and val.source is not None:
+                vid = val.source
+                continue
+            dep = self._defs.get(vid)
+            if dep is not None and dep.opcode == "COPY" and dep.inputs:
+                vals = getattr(dep.inputs[0], "values", ()) or ()
+                if vals:
+                    vid = vals[0]
+                    continue
+            break
+        return vid
+
+    def _load_split_addr_info(self, operand):
+        """(vid raiz de la base, offset con signo) de una direccion SSA."""
+        vals = getattr(operand, "values", ()) or ()
+        if not vals:
+            return None
+        root = self._load_split_root(vals[0])
+        offset = 0
+        seen = set()
+        while root is not None and root not in seen:
+            seen.add(root)
+            dep = self._defs.get(root)
+            if dep is None or dep.opcode not in ("INT_ADD", "INT_SUB"):
+                break
+            nxt = None
+            for inp in dep.inputs:
+                c = getattr(inp, "constant", None)
+                if c is not None:
+                    c = int(c)
+                    if c >= 1 << 63:
+                        c -= 1 << 64
+                    offset += c if dep.opcode == "INT_ADD" else -c
+                elif getattr(inp, "values", None):
+                    nxt = inp.values[0]
+            if nxt is None:
+                break
+            root = self._load_split_root(nxt)
+        return root, offset
+
+    def _collect_load_split_addr(self) -> None:
+        """Detecta el patron `ldp qA,qB` / `stp qA,qB` (LOAD128 -> STORE128).
+
+        Ghidra parte cada valor de 128 bits en dos mitades de 8 bytes
+        (prefersplit `inhalf` del .cspec AARCH64, `splitLoad`/
+        `splitStore`): la direccion de la mitad alta de la primera
+        carga se materializa como local puntero y consume el numero 1
+        (como en Ghidra: el espacio unique de ese temporal se numera
+        antes que los grupos de registro); la mitad baja de cada carga
+        y la alta de la segunda son temporales `undefined8`; la mitad
+        alta de la primera carga se imprime inline en su store.  Los
+        grupos phi de 128 bits que cuelgan de estas cargas no consumen
+        numeracion (las mitades se nombran como los temporales)."""
+        self._load_split_loads = {}
+        self._load_split_stores = {}
+        self._load_split_plans = []
+
+        def _val(vid):
+            try:
+                return self.ssa.value(vid)
+            except Exception:
+                return None
+
+        def _is128_load(op):
+            if op.opcode != "LOAD":
+                return False
+            parts = getattr(op, "output_parts", ()) or ()
+            if len(parts) != 16:
+                return False
+            return all(
+                (_val(p) is not None and _val(p).size_bits == 8) for p in parts
+            )
+
+        loads = []
+        load_ids = set()
+        for blk in self.ssa.blocks:
+            for op in blk.operations:
+                if _is128_load(op):
+                    loads.append(op)
+                    load_ids.add(id(op))
+        if len(loads) < 2:
+            return
+        store_of = {}
+        for blk in self.ssa.blocks:
+            for op in blk.operations:
+                if op.opcode != "STORE" or len(op.inputs) < 3:
+                    continue
+                if getattr(op, "memory_write_bits", None) != 128:
+                    if len(getattr(op.inputs[2], "values", ()) or ()) != 16:
+                        continue
+                vals = getattr(op.inputs[2], "values", ()) or ()
+                if not vals:
+                    continue
+                dep = self._defs.get(self._load_split_root(vals[0]))
+                if dep is not None and id(dep) in load_ids:
+                    store_of[id(dep)] = op
+        for i1, l1 in enumerate(loads):
+            s1 = store_of.get(id(l1))
+            if s1 is None:
+                continue
+            info1 = self._load_split_addr_info(l1.inputs[-1])
+            sinfo1 = self._load_split_addr_info(s1.inputs[1])
+            if info1 is None or sinfo1 is None:
+                continue
+            base1, off1 = info1
+            sbase1, soff1 = sinfo1
+            if base1 is None or sbase1 is None or off1 % 8 or soff1 % 8:
+                continue
+            if self._pointer_info.get(self.renderer.name_of(base1)) != 8:
+                continue
+            if self._pointer_info.get(self.renderer.name_of(sbase1)) != 8:
+                continue
+            matched = False
+            for l2 in loads[i1 + 1:]:
+                if l2.block_id != l1.block_id or l2.index <= l1.index:
+                    continue
+                s2 = store_of.get(id(l2))
+                if s2 is None or s2.block_id != s1.block_id:
+                    continue
+                info2 = self._load_split_addr_info(l2.inputs[-1])
+                sinfo2 = self._load_split_addr_info(s2.inputs[1])
+                if info2 is None or sinfo2 is None:
+                    continue
+                base2, off2 = info2
+                sbase2, soff2 = sinfo2
+                if base2 != base1 or off2 - off1 != 16:
+                    continue
+                if sbase2 != sbase1 or soff2 - soff1 != 16:
+                    continue
+                plan = {"idx": len(self._load_split_plans)}
+                internal = f"loadsplit_addr{plan['idx']}"
+                self._pointer_info[internal] = 8
+                plan["addrtemp"] = self._assign_local_display(internal, 64)
+                self._stack_var_types[plan["addrtemp"]] = "undefined8 *"
+                plan["loads"] = (l1, l2)
+                plan["stores"] = (s1, s2)
+                self._load_split_plans.append(plan)
+                self._load_split_loads[l1.index] = (plan, 1)
+                self._load_split_loads[l2.index] = (plan, 2)
+                self._load_split_stores[s1.index] = (plan, 1)
+                self._load_split_stores[s2.index] = (plan, 2)
+                pair_ids = {id(l1), id(l2)}
+                for group in self._phi_groups:
+                    if group.get("size_bits") != 128:
+                        continue
+                    for run in group.get("incoming") or ():
+                        if not run:
+                            continue
+                        root = self._load_split_root(run[0])
+                        dep = self._defs.get(root)
+                        if dep is not None and id(dep) in pair_ids:
+                            self._suppressed_phi_groups[id(group)] = root
+                            break
+                matched = True
+                break
+            if matched:
+                break
+
+    def _assign_load_split_temps(self) -> None:
+        """Nombres de las mitades-temporales tras la numeracion de grupos
+        (orden de localizacion de las piezas: baja1, baja2, alta2)."""
+        for plan in getattr(self, "_load_split_plans", ()) or ():
+            for key in ("lo0", "lo1", "hi1"):
+                internal = f"loadsplit_{key}{plan['idx']}"
+                display = self._assign_local_display(internal, 64)
+                plan[key] = display
+                self._stack_var_types[display] = "undefined8"
+
+    def _load_split_half_addrs(self, addr_expr):
+        """Par (baja, alta) de _Expr de direccion de un valor de 128 bits."""
+        expr = addr_expr
+        while (
+            expr is not None
+            and expr.kind in ("cast", "trunc", "sext", "zext")
+            and expr.args
+        ):
+            expr = expr.args[0]
+        if expr is None:
+            return None, None
+        if (
+            expr.kind == "op"
+            and expr.value == "add"
+            and len(expr.args or ()) == 2
+        ):
+            base, offset_node = expr.args
+            while (
+                base is not None
+                and base.kind in ("cast", "trunc", "sext", "zext")
+                and base.args
+            ):
+                base = base.args[0]
+            if base is not None and offset_node.kind in (
+                "const",
+                "const_unsigned",
+            ):
+                hi = _Expr(
+                    "op",
+                    "add",
+                    (
+                        base,
+                        _Expr(
+                            offset_node.kind,
+                            int(offset_node.value or 0) + 8,
+                            (),
+                            offset_node.bits,
+                        ),
+                    ),
+                    self.bits,
+                )
+                return expr, hi
+            return expr, None
+        if expr.kind == "var":
+            hi = _Expr("op", "add", (expr, _const(8, self.bits)), self.bits)
+            return expr, hi
+        return expr, None
+
     def _split_store_halves(self, pointer, value):
         """Mitades (alta, baja) de un valor de 128 bits en bytes para
         un STORE a traves de un puntero local de 8 bytes, o ``None``.
@@ -5852,6 +6106,48 @@ class ArmArtifactsBuilder:
                 # dos stores de 8 bytes, primero la mitad alta y luego
                 # la baja (verdad Ghidra 12.2 sobre el `stp q0,q0` de
                 # memset_fwd: `puVar4[-1] = ...; puVar4[-2] = ...;`).
+                _ls_store = getattr(self, "_load_split_stores", {}).get(
+                    operation.index
+                )
+                if _ls_store is not None:
+                    _plan, _role = _ls_store
+                    _lo_ptr, _hi_ptr = self._load_split_half_addrs(pointer)
+                    if _role == 1:
+                        _ls_halves = (
+                            (
+                                _hi_ptr,
+                                _Expr(
+                                    "load",
+                                    None,
+                                    (_var(_plan["addrtemp"], 64),),
+                                    64,
+                                ),
+                            ),
+                            (_lo_ptr, _var(_plan["lo0"], 64)),
+                        )
+                    else:
+                        _ls_halves = (
+                            (_hi_ptr, _var(_plan["hi1"], 64)),
+                            (_lo_ptr, _var(_plan["lo1"], 64)),
+                        )
+                    for _ptr, _val in _ls_halves:
+                        _pt = self._scale_store_pointer(_ptr)
+                        if _pt is None:
+                            _pt = self._cast_pointer_arithmetic(
+                                self._render_expr(_ptr)
+                            )
+                        if _pt.startswith("((long)"):
+                            _text = (
+                                f"*(undefined8 *){_pt}"
+                                f" = {self._render_expr(_val)};"
+                            )
+                        else:
+                            _text = (
+                                f"*(undefined8 *)({_pt})"
+                                f" = {self._render_expr(_val)};"
+                            )
+                        self._append_statement(block_lines, address, _text)
+                    return
                 split_halves = self._split_store_halves(pointer, value)
                 if split_halves is not None:
                     _tower_key = tuple(
@@ -5970,6 +6266,42 @@ class ArmArtifactsBuilder:
             else:
                 text = "/* store */;"
             self._append_statement(block_lines, address, text)
+            return
+        _ls_load = getattr(self, "_load_split_loads", {}).get(operation.index)
+        if _ls_load is not None and opcode == "LOAD" and operation.inputs:
+            _plan, _role = _ls_load
+            _addr = self._backedge_var_expr(operation.inputs[-1])
+            if _addr is None:
+                _addr = self._operand_expr(operation.inputs[-1], self.bits)
+            _lo_addr, _hi_addr = self._load_split_half_addrs(_addr)
+            if _hi_addr is None:
+                _addr = self._operand_expr(operation.inputs[-1], self.bits)
+                _lo_addr, _hi_addr = self._load_split_half_addrs(_addr)
+            if _role == 1:
+                self._append_statement(
+                    block_lines,
+                    address,
+                    f"{_plan['addrtemp']} = {self._render_expr(_hi_addr)};",
+                )
+                self._append_statement(
+                    block_lines,
+                    address,
+                    f"{_plan['lo0']} = "
+                    f"{self._render_expr(_Expr('load', None, (_lo_addr,), 64))};",
+                )
+            else:
+                self._append_statement(
+                    block_lines,
+                    address,
+                    f"{_plan['hi1']} = "
+                    f"{self._render_expr(_Expr('load', None, (_hi_addr,), 64))};",
+                )
+                self._append_statement(
+                    block_lines,
+                    address,
+                    f"{_plan['lo1']} = "
+                    f"{self._render_expr(_Expr('load', None, (_lo_addr,), 64))};",
+                )
             return
         if opcode == "CALLOTHER":
             # Exclusivas AARCH64 (AARCH64base.sinc, patrones stlxr/ldaxr):
@@ -8654,6 +8986,53 @@ class ArmArtifactsBuilder:
 
                 if len(_entry_lines_here) > 1:
                     _entry_lines_here.sort(key=_entry_def_addr)
+                    # Las entradas cuyo valor llega por COPY a registro
+                    # (en un bloque join con goto, LAB de memcpy_fwd) se
+                    # imprimen entre si por el storage de su HighVariable
+                    # (`puVar3` en x8 antes que `puVar6` en x10), no por
+                    # la direccion del COPY: Ghidra mueve el ADD que
+                    # escribe el registro leido por el otro ADD.
+                    def _entry_is_copy_def(_entry):
+                        _op = self._loop_back_op(_entry.get("entry_run"))
+                        return _op is not None and _op.opcode == "COPY"
+
+                    def _entry_storage_key(_entry):
+                        _grp = _entry.get("group") if isinstance(_entry, dict) else None
+                        _bytes = (
+                            (_grp or {}).get("bytes")
+                            if isinstance(_grp, dict)
+                            else None
+                        )
+                        if _bytes:
+                            try:
+                                _v = self.ssa.value(_bytes[0])
+                            except Exception:
+                                _v = None
+                            _st = (
+                                getattr(_v, "storage", None)
+                                if _v is not None
+                                else None
+                            )
+                            if _st is not None:
+                                return (
+                                    {"register": 0, "unique": 1}.get(_st.space, 2),
+                                    _st.space,
+                                    _st.offset,
+                                )
+                        return (2, "", 1 << 62)
+
+                    _copy_positions = [
+                        _i
+                        for _i, _e in enumerate(_entry_lines_here)
+                        if _entry_is_copy_def(_e)
+                    ]
+                    if len(_copy_positions) > 1:
+                        _copies = [
+                            _entry_lines_here[_i] for _i in _copy_positions
+                        ]
+                        _copies.sort(key=_entry_storage_key)
+                        for _i, _e in zip(_copy_positions, _copies):
+                            _entry_lines_here[_i] = _e
             for entry in _entry_lines_here:
                 rendered = entry["entry_text"]()
                 if rendered != entry["name"]():
@@ -8679,7 +9058,80 @@ class ArmArtifactsBuilder:
                 if _rotation_entry_b is not None
                 else None
             )
-            for entry, name, rendered in back_assignments:
+            def _ba_storage_key(_entry):
+                _grp = _entry.get("group") if isinstance(_entry, dict) else None
+                _bytes = (_grp or {}).get("bytes") if isinstance(_grp, dict) else None
+                if _bytes:
+                    try:
+                        _v = self.ssa.value(_bytes[0])
+                    except Exception:
+                        _v = None
+                    _st = getattr(_v, "storage", None) if _v is not None else None
+                    if _st is not None:
+                        return (
+                            {"register": 0, "unique": 1}.get(_st.space, 2),
+                            _st.space,
+                            _st.offset,
+                        )
+                return (2, "", 1 << 62)
+
+            def _ba_is_pattern_wb(_def_op):
+                if _def_op is None or _def_op.instruction_address is None:
+                    return False
+                _blk = self.ssa.block_by_id.get(_def_op.block_id)
+                if _blk is None:
+                    return False
+                return any(
+                    _o.opcode in ("LOAD", "STORE")
+                    and _o.instruction_address == _def_op.instruction_address
+                    for _o in _blk.operations
+                )
+
+            _ba_annotated = []
+            for _pos, (_entry, _nm, _rd) in enumerate(back_assignments):
+                if _entry is _rotation_entry_b or _entry is _rotation_entry_a:
+                    continue
+                _def_op = self._loop_back_op(_entry["back_run"])
+                _independent = all(
+                    _other_name == _nm
+                    or (
+                        not re.search(rf"\b{re.escape(_nm)}\b", _other_rd)
+                        and not re.search(
+                            rf"\b{re.escape(_other_name)}\b", _rd
+                        )
+                    )
+                    for _other, _other_name, _other_rd in back_assignments
+                )
+                _ba_annotated.append(
+                    (_entry, _nm, _rd, _def_op, _independent, _pos)
+                )
+            _ba_standalones = [
+                _a
+                for _a in _ba_annotated
+                if _a[4] and not _ba_is_pattern_wb(_a[3])
+            ]
+            _ba_standalones.sort(
+                key=lambda _a: (
+                    op_line_index.get(_a[3].index, 1 << 62)
+                    if _a[3] is not None
+                    else 1 << 62,
+                    _a[3].instruction_address
+                    if _a[3] is not None and _a[3].instruction_address is not None
+                    else 1 << 62,
+                    _a[5],
+                )
+            )
+            _ba_wbs = [
+                _a for _a in _ba_annotated if _a[4] and _ba_is_pattern_wb(_a[3])
+            ]
+            _ba_wbs.sort(key=lambda _a: (_ba_storage_key(_a[0]), _a[5]))
+            _ba_dependents = [_a for _a in _ba_annotated if not _a[4]]
+            _ba_ordered = [
+                (_a[0], _a[1], _a[2], False) for _a in _ba_standalones
+            ] + [(_a[0], _a[1], _a[2], True) for _a in _ba_wbs] + [
+                (_a[0], _a[1], _a[2], False) for _a in _ba_dependents
+            ]
+            for entry, name, rendered, is_wb in _ba_ordered:
                 if entry is _rotation_entry_b or entry is _rotation_entry_a:
                     # La rotacion emite sus asignaciones agrupadas tras
                     # los independientes del latch (ver mas abajo).
@@ -8707,7 +9159,9 @@ class ArmArtifactsBuilder:
                 )
                 def_op = self._loop_back_op(entry["back_run"])
                 index = (
-                    op_line_index.get(def_op.index)
+                    len(block_lines)
+                    if is_wb
+                    else op_line_index.get(def_op.index)
                     if def_op is not None and independent
                     else None
                 )
