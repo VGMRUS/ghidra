@@ -387,6 +387,12 @@ class TypeDatabase:
         add("__int128_t", TypeKind.INTEGER, 16, signed=True, alignment=16)
         add("unsigned __int128", TypeKind.INTEGER, 16, signed=False, alignment=16)
         add("__uint128_t", TypeKind.INTEGER, 16, signed=False, alignment=16)
+        # Puntero a codigo (TYPE_CODE de Ghidra): tipo de un blanco de
+        # llamada indirecta (`code *param_1` en call_fp).  Se registra
+        # como entero nombrado de 8 bytes: un TypeKind.FUNCTION se
+        # imprime como declarador de prototipo (`void (*p)()`), no
+        # como `code *`.
+        add("code", TypeKind.INTEGER, 8, signed=False)
         wchar_size = 2 if self.format == "PE" else 4
         add("wchar_t", TypeKind.INTEGER, wchar_size, signed=False)
         for name in ("__m128", "__m128d", "__m128i"):

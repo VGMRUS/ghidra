@@ -1380,6 +1380,11 @@ def _integer_register_parameters(
                         ssa, value_ids, ssa_users, direct_load
                     )
                     slot_type = f"{pointee or f'undefined{direct_load}'} *"
+        if ssa is not None and value_ids and "CALLIND" in users:
+            # El slot alimenta el blanco de una llamada indirecta:
+            # Ghidra lo tipa `code *` (verdad 12.2: `code *param_1`
+            # en call_fp para `mov x8,x0; blr x8`).
+            slot_type = "code *"
         specs.append(
             {
                 "name": f"param_{index + 1}",
