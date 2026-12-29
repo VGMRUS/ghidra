@@ -5154,6 +5154,12 @@ def _infer_return_type(
                         for _blk, _inc in (_val.incoming or ())
                         if _inc is not None
                     )
+                if _val is not None and _val.kind == "input":
+                    # Origen en un parametro de entrada: el valor ya
+                    # viene tipado por su registro (clampi -O0: el
+                    # resultado devuelto es uno de los parametros
+                    # recargado; `int`, no `undefined4`).
+                    return True
                 _nd = defs_by_output.get(_vid)
                 if _nd is None:
                     return False
@@ -5175,7 +5181,95 @@ def _infer_return_type(
                         return False
                     _key = _slot_load_key(ssa, _nd, defs_by_output, _sp)
                     if _key is None:
-                        return False
+                        # Carga de puntero (no slot): tipada si el
+                        # valor cargado llega (tambien a traves de
+                        # stores/recargas de slots emisores) a
+                        # consumidores semanticos reales (el elemento
+                        # de arrmax: LOAD -> store slot resultado ->
+                        # recarga -> SLESS del maximo -> `long`); si
+                        # solo fluye a RETURN/store (early_ret LE:
+                        # `return *p`) queda el undefinedN.
+                        if _nd.output_value is None:
+                            return False
+                        _users_map2 = _value_users(ssa)
+                        _closure = {_nd.output_value} | set(
+                            _nd.output_parts or ()
+                        )
+                        for _round2 in range(3):
+                            _new_ids2: set[int] = set()
+                            for _vid2 in list(_closure):
+                                for _u2 in _users_map2.get(_vid2, ()):
+                                    if hasattr(_u2, "source") and hasattr(
+                                        _u2, "identifier"
+                                    ):
+                                        _new_ids2.add(_u2.identifier)
+                                        continue
+                                    _opc2 = getattr(_u2, "opcode", None)
+                                    if _opc2 in {
+                                        "COPY",
+                                        "SUBPIECE",
+                                        "INT_ZEXT",
+                                        "INT_SEXT",
+                                        "MULTIEQUAL",
+                                    } and _u2.output_value is not None:
+                                        _new_ids2.add(_u2.output_value)
+                                    elif (
+                                        _opc2 == "STORE"
+                                        and _u2.memory_write_value is not None
+                                        and (
+                                            set(
+                                                _u2.memory_write_value.values
+                                            )
+                                            & _closure
+                                        )
+                                    ):
+                                        _sk2 = _slot_store_key(
+                                            ssa, _u2, defs_by_output, _sp
+                                        )
+                                        if _sk2 is not None:
+                                            for _ld2 in ssa.operations:
+                                                if _ld2.opcode != "LOAD":
+                                                    continue
+                                                _lk2 = _slot_load_key(
+                                                    ssa,
+                                                    _ld2,
+                                                    defs_by_output,
+                                                    _sp,
+                                                )
+                                                if (
+                                                    _lk2 is not None
+                                                    and _lk2[0] == _sk2[0]
+                                                    and _ld2.output_value
+                                                    is not None
+                                                ):
+                                                    _new_ids2.add(
+                                                        _ld2.output_value
+                                                    )
+                                                    _new_ids2.update(
+                                                        _ld2.output_parts
+                                                        or ()
+                                                    )
+                            if _new_ids2 <= _closure:
+                                break
+                            _closure |= _new_ids2
+                        _outs = _user_opcodes(
+                            ssa,
+                            _closure,
+                            _users_map2,
+                            _return_value_ids(ssa),
+                        )
+                        return bool(
+                            _outs
+                            - {
+                                "STORE",
+                                "RETURN",
+                                "COPY",
+                                "SUBPIECE",
+                                "MULTIEQUAL",
+                                "INT_ZEXT",
+                                "INT_SEXT",
+                            }
+                        )
                     for _op in ssa.operations:
                         if (
                             _op.opcode != "STORE"
@@ -5393,12 +5487,20 @@ def _infer_return_type(
             return f"undefined{width}", confidence, evidence
         # Retorno ensamblado por piezas (`(a<<32)|b`): Ghidra lo
         # simplifica a CONCAT44/CONCAT22 y tipa `undefinedN` (mkpair
-        # PE: `return CONCAT44(param_1 + 1,param_1)` -> `undefined8`);
+        # PE: `return CONCAT44(param_1 + 1,param_1)` -> `undefined8`).
+        # Con evidencia uint del propio valor (bitmask -O0: AND/OR
+        # sobre recargas, `return-value-unsigned-usage`) manda el
+        # signo y no hay ensamblado:
         # el mini ve la cadena INT_OR/INT_LEFT/INT_ZEXT/COPY a ancho
         # completo sin aritmetica a ese ancho.
-        if width >= 2 and semantic_ids and not any(
-            ssa.value(_vid) is not None and ssa.value(_vid).kind == "phi"
-            for _vid in semantic_ids
+        if (
+            width >= 2
+            and semantic_ids
+            and not unsigned
+            and not any(
+                ssa.value(_vid) is not None and ssa.value(_vid).kind == "phi"
+                for _vid in semantic_ids
+            )
         ):
             _comp_ops: set[str] = set()
             _comp_ok = True
