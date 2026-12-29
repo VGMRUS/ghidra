@@ -4027,6 +4027,28 @@ def _value_is_unsigned(
             )
         ):
             return True
+    # Conjunto para las secciones de igualdad: las semillas mas sus
+    # slices y las salidas de los INT_ZEXT que las consumen cuando el
+    # ZEXT nace de una recarga de slot.  El cierre completo de VIU es
+    # demasiado ancho (regresiones de signo en el censo); basta el
+    # ensanchado de la recarga de -O0 (`ldr w` + ZEXT -> EQUAL/SUB).
+    _eq_ids: set[int] = set(value_ids)
+    for _round_eq in range(3):
+        _new_eq: set[int] = set()
+        for _vid in list(_eq_ids):
+            _new_eq.update(_slice_children.get(_vid, ()))
+            for _u in _users_all.get(_vid, ()):
+                if not isinstance(_u, SSAOperation) or _u.output_value is None:
+                    continue
+                if _u.opcode == "COPY":
+                    _new_eq.add(_u.output_value)
+                    _new_eq.update(_slice_children.get(_u.output_value, ()))
+                elif _u.opcode == "INT_ZEXT" and _zext_from_load(_u):
+                    _new_eq.add(_u.output_value)
+                    _new_eq.update(_slice_children.get(_u.output_value, ()))
+        if _new_eq <= _eq_ids:
+            break
+        _eq_ids |= _new_eq
     # Igualdad contra un valor derivado de INT_ZEXT: la union de
     # varnodes propaga el signo del otro operando al parametro
     # (`cmp w1,w8` tras `ldrb`+zext -> `uint param_2` en strchr2).
@@ -4050,7 +4072,17 @@ def _value_is_unsigned(
         if node is None:
             return False
         if node.opcode == "INT_ZEXT":
-            return True
+            # Solo el ensanchado semantico de carga estrecha (ldrb/
+            # ldrh: entrada < 32 bits) propaga signo; el ZEXT de
+            # recarga de 4 bytes de -O0 es el widening w->x del
+            # registro (clampi: el otro operando es otro parametro
+            # recargado y su ZEXT no tipa uint).
+            _in_bits = (
+                node.inputs[0].size_bits
+                if node.inputs and node.inputs[0].size_bits
+                else 0
+            )
+            return _in_bits < 32
         if node.opcode == "INT_SEXT":
             return False
         if node.opcode in {"COPY", "SUBPIECE"}:
@@ -4068,10 +4100,10 @@ def _value_is_unsigned(
             continue
         if not operation.inputs:
             continue
-        if not any(value_ids.intersection(inp.values) for inp in operation.inputs):
+        if not any(_eq_ids.intersection(inp.values) for inp in operation.inputs):
             continue
         for inp in operation.inputs:
-            if value_ids.intersection(inp.values):
+            if _eq_ids.intersection(inp.values):
                 continue
             if any(_producer_is_zext(v, frozenset()) for v in inp.values):
                 return True
@@ -4084,7 +4116,7 @@ def _value_is_unsigned(
             continue
         if excluded_ops and operation.index in excluded_ops:
             continue
-        if not any(value_ids.intersection(inp.values) for inp in operation.inputs):
+        if not any(_eq_ids.intersection(inp.values) for inp in operation.inputs):
             continue
         if operation.output_value is None:
             continue
@@ -4109,7 +4141,7 @@ def _value_is_unsigned(
         if not compared_to_zero:
             continue
         for inp in operation.inputs:
-            if value_ids.intersection(inp.values):
+            if _eq_ids.intersection(inp.values):
                 continue
             if any(_producer_is_zext(v, frozenset()) for v in inp.values):
                 return True
