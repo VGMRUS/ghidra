@@ -938,7 +938,22 @@ class SSAHeritage:
             target_index = operation_index + self._signed_offset(target)
             pcode = item.sleigh.ops if item.sleigh is not None else ()
             if target_index == len(pcode):
-                self._add_continuations(item)
+                # Salto al final de la instruccion = siguiente
+                # instruccion (p. ej. el CBRANCH del `bx lr` bajo
+                # bloque IT en Thumb, que salta el segmento RETURN):
+                # _add_continuations preferiria el segmento
+                # fallthrough de la misma instruccion y el cuerpo
+                # siguiente quedaria inalcanzable.
+                _next = self._instruction_next.get(instruction.address)
+                _dest = (
+                    self._instruction_entry.get(_next.address)
+                    if _next is not None
+                    else None
+                )
+                if _dest is not None:
+                    self._add_edge(item.identifier, _dest)
+                else:
+                    self._add_continuations(item)
             elif 0 <= target_index < len(pcode):
                 self._add_edge(
                     item.identifier,

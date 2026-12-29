@@ -1493,7 +1493,7 @@ def _make_instruction(analyzer, raw, thumb: bool) -> Instruction:
             groups.append("ret")
         if "jump" in groups:
             groups.remove("jump")
-    return Instruction(
+    _instruction = Instruction(
         address=raw.address,
         size=raw.size,
         raw=bytes(raw.bytes),
@@ -1505,6 +1505,20 @@ def _make_instruction(analyzer, raw, thumb: bool) -> Instruction:
         memory_references=tuple(dict.fromkeys(memory_refs)),
         scalar_references=tuple(dict.fromkeys(scalar_refs)),
     )
+    if analyzer.image.bits == 32:
+        # Capstone nombra las instrucciones predicadas con el sufijo de
+        # condicion (`bxlt lr`, `movne`, ...); bajo un bloque IT el
+        # mnemonico es el base y no hay sufijo, pero el `bx lr` de IT
+        # aparece de todos modos como `bx<cond>` en los bytes que
+        # emite el ensamblador (IT + bx<cond>), asi que el sufijo
+        # cubre el caso real. AL explicito (`bxal`) no es predicado.
+        _m = mnemonic.lower().rstrip('s')
+        if any(_m.endswith(_sfx) for _sfx in (
+            'eq', 'ne', 'hs', 'cs', 'lo', 'cc', 'mi', 'pl', 'vs', 'vc',
+            'hi', 'ls', 'ge', 'lt', 'gt', 'le',
+        )):
+            object.__setattr__(_instruction, "_conditional", True)
+    return _instruction
 
 
 def _normalize_target(analyzer, target: int) -> int:
@@ -2400,10 +2414,35 @@ def _discover_arm_prologues(analyzer) -> None:
 
 def _recover_functions(analyzer, _rounds: int = 3) -> None:
     starts = set(analyzer.function_seeds)
+    _called_targets = {
+        target
+        for item in analyzer.instructions.values()
+        if item.is_call
+        for target in item.computed_targets
+    }
     owners: dict[int, int] = {}
     thunk_targets: set[int] = set()
     for start in sorted(starts):
         name, source = analyzer.function_seeds[start]
+        # Seeds interiores generados por patrones de prologo (`push {...}`)
+        # sobre el fallthrough de un retorno condicional (IT + `bx<cond>
+        # lr`) no son funciones cuando caen dentro del rango declarado
+        # por el simbolo FUNC de esta funcion (p. ej. `memcpy_fwd` en
+        # Thumb: el `push` del cuerpo principal parece un inicio).
+        # Sin simbolo con tamano (fixtures en crudo) no se absorbe: el
+        # patron sigue reclamando su inicio como en Ghidra.
+        _symbol_end = start
+        for _sym in (*analyzer.image.symbols, *analyzer.image.exports):
+            if _sym.address & ~1 == start and _sym.size:
+                _symbol_end = max(_symbol_end, start + _sym.size)
+        _absorbable_starts = {
+            addr
+            for addr in starts
+            if addr != start
+            and start <= addr < _symbol_end
+            and analyzer.function_seeds[addr][1].startswith("Ghidra pattern")
+            and addr not in _called_targets
+        }
         body: dict[int, Instruction] = {}
         pending = deque([start])
         while pending and len(body) < 100_000:
@@ -2414,11 +2453,16 @@ def _recover_functions(analyzer, _rounds: int = 3) -> None:
                     break
                 if pc in owners and owners[pc] != start:
                     break
-                if pc in starts and pc != start:
+                if pc in starts and pc != start and pc not in _absorbable_starts:
                     break
                 body[pc] = instruction
                 next_pc = instruction.next_address
                 if instruction.is_return or instruction.is_trap:
+                    if instruction.is_return and instruction.is_conditional:
+                        # Retorno predicado (`bx lr` en bloque IT o
+                        # `bxeq lr`): el cuerpo continua en fallthrough.
+                        pc = next_pc
+                        continue
                     break
                 if instruction.is_call and instruction.computed_targets:
                     for target in instruction.computed_targets:
