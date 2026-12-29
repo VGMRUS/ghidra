@@ -1691,6 +1691,45 @@ def _integer_register_parameters(
                         )
                         effective = min(base_width, min(load_widths))
                         slot_type = f"undefined{effective}"
+        if (
+            ssa is not None
+            and value_ids
+            and slot_bytes == 4
+            and _sign_compare_precedence(convention)
+        ):
+            # `vcvt.s32.f32` es un CALLOTHER en Ghidra ARM
+            # (VectorSignedToFloat): el operando no recibe constraint
+            # de signo y queda `undefined4 param_1` (i2f ARM32/Thumb);
+            # el SEXT es el ensanchado del modelo SSA hacia la
+            # conversion, no evidencia firmada.  Se camina COPY/SEXT
+            # desde el slot hasta los ops terminales; manda sobre el
+            # estrechado por sext de arriba.
+            _conv_users: set[str] = set()
+            _frontier_c = list(value_ids)
+            _seen_c: set[int] = set(value_ids)
+            _users_c = _value_users(ssa)
+            while _frontier_c:
+                _vc = _frontier_c.pop()
+                for _uc in _users_c.get(_vc, ()):
+                    if isinstance(_uc, SSAOperation):
+                        if _uc.opcode in {
+                            "COPY",
+                            "INT_SEXT",
+                        } and _uc.output_value is not None:
+                            if _uc.output_value not in _seen_c:
+                                _seen_c.add(_uc.output_value)
+                                _frontier_c.append(_uc.output_value)
+                        else:
+                            _conv_users.add(_uc.opcode)
+                    elif (
+                        hasattr(_uc, "identifier")
+                        and hasattr(_uc, "source")
+                        and _uc.identifier not in _seen_c
+                    ):
+                        _seen_c.add(_uc.identifier)
+                        _frontier_c.append(_uc.identifier)
+            if _conv_users == {"FLOAT_INT2FLOAT"}:
+                slot_type = "undefined4"
         # Ghidra tipa un parametro usado como puntero directo de un LOAD
         # (tambien fuera de la rama observed: un parametro que solo entra
         # por el borde de un phi de direccion, fsum, no esta observado
@@ -1818,6 +1857,8 @@ def _vector_register_parameters(
     # cruza (faddf/fsel vs un verdadero argumento double).
     consumed_offsets: set[int] = set()
     wide_pairs: set[int] = set()
+    _conversion_pairs: set[int] = set()
+    _arithmetic_pairs: set[int] = set()
     _consumed_ids: set[int] = set()
     _phi_select_offsets: set[int] = set()
     if ssa is not None:
@@ -1842,6 +1883,10 @@ def _vector_register_parameters(
                         rel = min(offsets) - pair_base.offset
                         if rel % 8 == 0 and rel // 8 < 8:
                             wide_pairs.add(rel // 8)
+                            if operation.opcode == "FLOAT_FLOAT2FLOAT":
+                                _conversion_pairs.add(rel // 8)
+                            elif operation.opcode.startswith("FLOAT_"):
+                                _arithmetic_pairs.add(rel // 8)
     if ssa is not None:
         # Phi de seleccion (vmov condicional): los entrantes son
         # parametros que solo entran por el borde del phi (s2 en fsel
@@ -1912,7 +1957,15 @@ def _vector_register_parameters(
             # Bajo processEntry (verdad del corpus ARM32) los registros
             # dN nunca se promueven a parametros `double`: quedan como
             # in_dN libres (`undefined4 __aeabi_dadd(void)`); ni las
-            # mitades s tampoco se inventan como floats.
+            # mitades s tampoco se inventan como floats.  Excepcion:
+            # un par consumido solo por FLOAT_FLOAT2FLOAT (vcvt de
+            # d2f) entra como dos piezas `undefined4` (`CONCAT44` en
+            # vivo), sin consumo aritmetico FP de 64 bits.
+            if index in _conversion_pairs and index not in _arithmetic_pairs:
+                for half in (0, 1):
+                    s_index = 2 * index + half
+                    starts[s_index] = ("undefined4", f"s{s_index}")
+                    highest = max(highest, s_index)
             continue
         for half in (0, 1):
             s_index = 2 * index + half
@@ -4845,6 +4898,43 @@ def _infer_return_type(
                     # ARM32, consumida por el vcmp pero no devuelta).
                     width = default_width
                 if width <= 4:
+                    if _sign_compare_precedence(convention):
+                        # Cadena de retorno solo FLOAT_INT2FLOAT: en
+                        # Ghidra ARM es CALLOTHER (VectorSignedToFloat)
+                        # con salida `undefined4` (i2f); no `float`.
+                        _chain_ops: set[str] = set()
+                        _stack_b = list(seeds)
+                        _seen_b: set[int] = set()
+                        while _stack_b and len(_seen_b) < 400:
+                            _vid_b = _stack_b.pop()
+                            if _vid_b in _seen_b:
+                                continue
+                            _seen_b.add(_vid_b)
+                            _val_b = ssa.value(_vid_b)
+                            if _val_b is None or _val_b.kind == "input":
+                                continue
+                            if _val_b.source is not None:
+                                _stack_b.append(_val_b.source)
+                                continue
+                            _node_b = defs_by_output.get(_vid_b)
+                            if _node_b is None:
+                                continue
+                            if _node_b.opcode.startswith("FLOAT_"):
+                                _chain_ops.add(_node_b.opcode)
+                                continue
+                            if _node_b.opcode in {
+                                "COPY",
+                                "INT_ZEXT",
+                                "INT_SEXT",
+                                "INT_AND",
+                                "INT_OR",
+                                "INT_XOR",
+                            }:
+                                for _inp_b in (_node_b.inputs or ()):
+                                    _stack_b.extend(_inp_b.values or ())
+                        if _chain_ops == {"FLOAT_INT2FLOAT"}:
+                            evidence.add("return-value-int2float-userop")
+                            return "undefined4", confidence, evidence
                     return "float", confidence, evidence
                 if _sign_compare_precedence(convention):
                     # 32 bits: la produccion FP es solo ancha (d-reg);
