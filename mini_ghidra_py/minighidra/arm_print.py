@@ -14051,9 +14051,20 @@ class ArmArtifactsBuilder:
                 declarations.append((var_name, type_name))
         def _decl_sort_key(item):
             # Orden de creacion de Ghidra: por contador de nombre
-            # (`iVar1` antes que `uVar2`); el resto detras por nombre.
+            # (`iVar1` antes que `uVar2`); los slots de frame por offset
+            # ascendente (`local_20` en entry-0x20 antes que `local_18`
+            # en entry-0x18: arrsum/dotp/fib -O0) y los de entrada por
+            # offset ascendente; el resto detras por nombre.
             match = _re.search(r"Var(\d+)$", item[0])
-            return (0, int(match.group(1)), "") if match else (1, 0, item[0])
+            if match:
+                return (0, int(match.group(1)), "")
+            slot_match = _re.fullmatch(r"local_([0-9a-f]+)", item[0])
+            if slot_match:
+                return (1, -int(slot_match.group(1), 16), "")
+            slot_match = _re.fullmatch(r"in_stack_([0-9a-f]+)", item[0])
+            if slot_match:
+                return (1, int(slot_match.group(1), 16), "")
+            return (1, 0, item[0])
 
         declarations.sort(key=_decl_sort_key)
         return declarations
