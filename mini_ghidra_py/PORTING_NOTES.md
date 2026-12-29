@@ -3365,3 +3365,6 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   900 s (el `Analyzer` del corpus es rapido en las 8 variantes, <1 s
   cada una); el cuello esta en el analisis/formateo x86 de alguna
   funcion real. Pendiente: timeout por funcion en el censo x86.
+- Precision inc.67: el `Analyzer` sobre libz.so.1 termina en ~1 s
+  (232 funciones); el cuelgue >900 s esta en el decompilado/impresion
+  por caso de `run_cmp` sobre alguna funcion x86 concreta.
