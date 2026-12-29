@@ -1403,13 +1403,29 @@ def _integer_register_parameters(
     # leerse no es parametro (`mov r2,r0; blx r2`); uno nunca escrito se
     # retiene como hueco ABI (fixture ldr/add/bx: param_4/param_5).
     written_registers: set[str] = set()
+    load_written_registers: set[str] = set()
     if ssa is not None:
         for _wv in ssa.values:
             if _wv.kind == "slice" and _wv.source is not None:
                 # Las partes de un LOAD reciben storage del espacio de
                 # registros por alocacion del builder (temporales), no
-                # son una escritura del registro: no cuentan.
+                # son una escritura del registro: no cuentan.  Pero un
+                # `ldr x1,[sp,#8]` si sobrescribe x1 de verdad: si el
+                # slot nunca tuvo ids de entrada (el builder ni los
+                # crea) la recarga es la unica evidencia de escritura
+                # (_start -O0: x1/x2 se recargan del slot de `a` antes
+                # del CALL y no son parametros fantasma).
                 _src_v = ssa.value(_wv.source)
+                if (
+                    _src_v is not None
+                    and getattr(_src_v, "opcode", None) == "LOAD"
+                    and _wv.storage is not None
+                    and _wv.storage.space == "register"
+                ):
+                    for _reg_name, _reg_span in registers.items():
+                        if _reg_span.offset <= _wv.storage.offset < _reg_span.offset + _reg_span.size:
+                            load_written_registers.add(_reg_name)
+                            break
                 if (
                     _src_v is None
                     or _src_v.kind not in {"operation", "phi"}
@@ -1745,7 +1761,10 @@ def _integer_register_parameters(
             and not users
             and not forwarded_ids
             and index > last_kept_slot
-            and register in written_registers
+            and (
+                register in written_registers
+                or (register in load_written_registers and not extend_full_bank)
+            )
         ):
             # Slot final sin ids de entrada ni usos (call_fp: r2 se
             # sobrescribe con el puntero antes de `blx r2`; el slot de
