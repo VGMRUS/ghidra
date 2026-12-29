@@ -1356,7 +1356,29 @@ class BlockIfElse(BlockIf):
                 )
             _cargs = getattr(node, "args", ()) or ()
             if op_name != "sle" or any(_is_const_arg(a) for a in _cargs):
-                return False
+                # Excepcion del cero: con una unica constante de
+                # valor 0 la negacion es pura (`sge(x, 0)` ->
+                # `slt(x, 0)`, el test de signo de signum), sin el
+                # ajuste +-1 de replaceLessequal que motiva la
+                # exencion general de los compares con constante.
+                _cvals = []
+                for _a in _cargs:
+                    _n = _a
+                    while getattr(_n, "kind", None) in (
+                        "zext", "trunc", "sext", "cast",
+                    ) and len(getattr(_n, "args", ()) or ()) == 1:
+                        _n = _n.args[0]
+                    if getattr(_n, "kind", None) in (
+                        "const", "const_unsigned",
+                    ):
+                        try:
+                            _cvals.append(int(_n.value))
+                        except (TypeError, ValueError):
+                            _cvals.append(None)
+                    else:
+                        _cvals.append(None)
+                if not (0 in _cvals and None in _cvals):
+                    return False
         split.flip_in_place_execute()
         self.blocks[1], self.blocks[2] = self.blocks[2], self.blocks[1]
         return True

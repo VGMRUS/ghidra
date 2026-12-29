@@ -10786,6 +10786,34 @@ class ArmArtifactsBuilder:
                 return make_op("slt" if signed else "ult", new_args, candidate.bits)
             return candidate
 
+        # `(x truncado/extendido) & m`: si la mascara cabe en el
+        # ancho mas estrecho de la cadena de conversiones, es
+        # `x & m` (el `tbnz` sobre w8 de collatz_steps se imprime
+        # `local_8 & 1`, sin el cast `(uint)` de la vista de 32 bits).
+        if op_is(node, "and") and len(args) == 2:
+            for _side, _other in ((0, 1), (1, 0)):
+                _mask = bool_inner(args[_other])
+                if _mask.kind not in ("const", "const_unsigned"):
+                    continue
+                _mval = int(_mask.value or 0)
+                if _mval <= 0:
+                    continue
+                _inner = args[_side]
+                _widths = [node.bits]
+                while (
+                    _inner.kind in ("trunc", "zext", "sext", "cast")
+                    and len(_inner.args or ()) == 1
+                ):
+                    _widths.append(_inner.args[0].bits or 0)
+                    _inner = _inner.args[0]
+                _widths = [w for w in _widths if w]
+                if len(_widths) < 2:
+                    continue
+                if _mval < (1 << min(_widths)):
+                    _new_args = list(args)
+                    _new_args[_side] = _inner
+                    return make_op("and", _new_args, node.bits)
+
         # RuleSub2Add + RuleEqual2Zero: (a - b) ==/!= 0 -> a ==/!= b.
         if (op_is(node, "eq") or op_is(node, "ne")) and len(args) == 2:
             for idx, other in ((0, 1), (1, 0)):
@@ -10821,6 +10849,51 @@ class ArmArtifactsBuilder:
                         return make_op(
                             node.value, (right, left.args[0]), node.bits
                         )
+        # Test de bit de signo (`tbnz`/`tbz` sobre el bit alto):
+        # `((x >> (w-1)) & 1) ==/!= 0/1` es `x </>= 0` con signo
+        # (signum -O0: `(param_1 >> 0x3f & 1) == 0` se pliega a
+        # `param_1 >= 0`; el volteo de rama imprime `param_1 < 0`).
+        if (op_is(node, "eq") or op_is(node, "ne")) and len(args) == 2:
+            for _tidx, _cidx in ((0, 1), (1, 0)):
+                _cnode = bool_inner(args[_cidx])
+                if _cnode.kind not in ("const", "const_unsigned"):
+                    continue
+                _cval = int(_cnode.value or 0)
+                if _cval not in (0, 1):
+                    continue
+                _and = bool_inner(args[_tidx])
+                if not (op_is(_and, "and") and len(_and.args or ()) == 2):
+                    continue
+                _done = False
+                for _sh, _mask in (
+                    (_and.args[0], _and.args[1]),
+                    (_and.args[1], _and.args[0]),
+                ):
+                    _maskn = bool_inner(_mask)
+                    if (
+                        _maskn.kind not in ("const", "const_unsigned")
+                        or int(_maskn.value or 0) != 1
+                    ):
+                        continue
+                    _shn = bool_inner(_sh)
+                    if not (
+                        _shn.value in ("lshr", "ashr")
+                        and len(_shn.args or ()) == 2
+                    ):
+                        continue
+                    _x = _shn.args[0]
+                    _amt = bool_inner(_shn.args[1])
+                    if _amt.kind not in ("const", "const_unsigned"):
+                        continue
+                    _w = _x.bits or _shn.bits
+                    if not _w or int(_amt.value or 0) != _w - 1:
+                        continue
+                    _negative = (_cval == 0) == (node.value == "ne")
+                    return make_op(
+                        "slt" if _negative else "sge",
+                        (_x, _Expr("const", 0, (), _w)),
+                        node.bits,
+                    )
         # RuleBoolNegate: !(cmp) -> flipped cmp (operand swap when needed).
         if op_is(node, "boolnot") and len(args) == 1:
             inner = bool_inner(args[0])
