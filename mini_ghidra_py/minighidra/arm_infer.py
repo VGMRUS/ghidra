@@ -1816,6 +1816,12 @@ def _integer_register_parameters(
                 pointee = _pointer_pointee_type(
                     ssa, value_ids, ssa_users, direct_load
                 )
+                if pointee == "byte" and getattr(convention, "name", None) == "arm64_win":
+                    # El tipo de 1 byte por defecto del gestor win64 es
+                    # `char` (`char *param_1` en strchr2/strlen2 PE);
+                    # el gcc usa `byte`.  Sin evidencia de signo ambos
+                    # gestores difieren en el nombre por defecto.
+                    pointee = "char"
                 if pointee is not None and pointee.endswith("[16]"):
                     # Puntero a array ya completo (`undefined1 (*)[16]`):
                     # no lleva el ` *` de pointee escalar.
