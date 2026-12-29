@@ -2475,12 +2475,122 @@ class DocumentBuilder:
             ),
         )
 
+    def _synthesize_slot_loop_phis(self) -> None:
+        """Sintetiza el MULTIEQUAL de una variable de bucle derramada.
+
+        En -O0 la variable del bucle vive en un slot de stack: el
+        inicializador es un assign en el predecesor de entrada y el
+        iterate un assign al final del tail, sin statement phi en la
+        cabeza (`local_20 = 0; while (local_20 < param_3) { ...;
+        local_20 = local_20 + 1; }` en memcpy_fwd).  Ghidra recupera
+        el `for` desde el phi del bucle; aqui se mueve el par
+        init/iterate a un phi sintetico en la cabeza para que la ruta
+        phi de `_for_loop_form` imprima el inicializador en el header.
+        Solo si no hay phi previo para la variable, el iterate es el
+        ultimo statement del tail y el predecesor init esta fuera del
+        cuerpo (inalcanzable desde los destinos del branch sin pasar
+        por la cabeza: descarta do-while).
+        """
+
+        def var_names(node, acc):
+            if node is None:
+                return acc
+            if node.kind == "var" and node.name:
+                acc.add(node.name)
+            if node.kind == "opaque" and node.text:
+                acc.update(re.findall(r"[A-Za-z_]\w*", node.text))
+            for arg in node.args or ():
+                var_names(arg, acc)
+            return acc
+
+        blocks = list(self.artifacts.blocks or ())
+        succ: dict[int, tuple[int, ...]] = {
+            b.start: tuple(b.successors or ()) for b in blocks
+        }
+        preds: dict[int, list[int]] = {}
+        for start, targets in succ.items():
+            for target in targets:
+                preds.setdefault(target, []).append(start)
+        for head, term in list(self._terminators.items()):
+            if term.kind not in ("cbranch", "cbranch_indirect"):
+                continue
+            if term.condition is None:
+                continue
+            cond_vars = var_names(term.condition, set())
+            body_targets = {
+                t
+                for t in (
+                    (term.true_target, term.fallthrough, *(term.targets or ()))
+                )
+                if t is not None
+            }
+            # Alcanzable desde el cuerpo sin atravesar la cabeza.
+            reachable: set[int] = set()
+            stack = [t for t in body_targets if t != head]
+            while stack:
+                current = stack.pop()
+                if current in reachable or current == head:
+                    continue
+                reachable.add(current)
+                stack.extend(succ.get(current, ()))
+            for var in sorted(cond_vars):
+                head_stmts = self._statements.get(head, [])
+                if any(
+                    st.kind == "phi" and st.out_name == var for st in head_stmts
+                ):
+                    continue
+                iterates = []
+                inits = []
+                for pred in preds.get(head, []):
+                    if pred == head:
+                        continue
+                    stmts = self._statements.get(pred, [])
+                    for index, stmt in enumerate(stmts):
+                        if (
+                            stmt.kind != "assign"
+                            or stmt.out_name != var
+                            or stmt.expression is None
+                        ):
+                            continue
+                        if var in var_names(stmt.expression, set()):
+                            if index == len(stmts) - 1:
+                                iterates.append((pred, stmt))
+                        else:
+                            inits.append((pred, stmt))
+                if len(iterates) != 1 or len(inits) != 1:
+                    continue
+                tail_pred, iterate_stmt = iterates[0]
+                init_pred, init_stmt = inits[0]
+                if tail_pred == init_pred or init_pred in reachable:
+                    continue
+                if tail_pred not in reachable and body_targets != {head}:
+                    continue
+                self._statements[tail_pred] = [
+                    st
+                    for st in self._statements.get(tail_pred, [])
+                    if st is not iterate_stmt
+                ]
+                self._statements[init_pred] = [
+                    st
+                    for st in self._statements.get(init_pred, [])
+                    if st is not init_stmt
+                ]
+                phi = PrintStatement(
+                    kind="phi",
+                    op=init_stmt.op,
+                    out_symbol=iterate_stmt.out_symbol or init_stmt.out_symbol,
+                    out_name=var,
+                    values=(init_stmt.expression, iterate_stmt.expression),
+                )
+                self._statements[head] = [phi, *self._statements.get(head, [])]
+
     # -- document --------------------------------------------------------
     def build(self) -> PrintableFunction:
         prototype = self.build_prototype()
         locals_ = self.build_locals()
         self.build_statements()
         self.build_terminators()
+        self._synthesize_slot_loop_phis()
         comments, labels = self.build_comments()
         function = self.artifacts.function
         return PrintableFunction(
