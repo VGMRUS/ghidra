@@ -550,6 +550,17 @@ def infer_arm_signature(
                 and _val.storage.offset in _arg_offsets
                 for _val in _probe.values
             )
+            if not _informative and not _probe.return_sites:
+                # Cuerpo de tail-branch puro (`b` sin RETURN): la
+                # inferencia generica decide (void si el destino es la
+                # propia funcion: `__aeabi_idiv` -> `void(void)` en
+                # Ghidra); la tabla daria la firma canonica falsa.
+                _informative = any(
+                    _op.opcode == "BRANCH"
+                    and _op.inputs
+                    and _op.inputs[0].kind == "address"
+                    for _op in _probe.operations
+                )
             if ssa is None:
                 ssa = _probe
         if not _informative:
