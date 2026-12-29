@@ -4877,6 +4877,61 @@ def _infer_return_type(
             # devuelto es el del store (`str w0,[sp,#8]; ldr x0,[sp,#8];
             # ret` -> `undefined4 fn(undefined4 param_1)`, verdad
             # Ghidra 12.2).
+            def _stored_is_computed(_vid, _seen):
+                if _vid in _seen:
+                    return False
+                _seen.add(_vid)
+                _val = ssa.value(_vid)
+                if _val is not None and _val.source is not None:
+                    return _stored_is_computed(_val.source, _seen)
+                if _val is not None and _val.kind == "phi":
+                    return any(
+                        _stored_is_computed(_inc, _seen)
+                        for _blk, _inc in (_val.incoming or ())
+                        if _inc is not None
+                    )
+                _nd = defs_by_output.get(_vid)
+                if _nd is None:
+                    return False
+                if _nd.opcode in {"COPY", "SUBPIECE", "INT_ZEXT", "INT_SEXT"}:
+                    return any(
+                        _stored_is_computed(_iv, _seen)
+                        for _inp in (_nd.inputs or ())
+                        for _iv in (_inp.values or ())
+                    )
+                if _nd.opcode == "LOAD":
+                    # Transitivo por slots de pila: el valor puede
+                    # venir de otro slot (`str result,[sp,#-32];
+                    # ldr x0,[sp,#-32]; str x0,[sp,#-16]; ldr x0,
+                    # [sp,#-16]` en fib -O0): se sigue cualquier STORE
+                    # computado al mismo slot (el _seen de valores
+                    # corta los ciclos slot->slot).
+                    _sp = registers.get("sp") if registers else None
+                    if _sp is None:
+                        return False
+                    _key = _slot_load_key(ssa, _nd, defs_by_output, _sp)
+                    if _key is None:
+                        return False
+                    for _op in ssa.operations:
+                        if (
+                            _op.opcode != "STORE"
+                            or _op.memory_write_value is None
+                        ):
+                            continue
+                        _sk = _slot_store_key(
+                            ssa, _op, defs_by_output, _sp
+                        )
+                        if _sk is None or _sk[0] != _key[0]:
+                            continue
+                        if any(
+                            _stored_is_computed(_sv, _seen)
+                            for _sv in _op.memory_write_value.values
+                        ):
+                            return True
+                    return False
+                return True
+
+            _stored_computed = False
             if registers is not None and registers.get("sp") is not None:
                 sp_span = registers["sp"]
                 for value_id in semantic_ids:
@@ -4897,9 +4952,71 @@ def _infer_return_type(
                     if 0 < store_width < load_width:
                         evidence.add("return-value-stored-load")
                         return f"undefined{store_width}", confidence, evidence
-            if width in (1, 2, 4):
-                return f"undefined{width}", confidence, evidence
-            return f"undefined{8 if primary.startswith('x') else 4}", confidence, evidence
+                    # -O0: el valor devuelto se calculo, se almaceno en
+                    # un slot de pila y se recargo para el RETURN
+                    # (`add ...; str x0,[sp,#8]; ldr x0,[sp,#8]`): si el
+                    # store alcanzable lleva un valor computado, el
+                    # retorno se tipa como ese valor en el flujo normal
+                    # (`long` en fib/absdiff/arrsum -O0, como en -O2,
+                    # via memoria SSA de Ghidra).  Sin store computado
+                    # (early_ret LE: carga del parametro puntero) queda
+                    # el undefinedN de abajo.
+                    if store.memory_write_value is not None and any(
+                        _stored_is_computed(_sv, set())
+                        for _sv in store.memory_write_value.values
+                    ):
+                        _stored_computed = True
+                        break
+            if (
+                not _stored_computed
+                and registers is not None
+                and registers.get("sp") is not None
+            ):
+                # -O0 con bucles: el store alcanzable en orden plano no
+                # existe (el backward-walk de _reaching_store_ssa se
+                # corta en el salto del bucle), pero el slot de pila del
+                # LOAD de retorno solo lo escribe el cuerpo: cualquier
+                # STORE al mismo slot sp+off con valor computado tipa
+                # el retorno (fib -O0: el resultado se almacena en el
+                # bucle y se recarga tras salir; Ghidra lo tipa `long`
+                # via su memoria SSA con phis).  Sin store computado al
+                # slot (early_ret LE: la carga es del parametro
+                # puntero, sin slot) queda el undefinedN de abajo.
+                _sp_span = registers["sp"]
+                for value_id in semantic_ids:
+                    _node = defs_by_output.get(value_id)
+                    if _node is None or _node.opcode != "LOAD":
+                        continue
+                    _key = _slot_load_key(
+                        ssa, _node, defs_by_output, _sp_span
+                    )
+                    if _key is None:
+                        continue
+                    _off = _key[0]
+                    for _op in ssa.operations:
+                        if (
+                            _op.opcode != "STORE"
+                            or _op.memory_write_value is None
+                        ):
+                            continue
+                        _skey = _slot_store_key(
+                            ssa, _op, defs_by_output, _sp_span
+                        )
+                        if _skey is None or _skey[0] != _off:
+                            continue
+                        if any(
+                            _stored_is_computed(_sv, set())
+                            for _sv in _op.memory_write_value.values
+                        ):
+                            _stored_computed = True
+                            break
+                    if _stored_computed:
+                        break
+            if not _stored_computed:
+                if width in (1, 2, 4):
+                    return f"undefined{width}", confidence, evidence
+                return f"undefined{8 if primary.startswith('x') else 4}", confidence, evidence
+            evidence.add("return-value-stored-computed")
         # El ancho semantico del valor devuelto manda sobre el del registro.
         # Para un phi de bucle, el ancho sale de sus valores incoming (verdad
         # Ghidra 12.2: `int tb_loop(undefined8 param_1,int param_2)`).
