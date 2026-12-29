@@ -13926,8 +13926,15 @@ class ArmArtifactsBuilder:
             # si ninguna linea del chunk lee un slot escrito en el mismo
             # chunk y todas las lineas son stores a `local_<offset>`.
             if position == 0 and len(block_lines) > 1:
+                # Orden de programa, pero el spill del parametro
+                # (`local_N = param_1;`, STORE cuyo valor es el input
+                # del parametro) se imprime tras los demas inits:
+                # `local_10 = 0; local_8 = param_1;` (collatz_steps) y
+                # `local_10 = 0; local_18 = 1; local_4 = param_1;`
+                # (fib), ambos -O0. Sin dependencias entre las lineas
+                # (ningun RHS lee un slot escrito en el chunk).
                 _off_re = re.compile(r"^(local_([0-9a-fA-F]+)) = ")
-                _offs = []
+                _names = []
                 _reok = True
                 for _ln in block_lines:
                     _txt = _ln.split("*/ ", 1)[-1] if "*/ " in _ln else _ln
@@ -13935,19 +13942,30 @@ class ArmArtifactsBuilder:
                     if _m is None:
                         _reok = False
                         break
-                    _offs.append(-int(_m.group(2), 16))
-                if _reok and _offs != sorted(_offs):
-                    _names = {f"local_{-o:x}" for o in _offs}
-                    _dep = False
+                    _names.append(_m.group(1))
+                if _reok:
+                    _param_names = {
+                        _pp.name for _pp in self.signature.parameters
+                    }
+                    _demoted = []
+                    _kept = []
                     for _ln in block_lines:
                         _txt = _ln.split("*/ ", 1)[-1] if "*/ " in _ln else _ln
-                        _rhs = _txt.split(" = ", 1)[-1]
-                        for _nm in _names:
-                            if re.search(rf"\b{re.escape(_nm)}\b", _rhs):
-                                _dep = True
-                    if not _dep:
-                        _pairs = sorted(zip(_offs, block_lines), key=lambda _x: _x[0])
-                        block_lines = [_l for _o, _l in _pairs]
+                        _rhs = _txt.split(" = ", 1)[-1].rstrip(";").strip()
+                        if _rhs in _param_names:
+                            _demoted.append(_ln)
+                        else:
+                            _kept.append(_ln)
+                    if _demoted and _kept:
+                        _dep = False
+                        for _ln in block_lines:
+                            _txt = _ln.split("*/ ", 1)[-1] if "*/ " in _ln else _ln
+                            _rhs = _txt.split(" = ", 1)[-1]
+                            for _nm in _names:
+                                if re.search(rf"\b{re.escape(_nm)}\b", _rhs):
+                                    _dep = True
+                        if not _dep:
+                            block_lines = _kept + _demoted
             body.extend(block_lines)
             self._block_terminator(ssa_blocks, body, block_starts, next_start)
             statements_by_block[start] = [
