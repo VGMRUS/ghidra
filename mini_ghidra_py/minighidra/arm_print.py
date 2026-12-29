@@ -937,6 +937,8 @@ class ArmArtifactsBuilder:
                         self._uses.setdefault(value_id, []).append(operation)
         self._stack_uses: dict[tuple[int, int], str] = {}
         self._stack_var_types: dict[str, str] = {}
+        self._slot_store_values: dict[str, list[tuple[int, tuple]]] = {}
+        self._slot_unresolved: set[str] = set()
         self._collect_stack_slots()
         self._collect_dead_slot_stores()
         self._phis = [
@@ -947,6 +949,7 @@ class ArmArtifactsBuilder:
         for phi in self._phis:
             for _block_id, value_id in phi.incoming:
                 self._uses.setdefault(value_id, []).append(phi)
+        self._refine_slot_types_from_stores()
         self._dropped_statements: set[int] = set()
         self._condensed_chain: set[int] = set()
         for block in self.ssa.blocks:
@@ -1099,6 +1102,7 @@ class ArmArtifactsBuilder:
         """
         # (offset neto, ancho, load_output|None, store_info|None)
         accesses: list[tuple[int, int, int | None, tuple | None]] = []
+        store_value_accesses: list[tuple[int, int, tuple]] = []
         load_outputs: dict[int, list[int]] = {}
         self._unaff_store_indexes: set[int] = set()
         self._stack_loaded_names: set[str] = set()
@@ -1167,6 +1171,11 @@ class ArmArtifactsBuilder:
                 width = (operation.memory_write_bits or 0) // 8
                 if traced is not None and width > 0:
                     offset, adjusted = traced
+                    _mwv = getattr(operation, "memory_write_value", None)
+                    if _mwv is not None and getattr(_mwv, "values", None):
+                        store_value_accesses.append(
+                            (offset, width, tuple(_mwv.values))
+                        )
                     store_info = None
                     if adjusted and operation.memory_write_value is not None:
                         reg = self._trace_input_register(
@@ -1218,6 +1227,16 @@ class ArmArtifactsBuilder:
                     self._unaff_store_indexes.add(op_index)
                     break
             self._stack_var_types[var_name] = f"undefined{var_bytes}"
+            self._slot_store_values[var_name] = [
+                (w, vids)
+                for off, w, vids in store_value_accesses
+                if (
+                    (off & ~(slot_bytes - 1))
+                    if (off >= 0 and off not in unaff_offsets and slot_bytes > 1)
+                    else off
+                ) == slot
+                and w == var_bytes
+            ]
             # Tipo declarado resuelto por uso (misma DataTypeAnalysis que
             # el pointee de parametro): comparacion o sext -> signo del
             # ancho (`char in_stack_...`); zext+aritmetica -> `byte`/
@@ -1238,6 +1257,8 @@ class ArmArtifactsBuilder:
                 resolved = self._resolve_slot_type(loads, var_bytes, frame=is_frame)
                 if resolved is not None:
                     self._stack_var_types[var_name] = resolved
+            if self._stack_var_types[var_name].startswith("undefined"):
+                self._slot_unresolved.add(var_name)
             for off, width, out, _s in slot_accesses:
                 if off == slot and width == var_bytes:
                     use = var_name
@@ -1306,6 +1327,118 @@ class ArmArtifactsBuilder:
                 continue
             return None
         return None
+
+    def _refine_slot_types_from_stores(self) -> None:
+        """Tipo con signo de un slot sin resolver por sus cargas cuando
+        todos sus STOREs son aritmetica sobre parametros con signo
+        (cadena de spills con SIGNO: el local de retorno de nested_if
+        recibe `param_3 + 3`; Ghidra lo declara `long`, MINI
+        `undefined8`).  Solo slots cuyo tipo quedo `undefinedN`."""
+        signed_names = {1: "char", 2: "short", 4: "int", 8: "long"}
+        arith = {
+            "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "INT_2COMP",
+            "INT_AND", "INT_OR", "INT_XOR", "INT_LEFT", "INT_RIGHT",
+            "INT_SRIGHT", "INT_DIV", "INT_SDIV", "INT_REM", "INT_SREM",
+        }
+
+        def input_signedness(vid):
+            value = self.ssa.value(vid)
+            if (
+                value is None
+                or value.kind != "input"
+                or value.storage is None
+                or value.storage.space != "register"
+            ):
+                return "other"
+            mapping = getattr(self.renderer, "byte_register", {}).get(
+                value.storage.offset
+            )
+            if not mapping:
+                return "other"
+            register = mapping[0]
+            for parameter in self.signature.parameters:
+                for location in parameter.locations:
+                    if location.register == register:
+                        tname = parameter.type_name or ""
+                        if "*" in tname:
+                            return "other"
+                        if tname in signed_names.values():
+                            return "signed"
+                        if tname in {
+                            "uint", "ulong", "ushort", "uchar", "byte",
+                        } or tname.startswith("uint"):
+                            return "unsigned"
+                        return "other"
+            return "other"
+
+        def walk(vid, seen, terms, state):
+            if vid in seen:
+                return
+            seen.add(vid)
+            value = self.ssa.value(vid)
+            if (
+                value is not None
+                and value.kind in ("slice", "snapshot")
+                and value.source is not None
+            ):
+                walk(value.source, seen, terms, state)
+                return
+            operation = self._defs.get(vid)
+            if operation is None:
+                if value is not None and value.kind == "constant":
+                    return
+                terms.add(input_signedness(vid) if value is not None and value.kind == "input" else "other")
+                return
+            if operation.opcode == "COPY":
+                for operand in operation.inputs or ():
+                    for sub in operand.values or ():
+                        walk(sub, seen, terms, state)
+                return
+            if operation.opcode == "LOAD":
+                store = self._reaching_slot_store(operation)
+                if store is not None and getattr(store, "memory_write_value", None):
+                    walk(store.memory_write_value.values[0], seen, terms, state)
+                else:
+                    terms.add("other")
+                return
+            if operation.opcode in arith:
+                state["arith"] = True
+                for operand in operation.inputs or ():
+                    if operand.kind == "constant":
+                        continue
+                    for sub in operand.values or ():
+                        walk(sub, seen, terms, state)
+                return
+            if operation.opcode in {"INT_ZEXT", "INT_SEXT"}:
+                for operand in operation.inputs or ():
+                    for sub in operand.values or ():
+                        walk(sub, seen, terms, state)
+                return
+            terms.add("other")
+
+        for var_name in sorted(self._slot_unresolved):
+            current = self._stack_var_types.get(var_name, "")
+            if not current.startswith("undefined"):
+                continue
+            try:
+                var_bytes = int(current[len("undefined"):])
+            except ValueError:
+                continue
+            if var_bytes not in signed_names:
+                continue
+            stores = self._slot_store_values.get(var_name) or []
+            if not stores:
+                continue
+            ok = True
+            for _w, vids in stores:
+                terms: set[str] = set()
+                state = {"arith": False}
+                walk(vids[0], set(), terms, state)
+                if not state["arith"] or not terms or terms != {"signed"}:
+                    ok = False
+                    break
+            if ok:
+                self._stack_var_types[var_name] = signed_names[var_bytes]
 
     def _resolve_slot_type(
         self, load_outputs, var_bytes: int, *, frame: bool = False
