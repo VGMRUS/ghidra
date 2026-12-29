@@ -1497,12 +1497,25 @@ class ExpressionConverter:
             # el tipo destino viaja en `value`.  Sin esta rama el nodo
             # caia a opaco como `unknown_expr_cast`.
             operand = self.convert(args[0], op) if args else None
-            return PrintExpr(
+            node = PrintExpr(
                 kind="cast",
                 args=(operand,) if operand is not None else (),
                 ctype=self.resolver.from_spec(str(value)),
                 **common,
             )
+            if args and (getattr(args[0], "bits", 0) or 0) not in (
+                8,
+                16,
+                32,
+                64,
+                128,
+            ):
+                # Cast explicito sobre un subarbol de ancho no
+                # estandar (p. ej. el AND de 48 bits de las formas
+                # CONCAT24 de u16sum): el backend lo materializa
+                # siempre, no pasa por castStandard.
+                node.force_cast = True
+            return node
         if kind == "load":
             pointer = self.convert(args[0], op) if args else None
             load_bits = bits or self.bits
@@ -1910,6 +1923,28 @@ class ExpressionConverter:
                     op,
                     bits=_total,
                 )
+            if self.undefined_loads and len(args) == 2:
+                # Concat de 48 bits (mitad `ushort` sobre pieza de
+                # 4 bytes) de los acumuladores `ushll` de ARM:
+                # TypeOpPiece la imprime como llamada CONCAT24
+                # (verdad Ghidra 12.2 en u16sum), no como or-tree.
+                _hi48, _lo48 = args
+                if (
+                    (getattr(_hi48, "bits", 0) or 0) == 16
+                    and int(getattr(expr, "value", 0) or 0) == 32
+                    and (getattr(_lo48, "bits", 0) or 0) == 32
+                    and (getattr(expr, "bits", 0) or 0) == 48
+                ):
+                    return self._func(
+                        "CONCAT24",
+                        (
+                            self.convert(_hi48, op),
+                            self.convert(_lo48, op),
+                        ),
+                        self.resolver.from_spec("undefined6"),
+                        op,
+                        bits=48,
+                    )
             # CPUI_PIECE: the backend widens the high part and ors the low part
             # in; both operands become real tokens instead of one opaque blob.
             converted = tuple(self.convert(arg, op) for arg in args)

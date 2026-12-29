@@ -305,6 +305,7 @@ class TypeDatabase:
         add("short signed int", TypeKind.INTEGER, 2, signed=True)
         add("unsigned short", TypeKind.INTEGER, 2, signed=False)
         add("unsigned short int", TypeKind.INTEGER, 2, signed=False)
+        add("ushort", TypeKind.INTEGER, 2, signed=False)
         int_size = 2 if self.bits == 16 else 4
         add("int", TypeKind.INTEGER, int_size, signed=True)
         add("signed", TypeKind.INTEGER, int_size, signed=True)
