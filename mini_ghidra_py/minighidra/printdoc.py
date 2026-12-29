@@ -1496,6 +1496,22 @@ class ExpressionConverter:
                 # absorbido ya no imprime cast propio (verdad 12.2
                 # sobre loadfields, opPtrsub con print_load_value).
                 ext_ctype = operand.ctype
+            if (
+                kind == "zext"
+                and operand is not None
+                and operand.kind == "zext"
+                and operand.args
+            ):
+                # castStandard: zext(zext(x)) colapsa al cast exterior
+                # (`(ulong)*(ushort *)...` en u16sum -O0, sin la torre
+                # `(ulong)(uint)(uint)` de los snapshots intermedios).
+                import copy as _copy
+
+                collapsed = _copy.copy(operand)
+                collapsed.bits = ext_bits
+                collapsed.ctype = ext_ctype
+                collapsed.op = op
+                return collapsed
             return PrintExpr(
                 kind=kind,
                 args=(operand,) if operand is not None else (),
