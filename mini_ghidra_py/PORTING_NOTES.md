@@ -3357,3 +3357,11 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   discriminador ZEXT-de-widening), signo de retorno `fib`, arrays
   `arrsum`/`dotp`, PE (retorno ancho fantasma `call_ext`, tipos puntero),
   cuerpos -O0, formateador x86 (cuello en binarios reales).
+- Censo final re-ejecutado al cierre (HEAD `cc2dc8c9`, 26 s, corpus sin
+  libz): LE -O2 47/47, -O3 47/47, -Os 1/3, -O0 8/47 (sig 12/47),
+  BE 39/47 (sig 47/47), PE 24/47 (sig 34/47), ARM32 9/68 (sig 26/68,
+  body 13/68), Thumb 8/68 (sig 27/68, body 11/68).
+- Hallazgo de cierre: `run_cmp` sobre libz.so.1 x86 no termina en
+  900 s (el `Analyzer` del corpus es rapido en las 8 variantes, <1 s
+  cada una); el cuello esta en el analisis/formateo x86 de alguna
+  funcion real. Pendiente: timeout por funcion en el censo x86.
