@@ -6010,6 +6010,21 @@ class ArmArtifactsBuilder:
             forwarded = self._forwarded_store_operand(operation, bits)
             if forwarded is not None:
                 return forwarded
+            _slot_key = self._load_slot_key(operation)
+            if _slot_key is not None:
+                # Carga de slot sin store unico alcanzante (variable de
+                # bucle derramada en -O0): es la variable del slot, no un
+                # deref de `entry_sp`.  En raiz ya lo resuelven
+                # `_render_expr`/el conversor, pero anidada en una
+                # direccion (`param_1 + *(entry_sp - 0x20)` en
+                # memcpy_fwd) caia al render legacy sin nombrar.
+                _use = self._stack_uses.get(_slot_key)
+                if (
+                    _use is not None
+                    and "." not in _use
+                    and _use in getattr(self, "_stack_loaded_names", set())
+                ):
+                    return _Expr("var", _use, (), bits)
             address = self._backedge_var_expr(inputs[-1])
             if address is None:
                 address = self._operand_expr(inputs[-1], self.bits)
