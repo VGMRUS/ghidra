@@ -1471,6 +1471,17 @@ def _integer_register_parameters(
                     for operand in operation.inputs:
                         phi_incoming_ids.update(operand.values)
 
+            # Snapshots de argumentos de llamada: una recarga cuyo
+            # valor (o slice) solo alimenta el snapshot de un CALL no
+            # tiene usuarios formales, pero esta viva (call_ext -O0:
+            # `str x0,[sp]; ldr x0,[sp]; bl ext_fn` tipa el parametro).
+            call_snapshot_ids: set[int] = set()
+            for operation in ssa.operations:
+                for _snap_name, _snap_vals in (
+                    operation.call_argument_values or ()
+                ):
+                    call_snapshot_ids.update(_snap_vals)
+
             return_register_ids: set[int] = set()
             if slots:
                 for site in ssa.return_sites:
@@ -1491,6 +1502,7 @@ def _integer_register_parameters(
                     if (
                         current in phi_incoming_ids
                         or current in return_register_ids
+                        or current in call_snapshot_ids
                     ):
                         return True
                     for user in ssa_users.get(current, ()):
