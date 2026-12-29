@@ -1390,7 +1390,12 @@ def _integer_register_parameters(
                 width = 4
             else:
                 width = slot_bytes
-            unsigned = _value_is_unsigned(ssa, value_ids, defs_by_output)
+            unsigned = _value_is_unsigned(
+                ssa,
+                value_ids,
+                defs_by_output,
+                compare_precedence=_sign_compare_precedence(convention),
+            )
             slot_type = _signed_type_name(width, not unsigned)
             if width >= 8 and ssa is not None and value_ids:
                 # Estrechado a la primera lectura semantica: si el primer
@@ -1435,7 +1440,12 @@ def _integer_register_parameters(
                 # `undefined8` (clz2: `long clz2(undefined8 param_1)`).
                 slot_type = f"undefined{width}"
             folded_unsigned = (
-                _value_is_unsigned(ssa, forwarded_ids, defs_by_output)
+                _value_is_unsigned(
+                    ssa,
+                    forwarded_ids,
+                    defs_by_output,
+                    compare_precedence=_sign_compare_precedence(convention),
+                )
                 if forwarded_ids
                 else unsigned
             )
@@ -2638,11 +2648,20 @@ def _signed_type_name(width_bytes: int, signed: bool) -> str:
     return table.get(width_bytes, "long" if width_bytes > 4 else "int")
 
 
+def _sign_compare_precedence(convention) -> bool:
+    """La precedencia de signo ante compares (subs ARM32) solo aplica
+    en 32 bits: en AArch64 el SLESS hermano del cmp no manda sobre el
+    LESS semantico (`arrmax`: param_2 sigue `ulong`)."""
+    name = str(getattr(convention, "name", "") or "")
+    return not name.startswith(("aapcs64", "arm64"))
+
+
 def _value_is_unsigned(
     ssa: SSAFunction,
     value_ids: set[int],
     defs_by_output,
     excluded_ops: set[int] | None = None,
+    compare_precedence: bool = False,
 ) -> bool:
     """Ghidra's DataTypeAnalysis: un valor es sin signo si alguno de los ops
     que lo consumen tiene metatypeIn=TYPE_UINT, o si el op que lo produce
@@ -2687,18 +2706,63 @@ def _value_is_unsigned(
             if out_id not in check_ids:
                 check_ids.add(out_id)
                 frontier.append(out_id)
-    if _user_opcodes(ssa, value_ids, excluded_ops=excluded_ops).intersection(
-        _UINT_INPUT_OPCODES - {"INT_ZEXT"}
-    ):
-        return True
-    # El ensanchado del propio valor del bucle (INT_ZEXT w->x para un
-    # cmp con signo, fib) no tipa uint a traves del phi: solo cuentan
-    # los consumidores uint directos de la salida del phi.
-    extra_ids = check_ids - set(value_ids)
-    if extra_ids and _user_opcodes(
-        ssa, extra_ids, excluded_ops=excluded_ops
-    ).intersection(_UINT_INPUT_OPCODES - {"INT_ZEXT"}):
-        return True
+    # Precedencia de signo: SLEIGH ARM emite CARRY/LESS junto al
+    # SLESS del mismo `subs; bge`, y el SLESS consume valores derivados
+    # (la resta del cmp, el phi del bucle), no el parametro directo.
+    # Si la unica evidencia uint es de compares y algun derivado
+    # cercano se compara con signo, el valor es con signo
+    # (fib/absdiff ARM32: `int`, no `uint`). La evidencia uint de
+    # datos (AND/RIGHT/DIV/...) sigue mandando, y el ensanchado del
+    # propio valor del bucle (INT_ZEXT w->x) no cuenta (fib).
+    def _has_signed_compare_evidence() -> bool:
+        users_map = _value_users(ssa)
+        reached: set[int] = set(check_ids)
+        frontier = list(check_ids)
+        for _depth in range(3):
+            nxt: list[int] = []
+            for vid in frontier:
+                for user in users_map.get(vid, ()):
+                    if isinstance(user, int):
+                        continue
+                    if isinstance(user, SSAOperation) and user.opcode in {
+                        "COPY",
+                        "INT_ADD",
+                        "INT_SUB",
+                        "INT_NEGATE",
+                    }:
+                        out = user.output_value
+                        if out is not None and out not in reached:
+                            reached.add(out)
+                            nxt.append(out)
+                    elif hasattr(user, "identifier") and hasattr(user, "source"):
+                        # slice del valor derivado: sus usuarios son los
+                        # del propio valor
+                        if user.identifier not in reached:
+                            reached.add(user.identifier)
+                            nxt.append(user.identifier)
+            frontier = nxt
+            if not frontier:
+                break
+        return bool(
+            _user_opcodes(ssa, reached, excluded_ops=excluded_ops)
+            & {"INT_SLESS", "INT_SLESSEQUAL"}
+        )
+
+    _direct_ops = _user_opcodes(ssa, value_ids, excluded_ops=excluded_ops)
+    _extra_ids = check_ids - set(value_ids)
+    _extra_ops = (
+        _user_opcodes(ssa, _extra_ids, excluded_ops=excluded_ops)
+        if _extra_ids
+        else set()
+    )
+    _uint_ops = (_direct_ops | _extra_ops) & (_UINT_INPUT_OPCODES - {"INT_ZEXT"})
+    if _uint_ops:
+        if not (
+            compare_precedence
+            and _uint_ops <= {"INT_CARRY", "INT_LESS", "INT_LESSEQUAL"}
+            and _has_signed_compare_evidence()
+        ):
+            return True
     # Igualdad contra un valor derivado de INT_ZEXT: la union de
     # varnodes propaga el signo del otro operando al parametro
     # (`cmp w1,w8` tras `ldrb`+zext -> `uint param_2` en strchr2).
@@ -3590,6 +3654,7 @@ def _infer_return_type(
             semantic_ids | widening_input_ids,
             defs_by_output,
             excluded_ops=widening_ops,
+            compare_precedence=_sign_compare_precedence(convention),
         )
         width = family_widths.get(_family_of(primary), 0)
         if width <= 0:
