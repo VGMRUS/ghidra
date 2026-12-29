@@ -4788,6 +4788,39 @@ def _infer_return_type(
             # aritmetica (fib/popcnt: ADD) el retorno es `int`.
             evidence.add("return-value-const-load-phi")
             return f"undefined{width}", confidence, evidence
+        # Retorno ensamblado por piezas (`(a<<32)|b`): Ghidra lo
+        # simplifica a CONCAT44/CONCAT22 y tipa `undefinedN` (mkpair
+        # PE: `return CONCAT44(param_1 + 1,param_1)` -> `undefined8`);
+        # el mini ve la cadena INT_OR/INT_LEFT/INT_ZEXT/COPY a ancho
+        # completo sin aritmetica a ese ancho.
+        if width >= 2 and semantic_ids and not any(
+            ssa.value(_vid) is not None and ssa.value(_vid).kind == "phi"
+            for _vid in semantic_ids
+        ):
+            _comp_ops: set[str] = set()
+            _comp_ok = True
+            _frontier = list(semantic_ids)
+            _seen_comp: set[int] = set()
+            while _frontier and _comp_ok:
+                _vid = _frontier.pop()
+                if _vid in _seen_comp:
+                    continue
+                _seen_comp.add(_vid)
+                _node = defs_by_output.get(_vid)
+                if _node is None or _node.output_value is None:
+                    continue
+                _out_val = ssa.value(_node.output_value)
+                if _out_val is None or (_out_val.size_bits or 0) != width * 8:
+                    continue
+                if _node.opcode not in {"COPY", "INT_ZEXT", "INT_LEFT", "INT_OR"}:
+                    _comp_ok = False
+                    break
+                _comp_ops.add(_node.opcode)
+                for _inp in _node.inputs or ():
+                    _frontier.extend(_inp.values)
+            if _comp_ok and "INT_OR" in _comp_ops:
+                evidence.add("return-value-piece-assembly")
+                return f"undefined{width}", confidence, evidence
         return _signed_type_name(width, not unsigned, convention), confidence, evidence
 
     if convention.floating_return_registers:
