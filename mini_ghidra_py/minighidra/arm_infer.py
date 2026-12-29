@@ -670,6 +670,9 @@ def infer_arm_signature(
         convention,
         extend_full_bank=bool(stack_specs) and convention.name != "aapcs_softfp",
         ssa=ssa,
+        forwarded_types=_forwarded_param_types(
+            analyzer, function, ssa, convention, _tail_depth
+        ),
     )
     parameter_specs.extend(
         _vector_register_parameters(
@@ -1138,6 +1141,53 @@ def _reaching_store_ssa(ssa, defs, sp_span, load_operation):
     return candidate
 
 
+def _forwarded_param_types(analyzer, function, ssa, convention, depth: int) -> dict[int, str]:
+    """Tipos adoptados para slots cuyo unico uso es fluir al snapshot
+    de argumentos de una llamada directa, solo bajo `arm64_win`.
+
+    En Ghidra, los prototipos que el analisis PE almacena en la DB
+    declaran parametros para las funciones definidas (`int __cdecl
+    sink2(int,int)`); al evaluar los pentries de entrada de la callee
+    en el CALL, los varnodes de entrada del caller quedan justificados
+    y tipados con el tipo del parametro de la callee.  Con callee
+    indefinida el slot muere (`int fwd2u(void)`), y en ELF/AAPCS64 los
+    prototipos almacenados no declaran parametros (`undefined
+    sink2(void)` en DB; sonda en vivo 12.2), asi que solo aplica en el
+    win64.  Verdad: `int call_ext(int param_1)` en PE frente a
+    `long call_ext(void)` en LE para el mismo cuerpo.
+    """
+    if convention.name != "arm64_win" or depth >= 2 or ssa is None:
+        return {}
+    slots = convention.argument_registers or ()
+    adopted: dict[int, str] = {}
+    for op in ssa.operations:
+        if op.opcode != "CALL" or not op.inputs:
+            continue
+        tgt = op.inputs[0]
+        if tgt.kind != "address" or not isinstance(tgt.address, int):
+            continue
+        if tgt.address == function.address:
+            continue
+        try:
+            callee = analyzer.function_at(tgt.address)
+        except Exception:
+            continue
+        if callee is None or callee.address == function.address:
+            continue
+        try:
+            csig = infer_arm_signature(analyzer, callee, _tail_depth=depth + 1)
+        except Exception:
+            continue
+        for param in csig.parameters:
+            for loc in param.locations:
+                if getattr(loc, "kind", None) != "register":
+                    continue
+                reg = getattr(loc, "register", None)
+                if reg in slots:
+                    adopted.setdefault(slots.index(reg), param.type_name)
+    return adopted
+
+
 def _integer_register_parameters(
     registers: dict[str, SleighVarnode],
     input_bytes: set[int],
@@ -1145,6 +1195,7 @@ def _integer_register_parameters(
     *,
     extend_full_bank: bool,
     ssa: SSAFunction | None = None,
+    forwarded_types: dict[int, str] | None = None,
 ) -> list[dict]:
     specs: list[dict] = []
     slots = convention.argument_registers
@@ -1409,6 +1460,7 @@ def _integer_register_parameters(
     # porque los snapshots por bloque no enlazan en el grafo con los
     # valores de entrada.  No reintentar sin reparar antes esos
     # enlaces entre bloques.)
+    rescued_slots: set[int] = set()
     if ssa is not None:
         for reg_index, register in enumerate(slots):
             if dead_only_flags.get(reg_index):
@@ -1443,6 +1495,13 @@ def _integer_register_parameters(
                     ):
                         has_real_use = True
                         break
+            if not has_real_use and forwarded_types and reg_index in forwarded_types:
+                # Unico uso: fluir a una llamada directa a funcion
+                # definida (win64).  El slot se conserva y adopta el
+                # tipo del parametro de la callee (`int call_ext(int)`
+                # en PE; en LE el mismo cuerpo cae a `void`).
+                has_real_use = True
+                rescued_slots.add(reg_index)
             if not has_real_use:
                 dead_only_flags[reg_index] = True
     last_kept_slot = max(
@@ -1783,6 +1842,8 @@ def _integer_register_parameters(
             # Ghidra lo tipa `code *` (verdad 12.2: `code *param_1`
             # en call_fp para `mov x8,x0; blr x8`).
             slot_type = "code *"
+        if index in rescued_slots and forwarded_types:
+            slot_type = forwarded_types[index]
         specs.append(
             {
                 "name": f"param_{index + 1}",
