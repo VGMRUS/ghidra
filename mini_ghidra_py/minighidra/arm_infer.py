@@ -1875,6 +1875,14 @@ def _integer_register_parameters(
                 # signo en ninguna aritmetica, Ghidra deja el parametro
                 # `undefined8` (clz2: `long clz2(undefined8 param_1)`).
                 slot_type = f"undefined{width}"
+            if (
+                users <= {"STORE"}
+                and forwarded_semantic
+                and forwarded_semantic <= {"LZCOUNT", "POPCOUNT", "INT_ZEXT"}
+            ):
+                # -O0: el conteo de bits consume la recarga del slot
+                # derramado, no el registro directo (clz2 -O0).
+                slot_type = f"undefined{width}"
             folded_unsigned = (
                 _value_is_unsigned(
                     ssa,
@@ -5571,6 +5579,25 @@ def _infer_return_type(
             if _comp_ok and "INT_OR" in _comp_ops and _piece_boundary:
                 evidence.add("return-value-piece-assembly")
                 return f"undefined{width}", confidence, evidence
+        if not any(
+            ssa.value(_vid) is not None and ssa.value(_vid).kind == "phi"
+            for _vid in semantic_ids
+        ):
+            # AND con constante 1 en la raiz del retorno: el valor es
+            # 0/1 y Ghidra lo tipa `bool` (atomic_cas -O0: recarga del
+            # byte de exito `and #1` antes del RETURN).
+            for _vid in semantic_ids:
+                _and_node = defs_by_output.get(_vid)
+                if (
+                    _and_node is not None
+                    and _and_node.opcode == "INT_AND"
+                    and any(
+                        _inp.kind == "constant" and _inp.constant == 1
+                        for _inp in (_and_node.inputs or ())
+                    )
+                ):
+                    evidence.add("return-value-and-one-bool")
+                    return "bool", confidence, evidence
         return _signed_type_name(width, not unsigned, convention), confidence, evidence
 
     if convention.floating_return_registers:
