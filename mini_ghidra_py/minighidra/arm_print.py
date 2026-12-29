@@ -1470,7 +1470,34 @@ class ArmArtifactsBuilder:
             # El slot unaff_* se lee como la variable salvada, no como el
             # registro: `return unaff_x30;`, no `return x30_in;`.
             return None
-        return self._operand_expr(store.memory_write_value, bits)
+        forwarded = self._operand_expr(store.memory_write_value, bits)
+        load_bits = 0
+        if load_operation.output_value is not None:
+            load_value = self.ssa.value(load_operation.output_value)
+            load_bits = (load_value.size_bits or 0) if load_value else 0
+        store_bits = store.memory_write_value.size_bits or 0
+        if (
+            forwarded is not None
+            and forwarded.kind == "trunc"
+            and forwarded.args
+            and load_bits
+            and load_bits <= 16
+            and store_bits > load_bits
+        ):
+            # Recarga estrecha (1-2 bytes) de un valor ancho almacenado
+            # (`ldrb` del slot de un `str w`): el trunc plegado se
+            # cancela con el ZEXT siguiente y perderia la mascara; en
+            # Ghidra la pieza estrecha del varnode ancho se imprime
+            # `param_1 & 0xff` (bitmask -O0).  A 32 bits el trunc es
+            # ajuste de tipo y se mantiene (`str x0; ldr w0; ret` ->
+            # `return param_1;`).
+            forwarded = _binary(
+                "and",
+                forwarded.args[0],
+                _const((1 << load_bits) - 1, forwarded.bits or store_bits),
+                forwarded.bits or store_bits,
+            )
+        return forwarded
 
     def _collect_dead_slot_stores(self) -> None:
         """Stores a slot muertos: sin cargas del slot, o todas plegadas
