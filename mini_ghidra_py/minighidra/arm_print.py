@@ -10211,6 +10211,11 @@ class ArmArtifactsBuilder:
             return
         address = operation.instruction_address
         if opcode == "RETURN":
+            pair_lines = self._pair_return_lines(operation)
+            if pair_lines is not None:
+                for _line in pair_lines:
+                    self._append_statement(block_lines, address, _line)
+                return
             self._append_statement(
                 block_lines, address, self._return_statement(operation)
             )
@@ -11399,6 +11404,45 @@ class ArmArtifactsBuilder:
         self._var_type_cache = (_cache_key, _extra)
         result.update(_extra)
         return result
+
+    def _pair_return_lines(self, operation) -> list[str] | None:
+        """Retorno de par 128 bits (`undefined1[16]` desde x0/x1):
+        mitades como campos del temp `auVarN` (`auVar1._8_8_ = ...;
+        auVar1._0_8_ = ...; return auVar1;` en mkpair -O0)."""
+        if self.bits != 64 or self.signature.return_type != "undefined1[16]":
+            return None
+        site = None
+        for candidate in self.ssa.return_sites:
+            if candidate.block_id == operation.block_id:
+                site = candidate
+                break
+        if site is None or not site.register_values:
+            return None
+        regs = dict(site.register_values)
+        lo_op = regs.get("x0")
+        hi_op = regs.get("x1")
+        if lo_op is None or hi_op is None:
+            return None
+        if (lo_op.size_bits or 0) != 64 or (hi_op.size_bits or 0) != 64:
+            return None
+        previous_refs = self._condition_refs
+        self._condition_refs = self._loop_backedge_names or None
+        try:
+            lo_text = self._render_expr(self._operand_expr(lo_op, 64))
+            hi_text = self._render_expr(self._operand_expr(hi_op, 64))
+        finally:
+            self._condition_refs = previous_refs
+        decls = getattr(self, "_pair_return_decls", None)
+        if decls is None:
+            decls = self._pair_return_decls = {}
+        self._local_counter += 1
+        name = f"auVar{self._local_counter}"
+        decls[name] = "undefined1 [16]"
+        return [
+            f"{name}._8_8_ = {hi_text};",
+            f"{name}._0_8_ = {lo_text};",
+            f"return {name};",
+        ]
 
     def _return_statement(self, operation) -> str:
         site = None
@@ -14832,5 +14876,8 @@ class ArmArtifactsBuilder:
                 return (1, int(slot_match.group(1), 16), "")
             return (1, 0, item[0])
 
+        for _pname, _ptype in getattr(self, "_pair_return_decls", {}).items():
+            if _pname in used and _pname not in declared:
+                declarations.append((_pname, _ptype))
         declarations.sort(key=_decl_sort_key)
         return declarations
