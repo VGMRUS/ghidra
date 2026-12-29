@@ -13,6 +13,8 @@ opcodes stay explicit as ``pcode_<OP>(...)`` calls.
 
 from __future__ import annotations
 
+import re
+
 from .abi import calling_convention_for
 from .ssa import SSAFunction, SSAOperand, SSAOperation, SSAValue
 
@@ -280,8 +282,18 @@ class _ArmRenderer:
 
     def render(self) -> str:
         signature = self.signature
+        def _param_text(parameter) -> str:
+            # Puntero a array: Ghidra lo imprime con el nombre dentro
+            # del declarador (`undefined1 (*param_1) [16]`), no con el
+            # tipo canonico abstracto (`undefined1[16] * param_1`).
+            _tn = parameter.type_name or ""
+            _m = re.match(r"^(.+)\[(\d+)\] \*$", _tn)
+            if _m:
+                return f"{_m.group(1)} (*{parameter.name}) [{_m.group(2)}]"
+            return f"{_tn} {parameter.name}"
+
         parameters = ", ".join(
-            f"{parameter.type_name} {parameter.name}"
+            _param_text(parameter)
             for parameter in signature.parameters
             if not parameter.implicit
         )

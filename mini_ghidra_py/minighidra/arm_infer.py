@@ -1562,7 +1562,8 @@ def _integer_register_parameters(
                 if direct_store is not None:
                     slot_type = f"undefined{direct_store} *"
                     direct_load = direct_store
-            if direct_load is not None and slot_type in (
+            _slot_base = slot_type[:-2] if slot_type.endswith(" *") else slot_type
+            if direct_load is not None and _slot_base in (
                 _signed_type_name(width, not unsigned),
                 f"undefined{width}",
                 f"undefined{slot_bytes}",
@@ -1570,7 +1571,12 @@ def _integer_register_parameters(
                 pointee = _pointer_pointee_type(
                     ssa, value_ids, ssa_users, direct_load
                 )
-                slot_type = f"{pointee or f'undefined{direct_load}'} *"
+                if pointee is not None and pointee.endswith("[16]"):
+                    # Puntero a array ya completo (`undefined1 (*)[16]`):
+                    # no lleva el ` *` de pointee escalar.
+                    slot_type = pointee
+                else:
+                    slot_type = f"{pointee or f'undefined{direct_load}'} *"
         if (
             ssa is not None
             and value_ids
@@ -2219,6 +2225,63 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
         if any(v in closure for v in address.values):
             loads.append(operation)
     if not loads:
+        # Sin cargas: pointee por el valor almacenado (mkpair ARM32:
+        # `*param_1 = param_2` con param_2 `int` -> `int *`).  Un store
+        # truncado (SUBPIECE) del mismo valor raiz deja el pointee
+        # `undefinedN` (storefields: param_2 guardado tambien como
+        # short/char -> `undefined4 *`, como su propio tipo undefined4).
+        _defs: dict[int, object] = {}
+        for _op in ssa.operations:
+            if _op.output_value is not None:
+                _defs[_op.output_value] = _op
+            for _part in (_op.output_parts or ()):
+                _defs.setdefault(_part, _op)
+
+        def _root_id(_vid):
+            _seen_r: set[int] = set()
+            while _vid not in _seen_r:
+                _seen_r.add(_vid)
+                _node = _defs.get(_vid)
+                if (
+                    _node is not None
+                    and _node.opcode in {"COPY", "SUBPIECE"}
+                    and _node.inputs
+                    and _node.inputs[0].values
+                ):
+                    _vid = _node.inputs[0].values[0]
+                    continue
+                _val = ssa.value(_vid)
+                if _val is not None and _val.source is not None:
+                    _vid = _val.source
+                    continue
+                break
+            return _vid
+
+        _truncated_roots: set[int] = set()
+        _full_stored: list[set[int]] = []
+        for _op in ssa.operations:
+            if _op.opcode != "STORE" or _op.memory_write_value is None:
+                continue
+            _addr = _op.memory_write_address
+            if _addr is None or not any(v in closure for v in _addr.values):
+                continue
+            _svals = set(_op.memory_write_value.values)
+            if any(
+                (_defs.get(_v) is not None and _defs[_v].opcode == "SUBPIECE")
+                for _v in _svals
+            ):
+                for _v in _svals:
+                    _truncated_roots.add(_root_id(_v))
+            else:
+                _full_stored.append(_svals)
+        for _svals in _full_stored:
+            if any(_root_id(_v) in _truncated_roots for _v in _svals):
+                continue
+            if _value_is_unsigned(
+                ssa, set(_svals), _defs, compare_precedence=(width_bytes == 4)
+            ):
+                return _POINTEE_UNSIGNED[width_bytes]
+            return _POINTEE_SIGNED[width_bytes]
         return None
     has_zext = has_sext = False
     terminals: set[str] = set()
@@ -2378,6 +2441,24 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
         return _POINTEE_SIGNED[width_bytes]
     if terminals & _ARITHMETIC_OPS:
         if width_bytes >= 8:
+            if "CALLOTHER" in terminals and not has_sext:
+                # Carga vectorial ancha consumida por CALLOTHER
+                # (VectorAdd/VectorMult): el pointee no lleva signo.
+                # 16+ bytes vectoriales por carga(s) forman el vector
+                # de 128 bits que Ghidra tipa puntero a array
+                # (`undefined1 (*)[16]` en arrsum/dotp ARM32); 8 bytes
+                # quedan `undefined8 *` (u16sum).  Sin carga vectorial
+                # ancha no aplica (escalar: `long`, arrmax LE).
+                _vec_bytes = 0
+                for _load in loads:
+                    for _part in (_load.output_parts or ()):
+                        _pv = ssa.value(_part)
+                        if _pv is not None and _pv.size_bits:
+                            _vec_bytes += _pv.size_bits // 8
+                if _vec_bytes >= 16:
+                    return "undefined1 (*)[16]"
+                if _vec_bytes >= 8:
+                    return None
             return "long"
         return _POINTEE_UNSIGNED[width_bytes] if has_zext else _POINTEE_SIGNED[width_bytes]
     if has_zext and terminals - {"STORE", "RETURN"}:
