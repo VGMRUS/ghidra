@@ -384,6 +384,10 @@ class TypeDatabase:
         add("uchar", TypeKind.INTEGER, 1, signed=False)
         for width in (*range(1, 9), 16):
             add(f"undefined{width}", TypeKind.UNKNOWN, width, signed=False)
+        # Pointee sin ancho conocido (`undefined *param_1` en PE para el
+        # puntero de llamada indirecta de call_fp): en Ghidra el datatype
+        # `undefined` desnudo existe como tipo builtin.
+        add("undefined", TypeKind.UNKNOWN, self.pointer_size, signed=False)
         # 128-bit integers are known unconditionally: helper signatures
         # (e.g. __aeabi_ldivmod's r0-r3 pair) reference them on 32-bit too.
         add("__int128", TypeKind.INTEGER, 16, signed=True, alignment=16)

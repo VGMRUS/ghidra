@@ -1585,8 +1585,35 @@ def _integer_register_parameters(
             ssa is not None and not users and not forwarded_semantic
         ):
             # Ghidra tipa un slot nunca leido como undefinedN (verdad Ghidra
-            # 12.2: `int a64_loop(undefined8 param_1, int param_2)`).
-            slot_type = f"undefined{slot_bytes}"
+            # 12.2: `int a64_loop(undefined8 param_1, int param_2)`).  El
+            # ancho es el de la primera lectura directa del slot (el
+            # snapshot de llamada ensancha a registro entero, pero la
+            # lectura real manda: `mov w0,w1` + zext en PE da
+            # `undefined4 param_2` en call_fp, no undefined8).
+            read_width = slot_bytes
+            if ssa is not None and value_ids:
+                direct_ops = []
+                seen_ops = set()
+                for _vid in value_ids:
+                    for _user in ssa_users.get(_vid, ()):
+                        _oi = getattr(_user, "index", None)
+                        if _oi is None or _oi in seen_ops:
+                            continue
+                        if getattr(_user, "opcode", None) in (None, "IMARK"):
+                            continue
+                        seen_ops.add(_oi)
+                        direct_ops.append(_user)
+                for _user in sorted(direct_ops, key=lambda u: u.index):
+                    _sizes = [
+                        _operand.size_bits
+                        for _operand in _user.inputs
+                        if _operand.size_bits
+                        and value_ids.intersection(_operand.values)
+                    ]
+                    if _sizes:
+                        read_width = min(slot_bytes, max(1, min(_sizes) // 8))
+                        break
+            slot_type = f"undefined{read_width}"
         else:
             # Ghidra's DataTypeAnalysis: el ancho del parametro es el ancho al
             # que se lee el valor (un slot leido solo por su mitad w es de 4
@@ -1846,8 +1873,13 @@ def _integer_register_parameters(
         if ssa is not None and value_ids and _reaches_call_target(ssa, value_ids, ssa_users):
             # El slot alimenta el blanco de una llamada indirecta:
             # Ghidra lo tipa `code *` (verdad 12.2: `code *param_1`
-            # en call_fp para `mov x8,x0; blr x8`).
-            slot_type = "code *"
+            # en call_fp para `mov x8,x0; blr x8`).  Bajo arm64_win el
+            # gestor win64 no propaga `code` al parametro y lo deja
+            # `undefined *` (cast en el uso: `(*(code *)param_1)(...)`;
+            # verificado en corpus PE y sonda sintetica callfp2).
+            slot_type = (
+                "undefined *" if getattr(convention, "name", None) == "arm64_win" else "code *"
+            )
         if index in rescued_slots and forwarded_types:
             slot_type = forwarded_types[index]
         specs.append(
