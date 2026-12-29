@@ -1288,20 +1288,17 @@ def _slot_reaching_stores(ssa, defs, sp_span) -> dict[int, set[int]]:
         changed = False
         for bid in block_ids:
             pred_list = preds.get(bid, [])
-            if not pred_list:
-                merged: dict[int, set[int]] = {}
-            else:
-                merged = {}
-                for _pi, _pred in enumerate(pred_list):
-                    _pout = out_states.get(_pred, {})
-                    if _pi == 0:
-                        merged = {off: set(v) for off, v in _pout.items()}
-                    else:
-                        for _off in list(merged):
-                            if _off in _pout:
-                                merged[_off] |= _pout[_off]
-                            else:
-                                del merged[_off]
+            # Join de analisis may (reaching definitions): union de
+            # los candidatos de todos los predecesores.  Con
+            # interseccion la definicion de entrada moria en el
+            # back-edge del bucle (el OUT del predecesor de retorno
+            # aun no la tenia en la primera ronda y nunca se
+            # recuperaba: strchr2 -O0 perdia el forwarding de
+            # param_2 en la recarga del bucle).
+            merged: dict[int, set[int]] = {}
+            for _pred in pred_list:
+                for _off, _vals in out_states.get(_pred, {}).items():
+                    merged.setdefault(_off, set()).update(_vals)
             if merged != in_states[bid]:
                 in_states[bid] = merged
                 changed = True
@@ -1941,6 +1938,20 @@ def _integer_register_parameters(
                     effective = min(effective, store_width)
                 slot_type = _signed_type_name(effective, not folded_unsigned, convention)
                 forwarded_typed = True
+            if (
+                not forwarded_typed
+                and forwarded_ids
+                and folded_unsigned
+                and slot_type
+                == _signed_type_name(width, True, convention)
+            ):
+                # El bloque forwarded no tipa (consumidores fuera del
+                # conjunto aritmetico directo: INT_EQUAL de strchr2
+                # -O0), pero la evidencia de signo a traves del slot
+                # (VIU con forwarding) es unsigned: se adopta sobre el
+                # tipo firmado por cobertura.  El veto de compares
+                # firmados de VIU ya protegio signum.
+                slot_type = _signed_type_name(width, False, convention)
             if store_width is not None and store_truncated and not forwarded_typed:
                 # Recorte al ancho del store (ver _store_only_width):
                 # solo con truncacion real; sin ella manda el tipo por
@@ -1958,7 +1969,7 @@ def _integer_register_parameters(
             if (
                 sext_width is None
                 and forwarded_ids
-                and forwarded_semantic <= {"INT_ZEXT"}
+                and forwarded_semantic <= {"INT_ZEXT", "SUBPIECE"}
                 and ssa is not None
                 and value_ids
             ):
@@ -1991,13 +2002,61 @@ def _integer_register_parameters(
                             if _u.output_value not in _expanded:
                                 _expanded.add(_u.output_value)
                                 _frontier.append(_u.output_value)
-                raw_users = _user_opcodes(
-                    ssa, _expanded, ssa_users, ssa_return_ids
-                )
+                        elif (
+                            getattr(_u, "opcode", None) == "STORE"
+                            and sp_span is not None
+                            and _u.memory_write_value is not None
+                            and set(_u.memory_write_value.values) & _expanded
+                        ):
+                            # Cadena por slots (atomic_add -O0: recarga
+                            # -> store -> recarga -> ADD): las recargas
+                            # del slot tambien son consumidores
+                            # potenciales del valor.
+                            _sk = _slot_store_key(
+                                ssa, _u, defs_by_output, sp_span
+                            )
+                            if _sk is not None:
+                                for _ld in ssa.operations:
+                                    if _ld.opcode != "LOAD":
+                                        continue
+                                    _lk = _slot_load_key(
+                                        ssa, _ld, defs_by_output, sp_span
+                                    )
+                                    if (
+                                        _lk is not None
+                                        and _lk[0] == _sk[0]
+                                        and _ld.output_value is not None
+                                    ):
+                                        for _nv in {_ld.output_value} | set(
+                                            _ld.output_parts or ()
+                                        ):
+                                            if _nv not in _expanded:
+                                                _expanded.add(_nv)
+                                                _frontier.append(_nv)
+                # Estructural, sin filtro semantico: un ADD cuyo
+                # resultado solo alcanza un STORE (el ldadd de
+                # atomic_add) no es "semantico" para _user_opcodes,
+                # pero rompe el passthrough igual que un compare
+                # (clampi); el valor verbatim a un STORE (memset_fwd/
+                # storefields) si es passthrough.
+                raw_users = {
+                    _u.opcode
+                    for _vid in _expanded
+                    for _u in ssa_users.get(_vid, ())
+                    if not isinstance(_u, int)
+                    and not hasattr(_u, "source")
+                    and getattr(_u, "opcode", None)
+                }
                 # INT_ZEXT aqui es el ensanchado w->x de la escritura del
                 # registro (la carga de 4 bytes alimenta x0), no un uso
                 # semantico nuevo.
-                if raw_users <= {"RETURN", "COPY", "SUBPIECE", "INT_ZEXT"}:
+                if raw_users <= {
+                    "RETURN",
+                    "COPY",
+                    "SUBPIECE",
+                    "INT_ZEXT",
+                    "STORE",
+                }:
                     consuming_now, _esc = _consuming_stores(value_ids)
                     load_widths: set[int] = set()
                     for store_index in consuming_now:
@@ -2009,6 +2068,22 @@ def _integer_register_parameters(
                             store_width if store_width is not None else slot_bytes
                         )
                         effective = min(base_width, min(load_widths))
+                        # El valor solo se almacena a traves de un
+                        # puntero (memset_fwd `strb` de 1B, storefields
+                        # `str w` de 4B): el ancho efectivo es el del
+                        # store desreferenciado mas estrecho
+                        # (`undefined1`/`undefined4` en Ghidra).
+                        _deref_widths = {
+                            (_u.memory_write_bits or 0) // 8
+                            for _vid in _expanded
+                            for _u in ssa_users.get(_vid, ())
+                            if getattr(_u, "opcode", None) == "STORE"
+                            and _u.memory_write_value is not None
+                            and (_u.memory_write_bits or 0) > 0
+                            and set(_u.memory_write_value.values) & _expanded
+                        }
+                        if _deref_widths:
+                            effective = min(effective, min(_deref_widths))
                         slot_type = f"undefined{effective}"
         if (
             ssa is not None
