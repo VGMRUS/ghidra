@@ -1985,9 +1985,29 @@ def _integer_register_parameters(
                 # recarga + INT_LESSEQUAL) no hay passthrough, por mucho
                 # que el unico op directo sea el ZEXT.
                 _expanded = set(forwarded_ids)
+                _phi_forward_p = {}
+                for _phi_p in getattr(ssa, "phis", ()) or ():
+                    for _blk_p, _inc_p in (_phi_p.incoming or ()):
+                        _incs_p = (
+                            _inc_p
+                            if isinstance(_inc_p, (list, tuple))
+                            else (_inc_p,)
+                        )
+                        for _iv_p in _incs_p:
+                            if _iv_p is not None:
+                                _phi_forward_p.setdefault(_iv_p, []).append(
+                                    _phi_p.output_value
+                                )
                 _frontier = list(_expanded)
                 while _frontier:
                     _cur = _frontier.pop()
+                    # Phis SSA (sin arista en _value_users): la cadena
+                    # de la recarga del bucle CAS cruza el phi del
+                    # valor deseado antes del SUB del compare.
+                    for _po in _phi_forward_p.get(_cur, ()):
+                        if _po not in _expanded:
+                            _expanded.add(_po)
+                            _frontier.append(_po)
                     for _u in ssa_users.get(_cur, ()):
                         if isinstance(_u, int):
                             continue
@@ -1998,6 +2018,10 @@ def _integer_register_parameters(
                             continue
                         if getattr(_u, "opcode", None) in {
                             "COPY", "SUBPIECE", "INT_ZEXT", "INT_SEXT",
+                            # El bucle CAS mergea la recarga en un phi
+                            # de bloque: sin cruzar el phi la expansion
+                            # no ve el SUB posterior (atomic_cas p3).
+                            "MULTIEQUAL",
                         } and _u.output_value is not None:
                             if _u.output_value not in _expanded:
                                 _expanded.add(_u.output_value)
