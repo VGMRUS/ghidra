@@ -504,14 +504,61 @@ def infer_arm_signature(
     known = _known_arm_helper_signature(
         analyzer.image.bits, convention.name, function.name
     )
-    if known is not None:
-        return ArmPrototypeResolver(
-            analyzer.type_database,
-            analyzer.image.bits,
-            analyzer.image.architecture,
-            big_endian=big_endian,
-        ).resolve(known, convention).signature
     registers = _translator_registers(analyzer, big_endian)
+    if known is not None:
+        # La tabla canonica RTABI solo manda cuando el cuerpo no aporta
+        # evidencia (fixtures de dos instrucciones): con lecturas vivas
+        # de registros de argumento, la verdad Ghidra 12.2 es la firma
+        # derivada del cuerpo (`undefined4 __aeabi_dadd(void)` con
+        # in_d0/in_d1, `void __aeabi_idivmod(int,int,int *)`), no la
+        # canonica de la tabla.
+        _probe = ssa
+        if _probe is None:
+            try:
+                _probe = analyzer.ssa(function)
+            except Exception:
+                _probe = None
+        _informative = False
+        if _probe is not None:
+            _arg_offsets: set[int] = set()
+            for _reg in (convention.argument_registers or ()) + (
+                getattr(convention, "vector_argument_registers", ()) or ()
+            ):
+                _span = registers.get(_reg)
+                if _span is not None:
+                    _arg_offsets.update(
+                        range(_span.offset, _span.offset + _span.size)
+                    )
+            _int_offsets = {
+                _off
+                for _reg in (convention.argument_registers or ())
+                for _span in (registers.get(_reg),)
+                if _span is not None
+                for _off in range(_span.offset, _span.offset + _span.size)
+            }
+            try:
+                _read = _live_read_value_ids(
+                    _probe, convention, _int_offsets or None
+                )
+            except Exception:
+                _read = set()
+            _informative = any(
+                _val.identifier in _read
+                and _val.kind == "input"
+                and _val.storage is not None
+                and _val.storage.space == "register"
+                and _val.storage.offset in _arg_offsets
+                for _val in _probe.values
+            )
+            if ssa is None:
+                ssa = _probe
+        if not _informative:
+            return ArmPrototypeResolver(
+                analyzer.type_database,
+                analyzer.image.bits,
+                analyzer.image.architecture,
+                big_endian=big_endian,
+            ).resolve(known, convention).signature
     if ssa is None:
         try:
             ssa = analyzer.ssa(function)
