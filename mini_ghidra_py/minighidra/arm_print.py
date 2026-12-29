@@ -175,6 +175,12 @@ _PURE_OPS = {
     "FLOAT_LESSEQUAL",
     "FLOAT_EQUAL",
     "FLOAT_NOTEQUAL",
+    # Aritmetica float (`fadd` de fsum): pura e inlineable como las
+    # ops enteras (`local_14 = local_14 + *(float *)...`).
+    "FLOAT_ADD",
+    "FLOAT_SUB",
+    "FLOAT_MUL",
+    "FLOAT_DIV",
     # Contadores de bits (`clz`/`cnt`): puros; el motor los baja a
     # `__builtin_clzll`/`popcountll` (Ghidra imprime el builtin crudo
     # `LZCOUNT(param_1)`, divergencia conocida del renderizador compartido).
@@ -1625,6 +1631,10 @@ class ArmArtifactsBuilder:
                         walk.append(user.output_value)
                 else:
                     terminals.add(opcode)
+        if terminals & {"FLOAT_ADD", "FLOAT_SUB", "FLOAT_MUL", "FLOAT_DIV"}:
+            # Slot flotante: las cargas alimentan aritmetica FLOAT_*
+            # (`float local_14` en fsum -O0, no undefined4).
+            return "float" if var_bytes <= 4 else "double"
         if terminals & comparisons:
             return signed_names[var_bytes]
         if has_sext:
@@ -2131,6 +2141,13 @@ class ArmArtifactsBuilder:
         # comparaciones con signo (SLESS/SLESSEQUAL) son evidencia
         # firmada; el resto de terminales (AND/OR/XOR, comparaciones
         # unsigned, divisiones...) invalida la marca.
+        if terminals and terminals <= {
+            "FLOAT_ADD", "FLOAT_SUB", "FLOAT_MUL", "FLOAT_DIV",
+        }:
+            # Carga que solo alimenta aritmetica FLOAT_*: el varnode
+            # del load es flotante (`*(float *)(param_1 + local_20
+            # * 4)` en fsum -O0).
+            return "float"
         signed_evidence = terminals & {
             "INT_ADD", "INT_SUB", "INT_MULT", "INT_2COMP",
             "INT_SLESS", "INT_SLESSEQUAL",
@@ -2944,7 +2961,60 @@ class ArmArtifactsBuilder:
         for rid in copy_return_use:
             desc_count[rid] = desc_count.get(rid, 0) + 1
         seen_phi_edges: set[tuple] = set()
+        # Bytes vivos (espejo de `_compute_suppressed_phi_groups`):
+        # semillas = operandos de ops reales; propagacion por
+        # entrantes de phi e hijo-slice -> raiz.  Los phis de un
+        # cluster ancho (>=128 bits: salidas consecutivas en el
+        # mismo bloque) sin ningun byte vivo son el residuo muerto
+        # q0 de fsum -O0: sus entrantes no cuentan como
+        # descendientes o la carga del elemento saldria explicita.
+        # Los phis de snapshot de arrmax tienen bytes vivos y los
+        # grupos de memcpy son <128 bits: ambos cuentan.
+        _live_now: set[int] = set()
+        for _blk in self.ssa.blocks:
+            for _op in _blk.operations:
+                for _operand in _op.inputs or ():
+                    _live_now.update(getattr(_operand, "values", ()) or ())
+                for _operand in getattr(_op, "memory_inputs", ()) or ():
+                    _live_now.update(getattr(_operand, "values", ()) or ())
+                for _operand in getattr(_op, "call_effect_values", ()) or ():
+                    _live_now.update(getattr(_operand, "values", ()) or ())
+        _slice_parent_now = {
+            _child: _rootvid
+            for _rootvid, _children in self._slice_children_map().items()
+            for _child in _children
+        }
+        _changed_now = True
+        while _changed_now:
+            _changed_now = False
+            for _vid in list(_live_now):
+                _parent = _slice_parent_now.get(_vid)
+                if _parent is not None and _parent not in _live_now:
+                    _live_now.add(_parent)
+                    _changed_now = True
+            for _phi in self._phis:
+                if _phi.output_value in _live_now:
+                    for _bid, _vid in _phi.incoming:
+                        if _vid not in _live_now:
+                            _live_now.add(_vid)
+                            _changed_now = True
+        _dead_cluster_outputs: set[int] = set()
+        _phis_by_block: dict = {}
+        for _phi in self._phis:
+            _phis_by_block.setdefault(getattr(_phi, "block_id", None), []).append(_phi.output_value)
+        for _outs in _phis_by_block.values():
+            _outs_sorted = sorted(set(_outs))
+            _run: list[int] = []
+            for _o in _outs_sorted + [None]:
+                if _run and _o is not None and _o == _run[-1] + 1:
+                    _run.append(_o)
+                    continue
+                if len(_run) >= 16 and not any(_o2 in _live_now for _o2 in _run):
+                    _dead_cluster_outputs.update(_run)
+                _run = [_o] if _o is not None else []
         for phi in self._phis:
+            if phi.output_value in _dead_cluster_outputs:
+                continue
             phi_block = getattr(phi, "block_id", None)
             for bid, value_id in phi.incoming:
                 rid = root(value_id)
@@ -4239,7 +4309,7 @@ class ArmArtifactsBuilder:
         # `return;` de guardia; en Ghidra el varnode no existe).  Se
         # propaga desde los bytes usados por ops reales a traves de
         # los entrantes de phi; grupo sin bytes vivos -> suprimido.
-        if (self.signature.return_type or "") in ("", "void"):
+        if True:
             used: set[int] = set()
 
             def _collect_values(item) -> None:
@@ -4259,9 +4329,24 @@ class ArmArtifactsBuilder:
                     for _operand in getattr(_op, "call_effect_values", ()) or ():
                         _collect_values(_operand)
             live_bytes = set(used)
+            # Los consumidores de un grupo ancho usan sus hijos slice
+            # (comparaciones FLOAT_* sobre lanes de 32 bits en fsel),
+            # no los bytes del phi: si un hijo esta vivo, su raiz
+            # (y por tanto los entrantes del phi) tambien lo esta.
+            _slice_children_now = self._slice_children_map()
+            _slice_parent_now = {
+                _child: _rootvid
+                for _rootvid, _children in _slice_children_now.items()
+                for _child in _children
+            }
             changed = True
             while changed:
                 changed = False
+                for _vid in list(live_bytes):
+                    _parent = _slice_parent_now.get(_vid)
+                    if _parent is not None and _parent not in live_bytes:
+                        live_bytes.add(_parent)
+                        changed = True
                 for _phi in self._phis:
                     if _phi.output_value in live_bytes:
                         for _bid, _vid in _phi.incoming:
@@ -4270,6 +4355,14 @@ class ArmArtifactsBuilder:
                                 changed = True
             for group in self._phi_groups:
                 if id(group) in self._suppressed_phi_groups:
+                    continue
+                if (self.signature.return_type or "") not in ("", "void") and (group.get("size_bits") or 0) < 128:
+                    continue
+                if self._group_diamond_shaped(group):
+                    # Phi de diamante: lo emite la maquinaria de
+                    # ramas (fsel: `if (...) { param_2 = param_3; }`),
+                    # no es residuo muerto aunque ningun op consuma
+                    # los bytes directamente.
                     continue
                 if any(b in live_bytes for b in (group.get("bytes") or ())):
                     continue
@@ -10403,7 +10496,16 @@ class ArmArtifactsBuilder:
                 if stack_use is not None:
                     # Slot de stack de entrada: asignacion a la variable
                     # `in_stack_*` (verdad Ghidra 12.2).
-                    text = f"{stack_use} = {self._render_expr(value)};"
+                    _rhs = self._render_expr(value)
+                    if self._stack_var_types.get(
+                        stack_use.split(".")[0]
+                    ) in ("float", "double") and re.fullmatch(
+                        r"-?\d+", _rhs.strip()
+                    ):
+                        # Init entera de un slot flotante (`local_14 =
+                        # 0.0;` en fsum -O0, no `0`).
+                        _rhs = f"{float(int(_rhs)):.1f}"
+                    text = f"{stack_use} = {_rhs};"
                 elif literal is not None and store_bits == 32:
                     address_value = int(literal.group(1), 16)
                     value_text = self._render_expr(value)

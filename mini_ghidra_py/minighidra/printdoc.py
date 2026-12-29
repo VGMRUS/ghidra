@@ -1630,6 +1630,11 @@ class ExpressionConverter:
                     # unificacion en comparaciones (`local_18 <
                     # param_1[i]`, no `(long)param_1[i]`; arrmax -O0).
                     ctype = pointer.args[0].ctype.pointer_to
+                elif value == "float":
+                    # Carga que solo alimenta FLOAT_*: Ghidra tipa el
+                    # varnode del load como flotante (`*(float *)...`
+                    # en fsum -O0).
+                    ctype = self.resolver.floating(load_bits)
                 elif value == "signed":
                     # El builder marco el load cuyo valor alimenta
                     # aritmetica generica: Ghidra propaga el signo al
