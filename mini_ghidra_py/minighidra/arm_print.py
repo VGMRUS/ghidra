@@ -1380,6 +1380,8 @@ class ArmArtifactsBuilder:
                     if location.register in _reg_aliases:
                         tname = parameter.type_name or ""
                         if "*" in tname:
+                            return f"ptr:{tname}"
+                        if "*" in tname:
                             return "other"
                         if tname in ("float", "double"):
                             return "float"
@@ -1552,7 +1554,14 @@ class ArmArtifactsBuilder:
                         copy_kinds |= terms
                 if len(copy_kinds) == 1:
                     kind = next(iter(copy_kinds))
-                    if kind == "float":
+                    if kind.startswith("ptr:"):
+                        # Copia de parametro puntero (a traves de su
+                        # spill): el slot hereda el tipo puntero
+                        # (`byte * local_10` en strchr2 -O0).
+                        if var_bytes == (self.bits // 8):
+                            self._stack_var_types[var_name] = kind[4:]
+                            applied = True
+                    elif kind == "float":
                         # Copia de parametro float (a traves de su
                         # slot de spill): `float local_10` en fsel -O0.
                         self._stack_var_types[var_name] = (
@@ -2124,6 +2133,75 @@ class ArmArtifactsBuilder:
                 use = self._stack_uses.get(key)
                 if use:
                     self._stack_loaded_names.discard(use.split(".")[0])
+        # Candidatos a split de bloque de retorno (ActionReturnSplit
+        # acotado, ver `_split_return_slot_blocks`): slot con una sola
+        # carga que solo alimenta RETURNs (via COPYs de snapshot), con
+        # >=2 stores, uno en cada bloque predecesor inmediato del de
+        # la carga.
+        self._return_slot_splits: dict[tuple, tuple] = {}
+        _ret_vids: set[int] = set()
+        for _site in self.ssa.return_sites:
+            for _rn, _rop in _site.register_values:
+                _ret_vids.update(_rop.values or ())
+        _children_all = self._slice_children_map()
+        for _value in self.ssa.values:
+            if _value.kind == "snapshot" and _value.source is not None:
+                _children_all.setdefault(_value.source, []).append(
+                    _value.identifier
+                )
+
+        def _only_feeds_return(load) -> bool:
+            root_vids = _ret_vids
+            seen: set[int] = set()
+            stack = [load.output_value]
+            found = False
+            while stack:
+                vid = stack.pop()
+                if vid is None or vid in seen:
+                    continue
+                seen.add(vid)
+                if vid in root_vids:
+                    found = True
+                    continue
+                stack.extend(_children_all.get(vid, ()))
+                for user in self._uses.get(vid, ()):
+                    if getattr(user, "opcode", None) == "RETURN":
+                        found = True
+                    elif getattr(user, "opcode", None) in (
+                        "COPY", "SUBPIECE",
+                    ) and getattr(user, "output_value", None) is not None:
+                        stack.append(user.output_value)
+                    else:
+                        return False
+            return found
+
+        for key, slot_loads in loads_by_key.items():
+            if len(slot_loads) != 1:
+                continue
+            load = slot_loads[0]
+            use = self._stack_uses.get(key)
+            if not use or "." in use:
+                continue
+            key_stores = [
+                op for (k, op) in stores if k == key
+            ]
+            if len(key_stores) < 2:
+                continue
+            if not _only_feeds_return(load):
+                continue
+            load_block = self.ssa.block_by_id.get(load.block_id)
+            if load_block is None:
+                continue
+            # Cada camino a la carga ve exactamente un store del slot
+            # (union CFG: los bloques SSA conectores intermedios no
+            # son los predecesores directos del store).
+            self._cfg_reaching_slot_store(load)
+            _cand = (
+                getattr(self, "_cfg_reaching_cache", None) or {}
+            ).get(load.index) or set()
+            if set(_cand) != {op.index for op in key_stores}:
+                continue
+            self._return_slot_splits[key] = (use, load, key_stores)
 
     def _slice_children_map(self) -> dict[int, list[int]]:
         cached = getattr(self, "_slice_children_cache", None)
@@ -13268,6 +13346,169 @@ class ArmArtifactsBuilder:
                 ),
             )
 
+    def _split_return_slot_blocks(self) -> None:
+        """Divide el bloque RETURN de un slot por predecesor.
+
+        Segundo caso de ``ActionReturnSplit`` (blockaction.cc:2209):
+        el retorno vive en un slot derramado (`return local_8;`) y el
+        bloque compartido tiene exactamente dos predecesores, uno de
+        ellos el hermano anterior en la lista del clause (if-goto):
+        se clona el bloque para el camino interno con el valor del
+        store de ese predecesor y el original conserva el del otro
+        (`return (byte *)0x0;` / `return local_10;` en strchr2 -O0).
+        Los stores al slot se eliminan y el slot no se declara."""
+        splits = getattr(self, "_return_slot_splits", None) or {}
+        if not splits:
+            return
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        if graph is None or not block_lines:
+            return
+        from .block import BlockBasic
+
+        ret_type = self.signature.return_type or ""
+
+        # Basicos del grafo estructurado por direccion de inicio (los
+        # de `_block_by_start` son los bloques del documento).
+        structured_by_start: dict[int, object] = {}
+
+        def _collect_basics(node):
+            if node is None:
+                return
+            if getattr(node, "block_type", None) == "basic":
+                structured_by_start.setdefault(node.start_addr, node)
+                return
+            for _child in getattr(node, "blocks", ()) or ():
+                _collect_basics(_child)
+
+        _root = graph.get_block(0) if hasattr(graph, "get_block") else None
+        _collect_basics(_root)
+        by_start = structured_by_start
+
+        def last_basic(node):
+            if node is None:
+                return None
+            if getattr(node, "block_type", None) == "basic":
+                return node
+            children = getattr(node, "blocks", ()) or ()
+            return last_basic(children[-1]) if children else None
+
+        def store_return_text(store):
+            operand = getattr(store, "memory_write_value", None)
+            if operand is None:
+                return None
+            expr = self._operand_expr(operand, operand.size_bits or self.bits)
+            if ret_type == "bool":
+                peeled = _peel_boolean_expression(expr)
+                if peeled is not None:
+                    expr = peeled
+            elif ret_type not in ("", "void"):
+                expr = _elide_return_casts(
+                    expr, ret_type, self._variable_type_map()
+                )
+            text = self._render_expr(expr)
+            if text == "0" and ret_type.endswith("*"):
+                return f"({ret_type})0x0"
+            return text
+
+        for _key, (var_name, load, key_stores) in splits.items():
+            load_block = self.ssa.block_by_id.get(load.block_id)
+            if load_block is None:
+                continue
+            rstart = self._ssa_block_start(load_block)
+            basic = by_start.get(rstart) if rstart is not None else None
+            if basic is None:
+                continue
+            lines = block_lines.get(rstart) or ()
+            if len(lines) != 1 or lines[0].text.strip() != f"return {var_name};":
+                continue
+            parent = getattr(basic, "parent", None)
+            if parent is None or not getattr(parent, "blocks", None):
+                continue
+            # Solo el caso ActionReturnSplit: el basico vive en la
+            # clause de un BlockIf (salida sin retorno del clause,
+            # alcanzado por goto desde fuera).  Los joins de diamante
+            # (BlockIfElse) NO se dividen: el retorno unico tras el
+            # if-else es la forma de Ghidra (absdiff/fsel/early_ret).
+            grand = getattr(parent, "parent", None)
+            if (
+                grand is None
+                or getattr(grand, "block_type", None) != "if"
+                or len(getattr(grand, "blocks", ()) or ()) < 2
+                or grand.blocks[1] is not parent
+            ):
+                continue
+            # `index` es global al grafo, no la posicion en el padre:
+            # se localiza por identidad como en `_split_return_gotos`.
+            idx = next(
+                (i for i, c in enumerate(parent.blocks) if c is basic), None
+            )
+            if idx is None or idx == 0:
+                continue
+            internal = last_basic(parent.blocks[idx - 1])
+            if internal is None:
+                continue
+            pred_starts: dict[int, object] = {}
+            bad = False
+            for store in key_stores:
+                blk = self.ssa.block_by_id.get(store.block_id)
+                pstart = self._ssa_block_start(blk) if blk is not None else None
+                if pstart is None or pstart in pred_starts:
+                    bad = True
+                    break
+                pred_starts[pstart] = store
+            if bad or len(pred_starts) != 2:
+                continue
+            if internal.start_addr not in pred_starts:
+                continue
+            external_start = next(
+                st for st in pred_starts if st != internal.start_addr
+            )
+            texts: dict[int, str] = {}
+            for pstart, store in pred_starts.items():
+                text = store_return_text(store)
+                if text is None:
+                    bad = True
+                    break
+                texts[pstart] = text
+            if bad:
+                continue
+            clone_addr = rstart | (1 << 62)
+            while clone_addr in block_lines or clone_addr in by_start:
+                clone_addr += 1
+            clone = BlockBasic(clone_addr)
+            clone.name = getattr(basic, "name", "")
+            clone.statement_count = getattr(basic, "statement_count", 1)
+            clone.last_instruction = getattr(basic, "last_instruction", None)
+            clone.flags = getattr(basic, "flags", 0)
+            parent.blocks[idx] = clone
+            clone.parent = parent
+            clone.index = idx
+            block_lines[clone_addr] = (
+                StatementRecord(
+                    text=f"return {texts[internal.start_addr]};",
+                    address=lines[0].address,
+                ),
+            )
+            block_lines[rstart] = (
+                StatementRecord(
+                    text=f"return {texts[external_start]};",
+                    address=lines[0].address,
+                ),
+            )
+            for pstart in pred_starts:
+                plines = block_lines.get(pstart)
+                if plines:
+                    block_lines[pstart] = tuple(
+                        rec
+                        for rec in plines
+                        if not rec.text.strip().startswith(f"{var_name} = ")
+                    )
+            self._stack_forwarded_names.add(var_name)
+            self._dead_slot_store_indexes.update(
+                store.index for store in key_stores
+            )
+
     def _artifacts_convention(self):
         # El motor de expresion conserva la convencion por defecto
         # (aapcs): para la funcion de entrada ELF el modelo es
@@ -14309,6 +14550,7 @@ class ArmArtifactsBuilder:
         self._redistribute_join_phi_assignments()
         self._fold_guarded_do_while_to_while()
         self._split_return_gotos()
+        self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
         if folded_return_type is not None:

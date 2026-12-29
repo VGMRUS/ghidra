@@ -3047,6 +3047,81 @@ class PrintC(PrintLanguage):
         if form is not None:
             self.emit_for_loop(bl, form)
             return
+        if getattr(bl, "has_overflow_syntax", None) is not None and bl.has_overflow_syntax():
+            # PrintC::emitBlockWhileDo con overflow syntax
+            # (printc.cc:3165): `while( true ) { <cond> if (...) break; <body> }`.
+            self.push_mod()
+            self.unset_mod(Modifier.no_branch.value | Modifier.only_branch.value)
+            self.emit_any_label_statement(bl)
+            cond_block = bl.cond_block
+            # Phi sintetico de variable de bucle derramada en la cabeza
+            # (printdoc lo crea para el `for`): sin for, el init sale
+            # antes del bucle y el iterate al final del cuerpo, como
+            # los statements reales del predecesor/tail (strchr2 -O0).
+            _suppressed_phis: set[int] = set()
+            _phi_inits: list = []
+            _phi_iterates: list = []
+            _doc = self.doc
+            _head_start = getattr(front_leaf(cond_block), "start_addr", None)
+            if _doc is not None and _head_start is not None:
+                for _stmt in _doc.statements_by_block.get(_head_start, ()):
+                    if _stmt.kind != "phi" or not _stmt.out_name:
+                        continue
+                    _init_v, _iter_v = _split_phi_inputs(_stmt, _stmt.out_name)
+                    if _iter_v is None:
+                        continue
+                    _suppressed_phis.add(id(_stmt))
+                    _phi_inits.append(_assign_from_phi(_stmt, _init_v))
+                    _phi_iterates.append(_assign_from_phi(_stmt, _iter_v))
+            self._suppressed_stmt_ids.update(_suppressed_phis)
+            if _phi_inits:
+                self.emit_deferred_statements(_phi_inits)
+            self.emit.tag_line()
+            self.emit.tag_op(self.KEYWORD_WHILE, SyntaxHighlight.keyword_color, None)
+            self.emit.spaces(1)
+            id1 = self.emit.open_paren(self.OPEN_PAREN)
+            self.emit.spaces(1)
+            self.emit.print(self.KEYWORD_TRUE, SyntaxHighlight.const_color)
+            self.emit.spaces(1)
+            self.emit.close_paren(self.CLOSE_PAREN, id1)
+            indent = self.emit.open_brace_indent(self.OPEN_CURLY, self.option_brace_loop)
+            self.push_mod()
+            self.set_mod(Modifier.no_branch.value)
+            self._phi_defer.append(_PhiDefer())
+            self.emit_block(cond_block)
+            _deferred = self._phi_defer.pop()
+            self.pop_mod()
+            self.emit_comment_block_tree(cond_block)
+            self.emit.tag_line()
+            self.emit.tag_op(self.KEYWORD_IF, SyntaxHighlight.keyword_color, None)
+            self.emit.spaces(1)
+            self.push_mod()
+            self.set_mod(Modifier.only_branch.value)
+            self.emit_block(
+                cond_block,
+                boolean_flip=(
+                    not _loop_condition_flipped(
+                        self, cond_block, getattr(front_leaf(bl.body_block), "start_addr", None)
+                    )
+                )
+                != boolean_flip,
+            )
+            self.pop_mod()
+            self.emit.spaces(1)
+            self.emit_goto_statement(cond_block, None, F_BREAK_GOTO)
+            self.set_mod(Modifier.no_branch.value)
+            id2 = self.emit.begin_block(bl.body_block)
+            self.emit_deferred_statements(_deferred.statements)
+            self.emit_block(bl.body_block)
+            for _it in _phi_iterates:
+                if _it is not None:
+                    self.emit.tag_line()
+                    self.emit_statement(_it)
+            self.emit.end_block(id2)
+            self.emit.close_brace_indent(self.CLOSE_CURLY, indent)
+            self._suppressed_stmt_ids.difference_update(_suppressed_phis)
+            self.pop_mod()
+            return
         # Rotacion de la cabecera (fib -O0): el auto-decremento de la
         # condicion se imprime al final del cuerpo, no con coma.
         rotated = _head_self_assign_stmt(self, bl)
@@ -3860,6 +3935,12 @@ def _for_loop_form(printer: "PrintC", bl: Any) -> Optional[ForLoopForm]:
     cond_block = getattr(bl, "cond_block", None)
     body_block = getattr(bl, "body_block", None)
     if cond_block is None or body_block is None:
+        return None
+    # Overflow syntax (condicion compleja): Ghidra imprime
+    # `while( true )` con el bloque de condicion dentro del cuerpo;
+    # jamas un `for` con la condicion compuesta en la cabecera
+    # (strchr2 -O0: ni el phi sintetico de slot debe forzar el for).
+    if getattr(bl, "has_overflow_syntax", None) is not None and bl.has_overflow_syntax():
         return None
     head = front_leaf(cond_block)
     start = getattr(head, "start_addr", None)
