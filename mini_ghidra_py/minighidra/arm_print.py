@@ -1678,6 +1678,73 @@ class ArmArtifactsBuilder:
             return None
         return (traced[0], width)
 
+    def _store_may_alias_stack(self, operation) -> bool:
+        """Un STORE no trazado a slot solo envenena el reaching si su
+        direccion puede ser un puntero de memoria (LOAD/CALL) o deriva
+        de un phi con tales raices.  Una direccion de parametro
+        (`param_1 + 4` en storefields) no aliasa el frame para el
+        analisis de slots de Ghidra, que casa varnodes por expresion
+        de direccion de stack."""
+        operand = getattr(operation, "memory_write_address", None)
+        if operand is None:
+            return True
+        if operand.kind == "constant":
+            return False
+        stack = list(operand.values or ())
+        seen: set[int] = set()
+        while stack:
+            vid = stack.pop()
+            if vid in seen:
+                continue
+            seen.add(vid)
+            value = self.ssa.value(vid)
+            if value is None:
+                continue
+            if value.kind in ("slice", "snapshot") and value.source is not None:
+                stack.append(value.source)
+                continue
+            if value.kind == "phi":
+                for _blk, _inc in value.incoming or ():
+                    if isinstance(_inc, (list, tuple)):
+                        stack.extend(_inc)
+                    elif _inc is not None:
+                        stack.append(_inc)
+                continue
+            if value.kind in ("input", "constant"):
+                continue
+            defining = self._defs.get(vid)
+            if defining is None:
+                continue
+            if defining.opcode == "LOAD":
+                # Un LOAD de slot vale lo que guardan sus stores (en
+                # storefields, `x0` recargado del slot de `param_1`):
+                # se razona sobre las raices de esos valores.
+                slot_key = self._load_slot_key(defining)
+                if slot_key is not None:
+                    _cache = getattr(self, "_slot_store_ops_by_offset", None)
+                    if _cache is None:
+                        _cache = {}
+                        for _st in self.ssa.operations:
+                            if _st.opcode != "STORE":
+                                continue
+                            _sk = self._store_slot_key(_st)
+                            if _sk is not None and _st.memory_write_value:
+                                _cache.setdefault(_sk[0], []).append(_st)
+                        self._slot_store_ops_by_offset = _cache
+                    _found = False
+                    for _st in _cache.get(slot_key[0], ()):
+                        stack.extend(_st.memory_write_value.values)
+                        _found = True
+                    if _found:
+                        continue
+                return True
+            if defining.opcode in {"CALL", "CALLIND", "CALLOTHER"}:
+                return True
+            for inp in defining.inputs or ():
+                if inp.kind != "constant":
+                    stack.extend(inp.values or ())
+        return False
+
     def _cfg_reaching_slot_store(self, load_operation):
         """Respaldo CFG del escaneo plano: dataflow de reaching-defs por
         slot (union may) sobre los bloques SSA.  El escaneo plano aborta
@@ -1730,7 +1797,8 @@ class ArmArtifactsBuilder:
                         if operation.opcode == "STORE":
                             _k = store_keys.get(operation.index)
                             if _k is None:
-                                state.clear()
+                                if self._store_may_alias_stack(operation):
+                                    state.clear()
                             else:
                                 state[_k[0]] = {operation.index}
                         elif operation.opcode in {
