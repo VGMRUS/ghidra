@@ -3663,6 +3663,24 @@ def _value_is_unsigned(
             for _inp in (_st.inputs or ()):
                 _vals |= set(_inp.values or ())
             _store_value_ids[_st.index] = _vals - _addr_vals
+    def _value_rooted_in_load(_vid: int) -> bool:
+        # La raiz del valor (siguiendo slices) es la salida de un LOAD.
+        _cur = _vid
+        _seen_v = set()
+        while _cur not in _seen_v:
+            _seen_v.add(_cur)
+            _val = ssa.value(_cur)
+            if (
+                _val is not None
+                and getattr(_val, "kind", None) == "slice"
+                and _val.source is not None
+            ):
+                _cur = _val.source
+                continue
+            break
+        _def = defs_by_output.get(_cur)
+        return _def is not None and _def.opcode == "LOAD"
+
     def _zext_from_load(_op) -> bool:
         # El valor de entrada del ZEXT desciende (por slices) de la
         # salida de un LOAD: es la recarga `ldr w` de un slot, no el
@@ -3770,6 +3788,46 @@ def _value_is_unsigned(
             & {"INT_SLESS", "INT_SLESSEQUAL"}
         )
 
+    def _load_rooted_signed_compare() -> bool:
+        # Compare firmado semantico descendiendo (COPY/ADD/SUB/NEGATE +
+        # slices, profundidad 3) de valores cuya raiz es un LOAD de
+        # slot: la recarga del parametro se compara con signo en alguna
+        # ruta (signum -O0: `subs x,0; b.le` sobre la primera recarga,
+        # mientras el `tbz` de la segunda aporta el INT_RIGHT uint).
+        _seeds = {v for v in check_ids if _value_rooted_in_load(v)}
+        if not _seeds:
+            return False
+        users_map = _value_users(ssa)
+        reached: set[int] = set(_seeds)
+        frontier = list(_seeds)
+        for _depth in range(3):
+            nxt: list[int] = []
+            for vid in frontier:
+                for user in users_map.get(vid, ()):
+                    if isinstance(user, int):
+                        continue
+                    if isinstance(user, SSAOperation) and user.opcode in {
+                        "COPY",
+                        "INT_ADD",
+                        "INT_SUB",
+                        "INT_NEGATE",
+                    }:
+                        out = user.output_value
+                        if out is not None and out not in reached:
+                            reached.add(out)
+                            nxt.append(out)
+                    elif hasattr(user, "identifier") and hasattr(user, "source"):
+                        if user.identifier not in reached:
+                            reached.add(user.identifier)
+                            nxt.append(user.identifier)
+            frontier = nxt
+            if not frontier:
+                break
+        return bool(
+            _user_opcodes(ssa, reached, excluded_ops=excluded_ops)
+            & {"INT_SLESS", "INT_SLESSEQUAL"}
+        )
+
     _direct_ops = _user_opcodes(ssa, value_ids, excluded_ops=excluded_ops)
     _extra_ids = check_ids - set(value_ids)
     _extra_ops = (
@@ -3825,6 +3883,11 @@ def _value_is_unsigned(
             if not _frontier_d:
                 break
         _uint_ops = _user_opcodes(ssa, _reached_d, excluded_ops=excluded_ops) & _uint_pool
+    if _uint_ops and _load_rooted_signed_compare():
+        # La recarga de slot se compara con signo: Ghidra deja el
+        # parametro firmado aunque otra recarga aporte evidencia uint
+        # de datos (signum -O0 `long`, pese al INT_RIGHT del tbz).
+        return False
     if _uint_ops:
         if not (
             compare_precedence
