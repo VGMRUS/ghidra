@@ -4831,17 +4831,49 @@ def _infer_return_type(
                         for iv in inp.values
                     )
                 if node.opcode in {"INT_ADD", "INT_SUB"}:
-                    ok = False
-                    for inp in node.inputs or ():
-                        if inp.kind == "constant":
-                            continue
-                        if any(
-                            _pointer_origin(iv, slot_ids, seen) for iv in inp.values
-                        ):
-                            ok = True
-                        else:
-                            return False
-                    return ok
+                    # Aritmetica de puntero: basta UN operando origen
+                    # (el otro es constante o junk de snapshot del
+                    # builder: slices de sp en los ADD de -O0, que no
+                    # deben vetoar el incremento `p+1` de strchr2).
+                    return any(
+                        _pointer_origin(iv, slot_ids, seen)
+                        for inp in (node.inputs or ())
+                        if inp.kind != "constant"
+                        for iv in inp.values
+                    )
+                if node.opcode == "LOAD":
+                    # -O0: el puntero devuelto se recarga de su slot
+                    # tras el bucle (`ldr x0,[sp,#-16]; ret` en
+                    # strchr2): se siguen los stores al mismo slot
+                    # (el de entrada trae el input; los del cuerpo,
+                    # el phi con incrementos).
+                    _sp_span = registers.get("sp") if registers else None
+                    if _sp_span is None:
+                        return False
+                    _key = _slot_load_key(ssa, node, defs_by_output, _sp_span)
+                    if _key is None:
+                        return False
+                    _slot_stores = [
+                        _op
+                        for _op in ssa.operations
+                        if _op.opcode == "STORE"
+                        and _op.memory_write_value is not None
+                        and (
+                            _slot_store_key(ssa, _op, defs_by_output, _sp_span)
+                            or (None, None)
+                        )[0]
+                        == _key[0]
+                    ]
+                    # Como en un phi: TODOS los stores al slot deben
+                    # ser origen puntero (early_ret: un store trae el
+                    # valor desreferenciado -> no es retorno puntero).
+                    return bool(_slot_stores) and all(
+                        any(
+                            _pointer_origin(_sv, slot_ids, seen)
+                            for _sv in _op.memory_write_value.values
+                        )
+                        for _op in _slot_stores
+                    )
                 return False
 
             for register_name, type_name in parameter_types.items():
