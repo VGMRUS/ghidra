@@ -5785,6 +5785,18 @@ class ArmArtifactsBuilder:
             address = self._backedge_var_expr(inputs[-1])
             if address is None:
                 address = self._operand_expr(inputs[-1], self.bits)
+            if address.kind in {"const", "const_unsigned"}:
+                # Direccion absoluta sin simbolo (el plegado adr+off no
+                # resolvio nombre global): Ghidra la etiqueta
+                # DAT_xxxxxxxx y la imprime como variable
+                # (`ext_counter + DAT_0100019c`, glob_get -O0).  Las
+                # direcciones con simbolo llegan como var y no entran.
+                _addr_value = int(address.value or 0)
+                if (
+                    _addr_value not in getattr(self, "_string_by_address", {})
+                    and self.analyzer.name_at(_addr_value) is None
+                ):
+                    return _Expr("var", f"DAT_{_addr_value:08x}", (), bits)
             signed_marker = (
                 "signed" if self._load_result_signed(operation) else None
             )
