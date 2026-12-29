@@ -1438,7 +1438,7 @@ def _integer_register_parameters(
                         width = min(read_sizes) // 8
                         slot_type = _signed_type_name(width, not unsigned)
                     break
-            if width >= 8 and users and users <= {"LZCOUNT", "POPCOUNT"}:
+            if users and users <= {"LZCOUNT", "POPCOUNT"}:
                 # Solo consumidores de conteo de bits: sin evidencia de
                 # signo en ninguna aritmetica, Ghidra deja el parametro
                 # `undefined8` (clz2: `long clz2(undefined8 param_1)`).
