@@ -2924,12 +2924,21 @@ def _value_is_unsigned(
         if _extra_ids
         else set()
     )
-    _uint_ops = (_direct_ops | _extra_ops) & (_UINT_INPUT_OPCODES - {"INT_ZEXT"})
+    # INT_ZEXT como consumidor cuenta solo en 32 bits
+    # (compare_precedence): `x/7` en ARM32 cero-extiende el parametro
+    # a 64 bits para el smmla (`(ulonglong)param_1 << 32` en Ghidra ->
+    # `uint param_1`); en 64 bits el ZEXT w->x es artefacto del
+    # snapshot del registro y no debe tipar (divconst ARM32).
+    _uint_pool = _UINT_INPUT_OPCODES if compare_precedence else (_UINT_INPUT_OPCODES - {"INT_ZEXT"})
+    _uint_ops = (_direct_ops | _extra_ops) & _uint_pool
     if _uint_ops:
         if not (
             compare_precedence
             and _uint_ops <= {"INT_CARRY", "INT_LESS", "INT_LESSEQUAL"}
-            and _has_signed_compare_evidence()
+            and (
+                _has_signed_compare_evidence()
+                or excluded_ops is not None
+            )
         ):
             return True
     # Igualdad contra un valor derivado de INT_ZEXT: la union de
@@ -3837,14 +3846,42 @@ def _infer_return_type(
         if not typed and not load_only:
             evidence.add("return-value-untyped")
             return f"undefined{8 if primary.startswith('x') else 4}", confidence, evidence
-        unsigned = _value_is_unsigned(
-            ssa,
-            semantic_ids | widening_input_ids,
-            defs_by_output,
-            excluded_ops=widening_ops,
-            compare_precedence=_sign_compare_precedence(convention),
-            sp_span=registers.get("sp") if registers else None,
-        )
+        _ret_prec = _sign_compare_precedence(convention)
+        _ret_ids = semantic_ids | widening_input_ids
+        if _ret_prec and len(_ret_ids) > 1:
+            # A 32 bits los ids de retorno mezclan sitios distintos
+            # (popcnt: el valor x>>1 del retorno temprano `return 0`
+            # contamina con su evidencia uint AND/RIGHT el contador
+            # devuelto al salir del bucle; Ghidra declara `int`).
+            # Se tipa por grupo-riz (source del slice o el propio id)
+            # y el retorno es unsigned solo si todos los grupos lo son.
+            def _root_of(_vid):
+                _v = ssa.value(_vid)
+                return _v.source if (_v is not None and _v.source is not None) else _vid
+
+            _groups: dict[int, set[int]] = {}
+            for _vid in _ret_ids:
+                _groups.setdefault(_root_of(_vid), set()).add(_vid)
+            unsigned = all(
+                _value_is_unsigned(
+                    ssa,
+                    _grp,
+                    defs_by_output,
+                    excluded_ops=widening_ops,
+                    compare_precedence=_ret_prec,
+                    sp_span=registers.get("sp") if registers else None,
+                )
+                for _grp in _groups.values()
+            )
+        else:
+            unsigned = _value_is_unsigned(
+                ssa,
+                _ret_ids,
+                defs_by_output,
+                excluded_ops=widening_ops,
+                compare_precedence=_ret_prec,
+                sp_span=registers.get("sp") if registers else None,
+            )
         width = family_widths.get(_family_of(primary), 0)
         if width <= 0:
             width = 8 if primary.startswith("x") else 4
@@ -3939,6 +3976,35 @@ def _infer_return_type(
                 width = non_filler
         if unsigned:
             evidence.add("return-value-unsigned-usage")
+        if (
+            _ret_prec
+            and not unsigned
+            and _leaves
+            and _leaves <= {"const", "LOAD", "input"}
+            and not (
+                _user_opcodes(
+                    ssa,
+                    _ret_ids,
+                    _value_users(ssa),
+                    _return_value_ids(ssa),
+                )
+                & {
+                    "INT_SLESS",
+                    "INT_SLESSEQUAL",
+                    "INT_SRIGHT",
+                    "INT_SDIV",
+                    "INT_SREM",
+                    "INT_SEXT",
+                }
+            )
+        ):
+            # Phi de constantes y LOADs pelados sin evidencia firmada:
+            # Ghidra deja el `undefined4` del cspec (early_ret ARM32:
+            # `undefined4 early_ret(int,undefined4 *)`); con evidencia
+            # firmada (arrmax: SLESS sobre el phi) o con hojas de
+            # aritmetica (fib/popcnt: ADD) el retorno es `int`.
+            evidence.add("return-value-const-load-phi")
+            return f"undefined{width}", confidence, evidence
         return _signed_type_name(width, not unsigned), confidence, evidence
 
     if convention.floating_return_registers:
