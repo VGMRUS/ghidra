@@ -3021,6 +3021,69 @@ class ArmArtifactsBuilder:
                 reverse=True,
             )
             self._implied.discard(oversized[0][1])
+        # Valores usados solo por arboles de condicion condensada: tras
+        # el colapso de flags (`_collapse_bool`) ya no se duplican en
+        # ningun sitio impreso, asi que vuelven a implied aunque el cap
+        # de nodos los haya expulsado (el SUB de absdiff/clampi, cuyo
+        # statement Ghidra no imprime).
+        _tree_ops: set[int] = set(self._condensed_chain)
+        for _cond_vid in self._condition_by_cbranch.values():
+            _stack = [_cond_vid]
+            _seen_vals: set[int] = set()
+            while _stack:
+                _vid = _stack.pop()
+                _val = self.ssa.value(_vid)
+                while (
+                    _val is not None
+                    and _val.kind == "slice"
+                    and _val.source is not None
+                    and _vid not in _seen_vals
+                ):
+                    _seen_vals.add(_vid)
+                    _vid = _val.source
+                    _val = self.ssa.value(_vid)
+                _def = self._defs.get(_vid)
+                if _def is None or _def.index in _seen_vals:
+                    continue
+                _seen_vals.add(_def.index)
+                _tree_ops.add(_def.index)
+                for _operand in _def.inputs or ():
+                    _stack.extend(_operand.values or ())
+        if _tree_ops:
+            _slice_children = self._slice_children_map()
+
+            def _cond_only_user(_user, _seen) -> bool:
+                if getattr(_user, "index", None) in _tree_ops:
+                    return True
+                if (
+                    getattr(_user, "opcode", None)
+                    in {"COPY", "SUBPIECE", "INT_ZEXT", "INT_SEXT"}
+                    and getattr(_user, "output_value", None) is not None
+                    and _user.output_value not in _seen
+                ):
+                    _seen.add(_user.output_value)
+                    _vals = {
+                        _user.output_value,
+                        *_slice_children.get(_user.output_value, ()),
+                    }
+                    return all(
+                        _cond_only_user(_u, _seen)
+                        for _v in _vals
+                        for _u in self._uses.get(_v, ())
+                    )
+                return False
+
+            for _out, _operation in candidates:
+                if _out in self._implied:
+                    continue
+                _vals = {_out, *_slice_children.get(_out, ())}
+                _users = [
+                    _u for _v in _vals for _u in self._uses.get(_v, ())
+                ]
+                if _users and all(
+                    _cond_only_user(_u, set()) for _u in _users
+                ):
+                    self._implied.add(_out)
         self._force_sp_chain_implied()
 
     def _force_sp_chain_implied(self) -> None:
