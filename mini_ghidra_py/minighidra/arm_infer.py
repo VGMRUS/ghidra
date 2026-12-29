@@ -2084,7 +2084,7 @@ def _integer_register_parameters(
                 f"undefined{slot_bytes}",
             ):
                 pointee = _pointer_pointee_type(
-                    ssa, ptr_seeds, ssa_users, direct_load
+                    ssa, ptr_seeds, ssa_users, direct_load, sp_span=sp_span
                 )
                 if pointee == "byte" and getattr(convention, "name", None) == "arm64_win":
                     # El tipo de 1 byte por defecto del gestor win64 es
@@ -2835,7 +2835,7 @@ def _value_reaches_cbranch(ssa, users, vid) -> bool:
     return False
 
 
-def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
+def _pointer_pointee_type(ssa, value_ids, users, width_bytes, sp_span=None) -> str | None:
     """Tipo del pointee de un parametro puntero segun el uso de las cargas.
 
     Espejo acotado de la resolucion de uniones de DataTypeAnalysis
@@ -3010,6 +3010,39 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
                     # aritmetico).
                     if user.output_value is not None:
                         walk.append(user.output_value)
+                elif (
+                    opcode == "STORE"
+                    and sp_span is not None
+                    and user.memory_write_value is not None
+                    and value_id
+                    in (user.memory_write_value.values or ())
+                ):
+                    # El valor cargado se guarda en un slot y las
+                    # recargas alimentan los consumidores reales
+                    # (arrmax -O0: elemento -> store al slot resultado
+                    # -> recarga -> SLESS del maximo): se sigue el
+                    # slot en vez de cerrar en el STORE.  Sin recargas
+                    # el STORE queda como terminal normal.
+                    _sk = _slot_store_key(ssa, user, _walk_defs, sp_span)
+                    _pushed = False
+                    if _sk is not None:
+                        for _ld in ssa.operations:
+                            if _ld.opcode != "LOAD":
+                                continue
+                            _lk = _slot_load_key(
+                                ssa, _ld, _walk_defs, sp_span
+                            )
+                            if (
+                                _lk is not None
+                                and _lk[0] == _sk[0]
+                                and _ld.output_value is not None
+                            ):
+                                walk.append(_ld.output_value)
+                                walk.extend(_ld.output_parts or ())
+                                _pushed = True
+                    if _pushed:
+                        continue
+                    terminals.add("STORE")
                 elif opcode is not None:
                     # Partner no constante: el valor de la carga se
                     # unifica (SUB/EQUAL) con una variable tipada
