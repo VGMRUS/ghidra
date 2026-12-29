@@ -14,6 +14,7 @@ from .action import (
     ActionReturnRecovery,
 )
 from .analysis import Analyzer
+from .compare import CmpCase, CmpResult, format_report, load_reference, run_cmp
 from .clangdoc import (
     ClangBitFieldToken,
     ClangBlock,
@@ -184,6 +185,11 @@ __all__ = [
     "ActionActiveReturn",
     "ActionReturnRecovery",
     "Analyzer",
+    "CmpCase",
+    "CmpResult",
+    "format_report",
+    "load_reference",
+    "run_cmp",
     "AARCH64_AAPCS",
     "ARM_AAPCS",
     "ARM_AAPCS_SOFTFP",

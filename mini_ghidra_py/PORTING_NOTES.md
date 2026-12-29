@@ -3254,3 +3254,21 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
 - CLI: `--progress` muestra la barra en stderr durante el análisis.
 - Tests: `tests/test_progress.py` (9). Suite: 23 failed (baseline),
   667 passed. Censo ARM intacto: 47/47.
+
+## Inc.56 — modo CMP integrado (comparación diferencial vs Ghidra)
+
+- Nuevo `minighidra/compare.py`: `load_reference` (JSON `{nombre: texto}`,
+  `{nombre: {ghidra, arch, hex, symbol, stub}}` o lista), `run_cmp`
+  (modo binario por símbolo con `print_function`, modo fixtures con ELF
+  mínimo vendorizado de `tools/make_elf.py` + `pseudocode`, como el
+  runner s33), `compare_texts` (exacto/sig/body sin espacios; la verdad
+  puede repetir el prototipo `proto; proto {…}` como en el corpus ARM),
+  `format_report` (formato `.cmp.txt`) y `format_summary` (estilo censo).
+  Veredictos: IDENTICO / DIFIERE / EXCEPCION / NO-FUNC. Acepta
+  `progress` (inc.55) sobre el bucle de casos.
+- CLI: comando de consola `cmp <ref.json> [--show] [--output archivo]`
+  y flag `--cmp <ref>` en `main()` (sale 0 si todo es IDENTICO, 1 si no).
+- Verificado: corpus ARM por el nuevo modo = 47/47; fixture histórico
+  s32 `h_add_edx_slot2` = IDENTICO; ELF de fixture byte-idéntico al de
+  `tools/make_elf.py`.
+- Tests: `tests/test_cmp.py` (13 nuevos).

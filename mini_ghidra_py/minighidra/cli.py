@@ -37,6 +37,8 @@ HELP_TEXT = """Comandos disponibles:
                                     --labels goto|join|none, --no-convention,
                                     --no-for-loops, --output archivo
   graph <funcion> [archivo.dot]     grafo CFG en formato Graphviz DOT
+  cmp <referencia.json> [--show] [--output archivo]
+                                  modo CMP: compara el pseudocódigo con la verdad de Ghidra
   strings [filtro] [cantidad]       cadenas ASCII y UTF-16LE
   imports | exports | symbols [filtro]
   xrefs <direccion|nombre>          referencias que llegan a una dirección
@@ -68,6 +70,7 @@ class Console:
         self.image = image
         self.state = state
         self.project_path = project_path
+        self._progress_callback = progress
         self.analyzer = Analyzer(
             image, state, analysis_ranges=analysis_ranges, progress=progress
         )
@@ -115,6 +118,8 @@ class Console:
             self._pseudo(rest)
         elif command in {"emit", "print", "printc"}:
             self._emit(rest)
+        elif command == "cmp":
+            self._cmp(rest)
         elif command in {"graph", "cfg"}:
             self._graph(rest)
         elif command == "strings":
@@ -539,6 +544,53 @@ class Console:
             raise ValueError("Uso: pseudo <direccion|nombre>")
         function = self.analyzer.function_at(args[0])
         print(self.analyzer.pseudocode(function))
+
+    def _cmp(self, args: list[str]) -> None:
+        """Modo CMP: compara el pseudocódigo con una referencia JSON de
+        Ghidra (verdad viva). Los casos con ``hex`` se reconstruyen como
+        fixtures; el resto se resuelve por símbolo sobre este binario."""
+        from .compare import (
+            format_report,
+            format_summary,
+            load_reference,
+            run_cmp,
+        )
+
+        show = False
+        output = None
+        reference = None
+        index = 0
+        while index < len(args):
+            arg = args[index]
+            if arg == "--show":
+                show = True
+            elif arg == "--output" and index + 1 < len(args):
+                index += 1
+                output = args[index]
+            elif reference is None:
+                reference = arg
+            index += 1
+        if reference is None:
+            raise ValueError("cmp requiere la ruta de la referencia JSON")
+        cases = load_reference(reference)
+        results = run_cmp(
+            cases, analyzer=self.analyzer, progress=self._progress_callback
+        )
+        for result in results:
+            print(
+                f"{result.name}\t{result.verdict}\t"
+                f"sig={'OK' if result.sig_ok else 'X'} "
+                f"body={'OK' if result.body_ok else 'X'}"
+            )
+            if show and result.verdict != "IDENTICO":
+                print(f"  ghidra: {result.truth}")
+                print(f"  mini  : {result.mini}")
+        print(format_summary(results))
+        if output is not None:
+            Path(output).write_text(
+                format_report(results), encoding="utf-8"
+            )
+            print(f"Informe CMP escrito en {output}")
 
     def _emit(self, args: list[str]) -> None:
         """Emit a whole function through the ported Ghidra Emit/PrintC engine."""
@@ -1113,6 +1165,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="muestra el porcentaje de avance del análisis en stderr",
     )
     parser.add_argument(
+        "--cmp",
+        dest="cmp_reference",
+        metavar="REFERENCIA",
+        help="modo CMP: compara el pseudocódigo con la referencia JSON "
+        "de Ghidra y termina (0 si todo es IDENTICO, 1 si no)",
+    )
+    parser.add_argument(
         "--gui", action="store_true", help="abre la interfaz gráfica Tkinter"
     )
     return parser
@@ -1139,16 +1198,31 @@ def main(argv: Optional[list[str]] = None) -> int:
             state = ProjectState.load(project_path, image)
         else:
             state = ProjectState()
+        progress_callback = StderrProgress() if args.progress else None
         console = Console(
             image,
             state,
             project_path,
             analysis_ranges=args.analysis_ranges,
-            progress=StderrProgress() if args.progress else None,
+            progress=progress_callback,
         )
     except (LoadError, ValueError, RuntimeError) as exc:
         print(f"minighidra: error: {exc}", file=sys.stderr)
         return 2
+
+    if args.cmp_reference:
+        from .compare import format_report, load_reference, run_cmp
+
+        try:
+            cases = load_reference(args.cmp_reference)
+            results = run_cmp(
+                cases, analyzer=console.analyzer, progress=progress_callback
+            )
+        except (OSError, ValueError) as exc:
+            print(f"minighidra: error: {exc}", file=sys.stderr)
+            return 2
+        print(format_report(results), end="")
+        return 0 if all(result.exact for result in results) else 1
 
     if args.gui:
         try:
