@@ -3174,6 +3174,7 @@ def _value_is_unsigned(
         if not (
             compare_precedence
             and _uint_ops <= {"INT_CARRY", "INT_LESS", "INT_LESSEQUAL"}
+            and not (_direct_ops & _uint_pool)
             and (
                 _has_signed_compare_evidence()
                 or excluded_ops is not None
@@ -3952,6 +3953,14 @@ def _infer_return_type(
         _leaf_ids: set[int] = set()
         _saw_phi = False
         _phi_cycle = False
+        # Discriminador ARM32 vs Thumb/LE en atomic_cas: en ARM32 una
+        # COPY de valor completo (el `mov r0,r4` final sobre los phis
+        # por byte) se interpone entre el phi de constantes y las
+        # slices del RETURN; en Thumb/LE las slices del RETURN cuelgan
+        # del phi directamente.  Ghidra declara `int` en el primer
+        # caso (el varnode de salida queda definido por la COPY) y
+        # `void` en el segundo.
+        _copy_above_phi = False
         _leaf_stack = list(returned_ids)
         _leaf_seen: set[int] = set()
         while _leaf_stack:
@@ -3993,11 +4002,29 @@ def _infer_return_type(
                 and _node.opcode in ("COPY", "INT_ZEXT", "INT_SEXT")
                 and _node.inputs
             ):
+                if _node.opcode == "COPY" and not _copy_above_phi:
+                    for _inp in _node.inputs:
+                        for _iv in _inp.values or ():
+                            _ival = ssa.value(_iv)
+                            if _ival is not None and (
+                                _ival.kind == "phi"
+                                or (
+                                    _ival.kind == "slice"
+                                    and _ival.source is not None
+                                    and (ssa.value(_ival.source) is not None and ssa.value(_ival.source).kind == "phi")
+                                )
+                            ):
+                                _copy_above_phi = True
                 for _inp in _node.inputs:
                     _leaf_stack.extend(_inp.values or ())
                 continue
             _leaves.add(_node.opcode if _node is not None else _value.kind)
-        if _leaves == {"const"} and _saw_phi and _phi_cycle:
+        if (
+            _leaves == {"const"}
+            and _saw_phi
+            and _phi_cycle
+            and not _copy_above_phi
+        ):
             evidence.add("return-value-loop-phi-const")
             return "void", confidence, evidence
         # El ensanchado del registro de retorno (INT_ZEXT/INT_SEXT hacia x0)
@@ -4111,6 +4138,11 @@ def _infer_return_type(
                         continue
                     if inc_node.opcode != "LOAD":
                         phi_typed = True
+                if not phi_typed and _leaves == {"const"} and _copy_above_phi:
+                    # Phi de constantes con COPY de reconstruccion sobre
+                    # el (atomic_cas ARM32): el varnode de salida queda
+                    # tipado por la COPY -> int por el flujo normal.
+                    phi_typed = True
                 if phi_typed:
                     typed = True
                     break
@@ -4312,6 +4344,7 @@ def _infer_return_type(
             and _leaves
             and _leaves <= {"const", "LOAD", "input"}
             and not _signed_ev
+            and not _copy_above_phi
         ):
             # Phi de constantes y LOADs pelados sin evidencia firmada:
             # Ghidra deja el `undefined4` del cspec (early_ret ARM32:
