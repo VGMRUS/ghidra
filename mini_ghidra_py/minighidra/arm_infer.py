@@ -1549,7 +1549,7 @@ def _integer_register_parameters(
                 compare_precedence=_sign_compare_precedence(convention),
                 sp_span=sp_span,
             )
-            slot_type = _signed_type_name(width, not unsigned)
+            slot_type = _signed_type_name(width, not unsigned, convention)
             if width >= 8 and ssa is not None and value_ids:
                 # Estrechado a la primera lectura semantica: si el primer
                 # uso no-COPY del slot lee menos bytes que el registro
@@ -1585,7 +1585,7 @@ def _integer_register_parameters(
                     ]
                     if read_sizes and min(read_sizes) // 8 < width:
                         width = min(read_sizes) // 8
-                        slot_type = _signed_type_name(width, not unsigned)
+                        slot_type = _signed_type_name(width, not unsigned, convention)
                     break
             if users and users <= {"LZCOUNT", "POPCOUNT"}:
                 # Solo consumidores de conteo de bits: sin evidencia de
@@ -1643,7 +1643,7 @@ def _integer_register_parameters(
                 )
                 if store_width is not None:
                     effective = min(effective, store_width)
-                slot_type = _signed_type_name(effective, not folded_unsigned)
+                slot_type = _signed_type_name(effective, not folded_unsigned, convention)
                 forwarded_typed = True
             if store_width is not None and store_truncated and not forwarded_typed:
                 # Recorte al ancho del store (ver _store_only_width):
@@ -1658,7 +1658,7 @@ def _integer_register_parameters(
             if sext_width is not None:
                 # Estrechado al ancho de entrada del sext (ver
                 # _sext_only_width): `sxtb x0,w0` -> `char param_1`.
-                slot_type = _signed_type_name(sext_width, True)
+                slot_type = _signed_type_name(sext_width, True, convention)
             if (
                 sext_width is None
                 and forwarded_ids
@@ -1750,7 +1750,7 @@ def _integer_register_parameters(
                     direct_load = direct_store
             _slot_base = slot_type[:-2] if slot_type.endswith(" *") else slot_type
             if direct_load is not None and _slot_base in (
-                _signed_type_name(width, not unsigned),
+                _signed_type_name(width, not unsigned, convention),
                 f"undefined{width}",
                 f"undefined{slot_bytes}",
             ):
@@ -3201,7 +3201,12 @@ def _user_opcodes(
     return opcodes
 
 
-def _signed_type_name(width_bytes: int, signed: bool) -> str:
+def _signed_type_name(width_bytes: int, signed: bool, convention=None) -> str:
+    # En el gestor win64 (`arm64_win`, LLP64) el entero de 8 bytes es
+    # `longlong`/`ulonglong` (`long` mide 4): el nombre del datatype de
+    # 8 bytes en ese compiler spec, igual que `long`/`ulong` en AAPCS64.
+    if width_bytes == 8 and getattr(convention, "name", None) == "arm64_win":
+        return "longlong" if signed else "ulonglong"
     table = _SIGNED_TYPE_NAMES if signed else _UNSIGNED_TYPE_NAMES
     return table.get(width_bytes, "long" if width_bytes > 4 else "int")
 
@@ -4488,7 +4493,7 @@ def _infer_return_type(
             # salida del sext (verdad Ghidra 12.2 en el comentario del
             # paseo semantico).
             evidence.add("return-value-sext")
-            return _signed_type_name(max(sext_widths), True), confidence, evidence
+            return _signed_type_name(max(sext_widths), True, convention), confidence, evidence
         if not typed and not load_only:
             evidence.add("return-value-untyped")
             return f"undefined{8 if primary.startswith('x') else 4}", confidence, evidence
@@ -4684,7 +4689,7 @@ def _infer_return_type(
             # aritmetica (fib/popcnt: ADD) el retorno es `int`.
             evidence.add("return-value-const-load-phi")
             return f"undefined{width}", confidence, evidence
-        return _signed_type_name(width, not unsigned), confidence, evidence
+        return _signed_type_name(width, not unsigned, convention), confidence, evidence
 
     if convention.floating_return_registers:
         primary = convention.floating_return_registers[0]
