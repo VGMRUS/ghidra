@@ -607,7 +607,9 @@ def infer_arm_signature(
         ssa=ssa,
     )
     parameter_specs.extend(
-        _vector_register_parameters(registers, input_bytes, convention, is_aarch64)
+        _vector_register_parameters(
+            registers, input_bytes, convention, is_aarch64, ssa=ssa
+        )
     )
     parameter_specs.extend(stack_specs)
 
@@ -1586,6 +1588,7 @@ def _vector_register_parameters(
     input_bytes: set[int],
     convention,
     is_aarch64: bool,
+    ssa=None,
 ) -> list[dict]:
     if not convention.vector_argument_registers:
         return []
@@ -1631,22 +1634,52 @@ def _vector_register_parameters(
             )
         return specs
 
-    # AAPCS32: dN spans s2N/s2N+1; prefer a double when both halves are used.
+    # AAPCS32: dN spans s2N/s2N+1. Dos trampas verificadas en vivo
+    # (corpus ARM32): (1) los bytes del snapshot vectorial del RETURN
+    # entran en read_ids sin ningun consumidor (`call_ext` inventaba
+    # 8 doubles); solo cuenta lo consumido por un op no-RETURN.
+    # (2) s0+s1 leidos por un FLOAT_ADD de 4B son dos floats, no un
+    # double: el par solo es `double` si un operando unico de 8B lo
+    # cruza (faddf/fsel vs un verdadero argumento double).
+    consumed_offsets: set[int] = set()
+    wide_pairs: set[int] = set()
+    if ssa is not None:
+        for operation in ssa.operations:
+            if operation.opcode == "RETURN":
+                continue
+            for operand in operation.inputs or ():
+                offsets = []
+                for value_id in operand.values or ():
+                    value = ssa.value(value_id)
+                    if (
+                        value is not None
+                        and value.storage is not None
+                        and value.storage.space == "register"
+                    ):
+                        offsets.append(value.storage.offset)
+                        consumed_offsets.add(value.storage.offset)
+                if (operand.size_bits or 0) == 64 and len(set(offsets)) > 4:
+                    pair_base = registers.get("s0")
+                    if pair_base is not None:
+                        rel = min(offsets) - pair_base.offset
+                        if rel % 8 == 0 and rel // 8 < 8:
+                            wide_pairs.add(rel // 8)
+    effective_bytes = (input_bytes & consumed_offsets) if ssa is not None else input_bytes
     starts: dict[int, tuple[str, str]] = {}
     consumed: set[int] = set()
     highest = -1
     for index in range(8):
-        coverage = _span_read(registers.get(f"d{index}"), input_bytes)
-        if coverage >= 5:
+        coverage = _span_read(registers.get(f"d{index}"), effective_bytes)
+        if coverage == 0:
+            continue
+        if index in wide_pairs and coverage >= 5:
             starts[2 * index] = ("double", f"d{index}")
             consumed.add(2 * index + 1)
             highest = max(highest, 2 * index + 1)
             continue
-        if coverage == 0:
-            continue
         for half in (0, 1):
             s_index = 2 * index + half
-            if _span_read(registers.get(f"s{s_index}"), input_bytes):
+            if _span_read(registers.get(f"s{s_index}"), effective_bytes):
                 starts[s_index] = ("float", f"s{s_index}")
                 highest = max(highest, s_index)
     for slot in range(highest + 1):
@@ -2391,6 +2424,17 @@ def _direct_store_bytes(ssa: SSAFunction, value_ids: set[int], users: dict[int, 
                 output = getattr(user, "output_value", None)
                 if output is not None:
                     queue.append(output)
+            elif is_operation and getattr(user, "opcode", None) in (
+                "INT_ADD",
+                "INT_SUB",
+            ) and _is_zero_offset_add(user, value_id):
+                # ARM32 SLEIGH baja `[r0]` a INT_ADD(r0, 0): el +0 es
+                # artefacto de la bajada, no aritmetica semantica (con
+                # offset != 0 el parametro queda escalar, como en
+                # `str_b_off3` / a64_load_store param_2).
+                output = getattr(user, "output_value", None)
+                if output is not None:
+                    queue.append(output)
             elif hasattr(user, "identifier") and hasattr(user, "source"):
                 queue.append(user.identifier)
     for operation in stores:
@@ -2399,6 +2443,28 @@ def _direct_store_bytes(ssa: SSAFunction, value_ids: set[int], users: dict[int, 
         ):
             return max(1, (operation.memory_write_bits or 8) // 8)
     return None
+
+
+def _is_zero_offset_add(operation, value_id: int) -> bool:
+    """True si ``value_id`` alimenta un INT_ADD/INT_SUB con el otro
+    operando constante 0 (direccion base sin desplazamiento)."""
+    inputs = getattr(operation, "inputs", ()) or ()
+    if len(inputs) != 2:
+        return False
+    first, second = inputs
+    def _is_zero_const(operand) -> bool:
+        return (
+            getattr(operand, "kind", None) == "constant"
+            and (getattr(operand, "constant", None) or 0) == 0
+        )
+    if _is_zero_const(second) and value_id in (first.values or ()):
+        return True
+    # INT_SUB(const, x) no es base+0; INT_ADD si admite conmutar.
+    return (
+        getattr(operation, "opcode", None) == "INT_ADD"
+        and _is_zero_const(first)
+        and value_id in (second.values or ())
+    )
 
 
 def _direct_load_bytes(ssa: SSAFunction, value_ids: set[int], users: dict[int, list]) -> int | None:
@@ -2426,6 +2492,13 @@ def _direct_load_bytes(ssa: SSAFunction, value_ids: set[int], users: dict[int, l
                     if size:
                         return size // 8
             elif is_operation and getattr(user, "opcode", None) == "COPY":
+                output = getattr(user, "output_value", None)
+                if output is not None:
+                    queue.append(output)
+            elif is_operation and getattr(user, "opcode", None) in (
+                "INT_ADD",
+                "INT_SUB",
+            ) and _is_zero_offset_add(user, value_id):
                 output = getattr(user, "output_value", None)
                 if output is not None:
                     queue.append(output)
