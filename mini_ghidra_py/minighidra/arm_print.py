@@ -2484,6 +2484,15 @@ class ArmArtifactsBuilder:
                 continue
             target_addr = target.address if target.address is not None else target.constant
             taken_block = addr_to_block.get(target_addr)
+            if taken_block is None and target_addr is not None:
+                # CBRANCH interno (csel): el target es indice de op
+                # relativo al bloque de la instruccion; el destino es
+                # el bloque cuyo primer op tiene ese indice contado
+                # desde el primer op del bloque actual.
+                for _b in self.ssa.blocks:
+                    if _b.operations and _b.operations[0].index == terminator.index + target_addr:
+                        taken_block = _b.identifier
+                        break
             if taken_block is None or taken_block not in block.successors:
                 continue
             cond_value = self._const_value_of_operand(cond)
@@ -3729,10 +3738,16 @@ class ArmArtifactsBuilder:
         join_block = by_id.get(join_id)
         if join_block is None or set(join_block.predecessors) != set(blocks):
             return None
+        _dead_succ = self._dead_succ_cached()
         for pos_a, a_id in enumerate(blocks):
             b_id = blocks[1 - pos_a]
             a_block = by_id.get(a_id)
             b_block = by_id.get(b_id)
+            _const_branch = (
+                join_id in _dead_succ.get(a_id, ())
+            ) or (
+                b_id in _dead_succ.get(a_id, ())
+            )
             if a_block is None or b_block is None:
                 continue
             if set(a_block.successors) != {join_id, b_id}:
@@ -3752,6 +3767,19 @@ class ArmArtifactsBuilder:
                     if succ.operations[0].index == cbranch.index + 1:
                         fallthrough = succ_id
                         break
+            if _const_branch and len(cbranch.inputs or ()) > 1:
+                _cv = self._const_value_of_operand(cbranch.inputs[1])
+                if _cv is not None:
+                    # Rama muerta por constante (ActionDeadCode):
+                    # solo vive el entrante del bloque alcanzable.
+                    # Si muere la arista al join, el flujo llega via
+                    # B (entrant 1-pos_a); si muere B, va directo al
+                    # join (entrant pos_a). Guia: el mapa de muertos,
+                    # sin asumir polaridad del CBRANCH interno.
+                    if join_id in _dead_succ.get(a_id, ()):
+                        return [f"{group['name']} = {rendered[1 - pos_a]};"]
+                    if b_id in _dead_succ.get(a_id, ()):
+                        return [f"{group['name']} = {rendered[pos_a]};"]
             if fallthrough is None:
                 continue
             condition = self._cbranch_condition(cbranch)
