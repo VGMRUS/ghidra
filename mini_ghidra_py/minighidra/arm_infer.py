@@ -1110,6 +1110,7 @@ def _integer_register_parameters(
     forwarded_load_ids: dict[int, set[int]] = {}
     forwarded_load_widths: dict[int, set[int]] = {}
     dead_store_indexes: set[int] = set()
+    sp_span = None
     if ssa is not None:
         sp_span = registers.get("sp")
         if sp_span is not None:
@@ -1399,6 +1400,7 @@ def _integer_register_parameters(
                 value_ids,
                 defs_by_output,
                 compare_precedence=_sign_compare_precedence(convention),
+                sp_span=sp_span,
             )
             slot_type = _signed_type_name(width, not unsigned)
             if width >= 8 and ssa is not None and value_ids:
@@ -1449,6 +1451,7 @@ def _integer_register_parameters(
                     forwarded_ids,
                     defs_by_output,
                     compare_precedence=_sign_compare_precedence(convention),
+                    sp_span=sp_span,
                 )
                 if forwarded_ids
                 else unsigned
@@ -2676,9 +2679,23 @@ def _output_has_semantic_use(
         if isinstance(user, int):
             continue
         if isinstance(user, SSAOperation):
-            # usuario op: cuenta si es una op real (no COPY) o su propia
-            # salida alcanza un uso semantico.
-            if user.opcode != "COPY":
+            # Usuario op: cuenta solo si es una raiz semantica (RETURN,
+            # STORE, CALL, salto condicional) o si su propia salida
+            # alcanza un uso semantico.  El corte anterior (cualquier
+            # op no-COPY) dejaba pasar paquetes de flags muertos de
+            # SLEIGH-ARM: el carry del shifter (INT_RIGHT de `lsl`)
+            # alimenta un INT_AND de flags cuyo resultado muere en un
+            # SUBPIECE, y tipaba `uint` parametros firmados en ARM32
+            # (submix/ext_fn/shifts).  Transitivo hasta la raiz.
+            if user.opcode in {
+                "RETURN",
+                "STORE",
+                "CALL",
+                "CALLIND",
+                "CALLOTHER",
+                "CBRANCH",
+                "BRANCHIND",
+            }:
                 return True
             if user.output_value is not None and _output_has_semantic_use(
                 user.output_value, users, return_value_ids, ssa, seen, _phi_users
@@ -2761,6 +2778,7 @@ def _value_is_unsigned(
     defs_by_output,
     excluded_ops: set[int] | None = None,
     compare_precedence: bool = False,
+    sp_span=None,
 ) -> bool:
     """Ghidra's DataTypeAnalysis: un valor es sin signo si alguno de los ops
     que lo consumen tiene metatypeIn=TYPE_UINT, o si el op que lo produce
@@ -2797,14 +2815,66 @@ def _value_is_unsigned(
         if any(blk == head or _reaches(head, blk) for blk, _inc in phi.incoming):
             for _blk, inc in phi.incoming:
                 phi_forward.setdefault(inc, []).append(phi.output_value)
+    # Cierre: phis de bucle (arriba), COPYs/slices intermedios y
+    # forwarding por slot de stack: en ARM32 el parametro derramado
+    # (`str r0,[sp,#x]`) se consume en el bucle via LOADs del slot, y
+    # sin cruzar el slot la evidencia uint de AND/RIGHT del bucle se
+    # perdia (popcnt/collatz_steps: `uint` en Ghidra, `int` aqui).
+    _users_all = _value_users(ssa)
+    _slice_children: dict[int, list[int]] = {}
+    for _val in ssa.values:
+        if getattr(_val, "kind", None) == "slice" and _val.source is not None:
+            _slice_children.setdefault(_val.source, []).append(_val.identifier)
+    _reach_of_load: dict[int, int] = {}
+    if sp_span:
+        for _ld in ssa.operations:
+            if _ld.opcode != "LOAD":
+                continue
+            _st = _reaching_store_ssa(ssa, defs_by_output, sp_span, _ld)
+            if _st is not None:
+                _reach_of_load[_ld.index] = _st.index
+    _store_value_ids: dict[int, set[int]] = {}
+    if _reach_of_load:
+        for _st in ssa.operations:
+            if _st.opcode != "STORE":
+                continue
+            _addr_vals = (
+                set(_st.memory_write_address.values)
+                if getattr(_st, "memory_write_address", None) is not None
+                else set()
+            )
+            _vals: set[int] = set()
+            for _inp in (_st.inputs or ()):
+                _vals |= set(_inp.values or ())
+            _store_value_ids[_st.index] = _vals - _addr_vals
     check_ids = set(value_ids)
-    frontier = list(check_ids)
-    while frontier:
-        current = frontier.pop()
-        for out_id in phi_forward.get(current, ()):
-            if out_id not in check_ids:
-                check_ids.add(out_id)
-                frontier.append(out_id)
+    for _round in range(8):
+        _new_ids: set[int] = set()
+        for _vid in check_ids:
+            _new_ids.update(phi_forward.get(_vid, ()))
+            _new_ids.update(_slice_children.get(_vid, ()))
+            for _u in _users_all.get(_vid, ()):
+                if (
+                    isinstance(_u, SSAOperation)
+                    and _u.opcode == "COPY"
+                    and _u.output_value is not None
+                ):
+                    _new_ids.add(_u.output_value)
+        if _reach_of_load:
+            _live_stores = {
+                idx
+                for idx, vals in _store_value_ids.items()
+                if vals & check_ids
+            }
+            if _live_stores:
+                for _ld in ssa.operations:
+                    if _reach_of_load.get(_ld.index) in _live_stores:
+                        if _ld.output_value is not None:
+                            _new_ids.add(_ld.output_value)
+                        _new_ids.update(_ld.output_parts or ())
+        if _new_ids <= check_ids:
+            break
+        check_ids |= _new_ids
     # Precedencia de signo: SLEIGH ARM emite CARRY/LESS junto al
     # SLESS del mismo `subs; bge`, y el SLESS consume valores derivados
     # (la resta del cmp, el phi del bucle), no el parametro directo.
@@ -3773,6 +3843,7 @@ def _infer_return_type(
             defs_by_output,
             excluded_ops=widening_ops,
             compare_precedence=_sign_compare_precedence(convention),
+            sp_span=registers.get("sp") if registers else None,
         )
         width = family_widths.get(_family_of(primary), 0)
         if width <= 0:
