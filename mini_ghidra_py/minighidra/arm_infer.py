@@ -2360,6 +2360,80 @@ def _reaches_call_target(ssa, value_ids, users) -> bool:
     return False
 
 
+def _value_resolves_constant(ssa, defs, vid, seen=None) -> bool:
+    """True si el valor se reduce a una constante siguiendo slices y
+    COPY/SUBPIECE (el operando 0 materializado del fixture AArch64 es un
+    slice de un COPY constante). Un ciclo sin phi no existe; ante la
+    duda, False (no constante)."""
+    if seen is None:
+        seen = set()
+    if vid in seen:
+        return False
+    seen.add(vid)
+    value = ssa.value(vid)
+    if value is None:
+        return False
+    if value.kind == "constant":
+        return True
+    if value.kind == "slice" and value.source is not None:
+        return _value_resolves_constant(ssa, defs, value.source, seen)
+    _definition0 = defs.get(vid)
+    if (
+        _definition0 is not None
+        and _definition0.opcode in {"COPY", "SUBPIECE"}
+        and _definition0.inputs
+        and _definition0.inputs[0].kind == "constant"
+    ):
+        return True
+    definition = defs.get(vid)
+    if (
+        definition is not None
+        and definition.opcode in {"COPY", "SUBPIECE"}
+        and definition.inputs
+        and definition.inputs[0].values
+    ):
+        return all(
+            _value_resolves_constant(ssa, defs, item, seen)
+            for item in definition.inputs[0].values
+        )
+    return False
+
+
+def _value_reaches_cbranch(ssa, users, vid) -> bool:
+    """True si el valor alcanza la condicion de un CBRANCH siguiendo
+    COPY/SUBPIECE, booleanos, EQUAL/NOTEQUAL y slices/phis (sin cruzar
+    aritmetica): el compare del byte de strchr2 corpus llega al salto
+    del bucle; el del fixture (`cmp #0; cset`) solo al RETURN."""
+    seen: set[int] = set()
+    stack = [vid]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for user in users.get(current, ()):
+            if isinstance(user, int):
+                continue
+            if hasattr(user, "source") and hasattr(user, "identifier"):
+                stack.append(user.identifier)
+                continue
+            opcode = getattr(user, "opcode", None)
+            if opcode == "CBRANCH":
+                return True
+            if opcode in {
+                "COPY",
+                "SUBPIECE",
+                "BOOL_AND",
+                "BOOL_OR",
+                "BOOL_NEGATE",
+                "BOOL_XOR",
+                "INT_EQUAL",
+                "INT_NOTEQUAL",
+            } and user.output_value is not None:
+                stack.append(user.output_value)
+    return False
+
+
 def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
     """Tipo del pointee de un parametro puntero segun el uso de las cargas.
 
@@ -2481,6 +2555,15 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
         return None
     has_zext = has_sext = False
     terminals: set[str] = set()
+    _ret_ids = _return_value_ids(ssa)
+    _nonconst_partner = False
+    _cbranch_evidence = False
+    _walk_defs: dict[int, object] = {}
+    for _op in ssa.operations:
+        if _op.output_value is not None:
+            _walk_defs[_op.output_value] = _op
+        for _part in (_op.output_parts or ()):
+            _walk_defs.setdefault(_part, _op)
     for load in loads:
         if load.output_value is None:
             continue
@@ -2524,7 +2607,32 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
                     if user.output_value is not None:
                         walk.append(user.output_value)
                 elif opcode is not None:
-                    terminals.add(opcode)
+                    # Partner no constante: el valor de la carga se
+                    # unifica (SUB/EQUAL) con una variable tipada
+                    # (param_2 en strchr2) frente a solo constantes
+                    # (fixture `ldrb;cmp #0;cset`: pointee `char`).
+                    for _inp in (user.inputs or ()):
+                        if value_id in (_inp.values or ()):
+                            continue
+                        if _inp.values and not all(
+                            _value_resolves_constant(ssa, _walk_defs, _v)
+                            for _v in _inp.values
+                        ):
+                            _nonconst_partner = True
+                    if (
+                        user.output_value is not None
+                        and _value_reaches_cbranch(ssa, users, user.output_value)
+                    ):
+                        _cbranch_evidence = True
+                    # Solo cuentan los ops con uso semantico: los
+                    # paquetes de flags muertos del SLEIGH (el
+                    # LESSEQUAL/SUB del `cmp` tras el ldrb en strchr2
+                    # ARM32) no deben tipar el pointee `char` si su
+                    # salida muere en el snapshot NZCV.
+                    if user.output_value is None or _output_has_semantic_use(
+                        user.output_value, users, _ret_ids, ssa
+                    ):
+                        terminals.add(opcode)
     if width_bytes == 8 and not has_sext:
         # La carga alcanza el retorno solo a traves de phi/copias/zext/
         # subpieces y ningun sext la toca: el varnode cargado se unifica
@@ -2656,7 +2764,11 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
                 if _vec_bytes >= 8:
                     return None
             return "long"
-        return _POINTEE_UNSIGNED[width_bytes] if has_zext else _POINTEE_SIGNED[width_bytes]
+        if has_zext and (
+            width_bytes != 1 or _nonconst_partner or _cbranch_evidence
+        ):
+            return _POINTEE_UNSIGNED[width_bytes]
+        return _POINTEE_SIGNED[width_bytes]
     if has_zext and terminals - {"STORE", "RETURN"}:
         return _POINTEE_UNSIGNED[width_bytes]
     return None
