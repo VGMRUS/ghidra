@@ -1987,18 +1987,20 @@ class ArmArtifactsBuilder:
             self._slice_children_cache = cached
         return cached
 
-    def _load_result_signed(self, operation) -> bool:
-        """True si el valor del LOAD alimenta (via COPY/SUBPIECE/
-        ZEXT/SEXT/slices) solo aritmetica generica y/o RETURN: Ghidra
-        propaga el signo del consumidor al varnode del load y el cast
-        es ``int *`` (verdad Ghidra 12.2: `ldp w0,w1,[x0,#16]; add`
-        -> `*(int *)(param_1 + 0x10)`), mientras que un load que solo
-        vuelve es ``undefinedN *`` (`ptr_w_off8`)."""
+    def _load_result_sign(self, operation):
+        """``"signed"``/``"unsigned"``/None: signo del consumidor para
+        el cast del LOAD (via COPY/SUBPIECE/ZEXT/SEXT/slices): Ghidra
+        propaga el signo al varnode del load (`*(int *)(param_1 +
+        0x10)` para `ldp w; add`, `*(ushort *)` para `ldrh` + zext +
+        add en u16sum), mientras que un load que solo vuelve es
+        ``undefinedN *`` (`ptr_w_off8`).  El ZEXT de snapshot de un
+        load de 32 bits no cuenta como evidencia (fixture ldp)."""
         if operation.output_value is None:
-            return False
+            return None
         slice_children = self._slice_children_map()
         terminals: set[str] = set()
         seen: set[int] = set()
+        zext_path = False
         stack = [operation.output_value, *(operation.output_parts or ())]
         while stack:
             current = stack.pop()
@@ -2010,6 +2012,11 @@ class ArmArtifactsBuilder:
                     stack.append(child)
             for user in self._uses.get(current, ()):
                 opcode = getattr(user, "opcode", None)
+                if opcode == "INT_ZEXT":
+                    # Un ZEXT entre el load y su consumidor es evidencia
+                    # sin signo (`ldrh` + zext + add -> `*(ushort *)` en
+                    # u16sum -O0, no `*(short *)`).
+                    zext_path = True
                 if opcode in {"COPY", "SUBPIECE", "INT_ZEXT", "INT_SEXT"} and (
                     getattr(user, "output_value", None) is not None
                 ):
@@ -2034,8 +2041,14 @@ class ArmArtifactsBuilder:
             "INT_EQUAL", "INT_NOTEQUAL", "RETURN",
         }
         bad = terminals - signed_evidence - ignored
+        _out_bits = 0
+        _ov = self.ssa.value(operation.output_value)
+        if _ov is not None:
+            _out_bits = _ov.size_bits or 0
         if signed_evidence and not bad:
-            return True
+            if zext_path and _out_bits < 32:
+                return "unsigned"
+            return "signed"
         # `ldrb` + `cbnz` (strlen2): la carga de 1 byte solo alimenta
         # (via ZEXT) una igualdad contra constante; Ghidra tipa el
         # varnode del load como `char` (`*(char *)(...) != '\0'`).
@@ -2046,8 +2059,11 @@ class ArmArtifactsBuilder:
                 else None
             )
             if out_value is not None and (out_value.size_bits or 0) == 8:
-                return True
-        return False
+                return "signed"
+        return None
+
+    def _load_result_signed(self, operation) -> bool:
+        return self._load_result_sign(operation) == "signed"
 
     def _stack_use_for_expr(self, address, width_bytes: int) -> str | None:
         """Texto ``in_stack_*``/``local_*``/``unaff_*`` si la direccion
@@ -6235,9 +6251,7 @@ class ArmArtifactsBuilder:
                     and self.analyzer.name_at(_addr_value) is None
                 ):
                     return _Expr("var", f"DAT_{_addr_value:08x}", (), bits)
-            signed_marker = (
-                "signed" if self._load_result_signed(operation) else None
-            )
+            signed_marker = self._load_result_sign(operation)
             return _Expr("load", signed_marker, (address,), bits)
         if opcode in {"INT_CARRY", "INT_SCARRY", "INT_SBORROW"} and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)

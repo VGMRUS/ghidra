@@ -1563,6 +1563,15 @@ class ExpressionConverter:
                     }.get(load_bits)
                     if signed_name is not None:
                         ctype = self.resolver.from_spec(signed_name)
+                elif value == "unsigned":
+                    # Espejo del anterior: `ldrh` + zext alimenta un
+                    # ADD y Ghidra tipa el load sin signo
+                    # (`(ulong)*(ushort *)...`, u16sum -O0).
+                    unsigned_name = {
+                        8: "byte", 16: "ushort", 32: "uint", 64: "ulong",
+                    }.get(load_bits)
+                    if unsigned_name is not None:
+                        ctype = self.resolver.from_spec(unsigned_name)
                 stack_text = self._stack_slot_use(pointer, load_bits)
                 if stack_text is not None:
                     return PrintExpr(
