@@ -2356,10 +2356,13 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
         if width_bytes == 8:
             return "double"
     comparison_terminals = terminals & _COMPARISON_OPS
+    _byte_load = width_bytes == 1 and any(
+        len(load.output_parts or ()) == 1 for load in loads
+    )
     if (
         comparison_terminals
         and comparison_terminals <= {"INT_EQUAL", "INT_NOTEQUAL"}
-        and has_zext
+        and (has_zext or _byte_load)
         and not has_sext
     ):
         # Igualdad contra el valor zero-extendido: sin compares de
