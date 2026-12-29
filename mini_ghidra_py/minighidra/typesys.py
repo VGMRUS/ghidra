@@ -415,6 +415,18 @@ class TypeDatabase:
         declaration = " ".join(declaration.split())
         if declaration in self._types:
             return self._types[declaration]
+        ptr_array_match = re.fullmatch(
+            r"(.+?)\s*\(\s*(\*+)\s*\)\s*\[\s*(\d*)\s*\]", declaration
+        )
+        if ptr_array_match:
+            element = self.resolve(ptr_array_match.group(1))
+            ctype = self.array(
+                element,
+                int(ptr_array_match.group(3)) if ptr_array_match.group(3) else None,
+            )
+            for _ in range(len(ptr_array_match.group(2))):
+                ctype = self.pointer(ctype)
+            return ctype
         array_match = re.fullmatch(r"(.+?)\s*\[\s*(\d*)\s*\]", declaration)
         if array_match:
             element = self.resolve(array_match.group(1))

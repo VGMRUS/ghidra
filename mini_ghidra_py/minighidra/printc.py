@@ -1450,6 +1450,15 @@ class PrintC(PrintLanguage):
                 )
             ):
                 self.push_node(arg, node, self.mods)
+            elif arg.kind == "opaque" and (
+                (getattr(arg, "text", "") or "").startswith("*(long *)")
+                or (
+                    (getattr(arg, "text", "") or "").startswith("auVar")
+                    and "._" in (getattr(arg, "text", "") or "")
+                    and (getattr(arg, "text", "") or "").endswith("_8_")
+                )
+            ):
+                self.push_node(arg, node, self.mods)
             elif arg.kind in ("const", "int", "integer") and _constant_fits_print(
                 arg, ctype
             ):
@@ -2106,6 +2115,20 @@ class PrintC(PrintLanguage):
                     text=stmt.comment,
                 ),
             )
+            return
+        if kind == "if_block" and stmt.expression is not None:
+            self.emit.tag_op(self.KEYWORD_IF, SyntaxHighlight.keyword_color, op)
+            self.emit.spaces(1)
+            _id = self.emit.open_paren(self.OPEN_PAREN)
+            self.push_node(stmt.expression, op, self.mods)
+            self.recurse()
+            self.emit.close_paren(self.CLOSE_PAREN, _id)
+            self.emit.spaces(1)
+            self.emit.print("{", SyntaxHighlight.no_color)
+            self.emit.spaces(1)
+            self.emit.print(stmt.body_text + ";", SyntaxHighlight.no_color)
+            self.emit.spaces(1)
+            self.emit.print("}", SyntaxHighlight.no_color)
             return
         # Anything the bridge could not re-associate with the AST keeps its
         # rendered text as plain syntax.

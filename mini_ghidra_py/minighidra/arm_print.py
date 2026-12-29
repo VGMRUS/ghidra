@@ -438,6 +438,15 @@ def _strip_redundant_casts(
                 return inner
             if inner.kind == "var" and var_types.get(str(inner.value)) == target:
                 return inner
+            if (
+                str(parent_value) in {"slt", "sle", "sgt", "sge"}
+                and inner.kind == "raw"
+                and target_bits
+                and inner.bits
+                and target_bits == inner.bits
+                and _cast_sign_class(target) == "s"
+            ):
+                return _Expr("cast", target, (inner,), node.bits)
             # Cast al ancho exacto del operando: conversion sin efecto.
             target_bits = _type_name_bits(target)
             if target_bits and inner.bits and target_bits == inner.bits:
@@ -1000,6 +1009,7 @@ class ArmArtifactsBuilder:
         self._collect_load_split_addr()
         self._collect_lane_split()
         self._collect_u16_split()
+        self._collect_vec128()
         self._rename_phi_groups()
         self._collect_cover_explicit_values()
         self._collect_tower_temps()
@@ -3701,6 +3711,7 @@ class ArmArtifactsBuilder:
                     break
 
     _POINTEE_TYPE = {1: "undefined1", 2: "ushort", 4: "int", 8: "undefined8"}
+    _POINTEE_TYPE[16] = "undefined1 (*) [16]"
 
     def _pointer_rewrite_line(self, text: str) -> str:
         """Punteros locales: indice escalado y casts de inicializacion.
@@ -3712,6 +3723,7 @@ class ArmArtifactsBuilder:
         if (
             not self._pointer_info
             or "puVar" not in text
+            and "pauVar" not in text
             and "piVar" not in text
             and "pfVar" not in text
         ):
@@ -3746,12 +3758,12 @@ class ArmArtifactsBuilder:
             return f"{var}[{index_text(index)}]"
 
         text = re.sub(
-            r"\*\(undefined\d+ \*\)\((puVar\d+|piVar|pfVar\d+)((?: \+ (-?(?:0x[0-9a-fA-F]+|\d+)))?)\)",
+            r"\*\(undefined\d+ \*\)\((pauVar\d+|puVar\d+|piVar|pfVar\d+)((?: \+ (-?(?:0x[0-9a-fA-F]+|\d+)))?)\)",
             deref_repl,
             text,
         )
         assign = re.match(
-            r"^((?:/\* [^*]* \*/ )?)((?:puVar|piVar|pfVar)\d+) = (.+);$", text
+            r"^((?:/\* [^*]* \*/ )?)((?:pauVar|puVar|piVar|pfVar)\d+) = (.+);$", text
         )
         if assign is not None:
             _addr_prefix = assign.group(1)
@@ -3772,22 +3784,44 @@ class ArmArtifactsBuilder:
                 elif not rhs.startswith("(") and not rhs.startswith("*"):
                     bare_var = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", rhs)
                     other_pointer = re.fullmatch(
-                        r"(?:puVar|piVar|pfVar)\d+ [+-] -?(?:0x[0-9a-fA-F]+|\d+)", rhs
+                        r"(?:pauVar|puVar|piVar|pfVar)\d+ [+-] -?(?:0x[0-9a-fA-F]+|\d+)", rhs
                     )
                     if bare_var is None and other_pointer is None:
-                        type_name = (
-                            "float"
-                            if self._local_display_reverse.get(lhs, lhs)
-                            in getattr(self, "_float_pointer_internals", ())
-                            else self._POINTEE_TYPE[pointee]
+                        _sd = getattr(self, "_stack_var_types", {}).get(
+                            self._local_display_reverse.get(lhs, lhs)
                         )
-                        text = f"{_addr_prefix}{lhs} = ({type_name} *)({rhs});"
+                        _sm2 = re.fullmatch(r"(.+) \+ (.+) \* (\d+)", rhs)
+                        if (
+                            _sd
+                            and _sd.endswith(" *")
+                            and _sm2
+                            and int(_sm2.group(3)) == pointee
+                            and _sm2.group(1)
+                            in {pp.name for pp in self.signature.parameters}
+                        ):
+                            text = f"{_addr_prefix}{lhs} = {_sm2.group(1)} + {_sm2.group(2)};"
+                        elif (
+                            _sd == "ulong *"
+                            and re.fullmatch(r"[A-Za-z_]\w* \+ .+", rhs)
+                            and rhs.split(" + ", 1)[0] in self._pointer_parameters()
+                        ):
+                            pass
+                        elif _sd and _sd.endswith(" *"):
+                            text = f"{_addr_prefix}{lhs} = ({_sd[:-2]} *)({rhs});"
+                        else:
+                            type_name = (
+                                "float"
+                                if self._local_display_reverse.get(lhs, lhs)
+                                in getattr(self, "_float_pointer_internals", ())
+                                else self._POINTEE_TYPE[pointee]
+                            )
+                            text = f"{_addr_prefix}{lhs} = ({type_name} *)({rhs});"
                     elif other_pointer is not None:
                         # `puVar1 = puVar7 + -8` -> `puVar7 + -1`: la
                         # aritmetica de punteros tipados se escala por
                         # el pointee de la base (opPtradd de Ghidra).
                         _om = re.fullmatch(
-                            r"((?:puVar|piVar|pfVar)\d+) \+ (-?(?:0x[0-9a-fA-F]+|\d+))",
+                            r"((?:pauVar|puVar|piVar|pfVar)\d+) \+ (-?(?:0x[0-9a-fA-F]+|\d+))",
                             rhs,
                         )
                         if _om is not None:
@@ -4325,6 +4359,16 @@ class ArmArtifactsBuilder:
                                                 return "long-sub"
             return _cat
 
+        if getattr(self, "_vec128_plans", None):
+            for _g in live:
+                try:
+                    _d0 = self._local_decl_type(
+                        _g["internal_name"], _g["size_bits"]
+                    )
+                except Exception:
+                    _d0 = ""
+                if "[" in (_d0 or ""):
+                    _mt_cat_memo[id(_g)] = "array"
         _virt_groups: dict[int, list] = {}
         for _g in live:
             for _run in _g.get("incoming") or ():
@@ -4465,6 +4509,8 @@ class ArmArtifactsBuilder:
         ):
             _placed = None
             for _s in _mt_stack:
+                if _s["cat"] == "array" or _e["cat"] == "array":
+                    continue
                 if _s["size"] != _e["size"]:
                     continue
                 if _s["cat"] != _e["cat"] and not (
@@ -4551,6 +4597,25 @@ class ArmArtifactsBuilder:
                 _first_byte(min(ms, key=_first_byte)),
             ),
         )
+        if getattr(self, "_vec128_plans", None):
+            for _rid, _mems in list(members.items()):
+                _catmap = {
+                    getattr(self._defs.get(_mt_root(_b)), "opcode", None)
+                    for _m in _mems
+                    for _b in _m.get("bytes", ())[:1]
+                }
+                if "LOAD" in _catmap:
+                    pool = [m for m in _mems if (m.get("size_bits") or 0) >= 128]
+                    if pool:
+                        members[_rid] = pool
+                elif "LOAD" not in _catmap and all(
+                    (m.get("size_bits") or 0) < 128 for m in _mems
+                ):
+                    pass
+                else:
+                    pool = [m for m in _mems if (m.get("size_bits") or 0) < 128]
+                    if pool:
+                        members[_rid] = pool
         # El apilado por storage exige el mismo tipo declarado
         # (punteros a distinto elemento no comparten local: el
         # puntero byte de LAB en memcpy no es el de 8 bytes).
@@ -4661,6 +4726,91 @@ class ArmArtifactsBuilder:
             self._and_alias_names[_vid] = _gname
             self._local_display[_internal] = _gname
         self._renaming_locals = True
+        if getattr(self, "_vec128_plans", None):
+            try:
+                self._vec128_renumber_header()
+            except Exception:
+                pass
+
+    def _vec128_renumber_header(self) -> None:
+        """Numeracion LIVE de la cabecera del patron vec128.
+
+        Asigna los 16 displays del patron en el orden LIVE:
+        pauVar1, auVar2 (carga l2 + mascara final), auVar3/auVar4
+        (paquetes AND), pauVar5, puVar6, puVar7, uVar8 (+diamante y
+        salida fusionados), uVar9 (grupo start), lVar10, uVar11
+        (pseudo SUB), puVar12, pauVar13 (puntero array de cabecera),
+        uVar14 (+condicion de cola fusionada), auVar15/auVar16
+        (acumuladores).  Tambien actualiza `_local_display_reverse`
+        y registra tipos/punteros por display, para que
+        `_local_decl_type` y `_pointer_rewrite_line` resuelvan.
+        """
+        plan = self._vec128_plans[0]
+        counter = [0]
+
+        def _next(prefix):
+            counter[0] += 1
+            return f"{prefix}{counter[0]}"
+
+        def _apply(group, display, primary=True):
+            if group is None:
+                return
+            internal = group.get("internal_name") or group.get("name")
+            if not internal:
+                return
+            self._local_display[internal] = display
+            if primary:
+                self._local_display_reverse[display] = internal
+            group["name"] = display
+            if internal in getattr(self, "_pointer_info", {}):
+                self._pointer_info[display] = self._pointer_info[internal]
+
+        partners = {}
+
+        def _pair(first, second):
+            if first is not None and second is not None:
+                partners.setdefault(id(first), []).append(second)
+                partners.setdefault(id(second), []).append(first)
+
+        _pair(plan.get("load2_group"), plan.get("finalmask_group"))
+        _pair(plan.get("uvar8_group"), plan.get("diamond_group"))
+        _pair(plan.get("uvar8_group"), plan.get("exit_group"))
+        _pair(plan.get("counter_group"), plan.get("tail_cond_group"))
+
+        pkg_ands = [
+            grp
+            for grp, _mark in (plan.get("pkg_groups") or [])
+            if grp is not plan.get("finalmask_group")
+        ]
+        pkg_ands.sort(key=lambda grp: grp["bytes"][0])
+        accs = list(plan.get("acc_groups") or [])
+        seq = [
+            (plan.get("pau1_group"), "pauVar"),
+            (plan.get("load2_group"), "auVar"),
+        ]
+        seq.extend((grp, "auVar") for grp in pkg_ands[:2])
+        seq.extend(
+            [
+                (plan.get("pau5_group"), "pauVar"),
+                (plan.get("pu6_group"), "puVar"),
+                (plan.get("pu7_group"), "puVar"),
+                (plan.get("uvar8_group"), "uVar"),
+                (plan.get("start_group"), "uVar"),
+                (plan.get("lvar10_group"), "lVar"),
+                (plan.get("uvar11_group"), "uVar"),
+                (plan.get("pu12_group"), "puVar"),
+                (plan.get("pau13_group"), "pauVar"),
+                (plan.get("counter_group"), "uVar"),
+            ]
+        )
+        seq.extend((grp, "auVar") for grp in accs[:2])
+        for group, prefix in seq:
+            if group is None:
+                continue
+            display = _next(prefix)
+            _apply(group, display)
+            for partner in partners.get(id(group), ()):
+                _apply(partner, display, primary=False)
 
     def _backedge_var_expr(self, operand) -> _Expr | None:
         """Direccion de LOAD sobre el valor de retroceso de un phi de bucle.
@@ -4768,6 +4918,9 @@ class ArmArtifactsBuilder:
     def _pieces_expr(
         self, ids, bits: int, _from_operand: bool = False
     ) -> _Expr:
+        _vec_expr = self._vec128_pieces_expr(ids, bits)
+        if _vec_expr is not None:
+            return _vec_expr
         _lane_expr = (
             None
             if (_from_operand and bits == 64)
@@ -5238,6 +5391,45 @@ class ArmArtifactsBuilder:
         """
         opcode = operation.opcode
         inputs = operation.inputs
+        _vec_plans = getattr(self, "_vec128_plans", None) or []
+        if _vec_plans and operation.index in _vec_plans[0]["mult_ops"]:
+            for _inp in inputs:
+                if getattr(_inp, "constant", None) is None:
+                    _expr = self._operand_expr(_inp, 64)
+                    if operation.index in (
+                        _vec_plans[0].get("scalar_mult_ops") or {}
+                    ):
+                        def _wrap_slt(_node):
+                            if (
+                                _node.kind == "op"
+                                and _node.value == "slt"
+                                and len(_node.args or ()) == 2
+                            ):
+                                return _Expr(
+                                    "op",
+                                    _node.value,
+                                    (
+                                        _Expr(
+                                            "cast",
+                                            "long",
+                                            (_node.args[0],),
+                                            64,
+                                        ),
+                                        _node.args[1],
+                                    ),
+                                    _node.bits,
+                                )
+                            if _node.args:
+                                return _Expr(
+                                    _node.kind,
+                                    _node.value,
+                                    tuple(_wrap_slt(_a) for _a in _node.args),
+                                    _node.bits,
+                                )
+                            return _node
+
+                        _expr = _wrap_slt(_expr)
+                    return _unary("neg", _expr, 64)
         if opcode == "COPY" and inputs:
             return self._operand_expr(inputs[-1], bits)
         if opcode in {"LZCOUNT", "POPCOUNT"} and inputs:
@@ -7596,6 +7788,784 @@ class ArmArtifactsBuilder:
             64,
         )
 
+    def _collect_vec128(self) -> None:
+        """Patron NEON de 128 bits como arrays (arrmax).
+
+        Dos cargas de 128 bits consumidas ENTERAS por ops XOR/AND de
+        128 bits (y por mitades en comparaciones SLESS para construir
+        mascaras): Ghidra no divide los acumuladores en lanes, los
+        declara ``undefined1 auVarN [16]`` y lee/escribe mitades como
+        ``auVarN._0_8_``/``._8_8_``.  Paquetes de mascara (dos
+        INT_MULT por -1) se materializan como arrays con asignaciones
+        por miembro (mitad alta primero); un CALLOTHER NEON_ext de
+        128 bits se imprime como llamada.  Solo actua si hay un
+        CALLOTHER de 128 bits y las cargas no estan ya reclamadas por
+        los planes load-split/lane/u16.
+        """
+        self._vec128_plans = []
+        self._vec128_by_index = {}
+
+        def _val(vid):
+            try:
+                return self.ssa.value(vid)
+            except Exception:
+                return None
+
+        def _storage_of_vid(vid):
+            val = _val(vid)
+            st = getattr(val, "storage", None) if val is not None else None
+            return (st.space, st.offset) if st is not None else None
+
+        def _op_storage(op):
+            for part in getattr(op, "output_parts", ()) or ():
+                st = _storage_of_vid(part)
+                if st is not None:
+                    return st
+            return None
+
+        def _root_def(vid):
+            root, _off = self._lane_root_offset(vid)
+            return self._defs.get(root)
+
+        def _signed_const(operand):
+            c = getattr(operand, "constant", None)
+            if c is None:
+                return None
+            c = int(c)
+            if c >= 1 << 63:
+                c -= 1 << 64
+            return c
+
+        def _is128_load(op):
+            if op.opcode != "LOAD":
+                return False
+            parts = getattr(op, "output_parts", ()) or ()
+            return len(parts) == 16 and all(
+                (_val(x) is not None and _val(x).size_bits == 8) for x in parts
+            )
+
+        claimed = set()
+        for attr in ("_load_split_loads", "_lane_split_loads", "_u16_split_loads"):
+            claimed.update((getattr(self, attr, None) or {}).keys())
+        loads = [
+            op
+            for blk in self.ssa.blocks
+            for op in blk.operations
+            if _is128_load(op) and op.index not in claimed
+        ]
+        call128 = [
+            op
+            for blk in self.ssa.blocks
+            for op in blk.operations
+            if op.opcode == "CALLOTHER"
+            and len(getattr(op, "output_parts", ()) or ()) == 16
+            and (not op.inputs or op.inputs[0].constant not in (63, 64, 26))
+        ]
+        if len(loads) < 2 or not call128:
+            return
+        for i1, l1 in enumerate(loads):
+            for l2 in loads[i1 + 1:]:
+                if l2.block_id != l1.block_id or l2.index <= l1.index:
+                    continue
+                info1 = self._load_split_addr_info(l1.inputs[-1])
+                info2 = self._load_split_addr_info(l2.inputs[-1])
+                if info1 is None or info2 is None:
+                    continue
+                base1, off1 = info1
+                base2, off2 = info2
+                if base1 is None or base2 != base1 or off2 - off1 != 16:
+                    continue
+                acc_groups = [
+                    g
+                    for g in self._phi_groups
+                    if g.get("block_id") == l1.block_id
+                    and g.get("size_bits") == 128
+                ]
+                if len(acc_groups) != 2:
+                    continue
+                callother = call128[0]
+                scalar_lo_root, _so = self._lane_root_offset(
+                    (callother.inputs[1].values or (None,))[0]
+                )
+                # Ops de 128 bits que deben quedar implied (paquetes
+                # AND/NEGATE y las comparaciones de mascara inline).
+                mult_ops = {}
+                pkg_pairs = []  # (hi_op, lo_op, bytes16)
+
+                def _is_mask_mult(rootvid):
+                    dop = self._defs.get(rootvid)
+                    if dop is None or dop.opcode != "INT_MULT":
+                        return None
+                    for inp in dop.inputs:
+                        c = getattr(inp, "constant", None)
+                        if c is not None and (int(c) & ((1 << 64) - 1)) == (1 << 64) - 1:
+                            return dop
+                        if getattr(inp, "values", None):
+                            _nd = _root_def(inp.values[0])
+                            if _nd is not None and _nd.opcode == "INT_NEGATE":
+                                _nc = self._const_value_of_operand(_nd.inputs[0])
+                                if _nc == 0:
+                                    return dop
+                    return None
+
+                for blk in self.ssa.blocks:
+                    for op in blk.operations:
+                        if len(getattr(op, "output_parts", ()) or ()) != 16:
+                            continue
+                        if op.opcode == "INT_AND" and len(op.inputs) >= 2:
+                            vals = list(getattr(op.inputs[1], "values", ()) or ())
+                        elif op.opcode == "INT_NEGATE" and op.inputs:
+                            vals = list(getattr(op.inputs[0], "values", ()) or ())
+                        else:
+                            continue
+                        if len(vals) != 16:
+                            continue
+                        r_lo, o_lo = self._lane_root_offset(vals[0])
+                        r_hi, o_hi = self._lane_root_offset(vals[8])
+                        if o_lo != 0 or o_hi != 0:
+                            continue
+                        m_lo = _is_mask_mult(r_lo)
+                        m_hi = _is_mask_mult(r_hi)
+                        if m_lo is None or m_hi is None:
+                            continue
+                        pkg_pairs.append((m_hi, m_lo, tuple(vals)))
+                        mult_ops[m_lo.index] = m_lo
+                        mult_ops[m_hi.index] = m_hi
+                        if op.output_value is not None:
+                            self._implied.add(op.output_value)
+                # MULT escalar suelto por -1 (mascara final escalar).
+                for blk in self.ssa.blocks:
+                    for op in blk.operations:
+                        if op.opcode != "INT_MULT" or op.index in mult_ops:
+                            continue
+                        if _is_mask_mult(op.output_value) is not None:
+                            mult_ops[op.index] = op
+                for op in mult_ops.values():
+                    if op.output_value is not None:
+                        self._implied.add(op.output_value)
+                    for inp in op.inputs:
+                        if getattr(inp, "constant", None) is not None:
+                            continue
+                        zdef = _root_def((inp.values or (None,))[0])
+                        if zdef is not None and zdef.opcode == "INT_ZEXT":
+                            sdef = _root_def(
+                                (zdef.inputs[0].values or (None,))[0]
+                            )
+                            if sdef is not None and sdef.opcode == "INT_SLESS":
+                                if sdef.output_value is not None:
+                                    self._implied.add(sdef.output_value)
+                            if zdef.output_value is not None:
+                                self._implied.add(zdef.output_value)
+                # xor del merge escalar final (operando0 = raiz del
+                # CALLOTHER): su salida aliasea al grupo uVar8.
+                xor154 = None
+                for blk in self.ssa.blocks:
+                    for op in blk.operations:
+                        if op.opcode != "INT_XOR":
+                            continue
+                        if len(getattr(op, "output_parts", ()) or ()) != 8:
+                            continue
+                        if not op.inputs:
+                            continue
+                        r0, o0 = self._lane_root_offset(
+                            (getattr(op.inputs[0], "values", ()) or (None,))[0]
+                        )
+                        if (
+                            r0 == scalar_lo_root
+                            and o0 == 0
+                            and op.block_id != callother.block_id
+                            and op.output_value not in self._implied
+                        ):
+                            xor154 = op
+                if xor154 is None:
+                    continue
+                # Direcciones: ADD -16 (l1) y ADD +16 desde ella (l2).
+                add56_root, _ao = self._lane_root_offset(
+                    (getattr(l1.inputs[-1], "values", ()) or (None,))[0]
+                )
+                add56 = self._defs.get(add56_root)
+                add60_root, _bo = self._lane_root_offset(
+                    (getattr(l2.inputs[-1], "values", ()) or (None,))[0]
+                )
+                add60 = self._defs.get(add60_root)
+                if add56 is None or add60 is None:
+                    continue
+                add56_const = None
+                add56_base_root = None
+                for inp in add56.inputs:
+                    if getattr(inp, "constant", None) is not None:
+                        add56_const = _signed_const(inp)
+                    elif getattr(inp, "values", None):
+                        add56_base_root, _x = self._lane_root_offset(inp.values[0])
+                if add56_const != -16 or add56_base_root is None:
+                    continue
+                pau13_group = self._phi_group_of_byte.get(add56_base_root)
+                if pau13_group is None:
+                    continue
+                # Grupo contador del bucle (retroceso INT_SUB).
+                counter_group = None
+                for g in self._phi_groups:
+                    if g.get("block_id") != l1.block_id or g.get("size_bits") != 64:
+                        continue
+                    for run in g.get("incoming") or ():
+                        if not run:
+                            continue
+                        dop = _root_def(run[0])
+                        if dop is not None and dop.opcode == "INT_SUB" and dop.block_id != l1.block_id:
+                            counter_group = g
+                if counter_group is None:
+                    continue
+                # Cola escalar: carga de 8 bytes en un bloque con phis.
+                tail_load = None
+                for blk in self.ssa.blocks:
+                    if blk.identifier == l1.block_id:
+                        continue
+                    for op in blk.operations:
+                        if op.opcode != "LOAD":
+                            continue
+                        if len(getattr(op, "output_parts", ()) or ()) != 8:
+                            continue
+                        if op.index < callother.index:
+                            continue
+                        tail_load = op
+                        break
+                    if tail_load is not None:
+                        break
+                if tail_load is None:
+                    continue
+                tail_groups = [
+                    g
+                    for g in self._phi_groups
+                    if g.get("block_id") == tail_load.block_id
+                    and g.get("size_bits") == 64
+                ]
+                lvar10_group = None
+                pu12_group = None
+                tail_cond_group = None
+                for g in tail_groups:
+                    kinds = set()
+                    for run in g.get("incoming") or ():
+                        if not run:
+                            continue
+                        dop = _root_def(run[0])
+                        if dop is not None:
+                            kinds.add(dop.opcode)
+                    if "INT_SUB" in kinds and lvar10_group is None:
+                        lvar10_group = g
+                    elif "INT_ADD" in kinds and pu12_group is None:
+                        pu12_group = g
+                    else:
+                        tail_cond_group = g
+                if lvar10_group is None or pu12_group is None or tail_cond_group is None:
+                    continue
+                # Grupo del diamante de la cola (un entrante es la carga).
+                diamond_group = None
+                for g in self._phi_groups:
+                    if g.get("size_bits") != 64 or g in tail_groups:
+                        continue
+                    for run in g.get("incoming") or ():
+                        if run and self._lane_root_offset(run[0])[0] == tail_load.output_value:
+                            diamond_group = g
+                if diamond_group is None:
+                    continue
+                # Grupo uVar8: un entrante raiza en el XOR de merge.
+                uvar8_group = None
+                for g in self._phi_groups:
+                    if g.get("size_bits") != 64:
+                        continue
+                    for run in g.get("incoming") or ():
+                        if run and self._lane_root_offset(run[0])[0] == xor154.output_value:
+                            if uvar8_group is None or g["bytes"][0] < uvar8_group["bytes"][0]:
+                                uvar8_group = g
+                if uvar8_group is None:
+                    continue
+                # Grupo uVar9: mismo bloque que uvar8, storage +8
+                # (entrantes: constante 1 / OR con 1).
+                _ust = _storage_of_vid(uvar8_group["bytes"][0])
+                start_group = None
+                for g in self._phi_groups:
+                    if g.get("size_bits") != 64 or g is uvar8_group:
+                        continue
+                    if g.get("block_id") != uvar8_group.get("block_id"):
+                        continue
+                    _st = _storage_of_vid(g["bytes"][0]) if g.get("bytes") else None
+                    if (
+                        _st is not None
+                        and _ust is not None
+                        and _st[0] == _ust[0]
+                        and _st[1] == _ust[1] + 8
+                    ):
+                        start_group = g
+                        break
+                if start_group is None:
+                    continue
+                # Grupo de salida: un entrante raiza en el grupo del
+                # diamante (es el mismo HighVariable de retorno).
+                exit_group = None
+                for g in self._phi_groups:
+                    if g.get("size_bits") != 64 or g.get("block_id") == tail_load.block_id:
+                        continue
+                    if g["bytes"][0] in (
+                        diamond_group["bytes"][0],
+                        uvar8_group["bytes"][0],
+                        start_group["bytes"][0],
+                    ):
+                        continue
+                    for run in g.get("incoming") or ():
+                        if run and self._lane_root_offset(run[0])[0] == diamond_group["bytes"][0]:
+                            exit_group = g
+                            break
+                    if exit_group is not None:
+                        break
+                plan = {
+                    "loads": (l1, l2),
+                    "acc_groups": acc_groups,
+                    "callother": callother,
+                    "xor154": xor154,
+                    "mult_ops": mult_ops,
+                    "pkg_pairs": pkg_pairs,
+                    "add56": add56,
+                    "add56_const": add56_const,
+                    "add60": add60,
+                    "pau13_group": pau13_group,
+                    "counter_group": counter_group,
+                    "tail_load": tail_load,
+                    "lvar10_group": lvar10_group,
+                    "pu12_group": pu12_group,
+                    "tail_cond_group": tail_cond_group,
+                    "diamond_group": diamond_group,
+                    "uvar8_group": uvar8_group,
+                    "scalar_lo_root": scalar_lo_root,
+                    "scalar_mult_ops": {
+                        _idx: _op
+                        for _idx, _op in mult_ops.items()
+                        if _idx
+                        not in {
+                            _pi
+                            for _pair in pkg_pairs
+                            for _pi in (_pair[0].index, _pair[1].index)
+                        }
+                    },
+                    "start_group": start_group,
+                    "exit_group": exit_group,
+                }
+                self._vec128_plans.append(plan)
+                self._finish_vec128_plan(plan, _storage_of_vid, _op_storage, _root_def)
+                return
+
+    def _finish_vec128_plan(self, plan, _storage_of_vid, _op_storage, _root_def) -> None:
+        """Pseudo-grupos, tipos, alias e implied del plan vec128."""
+        l1, l2 = plan["loads"]
+        acc_groups = plan["acc_groups"]
+        sov = getattr(self, "_numbering_sort_override", None)
+        if sov is None:
+            sov = self._numbering_sort_override = {}
+
+        if getattr(self, "_vec128_pseudo_group_ids", None) is None:
+            self._vec128_pseudo_group_ids = set()
+
+        def _pseudo(byts, block_id, size_bits, internal=None):
+            st = _storage_of_vid(byts[0]) if byts else None
+            g = {
+                "name": internal or self.renderer.name_of(byts[0]),
+                "block_id": block_id,
+                "bytes": tuple(byts),
+                "offset": st[1] if st else 0,
+                "size_bits": size_bits,
+                "incoming": (),
+                "incoming_blocks": (),
+            }
+            self._phi_groups.append(g)
+            self._vec128_pseudo_group_ids.add(id(g))
+            for bv in byts:
+                self._phi_group_of_byte[bv] = g
+            return g
+
+        def _sov(group, rank, size_bits):
+            sov[id(group)] = (0, "register", 0x3000 + 0x20 * rank, size_bits, 0)
+
+        # pauVar1 / pauVar5: mismo valor (ADD -16), dos HighVariables.
+        add56 = plan["add56"]
+        pau1 = _pseudo(add56.output_parts, add56.block_id, 64)
+        pau5 = _pseudo(
+            add56.output_parts, add56.block_id, 64,
+            self.renderer.name_of(add56.output_value),
+        )
+        plan["pau1_group"] = pau1
+        plan["pau5_group"] = pau5
+        _sov(pau1, 0, 64)
+        _sov(pau5, 4, 64)
+        # auVar2: carga l2 fusionada con el paquete final (NEGATE).
+        load2_group = _pseudo(l2.output_parts, l2.block_id, 128)
+        plan["load2_group"] = load2_group
+        _sov(load2_group, 1, 128)
+        # puVar6 / puVar7: mismo valor (ADD +16 de la base).
+        add60 = plan["add60"]
+        pu6 = _pseudo(add60.output_parts, add60.block_id, 64)
+        pu7 = _pseudo(
+            add60.output_parts, add60.block_id, 64,
+            self.renderer.name_of(add60.output_value),
+        )
+        plan["pu6_group"] = pu6
+        plan["pu7_group"] = pu7
+        _sov(pu6, 5, 64)
+        _sov(pu7, 6, 64)
+        # Paquetes de mascara.
+        pkg_by_storage = {}
+        pkg_by_hi_index = {}
+        and_ranks = 2
+        finalmask_group = None
+        for hi_op, lo_op, byts in plan["pkg_pairs"]:
+            grp = _pseudo(byts, hi_op.block_id, 128)
+            st = _storage_of_vid(byts[0])
+            if st is not None:
+                pkg_by_storage[st] = grp
+            pkg_by_hi_index[hi_op.index] = (hi_op, lo_op, grp)
+            plan.setdefault("pkg_groups", []).append(
+                (grp, hi_op.opcode if False else None)
+            )
+        # El paquete cuyo consumidor es NEGATE es el final (auVar2);
+        # los demas (consumidor AND) toman los rangos 2 y 3 por orden.
+        and_pkgs = []
+        for grp, _mark in plan.get("pkg_groups", []):
+            and_pkgs.append(grp)
+        # Identificar el paquete final: su storage es el de la
+        # primera mitad del NEGATE; se detecta porque su grupo no es
+        # operando de un AND de 128b: el par asociado al NEGATE se
+        # distingue por el op consumidor registrado abajo.
+        for hi_op, lo_op, grp in list(pkg_by_hi_index.values()):
+            pass
+        plan["pkg_by_storage"] = pkg_by_storage
+        plan["pkg_by_hi_index"] = pkg_by_hi_index
+        # Tipos de declaracion y punteros.
+        arr_t = "undefined1 [16]"
+        arrp_t = "undefined1 (*) [16]"
+        for g in acc_groups:
+            self._stack_var_types[g["name"]] = arr_t
+        for g in [load2_group, pu6, pu7]:
+            pass
+        self._stack_var_types[load2_group["name"]] = arr_t
+        for grp in pkg_by_storage.values():
+            self._stack_var_types[grp["name"]] = arr_t
+        for g in (pau1, pau5, plan["pau13_group"]):
+            self._stack_var_types[g["name"]] = arrp_t
+            self._pointer_info[g["name"]] = 16
+        for g in (pu6, pu7):
+            self._stack_var_types[g["name"]] = "undefined1 *"
+            self._pointer_info[g["name"]] = 1
+        self._stack_var_types[plan["lvar10_group"]["name"]] = "long"
+        self._stack_var_types[plan["pu12_group"]["name"]] = "ulong *"
+        # Rangos de paquetes: el grupo del NEGATE (final) se fusiona
+        # con load2 (rango 1); los AND toman 2,3 en orden de bloque.
+        _neg_grp = None
+        for hi_op, lo_op, grp in pkg_by_hi_index.values():
+            for blk in self.ssa.blocks:
+                for op in blk.operations:
+                    if op.opcode != "INT_NEGATE":
+                        continue
+                    vals = list(getattr(op.inputs[0], "values", ()) or ())
+                    if vals == list(grp["bytes"]):
+                        _neg_grp = grp
+        if _neg_grp is not None:
+            finalmask_group = _neg_grp
+            _sov(_neg_grp, 1, 128)
+            merges = getattr(self, "_lane_forced_merges", None)
+            if merges is None:
+                merges = self._lane_forced_merges = []
+            merges.append((load2_group, _neg_grp))
+        plan["finalmask_group"] = finalmask_group
+        _rank = 2
+        for grp in sorted(
+            (g for g in pkg_by_storage.values() if g is not finalmask_group),
+            key=lambda g: g["bytes"][0],
+        ):
+            _sov(grp, _rank, 128)
+            _rank += 1
+        # Fusiones forzadas de la cola: contador+condicion (uVar14) y
+        # diamante con la variable de retorno (uVar8).
+        merges = getattr(self, "_lane_forced_merges", None)
+        if merges is None:
+            merges = self._lane_forced_merges = []
+        merges.append((plan["counter_group"], plan["tail_cond_group"]))
+        merges.append((plan["uvar8_group"], plan["diamond_group"]))
+        # Clave de orden natural del supergrupo uVar14.
+        _cst = _storage_of_vid(plan["counter_group"]["bytes"][0])
+        if _cst is not None:
+            sov[id(plan["counter_group"])] = (
+                0, _cst[0], _cst[1], 64, plan["counter_group"]["bytes"][0],
+            )
+        # uVar11: pseudo-grupo del SUB que alimenta al AND del contador.
+        sub_op = None
+        for run in plan["counter_group"].get("incoming") or ():
+            if not run:
+                continue
+            adef = _root_def(run[0])
+            if adef is not None and adef.opcode == "INT_AND":
+                for inp in adef.inputs:
+                    if getattr(inp, "values", None):
+                        sdef = _root_def(inp.values[0])
+                        if sdef is not None and sdef.opcode == "INT_SUB":
+                            sub_op = sdef
+                if adef.output_value is not None:
+                    self._implied.add(adef.output_value)
+        for _blkx in self.ssa.blocks:
+            for _opx in _blkx.operations:
+                if _opx.opcode != "INT_AND" or _opx.output_value is None:
+                    continue
+                if any(
+                    getattr(_inp, "constant", None) is not None
+                    and (int(_inp.constant) & ((1 << 64) - 1)) == (1 << 64) - 4
+                    for _inp in _opx.inputs
+                ):
+                    self._implied.add(_opx.output_value)
+        if sub_op is not None and sub_op.output_parts:
+            u11 = _pseudo(sub_op.output_parts, sub_op.block_id, 64)
+            plan["uvar11_group"] = u11
+            self._stack_var_types[u11["name"]] = "ulong"
+            _lst = _storage_of_vid(plan["lvar10_group"]["bytes"][0])
+            if _lst is not None:
+                sov[id(u11)] = (0, _lst[0], _lst[1], 64, sub_op.output_value)
+        # Supresion de grupos muertos de 128b/@l1 escalar.
+        acc_by_storage = {}
+        for g in acc_groups:
+            st = _storage_of_vid(g["bytes"][0])
+            if st is not None:
+                acc_by_storage[st] = g
+        plan["acc_by_storage"] = acc_by_storage
+        _l1_st = _storage_of_vid((l1.output_parts or (None,))[0])
+        for g in list(self._phi_groups):
+            if g in acc_groups or g.get("size_bits") != 128:
+                continue
+            st = _storage_of_vid(g["bytes"][0]) if g.get("bytes") else None
+            if st in acc_by_storage:
+                self._suppressed_phi_groups[id(g)] = acc_by_storage[st]["bytes"][0]
+        for g in list(self._phi_groups):
+            if g.get("size_bits") != 64 or not g.get("bytes"):
+                continue
+            st = _storage_of_vid(g["bytes"][0])
+            if _l1_st is not None and st == _l1_st and g.get("block_id") != l1.block_id:
+                self._suppressed_phi_groups[id(g)] = plan["uvar8_group"]["bytes"][0]
+        self._suppressed_phi_groups[id(plan["uvar8_group"])] = plan["uvar8_group"][
+            "bytes"
+        ][0]
+        if plan.get("exit_group") is not None:
+            self._suppressed_phi_groups[id(plan["exit_group"])] = plan[
+                "uvar8_group"
+            ]["bytes"][0]
+        # Alias de salidas a los grupos.
+        def _alias_op(op, internal):
+            if op is None or op.output_value is None:
+                return
+            self._alias[self.renderer.name_of(op.output_value)] = internal
+            for part in getattr(op, "output_parts", ()) or ():
+                self._alias[self.renderer.name_of(part)] = internal
+
+        def _back_op(group):
+            header = group.get("block_id")
+            succ = {
+                b.identifier: list(getattr(b, "successors", ()) or ())
+                for b in self.ssa.blocks
+            }
+
+            def reaches(src, dst):
+                if src == dst:
+                    return True
+                seen, stack = set(), [src]
+                while stack:
+                    cur = stack.pop()
+                    if cur in seen:
+                        continue
+                    seen.add(cur)
+                    for nxt in succ.get(cur, ()):
+                        if nxt == dst:
+                            return True
+                        stack.append(nxt)
+                return False
+
+            for run, blk in zip(group.get("incoming") or (), group.get("incoming_blocks") or ()):
+                if run and reaches(header, blk):
+                    return _root_def(run[0])
+            return None
+
+        _alias_op(_back_op(acc_groups[0]), acc_groups[0]["name"])
+        _alias_op(_back_op(acc_groups[1]), acc_groups[1]["name"])
+        _alias_op(self._defs.get(plan["scalar_lo_root"]), acc_groups[0]["name"])
+        _alias_op(plan["callother"], acc_groups[1]["name"])
+        _alias_op(plan["xor154"], plan["uvar8_group"]["name"])
+        _alias_op(l2, load2_group["name"])
+        _u8g0 = plan["uvar8_group"]
+        if _u8g0.get("incoming") and _u8g0["incoming"][0]:
+            _ld0 = self._defs.get(
+                self._lane_root_offset(_u8g0["incoming"][0][0])[0]
+            )
+            if _ld0 is not None and _ld0.opcode == "LOAD":
+                if _ld0.output_value is not None:
+                    self._implied.discard(_ld0.output_value)
+                _alias_op(_ld0, _u8g0["name"])
+        if sub_op is not None and plan.get("uvar11_group") is not None:
+            if sub_op.output_value is not None:
+                self._implied.discard(sub_op.output_value)
+            _alias_op(sub_op, plan["uvar11_group"]["name"])
+        # Entrada del segundo acumulador (COPY de broadcast): sin
+        # linea propia (las entradas miembro del plan las emiten).
+        _entry_op = None
+        _succ2 = {
+            _bx.identifier: list(getattr(_bx, "successors", ()) or ())
+            for _bx in self.ssa.blocks
+        }
+
+        def _reaches2(_src, _dst):
+            if _src == _dst:
+                return True
+            _seen2, _stack2 = set(), [_src]
+            while _stack2:
+                _cur = _stack2.pop()
+                if _cur in _seen2:
+                    continue
+                _seen2.add(_cur)
+                for _nxt in _succ2.get(_cur, ()):
+                    if _nxt == _dst:
+                        return True
+                    _stack2.append(_nxt)
+            return False
+
+        _entry_run2 = None
+        for run, _blk2 in zip(
+            acc_groups[1].get("incoming") or (),
+            acc_groups[1].get("incoming_blocks") or (),
+        ):
+            if run and not _reaches2(acc_groups[1].get("block_id"), _blk2):
+                _entry_run2 = run
+                break
+        if _entry_run2:
+            for _opx2 in self._defs.values():
+                if tuple(getattr(_opx2, "output_parts", ()) or ()) == tuple(
+                    _entry_run2
+                ):
+                    _entry_op = _opx2
+                    break
+        if _entry_op is not None and _entry_op.opcode == "COPY":
+            self._dropped_statements.add(_entry_op.index)
+        # SUB de la condicion de la cola (<= via SLESS de SUB): implied.
+        for blk in self.ssa.blocks:
+            for op in blk.operations:
+                if op.opcode != "INT_SLESS" or len(op.inputs) < 2:
+                    continue
+                if getattr(op.inputs[1], "constant", None) != 0:
+                    continue
+                sdef = _root_def((op.inputs[0].values or (None,))[0])
+                if sdef is not None and sdef.opcode == "INT_SUB" and sdef.block_id == op.block_id:
+                    if sdef.output_value is not None:
+                        self._implied.add(sdef.output_value)
+        # Entrada del puntero array: base + constante escalada.
+        pau13 = plan["pau13_group"]
+        _arr_entry = None
+        for run, blk_id in zip(pau13.get("incoming") or (), pau13.get("incoming_blocks") or ()): 
+            if not run:
+                continue
+            dop = _root_def(run[0])
+            if dop is not None and dop.opcode == "INT_ADD":
+                _base_name = None
+                _c = None
+                for inp in dop.inputs:
+                    _cv = self._const_value_of_operand(inp)
+                    if _cv is not None and _base_name is not None:
+                        _c = _cv if _cv < (1 << 63) else _cv - (1 << 64)
+                    elif getattr(inp, "values", None) and _base_name is None:
+                        _base_name = self.renderer.name_of(inp.values[0])
+                    elif _cv is not None:
+                        _c = _cv if _cv < (1 << 63) else _cv - (1 << 64)
+                if _base_name is not None and _c is not None:
+                    _arr_entry = (_base_name, _c)
+                    break
+        plan["arr_ptr_entry"] = _arr_entry
+        _acc_start_map = {}
+        for _agx in acc_groups:
+            _erunx = None
+            for _runx, _blkx2 in zip(
+                _agx.get("incoming") or (), _agx.get("incoming_blocks") or ()
+            ):
+                if _runx and not _reaches2(_agx.get("block_id"), _blkx2):
+                    _erunx = _runx
+                    break
+            if not _erunx:
+                continue
+            for _halfx in (_erunx[:8], _erunx):
+                _foundx = False
+                for _dopx in self._defs.values():
+                    if tuple(getattr(_dopx, "output_parts", ()) or ()) == tuple(
+                        _halfx
+                    ):
+                        _bsx = self._ssa_block_start(
+                            self.ssa.block_by_id.get(_dopx.block_id)
+                        )
+                        if _bsx is not None:
+                            _acc_start_map[id(_agx)] = _bsx
+                            _foundx = True
+                        break
+                if _foundx:
+                    break
+        plan["acc_entry_def_start"] = _acc_start_map
+        _xor_moves = {}
+        for _hi_opx, _lo_opx, _grpx in pkg_by_hi_index.values():
+            if _grpx is finalmask_group:
+                continue
+            _consx = None
+            for _blky in self.ssa.blocks:
+                for _opy in _blky.operations:
+                    if _opy.opcode not in ("INT_AND", "INT_NEGATE"):
+                        continue
+                    if any(
+                        tuple(getattr(_inp, "values", ()) or ())
+                        == tuple(_grpx["bytes"])
+                        for _inp in _opy.inputs
+                    ):
+                        _consx = _opy
+                        break
+                if _consx is not None:
+                    break
+            if _consx is None:
+                continue
+            _xopx = None
+            for _blkz in self.ssa.blocks:
+                for _opz in _blkz.operations:
+                    if _opz.opcode != "INT_XOR":
+                        continue
+                    if len(getattr(_opz, "output_parts", ()) or ()) != 16:
+                        continue
+                    if any(
+                        _inp.values
+                        and self._lane_root_offset(_inp.values[0])[0]
+                        == _consx.output_value
+                        for _inp in _opz.inputs
+                    ):
+                        _xopx = _opz
+                        break
+                if _xopx is not None:
+                    break
+            if _xopx is not None:
+                _pkg_startx = self._ssa_block_start(
+                    self.ssa.block_by_id.get(_hi_opx.block_id)
+                )
+                if _pkg_startx is not None:
+                    _xor_moves[_xopx.index] = (
+                        _xopx,
+                        _pkg_startx,
+                        _hi_opx.instruction_address,
+                    )
+        plan["xor_move_ops"] = _xor_moves
+        for _xidx0 in _xor_moves:
+            self._dropped_statements.add(_xidx0)
+        # Registro de indices para los interceptos de linea.
+        self._dropped_statements.add(l1.index)
+        self._vec128_by_index[plan["add56"].index] = ("add56", plan)
+        self._vec128_by_index[l2.index] = ("load2", plan)
+        self._vec128_by_index[plan["callother"].index] = ("callother", plan)
+        self._vec128_by_index[plan["xor154"].index] = ("xor154", plan)
+        for hi_op, lo_op, grp in pkg_by_hi_index.values():
+            self._vec128_by_index[hi_op.index] = ("pkg", plan)
+
+
     def _assign_lane_temps(self) -> None:
         """Temporal de la mitad baja de la 2a carga lane, tras numerar
         los grupos (en fsum es el numero 10)."""
@@ -7608,6 +8578,150 @@ class ArmArtifactsBuilder:
             display = self._assign_local_display(internal, 64)
             plan["temp"] = display
             self._stack_var_types[display] = "undefined8"
+
+    def _vec128_pieces_expr(self, ids, bits):
+        """Mitades/enteros de vectores de 128 bits del plan vec128.
+
+        Una mitad de un acumulador/paquete se lee ``auVarN._0_8_``; la
+        carga l1 se relee como deref del puntero array (``*pauVar1``
+        entero, ``*(long *)*pauVar1``/``*(long *)(*pauVar5 + 8)`` por
+        mitades) y la l2 por mitades via los punteros byte creados
+        (``*(long *)puVar6``/``*(long *)(puVar7 + 8)``); la media baja
+        del valor XOR139 (merge escalar) se lee como ``uVar8``.
+        """
+        plans = getattr(self, "_vec128_plans", None) or []
+        if not plans or len(ids) not in (8, 16):
+            return None
+        plan = plans[0]
+        _grp = self._phi_group_of_byte.get(ids[0])
+        if _grp is not None:
+            _plan_group_ids = set()
+            for _src in (
+                plan.get("acc_groups") or (),
+                (plan.get("pkg_by_storage") or {}).values(),
+            ):
+                for _g in _src:
+                    _plan_group_ids.add(id(_g))
+            for _k in (
+                "counter_group",
+                "pau13_group",
+                "start_group",
+                "uvar8_group",
+                "lvar10_group",
+                "pu12_group",
+                "tail_cond_group",
+                "diamond_group",
+                "exit_group",
+                "load2_group",
+                "finalmask_group",
+                "pau1_group",
+                "pau5_group",
+                "pu6_group",
+                "pu7_group",
+                "uvar11_group",
+            ):
+                _g = plan.get(_k)
+                if _g is not None:
+                    _plan_group_ids.add(id(_g))
+            if id(_grp) in _plan_group_ids:
+                if tuple(ids) == tuple(_grp["bytes"]):
+                    return _var(_grp["name"], _grp["size_bits"])
+                _no_halves = {
+                    id(plan.get("load2_group")),
+                    id(plan.get("finalmask_group")),
+                }
+                if (
+                    id(_grp) not in _no_halves
+                    and len(ids) == 8
+                    and tuple(ids) == tuple(_grp["bytes"][:8])
+                ):
+                    return _Expr("raw", f"{_grp['name']}._0_8_", (), 64)
+                if (
+                    id(_grp) not in _no_halves
+                    and len(ids) == 8
+                    and tuple(ids) == tuple(_grp["bytes"][8:16])
+                ):
+                    return _Expr("raw", f"{_grp['name']}._8_8_", (), 64)
+        root, off = self._lane_root_offset(ids[0])
+        for k, vid in enumerate(ids):
+            rk, ok = self._lane_root_offset(vid)
+            if rk != root or ok != off + k:
+                return None
+        l1, l2 = plan["loads"]
+        if len(ids) == 16:
+            if root == l1.output_value:
+                return _Expr("raw", f"*{plan['pau1_group']['name']}", (), 128)
+            if root == l2.output_value:
+                return _var(plan["load2_group"]["name"], 128)
+        if len(ids) == 8:
+            if root == l1.output_value:
+                if off == 0:
+                    return _Expr(
+                        "raw",
+                        f"*(long *)*{plan['pau1_group']['name']}",
+                        (),
+                        64,
+                    )
+                if off == 8:
+                    return _Expr(
+                        "raw",
+                        f"*(long *)(*{plan['pau5_group']['name']} + 8)",
+                        (),
+                        64,
+                    )
+                return None
+            if root == l2.output_value:
+                if off == 0:
+                    return _Expr(
+                        "raw", f"*(long *){plan['pu6_group']['name']}", (), 64
+                    )
+                if off == 8:
+                    return _Expr(
+                        "raw",
+                        f"*(long *)({plan['pu7_group']['name']} + 8)",
+                        (),
+                        64,
+                    )
+                return None
+            if root == plan["tail_load"].output_value and off == 0:
+                return _Expr(
+                    "raw", f"*{plan['pu12_group']['name']}", (), 64
+                )
+            if root == plan["scalar_lo_root"] and off == 0:
+                return _var(plan["uvar8_group"]["name"], 64)
+            _u8g = plan.get("uvar8_group")
+            if _u8g is not None and _u8g.get("incoming"):
+                _erun = _u8g["incoming"][0]
+                if _erun and root == self._lane_root_offset(_erun[0])[0]:
+                    return _var(_u8g["name"], 64)
+        if off not in (0, 8) or (len(ids) == 8 and off not in (0, 8)):
+            return None
+        if len(ids) == 16 and off != 0:
+            return None
+        dop = self._defs.get(root)
+        if dop is not None and dop.opcode not in (
+            "INT_XOR",
+            "INT_AND",
+            "INT_NEGATE",
+            "CALLOTHER",
+        ):
+            return None
+        st = None
+        if dop is not None:
+            for part in getattr(dop, "output_parts", ()) or ():
+                val = self.ssa.value(part)
+                sst = getattr(val, "storage", None)
+                if sst is not None:
+                    st = (sst.space, sst.offset)
+                    break
+        if st is None:
+            return None
+        group = plan["acc_by_storage"].get(st) or plan["pkg_by_storage"].get(st)
+        if group is None:
+            return None
+        if len(ids) == 16:
+            return _var(group["name"], 128)
+        return _Expr("raw", f"{group['name']}._{off}_8_", (), 64)
 
     def _lane_pieces_expr(self, ids, bits: int):
         """Expresion de un lane de 32 bits de una carga lane del plan.
@@ -8074,6 +9188,77 @@ class ArmArtifactsBuilder:
             )
         if operation.index in self._dropped_statements:
             return
+        _vec_hit = (getattr(self, "_vec128_by_index", None) or {}).get(
+            operation.index
+        )
+        if _vec_hit is not None:
+            _vkind, _vplan = _vec_hit
+            _vaddr = operation.instruction_address
+            if _vkind == "add56":
+                _p13 = _vplan["pau13_group"]["name"]
+                _scale = _vplan["add56_const"] // 16
+                for _g in (_vplan["pau1_group"], _vplan["pau5_group"]):
+                    self._append_statement(
+                        block_lines, _vaddr, f"{_g['name']} = {_p13} + {_scale};"
+                    )
+                return
+            if _vkind == "load2":
+                _p13 = _vplan["pau13_group"]["name"]
+                self._append_statement(
+                    block_lines, _vaddr, f"{_vplan['pu7_group']['name']} = *{_p13};"
+                )
+                self._append_statement(
+                    block_lines, _vaddr, f"{_vplan['pu6_group']['name']} = *{_p13};"
+                )
+                self._append_statement(
+                    block_lines,
+                    _vaddr,
+                    f"{_vplan['load2_group']['name']} = *{_p13};",
+                )
+                return
+            if _vkind == "pkg":
+                _hi_op, _lo_op, _grp = _vplan["pkg_by_hi_index"][operation.index]
+                _nm = _grp["name"]
+                _ht = self._render_expr(self._operation_expr(_hi_op, 64))
+                _lt = self._render_expr(self._operation_expr(_lo_op, 64))
+                self._append_statement(
+                    block_lines, _vaddr, f"{_nm}._8_8_ = {_ht};"
+                )
+                self._append_statement(
+                    block_lines, _vaddr, f"{_nm}._0_8_ = {_lt};"
+                )
+                return
+            if _vkind == "callother":
+                _co = _vplan["callother"]
+                _out = self._resolve_alias(
+                    self.renderer.name_of(_co.output_value)
+                )
+                _a = self._render_expr(self._operand_expr(_co.inputs[1], 128))
+                _b = self._render_expr(self._operand_expr(_co.inputs[2], 128))
+                _c3 = int(_co.inputs[3].constant or 0)
+                _c4 = int(_co.inputs[4].constant or 0)
+                self._append_statement(
+                    block_lines, _vaddr, f"{_out} = NEON_ext({_a},{_b},{_c3},{_c4});"
+                )
+                return
+            if _vkind == "xor154":
+                _acc0 = None
+                _sdop = self._defs.get(_vplan["scalar_lo_root"])
+                if _sdop is not None:
+                    for _part in getattr(_sdop, "output_parts", ()) or ():
+                        _vv = self.ssa.value(_part)
+                        _sst = getattr(_vv, "storage", None)
+                        if _sst is not None:
+                            _acc0 = _vplan["acc_by_storage"].get(
+                                (_sst.space, _sst.offset)
+                            )
+                            break
+                if _acc0 is not None:
+                    self._append_statement(
+                        block_lines,
+                        _vaddr,
+                        f"{_vplan['uvar8_group']['name']} = {_acc0['name']}._0_8_;",
+                    )
         if (
             operation.output_value is not None
             and operation.output_value in self._implied
@@ -11032,6 +12217,10 @@ class ArmArtifactsBuilder:
                     ):
                         continue
                     if id(group) in getattr(
+                        self, "_vec128_pseudo_group_ids", ()
+                    ):
+                        continue
+                    if id(group) in getattr(
                         self, "_u16_no_phi_group_ids", ()
                     ):
                         continue
@@ -11326,9 +12515,105 @@ class ArmArtifactsBuilder:
                         else:
                             _entry_lines_here.sort(key=_entry_root_key)
             for entry in _entry_lines_here:
+                _vplans = getattr(self, "_vec128_plans", None) or []
+                _vgrp = entry.get("group") if isinstance(entry, dict) else None
+                if _vplans and _vgrp is not None and entry.get("kind") == "group":
+                    _vp = _vplans[0]
+                    if any(_vgrp is _ag for _ag in _vp["acc_groups"]):
+                        continue
+                    if _vgrp is _vp.get("pau13_group") and _vp.get("arr_ptr_entry"):
+                        _base, _c = _vp["arr_ptr_entry"]
+                        _sc = _c // self._pointer_parameters().get(_base, 8)
+                        _pop = self._loop_back_op(entry.get("entry_run"))
+                        _paddr = (
+                            _pop.instruction_address if _pop is not None else None
+                        )
+                        _pline = f"{entry['name']()} = (undefined1 (*) [16])({_base} + {_sc});"
+                        if _paddr is not None:
+                            self._append_statement(block_lines, _paddr, _pline)
+                        else:
+                            block_lines.append(_pline)
+                        continue
                 rendered = entry["entry_text"]()
                 if rendered != entry["name"]():
                     block_lines.append(f"{entry['name']()} = {rendered};")
+            _vplans_inj = getattr(self, "_vec128_plans", None) or []
+            _xor_moved = getattr(self, "_vec128_xor_moved", None)
+            if _xor_moved is None:
+                _xor_moved = self._vec128_xor_moved = set()
+            for _vp in _vplans_inj:
+                for _xidx, (_xop, _pkg_start, _pkg_addr) in (
+                    _vp.get("xor_move_ops") or {}
+                ).items():
+                    if _pkg_start == start and _xidx not in _xor_moved:
+                        _xor_moved.add(_xidx)
+                        _xlines = []
+                        self._dropped_statements.discard(_xidx)
+                        self._operation_lines(_xop, _xlines, call_records)
+                        self._dropped_statements.add(_xidx)
+                        _insx = len(block_lines)
+                        for _i2, _ln2 in enumerate(block_lines):
+                            _m2 = re.match(
+                                r"/\* (0x[0-9a-fA-F]+) \*/", _ln2
+                            )
+                            if _m2 and int(_m2.group(1), 16) == _pkg_addr:
+                                _insx = _i2 + 1
+                        block_lines[_insx:_insx] = _xlines
+                for _ag in _vp.get("acc_groups") or ():
+                    if (
+                        _vp.get("acc_entry_def_start", {}).get(id(_ag))
+                        != start
+                    ):
+                        continue
+                    for _entry in loop_plan["order"]:
+                        if (
+                            _entry.get("group") is _ag
+                            and _entry.get("kind") == "group"
+                        ):
+                            _run = list(_entry["entry_run"])
+                            _nm = _entry["name"]()
+
+                            def _def_addr_inj(_half):
+                                for _dop in self._defs.values():
+                                    if tuple(
+                                        getattr(_dop, "output_parts", ()) or ()
+                                    ) == tuple(_half):
+                                        return _dop.instruction_address
+                                return None
+
+                            _hi = self._render_expr(
+                                self._pieces_expr(_run[8:], 64)
+                            )
+                            _lo = self._render_expr(
+                                self._pieces_expr(_run[:8], 64)
+                            )
+                            _haddr = _def_addr_inj(_run[8:])
+                            _laddr = _def_addr_inj(_run[:8])
+
+                            def _insert_at_addr(_addr, _text):
+                                _ins = len(block_lines)
+                                if _addr is not None:
+                                    for _i2, _ln2 in enumerate(block_lines):
+                                        _m2 = re.match(
+                                            r"/\* (0x[0-9a-fA-F]+) \*/", _ln2
+                                        )
+                                        if (
+                                            _m2
+                                            and int(_m2.group(1), 16) > _addr
+                                        ):
+                                            _ins = _i2
+                                            break
+                                    block_lines.insert(
+                                        _ins, f"/* {_addr:#x} */ {_text}"
+                                    )
+                                else:
+                                    block_lines.append(_text)
+
+                            if _hi != _nm:
+                                _insert_at_addr(_haddr, f"{_nm}._8_8_ = {_hi};")
+                            if _lo != _nm:
+                                _insert_at_addr(_laddr, f"{_nm}._0_8_ = {_lo};")
+                            break
             back_assignments = []
             for entry in loop_plan["order"]:
                 if entry["back"] in block_ids_here:
@@ -11614,6 +12899,21 @@ class ArmArtifactsBuilder:
                     for key in list(op_line_index):
                         if op_line_index[key] >= index:
                             op_line_index[key] += len(prefix_lines) + 1
+            _vplans_ba = getattr(self, "_vec128_plans", None) or []
+            if _vplans_ba:
+                _vpba = _vplans_ba[0]
+                _lvnm = _vpba["lvar10_group"]["name"]
+                _tcnm = _vpba["tail_cond_group"]["name"]
+                _lvi = _tci = None
+                for _li, _ln in enumerate(block_lines):
+                    _stripped = _ln.split("*/", 1)[-1].strip()
+                    if _lvi is None and _stripped.startswith(f"{_lvnm} = {_lvnm}"):
+                        _lvi = _li
+                    if _tci is None and _stripped == f"{_tcnm} = uVar8;":
+                        _tci = _li
+                if _lvi is not None and _tci is not None and _tci < _lvi:
+                    _moveline = block_lines.pop(_tci)
+                    block_lines.insert(_lvi, _moveline)
             if _rotation_entry_b is not None:
                 # Rotacion de latch (fib): snapshot del valor previo
                 # de B, aritmetica del retroceso sobre un local nuevo
@@ -12123,6 +13423,8 @@ class ArmArtifactsBuilder:
         if _stack_decl is not None:
             return _stack_decl
         pointee = self._pointer_info.get(internal)
+        if pointee == 16:
+            return "undefined1 (*) [16]"
         if pointee is not None:
             # Puntero local (RulePtrArith): `undefined8 *puVar4`.
             if internal in getattr(self, "_float_pointer_internals", set()):
@@ -12293,6 +13595,10 @@ class ArmArtifactsBuilder:
     def _local_kind(self, name: str, width: int) -> tuple[str, str]:
         """(Tipo de declaracion, prefijo de nombre) estilo Ghidra."""
         decl = self._local_decl_type(name, width)
+        if decl == "undefined1 [16]":
+            return decl, "auVar"
+        if decl == "undefined1 (*) [16]":
+            return decl, "pauVar"
         if decl.endswith(" *"):
             # `undefined8 *`/`ushort *` -> puVar; `int *` -> piVar;
             # `float *` -> pfVar.

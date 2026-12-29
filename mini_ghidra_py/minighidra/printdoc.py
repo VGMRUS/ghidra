@@ -271,6 +271,7 @@ class PrintStatement:
     decl_type: Optional[PrintType] = None
     decl_name: str = ""
     label: str = ""
+    body_text: str = ""
 
 
 @dataclass
@@ -1243,6 +1244,17 @@ class ExpressionConverter:
                 kind="fp_const",
                 float_value=number,
                 ctype=self.resolver.floating(bits or 80),
+                **common,
+            )
+        if kind == "raw":
+            return PrintExpr(
+                kind="opaque",
+                text=str(value),
+                ctype=(
+                    self.resolver.from_spec("undefined8")
+                    if bits == 64
+                    else self.resolver.integer(bits or self.bits, False)
+                ),
                 **common,
             )
         if kind == "var":
@@ -2329,6 +2341,15 @@ class DocumentBuilder:
                 )
 
         if _IF_BLOCK_RE.match(text):
+            _ibm = re.match(r"^if \((.*)\) \{ (.*); \}$", text)
+            if _ibm is not None:
+                return PrintStatement(
+                    kind="if_block",
+                    op=op,
+                    text=text,
+                    expression=self._expr_from_text(_ibm.group(1), op),
+                    body_text=_ibm.group(2),
+                )
             return PrintStatement(kind="if_block", op=op, text=text)
 
         return PrintStatement(kind="raw", op=op, text=text.rstrip().removesuffix(";"))

@@ -9035,6 +9035,8 @@ class SemanticDecompiler:
             return CInteger(value, base, "U")
         if kind == "aggregate_value":
             return self._aggregate_value_ast(expression)
+        if kind == "raw":
+            return CRawExpression(str(expression.value))
         if kind == "var":
             return CIdentifier(str(expression.value))
         if kind == "fp_const":
@@ -9775,6 +9777,8 @@ class SemanticDecompiler:
             return _format_integer(int(expression.value))
         if kind == "const_unsigned":
             return f"{_format_integer(int(expression.value))}U"
+        if kind == "raw":
+            return str(expression.value)
         if kind == "var":
             return str(expression.value)
         if kind == "fp_const":
