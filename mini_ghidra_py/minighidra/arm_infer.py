@@ -4820,6 +4820,22 @@ def _infer_return_type(
             ):
                 evidence.add("return-value-self-recursive-call")
                 return "void", confidence, evidence
+            # Salida pelada de una llamada sin consumidor (`tail_wrap`
+            # -O0: `bl ext_fn; ldp; ret`): el snapshot de x0/x1 es la
+            # salida del CALL intacta y ningun op la consume antes del
+            # RETURN.  Ghidra la descarta (`void tail_wrap { ext_fn(p);
+            # return; }`), igual que el caso autorrecursivo de arriba;
+            # con consumidor (call_ext: `+1`) el tipado sigue el flujo
+            # normal.  Los thunks `b callee` de -O2 no llegan aqui (sin
+            # CALL ni sitios de retorno propios).
+            if _call_ops and not any(
+                _u is not None
+                for _vid in returned_ids
+                for _u in _snapshot_users.get(_vid, ())
+                if not (isinstance(_u, SSAOperation) and _u.opcode == "RETURN")
+            ):
+                evidence.add("return-value-bare-call")
+                return "void", confidence, evidence
         # Retorno puntero: si todo valor devuelto deriva (COPY/phi/
         # slices/aritmetica con constante) de un unico parametro
         # puntero, o es constante cero, el retorno es ese puntero
