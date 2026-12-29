@@ -562,7 +562,14 @@ def infer_arm_signature(
     # (coreaction.cc), so only values read by surviving operations justify
     # parameters (verdad Ghidra 12.2: `void mkpair(void)` -- el ADD a x1 es
     # codigo muerto y el x0 del retorno es passthrough).
-    read_ids = _live_read_value_ids(ssa, convention)
+    _int_arg_offsets = {
+        _off
+        for _reg in (convention.argument_registers or ())
+        for _span in (registers.get(_reg),)
+        if _span is not None
+        for _off in range(_span.offset, _span.offset + _span.size)
+    }
+    read_ids = _live_read_value_ids(ssa, convention, _int_arg_offsets or None)
 
     def _input_bytes_for(ids: set[int]) -> set[int]:
         return {
@@ -818,8 +825,11 @@ def _store_only_width(ssa, span, input_bytes, users, primary_family=None) -> tup
                     # snapshot por byte -> 1 (memset_fwd); snapshot
                     # w/x completo -> restaura el ancho del registro.
                     widened = aportado
-                    if user.inputs and user.inputs[0].size_bits:
+                    if user.inputs and user.inputs[0].size_bits and not derived:
                         widened = min(span.size, user.inputs[0].size_bits // 8)
+                    # Con `derived` (ya truncado por SUBPIECE/ZEXT) una
+                    # COPY ancha posterior (replicacion del byte en
+                    # memset_fwd) no resucita el ancho del parametro.
                     stack.append((user.output_value, widened, derived))
                 elif getattr(user, "opcode", None) in {
                     "INT_ADD",
@@ -842,6 +852,18 @@ def _store_only_width(ssa, span, input_bytes, users, primary_family=None) -> tup
                             min(span.size, user.inputs[0].size_bits // 8),
                         )
                     stack.append((user.output_value, widened, True))
+                elif getattr(user, "opcode", None) in {
+                    "INT_LEFT",
+                    "INT_RIGHT",
+                    "INT_OR",
+                    "INT_AND",
+                    "INT_XOR",
+                } and derived and user.output_value is not None:
+                    # Replicacion del byte ya truncado hacia el store
+                    # (`zext; shl/or` de memset_fwd en ARM32): la
+                    # contribucion no crece; sin `derived` el paseo
+                    # sigue abortando como hasta ahora.
+                    stack.append((user.output_value, aportado, True))
                 elif getattr(user, "opcode", None) in {
                     "INT_ZEXT",
                     "INT_SEXT",
@@ -1350,6 +1372,20 @@ def _integer_register_parameters(
                 if has_real_use:
                     break
             if not has_real_use:
+                # Entrante de un phi cuya salida se usa (la escritura
+                # predicada `subhs r3,...` deja el input de r3 solo como
+                # entrante del phi de merge, sin usuarios en ops):
+                # el slot es parametro (`uint param_4` en memcpy_fwd).
+                for _phi in ssa.phis:
+                    if not any(_inc in ids for _blk, _inc in _phi.incoming):
+                        continue
+                    if ssa_users.get(_phi.output_value) or any(
+                        ssa_users.get(_sid)
+                        for _sid in slice_children.get(_phi.output_value, ())
+                    ):
+                        has_real_use = True
+                        break
+            if not has_real_use:
                 dead_only_flags[reg_index] = True
     last_kept_slot = max(
         (
@@ -1405,6 +1441,20 @@ def _integer_register_parameters(
             # entrada nunca se lee): no es parametro.  Un hueco intermedio
             # (index <= last_kept_slot) se conserva por orden ABI.
             continue
+        if ssa is not None and value_ids:
+            # Consumidores de los phis cuyo entrante es este slot
+            # (escritura predicada `subhs r3,...; cmphs r3`: el input
+            # de r3 solo llega al compare via el phi de merge y sin
+            # estos opcodes el slot cae a undefined4; con ellos tipa
+            # `uint param_4` como en Ghidra).
+            for _phi in ssa.phis:
+                if any(_inc in value_ids for _blk, _inc in _phi.incoming):
+                    _phi_ids = {_phi.output_value} | set(
+                        slice_children.get(_phi.output_value, ())
+                    )
+                    users |= _user_opcodes(
+                        ssa, _phi_ids, ssa_users, ssa_return_ids
+                    )
         coverage_width = (
             1
             if coverage <= 1
@@ -3079,6 +3129,47 @@ def _value_is_unsigned(
     # snapshot del registro y no debe tipar (divconst ARM32).
     _uint_pool = _UINT_INPUT_OPCODES if compare_precedence else (_UINT_INPUT_OPCODES - {"INT_ZEXT"})
     _uint_ops = (_direct_ops | _extra_ops) & _uint_pool
+    if compare_precedence and not _uint_ops:
+        # Evidencia uint dos niveles abajo (memcpy_fwd param_4: el input
+        # de r3 entra por el phi de la escritura predicada y el CARRY
+        # del `cmphs` cuelga del SUB sobre el phi): descenso acotado por
+        # COPY/ADD/SUB/NEGATE + slices, espejo de la evidencia firmada.
+        _users_d = _value_users(ssa)
+        # `_value_users` no registra las aristas de phi: un input
+        # predicado solo llega a sus consumidores atravesando el phi
+        # (`subhs r3,...`): registro entrante -> salida como borde.
+        _phi_out_d: dict[int, int] = {}
+        for _phi_d in ssa.phis:
+            for _blk_d, _inc_d in _phi_d.incoming:
+                _phi_out_d.setdefault(_inc_d, []).append(_phi_d.output_value)  # type: ignore[attr-defined]
+        _orig_get_d = _users_d.get
+        _reached_d = set(check_ids)
+        _frontier_d = list(check_ids)
+        for _depth_d in range(2):
+            _nxt_d: list[int] = []
+            for _vid_d in _frontier_d:
+                for _po_d in _phi_out_d.get(_vid_d, ()):
+                    if _po_d not in _reached_d:
+                        _reached_d.add(_po_d)
+                        _nxt_d.append(_po_d)
+                for _u_d in _users_d.get(_vid_d, ()):
+                    if isinstance(_u_d, SSAOperation) and _u_d.opcode in {
+                        "COPY",
+                        "INT_ADD",
+                        "INT_SUB",
+                        "INT_NEGATE",
+                    }:
+                        if _u_d.output_value is not None and _u_d.output_value not in _reached_d:
+                            _reached_d.add(_u_d.output_value)
+                            _nxt_d.append(_u_d.output_value)
+                    elif hasattr(_u_d, "identifier") and hasattr(_u_d, "source"):
+                        if _u_d.identifier not in _reached_d:
+                            _reached_d.add(_u_d.identifier)
+                            _nxt_d.append(_u_d.identifier)
+            _frontier_d = _nxt_d
+            if not _frontier_d:
+                break
+        _uint_ops = _user_opcodes(ssa, _reached_d, excluded_ops=excluded_ops) & _uint_pool
     if _uint_ops:
         if not (
             compare_precedence
@@ -3342,7 +3433,9 @@ def _value_has_real_definition(ssa: SSAFunction, value_id: int, users) -> bool:
     return False
 
 
-def _live_read_value_ids(ssa: SSAFunction, convention) -> set[int]:
+def _live_read_value_ids(
+    ssa: SSAFunction, convention, int_arg_offsets: set[int] | None = None
+) -> set[int]:
     """Valores SSA leidos por ops vivas.
 
     Puerto de la cascada ``ActionDeadCode`` -> ``ActionActiveParam`` /
@@ -3464,6 +3557,27 @@ def _live_read_value_ids(ssa: SSAFunction, convention) -> set[int]:
             or any(value in live for value in operation.call_effect_values)
         ):
             add_operand_values(operation, result)
+    if int_arg_offsets:
+        # Un input de registro entero que solo entra por la arista de
+        # un phi vivo SI es parametro cuando el phi sobrevive: en
+        # `subhs r3,r0,r1; cmphs r3` el r3 de entrada fluye por el phi
+        # de la escritura predicada y Ghidra lo declara (memcpy_fwd:
+        # `uint param_4`).  El banco vectorial queda fuera (el q0 de
+        # arrsum bajo el acumulador NEON no es parametro entero).
+        for phi in ssa.phis:
+            if phi.output_value in live or any(
+                _sid in live for _sid in _slice_children.get(phi.output_value, ())
+            ):
+                for _block, incoming_id in phi.incoming:
+                    _iv = ssa.value(incoming_id)
+                    if (
+                        _iv is not None
+                        and _iv.kind == "input"
+                        and _iv.storage is not None
+                        and _iv.storage.space == "register"
+                        and _iv.storage.offset in int_arg_offsets
+                    ):
+                        result.add(incoming_id)
     return result
 
 
@@ -3679,6 +3793,25 @@ def _infer_return_type(
         evidence.add(f"return-register-defined:{primary}")
         if integer_state != "all":
             evidence.add("return-value-not-defined-at-all-sites")
+            _fam_defined = family_defined.get(_family_of(primary), [])
+            _first_defined = []
+            if len(_fam_defined) == len(ssa.return_sites):
+                # "Primer" RETURN = el de menor direccion (el temprano
+                # `bxlt` de memcpy_fwd es el bloque de entrada aunque el
+                # builder liste antes las salidas del bucle).
+                _first_idx = min(
+                    range(len(ssa.return_sites)),
+                    key=lambda _i: ssa.return_sites[_i].instruction_address or 0,
+                )
+                _first_defined = [_fam_defined[_first_idx]]
+            if _first_defined and not _first_defined[0]:
+                # ActionOutputPrototype (coreaction.cc): la salida se
+                # vacia si el primer RETURN no lleva varnode de salida
+                # definido (memcpy_fwd/memset_fwd ARM32: el `bxlt lr`
+                # temprano devuelve el puntero de entrada intacto y
+                # Ghidra declara `void` pese a los incrementos del bucle).
+                evidence.add("return-value-undefined-at-first-site")
+                return "void", confidence, evidence
         if len(convention.integer_return_registers) > 1:
             secondary = convention.integer_return_registers[1]
             if state_of(_family_of(secondary)) != "none":
