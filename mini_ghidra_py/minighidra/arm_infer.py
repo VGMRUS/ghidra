@@ -1221,6 +1221,102 @@ def _reaching_store_ssa(ssa, defs, sp_span, load_operation):
     return candidate
 
 
+def _slot_reaching_stores(ssa, defs, sp_span) -> dict[int, set[int]]:
+    """Reaching definitions por slot de pila, conscientes del CFG.
+
+    A diferencia de `_reaching_store_ssa` (escaneo plano que aborta en
+    el primer salto), corre un dataflow clasico sobre los bloques SSA:
+    por cada offset sp, el conjunto de STOREs que pueden alcanzar cada
+    LOAD.  En un bucle el conjunto incluye el store de entrada y el del
+    cuerpo (strchr2 -O0: el puntero se guarda, se recarga en el bucle y
+    se re-guarda incrementado; el escaneo plano no veia ninguno).  Una
+    CALL o un STORE de direccion desconocida envenenan todos los
+    offsets: el slot deja de conocerse hasta el proximo store
+    explicito.  Devuelve load.index -> indices de stores candidatos.
+    """
+    if sp_span is None:
+        return {}
+    blocks = list(ssa.blocks)
+    if not blocks:
+        return {}
+    ops_by_block: dict[int, list] = {}
+    for operation in ssa.operations:
+        ops_by_block.setdefault(operation.block_id, []).append(operation)
+    for _ops in ops_by_block.values():
+        _ops.sort(key=lambda _o: _o.index)
+    block_ids = [b.identifier for b in blocks]
+    block_set = set(block_ids)
+    preds: dict[int, list[int]] = {bid: [] for bid in block_ids}
+    for _b in blocks:
+        for _succ in (_b.successors or ()):
+            if _succ in block_set:
+                preds[_succ].append(_b.identifier)
+    store_keys: dict[int, tuple[int, int]] = {}
+    load_keys: dict[int, tuple[int, int]] = {}
+    for operation in ssa.operations:
+        if operation.opcode == "STORE":
+            _k = _slot_store_key(ssa, operation, defs, sp_span)
+            if _k is not None:
+                store_keys[operation.index] = _k
+        elif operation.opcode == "LOAD":
+            _k = _slot_load_key(ssa, operation, defs, sp_span)
+            if _k is not None:
+                load_keys[operation.index] = _k
+    if not load_keys:
+        return {}
+
+    def _transfer(bid, in_state, record=None):
+        state = {off: set(v) for off, v in in_state.items()}
+        for operation in ops_by_block.get(bid, ()):
+            if operation.opcode == "LOAD" and record is not None:
+                _lk = load_keys.get(operation.index)
+                if _lk is not None:
+                    record[operation.index] = set(state.get(_lk[0], ()))
+            if operation.opcode == "STORE":
+                _k = store_keys.get(operation.index)
+                if _k is None:
+                    state.clear()
+                else:
+                    state[_k[0]] = {operation.index}
+            elif operation.opcode in {"CALL", "CALLIND", "CALLOTHER"}:
+                state.clear()
+        return state
+
+    in_states: dict[int, dict[int, set[int]]] = {bid: {} for bid in block_ids}
+    out_states: dict[int, dict[int, set[int]]] = {bid: {} for bid in block_ids}
+    for _round in range(len(block_ids) + 2):
+        changed = False
+        for bid in block_ids:
+            pred_list = preds.get(bid, [])
+            if not pred_list:
+                merged: dict[int, set[int]] = {}
+            else:
+                merged = {}
+                for _pi, _pred in enumerate(pred_list):
+                    _pout = out_states.get(_pred, {})
+                    if _pi == 0:
+                        merged = {off: set(v) for off, v in _pout.items()}
+                    else:
+                        for _off in list(merged):
+                            if _off in _pout:
+                                merged[_off] |= _pout[_off]
+                            else:
+                                del merged[_off]
+            if merged != in_states[bid]:
+                in_states[bid] = merged
+                changed = True
+            new_out = _transfer(bid, merged)
+            if new_out != out_states[bid]:
+                out_states[bid] = new_out
+                changed = True
+        if not changed:
+            break
+    result: dict[int, set[int]] = {}
+    for bid in block_ids:
+        _transfer(bid, in_states[bid], record=result)
+    return result
+
+
 def _forwarded_param_types(analyzer, function, ssa, convention, depth: int) -> dict[int, str]:
     """Tipos adoptados para slots cuyo unico uso es fluir al snapshot
     de argumentos de una llamada directa, solo bajo `arm64_win`.
@@ -1420,47 +1516,53 @@ def _integer_register_parameters(
                 return False
 
             # Alcance por carga (mismo offset, anchos compatibles) y
-            # stores muertos: sin cargas vivas que lo alcancen.
+            # stores muertos: sin cargas vivas que lo alcancen.  El
+            # alcance es por CFG (conjuntos de stores candidatos): el
+            # escaneo plano abortaba en el primer salto del bucle y
+            # perdia el forwarding de strchr2/popcnt -O0.
             loads_by_offset: dict[int, list] = {}
-            reaching: dict[int, object] = {}
+            reaching: dict[int, set[int]] = _slot_reaching_stores(
+                ssa, defs_by_output, sp_span
+            )
             for loads in loads_by_key.values():
                 for load in loads:
                     load_key = _slot_load_key(ssa, load, defs_by_output, sp_span)
                     if load_key is None:
                         continue
                     loads_by_offset.setdefault(load_key[0], []).append(load)
-                    reaching[load.index] = _reaching_store_ssa(
-                        ssa, defs_by_output, sp_span, load
-                    )
             for key, operation in slot_stores:
                 offset_loads = loads_by_offset.get(key[0], [])
-                reaching_loads = [
+                sole_loads = [
                     load
                     for load in offset_loads
-                    if reaching.get(load.index) is operation
+                    if reaching.get(load.index, frozenset())
+                    == frozenset((operation.index,))
                 ]
-                if reaching_loads:
-                    if all(
-                        not _load_value_live(load.output_value)
-                        for load in reaching_loads
-                    ):
-                        # La unica carga del slot alimenta un valor
-                        # muerto (p.ej. `str x0,[sp]; ldr x1,[sp]; ret`).
-                        dead_store_indexes.add(operation.index)
-                elif not offset_loads:
-                    dead_store_indexes.add(operation.index)
-                elif all(
-                    reaching.get(load.index) is not None
-                    for load in offset_loads
+                if sole_loads and all(
+                    not _load_value_live(load.output_value)
+                    for load in sole_loads
                 ):
-                    # Sobreescrito antes de cualquier lectura.
+                    # La unica carga del slot alimenta un valor
+                    # muerto (p.ej. `str x0,[sp]; ldr x1,[sp]; ret`).
+                    dead_store_indexes.add(operation.index)
+                    continue
+                if not any(
+                    operation.index
+                    in reaching.get(load.index, frozenset())
+                    for load in offset_loads
+                ) and (
+                    not offset_loads
+                    or all(
+                        reaching.get(load.index) for load in offset_loads
+                    )
+                ):
+                    # Sin cargas, o sobreescrito antes de cualquier
+                    # lectura conocida.
                     dead_store_indexes.add(operation.index)
             for loads in loads_by_key.values():
                 for load in loads:
-                    store = _reaching_store_ssa(
-                        ssa, defs_by_output, sp_span, load
-                    )
-                    if store is None:
+                    candidate_indexes = reaching.get(load.index)
+                    if not candidate_indexes:
                         continue
                     seeds = {load.output_value} | set(load.output_parts or ())
                     frontier = list(seeds)
@@ -1470,14 +1572,17 @@ def _integer_register_parameters(
                             if child not in seeds:
                                 seeds.add(child)
                                 frontier.append(child)
-                    forwarded_load_ids.setdefault(store.index, set()).update(seeds)
                     load_key = _slot_load_key(
                         ssa, load, defs_by_output, sp_span
                     )
-                    if load_key is not None:
-                        forwarded_load_widths.setdefault(store.index, set()).add(
-                            load_key[1]
-                        )
+                    for store_index in candidate_indexes:
+                        forwarded_load_ids.setdefault(
+                            store_index, set()
+                        ).update(seeds)
+                        if load_key is not None:
+                            forwarded_load_widths.setdefault(
+                                store_index, set()
+                            ).add(load_key[1])
 
     def _consuming_stores(seed_ids):
         """(stores que consumen los valores tras COPYs/slices, escapa)."""
@@ -1936,12 +2041,30 @@ def _integer_register_parameters(
         # un parametro usado solo con offsets como `[x1,#0x18]` queda
         # `long`, como param_2 en esa misma verdad).
         if ssa is not None:
+            ptr_seeds = value_ids
             direct_load = _direct_load_bytes(ssa, value_ids, ssa_users)
             if direct_load is None:
                 direct_store = _direct_store_bytes(ssa, value_ids, ssa_users)
                 if direct_store is not None:
                     slot_type = f"undefined{direct_store} *"
                     direct_load = direct_store
+            if direct_load is None and forwarded_ids:
+                # -O0: el parametro puntero se derrama a slot y la
+                # recarga es la que desreferencia (`str x0,[sp]; ldr
+                # x8,[sp]; ldr x8,[x8]` en loadfields/arrmax/strchr2):
+                # la deteccion sigue el forwarding por slot.
+                _fwd_ptr = _direct_load_bytes(ssa, forwarded_ids, ssa_users)
+                if _fwd_ptr is not None:
+                    direct_load = _fwd_ptr
+                    ptr_seeds = forwarded_ids
+                else:
+                    _fwd_store = _direct_store_bytes(
+                        ssa, forwarded_ids, ssa_users
+                    )
+                    if _fwd_store is not None:
+                        slot_type = f"undefined{_fwd_store} *"
+                        direct_load = _fwd_store
+                        ptr_seeds = forwarded_ids
             _slot_base = slot_type[:-2] if slot_type.endswith(" *") else slot_type
             if direct_load is not None and _slot_base in (
                 _signed_type_name(width, not unsigned, convention),
@@ -1949,7 +2072,7 @@ def _integer_register_parameters(
                 f"undefined{slot_bytes}",
             ):
                 pointee = _pointer_pointee_type(
-                    ssa, value_ids, ssa_users, direct_load
+                    ssa, ptr_seeds, ssa_users, direct_load
                 )
                 if pointee == "byte" and getattr(convention, "name", None) == "arm64_win":
                     # El tipo de 1 byte por defecto del gestor win64 es
@@ -1978,7 +2101,13 @@ def _integer_register_parameters(
             # tipa con el rango del registro (`undefined8` en bitmask),
             # no con el ancho de las lecturas tipadas.
             slot_type = f"undefined{slot_bytes}"
-        if ssa is not None and value_ids and _reaches_call_target(ssa, value_ids, ssa_users):
+        if ssa is not None and value_ids and (
+            _reaches_call_target(ssa, value_ids, ssa_users)
+            or (
+                forwarded_ids
+                and _reaches_call_target(ssa, forwarded_ids, ssa_users)
+            )
+        ):
             # El slot alimenta el blanco de una llamada indirecta:
             # Ghidra lo tipa `code *` (verdad 12.2: `code *param_1`
             # en call_fp para `mov x8,x0; blr x8`).  Bajo arm64_win el
@@ -3517,14 +3646,9 @@ def _value_is_unsigned(
     for _val in ssa.values:
         if getattr(_val, "kind", None) == "slice" and _val.source is not None:
             _slice_children.setdefault(_val.source, []).append(_val.identifier)
-    _reach_of_load: dict[int, int] = {}
+    _reach_of_load: dict[int, set[int]] = {}
     if sp_span:
-        for _ld in ssa.operations:
-            if _ld.opcode != "LOAD":
-                continue
-            _st = _reaching_store_ssa(ssa, defs_by_output, sp_span, _ld)
-            if _st is not None:
-                _reach_of_load[_ld.index] = _st.index
+        _reach_of_load = _slot_reaching_stores(ssa, defs_by_output, sp_span)
     _store_value_ids: dict[int, set[int]] = {}
     if _reach_of_load:
         for _st in ssa.operations:
@@ -3597,7 +3721,7 @@ def _value_is_unsigned(
             }
             if _live_stores:
                 for _ld in ssa.operations:
-                    if _reach_of_load.get(_ld.index) in _live_stores:
+                    if _reach_of_load.get(_ld.index, frozenset()) & _live_stores:
                         if _ld.output_value is not None:
                             _new_ids.add(_ld.output_value)
                         _new_ids.update(_ld.output_parts or ())
