@@ -3060,9 +3060,32 @@ class ArmArtifactsBuilder:
                     _stack.extend(_operand.values or ())
         if _tree_ops:
             _slice_children = self._slice_children_map()
+            # Consumidores hoja aceptables (inc.123): un STORE a slot de
+            # stack (la expresion inlinea en `local_xx = <expr>`: el
+            # acumulador de dotp, cuyos flags alimentan ademas el arbol
+            # condensado) y cualquier op dropeada no-passthrough (flags
+            # muertos de latch: el LESSEQUAL de arrmax, dropeado con su
+            # COPY snapshot sin consumidores). Los LOAD rechazados por
+            # el cover tambien vuelven si solo alimentan tales sitios.
+            _slot_value_roots: set[int] = set()
+            for _entries in self._slot_store_values.values():
+                for _w, _vids in _entries:
+                    _slot_value_roots.update(root(_v) for _v in _vids)
+
+            def _is_slot_store(_user) -> bool:
+                if getattr(_user, "opcode", None) != "STORE":
+                    return False
+                _cands = list(getattr(_user, "mwval_ids", None) or ())
+                if _user.inputs:
+                    _cands.extend(_user.inputs[-1].values or ())
+                return any(
+                    root(_v) in _slot_value_roots for _v in _cands
+                )
 
             def _cond_only_user(_user, _seen) -> bool:
                 if getattr(_user, "index", None) in _tree_ops:
+                    return True
+                if _is_slot_store(_user):
                     return True
                 if (
                     getattr(_user, "opcode", None)
@@ -3080,19 +3103,59 @@ class ArmArtifactsBuilder:
                         for _v in _vals
                         for _u in self._uses.get(_v, ())
                     )
+                if getattr(_user, "index", None) in self._dropped_statements:
+                    return True
                 return False
 
-            for _out, _operation in candidates:
+            def _load_user_ok(_user) -> bool:
+                # Un LOAD solo vuelve a implied si sus consumidores
+                # DIRECTOS son la maquinaria de la condicion (compares
+                # y flags del arbol condensado, flags muertos
+                # dropeados) o un STORE a slot. Un consumidor
+                # passthrough (ZEXT/COPY snapshot) descalifica: el
+                # cover lo rechazo con razon (su valor cruza el ZEXT
+                # hacia el phi/comparacion del bucle; `*param_2` de
+                # atomic_cas LE se queda explicito como iVar1).
+                if getattr(_user, "opcode", None) in {
+                    "COPY", "SUBPIECE", "INT_ZEXT", "INT_SEXT",
+                }:
+                    return False
+                if _is_slot_store(_user):
+                    return True
+                _idx = getattr(_user, "index", None)
+                return (
+                    _idx in _tree_ops
+                    or _idx in self._dropped_statements
+                )
+
+            _extra_loads = [
+                (_op.output_value, _op)
+                for _block in self.ssa.blocks
+                for _op in _block.operations
+                if _op.opcode == "LOAD" and _op.output_value is not None
+            ]
+            for _out, _operation in [*candidates, *_extra_loads]:
                 if _out in self._implied:
                     continue
                 _vals = {_out, *_slice_children.get(_out, ())}
                 _users = [
                     _u for _v in _vals for _u in self._uses.get(_v, ())
                 ]
-                if _users and all(
+                if _operation.opcode == "LOAD":
+                    if not (_users and all(
+                        _load_user_ok(_u) for _u in _users
+                    )):
+                        continue
+                elif not (_users and all(
                     _cond_only_user(_u, set()) for _u in _users
-                ):
-                    self._implied.add(_out)
+                )):
+                    continue
+                _expr = self._operation_expr(
+                    _operation, self.ssa.value(_out).size_bits or self.bits
+                )
+                if node_count(_expr) > 2 * _IMPLIED_MAX_NODES:
+                    continue
+                self._implied.add(_out)
         self._force_sp_chain_implied()
 
     def _force_sp_chain_implied(self) -> None:
