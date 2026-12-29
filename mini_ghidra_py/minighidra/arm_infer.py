@@ -3350,15 +3350,14 @@ def _infer_return_type(
                 # sobre un primario de 8B no aplica en 32 bits; en
                 # AArch64 el par x0:x1 si es el retorno ancho estandar).
                 # Sin esa evidencia conjunta, Ghidra imprime el retorno
-                # escalar de r0 (fib/bitmask/loadfields: `int`).
-                if primary.startswith("r"):
-                    return "int", min(confidence, 0.6), evidence
-                evidence.add(f"second-return-register-defined:{secondary}")
-                if primary.startswith("r"):
-                    # AAPCS32 r0:r1 is the natural 64-bit pair (long long).
-                    return "uint64_t", min(confidence, 0.6), evidence
-                confidence = min(confidence, 0.5)
-                evidence.add("wide-return-approximated")
+                # escalar de r0 (fib/bitmask/loadfields: `int`). No se
+                # devuelve aqui: el flujo sigue a los casos especiales
+                # (bool, puntero, solo-almacenado, phi-const) que
+                # tambien aplican en ARM32 (glob_inc: `void`).
+                if not primary.startswith("r"):
+                    evidence.add(f"second-return-register-defined:{secondary}")
+                    confidence = min(confidence, 0.5)
+                    evidence.add("wide-return-approximated")
         if boolean_return():
             evidence.add("return-value-boolean")
             return "bool", confidence, evidence

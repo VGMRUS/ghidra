@@ -4976,7 +4976,9 @@ class ArmSupportTests(unittest.TestCase):
             "arm",
         )
         wide_signature = wide.infer_prototype(0x1000)
-        self.assertEqual(wide_signature.return_type, "int")
+        # Sin compares ni uso tipado, el passthrough queda `undefined4`
+        # (nunca el par ancho): el flujo de retorno escalar manda.
+        self.assertEqual(wide_signature.return_type, "undefined4")
         self.assertEqual(
             [piece.register for piece in wide_signature.return_locations],
             ["r0"],
