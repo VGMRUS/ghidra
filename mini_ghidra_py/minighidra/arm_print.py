@@ -1418,6 +1418,101 @@ class ArmArtifactsBuilder:
             return None
         return (traced[0], width)
 
+    def _cfg_reaching_slot_store(self, load_operation):
+        """Respaldo CFG del escaneo plano: dataflow de reaching-defs por
+        slot (union may) sobre los bloques SSA.  El escaneo plano aborta
+        en el primer salto/CALL en orden lineal, asi que las recargas
+        dentro de bucles (-O0: el puntero derramado en el prologo se
+        recarga en el cuerpo) nunca pliegan.  Solo se devuelve un store
+        si es el unico candidato alcanzante.  Espejo de
+        `arm_infer._slot_reaching_stores` con las claves del printer."""
+        cache = getattr(self, "_cfg_reaching_cache", None)
+        if cache is None:
+            cache = {}
+            self._cfg_reaching_cache = cache
+            blocks = list(self.ssa.blocks)
+            if blocks:
+                ops_by_block: dict[int, list] = {}
+                for operation in self.ssa.operations:
+                    ops_by_block.setdefault(operation.block_id, []).append(
+                        operation
+                    )
+                for _ops in ops_by_block.values():
+                    _ops.sort(key=lambda _o: _o.index)
+                block_ids = [b.identifier for b in blocks]
+                block_set = set(block_ids)
+                preds: dict[int, list[int]] = {bid: [] for bid in block_ids}
+                for _b in blocks:
+                    for _succ in (_b.successors or ()):
+                        if _succ in block_set:
+                            preds[_succ].append(_b.identifier)
+                store_keys: dict[int, tuple[int, int]] = {}
+                load_keys: dict[int, tuple[int, int]] = {}
+                for operation in self.ssa.operations:
+                    if operation.opcode == "STORE":
+                        _k = self._store_slot_key(operation)
+                        if _k is not None:
+                            store_keys[operation.index] = _k
+                    elif operation.opcode == "LOAD":
+                        _k = self._load_slot_key(operation)
+                        if _k is not None:
+                            load_keys[operation.index] = _k
+
+                def _transfer(bid, in_state, record=None):
+                    state = {off: set(v) for off, v in in_state.items()}
+                    for operation in ops_by_block.get(bid, ()):
+                        if operation.opcode == "LOAD" and record is not None:
+                            _lk = load_keys.get(operation.index)
+                            if _lk is not None:
+                                record[operation.index] = set(
+                                    state.get(_lk[0], ())
+                                )
+                        if operation.opcode == "STORE":
+                            _k = store_keys.get(operation.index)
+                            if _k is None:
+                                state.clear()
+                            else:
+                                state[_k[0]] = {operation.index}
+                        elif operation.opcode in {
+                            "CALL",
+                            "CALLIND",
+                            "CALLOTHER",
+                        }:
+                            state.clear()
+                    return state
+
+                in_states: dict[int, dict[int, set[int]]] = {
+                    bid: {} for bid in block_ids
+                }
+                out_states: dict[int, dict[int, set[int]]] = {
+                    bid: {} for bid in block_ids
+                }
+                for _round in range(len(block_ids) + 2):
+                    changed = False
+                    for bid in block_ids:
+                        merged: dict[int, set[int]] = {}
+                        for _pred in preds.get(bid, []):
+                            for _off, _vals in out_states.get(_pred, {}).items():
+                                merged.setdefault(_off, set()).update(_vals)
+                        if merged != in_states[bid]:
+                            in_states[bid] = merged
+                            changed = True
+                        new_out = _transfer(bid, merged)
+                        if new_out != out_states[bid]:
+                            out_states[bid] = new_out
+                            changed = True
+                    if not changed:
+                        break
+                for bid in block_ids:
+                    _transfer(bid, in_states[bid], record=cache)
+        candidates = cache.get(load_operation.index)
+        if candidates and len(candidates) == 1:
+            only = next(iter(candidates))
+            for operation in self.ssa.operations:
+                if operation.index == only:
+                    return operation
+        return None
+
     def _reaching_slot_store(self, load_operation):
         """STORE de slot cuyo valor alcanza la carga siguiendo el orden
         plano de ops hacia atras (sin llamadas, saltos ni stores
@@ -1434,13 +1529,13 @@ class ArmArtifactsBuilder:
                 continue
             opcode = operation.opcode
             if opcode in {"CALL", "CALLIND", "CALLOTHER", "CBRANCH", "BRANCH", "RETURN"}:
-                return None
+                return self._cfg_reaching_slot_store(load_operation)
             if opcode != "STORE":
                 continue
             store_key = self._store_slot_key(operation)
             if store_key is None:
                 # Store a memoria no trazada: puede aliasar el slot.
-                return None
+                return self._cfg_reaching_slot_store(load_operation)
             soff, swidth = store_key
             if soff == off:
                 if candidate is not None:
@@ -1459,8 +1554,8 @@ class ArmArtifactsBuilder:
                 continue
             # Solape parcial con el slot buscado invalida el valor.
             if soff < off + width and off < soff + swidth:
-                return None
-        return candidate
+                return self._cfg_reaching_slot_store(load_operation)
+        return candidate if candidate is not None else self._cfg_reaching_slot_store(load_operation)
 
     def _forwarded_store_operand(self, load_operation, bits: int):
         store = self._reaching_slot_store(load_operation)
