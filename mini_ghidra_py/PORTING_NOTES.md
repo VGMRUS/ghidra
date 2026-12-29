@@ -3272,3 +3272,47 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   s32 `h_add_edx_slot2` = IDENTICO; ELF de fixture byte-idéntico al de
   `tools/make_elf.py`.
 - Tests: `tests/test_cmp.py` (13 nuevos).
+
+## Inc.57 — censo de variantes (BE / ARM32 / Thumb / -O0/-O3/-Os / PE) y binario real
+
+- Corpus de variantes compilados con zig cc desde `corpus.c`
+  (`evidence/arm/build_variants.py`, `stubs32.c`): `-O0`, `-O3`, `-Os`,
+  `aarch64_be`, ARM32, Thumb, PE ARM64; verdad viva de Ghidra 12.2 con
+  `evidence/arm/live_dump.py` (`*_live.json`). Ojo: `-mthumb` con
+  target `arm-linux-gnueabihf` es ignorado por zig 0.17 (resultado
+  byte-idéntico a ARM32); hace falta el target `thumb-linux-gnueabihf`.
+- **Loader ELF BE**: verificado en vivo que Ghidra 12.2 lee las
+  palabras de código de un ELF `aarch64_be` como little-endian en
+  fichero (zig emite así pese a `EI_DATA=2`; un fichero con palabras
+  ya en orden BE da `halt_baddata`, y el ELF mínimo BE con palabras
+  LE decodifica `return 1`). El mini normaliza igual solo para ELF
+  (`arm_backend.py`: invierte cada palabra de 4B antes de decodificar
+  si `format == "ELF"`; los raw BE no se tocan).
+- **Offsets de registro BE en SLEIGH** (`sleigh.py`): en
+  `AARCH64:BE` los offsets cuentan desde el byte más significativo
+  (`w0` en `x0+4`, `s0` en +28); el heritage usa la numeración LE.
+  Mapa LE↔BE por nombre de registro + espejado aritmético por grupos
+  (registros maximales) para piezas sin nombre (COPY de cerado de
+  lanes). Sin esto, floats y torres de bytes salen invertidos.
+- **Cadenas de sp** (`arm_print.py::_force_sp_chain_implied`): los
+  `INT_SUB` intermedios de un prólogo (`push {fp,lr}` en ARM32) salían
+  de `_implied` por el tope de tamaño y materializaban líneas
+  fantasma (`iVar1 = (entry_sp - 4) - 4;`). Se fuerzan implied tras
+  el tope si el árbol es add/sub de constantes sobre `entry_sp` y
+  todos sus usos son aritmética de direcciones o LOAD/STORE/COPY.
+- **Retorno ancho ARM32** (`arm_infer.py`): el cspec declara solo `r0`
+  como salida (maxsize 4); que `r1` esté definido en algún sitio no
+  prueba un par `r0:r1` de 64 bits (fib/bitmask/loadfields: Ghidra
+  imprime `int`). Sin firma externa, retorno escalar de `r0`.
+- Censos (EXACTO=sig=body salvo indicación): `corpus.elf` (-O2 LE)
+  47/47; `-O3` 47/47; `-O0` 8/47 (sig 11/47); `-Os` 1/3 (anomalía:
+  Ghidra solo reporta 3 funciones); BE 39/47 (sig 47/47; quedan 8
+  cuerpos donde la verdad BE difiere de la LE); PE ARM64 24/47
+  (sig 33/47); ARM32 4/68 (sig 14/68); Thumb 4/68 (sig 15/68).
+- **Binario real**: censo sobre `/lib/x86_64-linux-gnu/libz.so.1`
+  (verdad viva: 146 funciones): EXACT 1/146, sig 20/146, body 2/146,
+  0 excepciones. El cuello x86 es el formateador (cabecera
+  experimental, `goto **`, `phi("95d5498d",…)`), no el análisis.
+- Tests: `test_arm.py` actualizado a la evidencia viva (par r0:r1 ya
+  no se infiere; muestra BE del ELF mínimo con palabras LE como las
+  emite zig). Suite: 23 failed (baseline), 680 passed.

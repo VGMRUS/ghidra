@@ -260,6 +260,19 @@ def _disassemble(analyzer) -> None:
         if analyzer.image.bits == 64:
             for start, end in ranges:
                 data = section.data[start - section_start : end - section_start]
+                if analyzer._arm_big_endian and analyzer.image.format == "ELF":
+                    # Comportamiento verificado contra Ghidra 12.2 vivo:
+                    # su loader trata las palabras de código de un ELF
+                    # aarch64_be como little-endian en fichero (las de
+                    # zig vienen así y Ghidra las desensambla bien con
+                    # AARCH64:BE; un fichero con palabras ya en orden BE
+                    # da halt_baddata). El mini normaliza igual: invierte
+                    # cada palabra de 4B solo para el desensamblado, de
+                    # modo que Capstone (BE) y el wrapper SLEIGH (que
+                    # revierte para pypcode) ven palabras BE.
+                    data = b"".join(
+                        data[i : i + 4][::-1] for i in range(0, len(data), 4)
+                    )
                 _decode_range(analyzer, data, start, start, end, False)
                 _done_bytes += len(data)
                 _tracker.advance(_done_bytes, _total_bytes, section.name)

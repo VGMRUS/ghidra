@@ -2555,6 +2555,50 @@ class ArmArtifactsBuilder:
                 reverse=True,
             )
             self._implied.discard(oversized[0][1])
+        self._force_sp_chain_implied()
+
+    def _force_sp_chain_implied(self) -> None:
+        """Las cadenas de ajuste de sp nunca se imprimen en Ghidra (su
+        tracking de stack pointer las absorbe en el frame). Sin esa
+        acción, los INT_SUB intermedios de un prólogo (`push {fp,lr}`
+        en ARM32: SUB, STORE, SUB, STORE, SUB, ADD fp) salen de
+        _implied por el tope de tamaño y materializan líneas fantasma
+        (`iVar1 = (entry_sp - 4) - 4;`). Se fuerzan implied tras el
+        tope cuando el árbol es add/sub de constantes sobre entry_sp
+        y todos sus usos son aritmética de direcciones o direcciones
+        de LOAD/STORE/COPY."""
+        def root(value_id: int) -> int:
+            value = self.ssa.value(value_id)
+            seen: set[int] = set()
+            while (
+                value.kind == "slice"
+                and value.source is not None
+                and value_id not in seen
+            ):
+                seen.add(value_id)
+                value_id = value.source
+                value = self.ssa.value(value_id)
+            return value_id
+
+        users: dict[int, list] = {}
+        for operation in self._defs.values():
+            for operand in operation.inputs or ():
+                for value_id in operand.values:
+                    users.setdefault(root(value_id), []).append(operation)
+        for out, operation in list(self._defs.items()):
+            if operation.opcode not in ("INT_ADD", "INT_SUB"):
+                continue
+            if out in self._implied:
+                continue
+            size = self.ssa.value(out).size_bits or self.bits
+            expression = self._operation_expr(operation, size)
+            if self._expr_stack_net(expression) is None:
+                continue
+            if all(
+                user.opcode in {"INT_ADD", "INT_SUB", "COPY", "STORE", "LOAD"}
+                for user in users.get(out, ())
+            ):
+                self._implied.add(out)
 
     def _collect_cover_explicit_values(self) -> None:
         """Puerto adaptado del test de interseccion de covers de

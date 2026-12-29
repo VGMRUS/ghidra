@@ -3199,6 +3199,23 @@ def _infer_return_type(
         if len(convention.integer_return_registers) > 1:
             secondary = convention.integer_return_registers[1]
             if state_of(_family_of(secondary)) != "none":
+                # Un par ancho exige que AMBOS registros esten definidos
+                # en todos los sitios: en ARM32, r1/r0 llegan a los
+                # RETURN como slices de snapshot (copia de prologo o
+                # de instancia de entrada via stacks) definidos en
+                # cualquier sitio, y eso no prueba un retorno de 64 bits
+                # (fib/bitmask/loadfields del corpus ARM32: Ghidra
+                # imprime `int`, nunca `uint64_t` sin evidencia de par).
+                # El cspec ARM solo declara r0 como salida (maxsize 4):
+                # un par r0:r1 de 64 bits solo es real si AMBOS lados
+                # estan definidos en todos los sitios con ancho
+                # informativo completo de registro (4B cada uno medido
+                # sobre un primario de 8B no aplica en 32 bits; en
+                # AArch64 el par x0:x1 si es el retorno ancho estandar).
+                # Sin esa evidencia conjunta, Ghidra imprime el retorno
+                # escalar de r0 (fib/bitmask/loadfields: `int`).
+                if primary.startswith("r"):
+                    return "int", min(confidence, 0.6), evidence
                 evidence.add(f"second-return-register-defined:{secondary}")
                 if primary.startswith("r"):
                     # AAPCS32 r0:r1 is the natural 64-bit pair (long long).

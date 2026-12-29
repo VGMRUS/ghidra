@@ -4966,18 +4966,22 @@ class ArmSupportTests(unittest.TestCase):
             "no-return-register-write-observed", void_signature.inference_evidence
         )
 
-        # r0 written and r1:r0 pair written at returns -> uint64_t candidate.
+        # r0 y r1 escritos a la vez NO prueban retorno ancho: el cspec
+        # ARM declara solo r0 como salida (maxsize 4) y la verdad viva
+        # de Ghidra 12.2 sobre el corpus ARM32 (fib/bitmask/loadfields,
+        # con r1 definido en el retorno) imprime `int`, nunca
+        # `uint64_t`. Sin firma externa, r0 manda.
         wide = self.analyze(
             bytes.fromhex("0100a0e1 0210a0e1 1eff2fe1"),
             "arm",
         )
         wide_signature = wide.infer_prototype(0x1000)
-        self.assertEqual(wide_signature.return_type, "uint64_t")
+        self.assertEqual(wide_signature.return_type, "int")
         self.assertEqual(
             [piece.register for piece in wide_signature.return_locations],
-            ["r0", "r1"],
+            ["r0"],
         )
-        self.assertIn(
+        self.assertNotIn(
             "second-return-register-defined:r1", wide_signature.inference_evidence
         )
 
@@ -5823,7 +5827,12 @@ class ArmSupportTests(unittest.TestCase):
             (32, 40, bytes.fromhex("0100a0e31eff2fe1"), "arm", False),
             (64, 183, bytes.fromhex("200080d2c0035fd6"), "aarch64", False),
             (32, 40, bytes.fromhex("e3a00001e12fff1e"), "arm_be", True),
-            (64, 183, bytes.fromhex("d2800020d65f03c0"), "aarch64_be", True),
+            # ELF BE: el loader de Ghidra 12.2 lee las palabras de
+            # codigo como little-endian en fichero (verificado en vivo:
+            # con palabras ya en orden BE el resultado es
+            # halt_baddata; zig emite aarch64_be asi). Por eso la
+            # muestra lleva las palabras en orden LE.
+            (64, 183, bytes.fromhex("200080d2c0035fd6"), "aarch64_be", True),
         )
         for bits, machine, code, expected_arch, big_endian in samples:
             with self.subTest(architecture=expected_arch):
