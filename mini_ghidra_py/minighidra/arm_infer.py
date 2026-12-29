@@ -1791,6 +1791,11 @@ def _integer_register_parameters(
             forwarded_typed = False
             if forwarded_semantic and forwarded_semantic <= {
                 "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "COPY", "SUBPIECE",
+                # La recarga -O0 es `ldr w` + INT_ZEXT: el ensanchado es
+                # parte de la recarga, no un uso semantico nuevo
+                # (clampi/divconst -O0: el signo lo fija VIU sobre los
+                # consumidores del valor recargado).
+                "INT_ZEXT", "INT_SEXT",
             }:
                 # El valor llega al slot y se consume como numerico
                 # directo: tipo firmado del ancho leido (el span de la
@@ -1838,8 +1843,31 @@ def _integer_register_parameters(
                 # signo (`str x0,[sp,#8]; ldr w0,[sp,#8]; ret` ->
                 # `undefined4 param_1`; `str w0,...; ldr x0,...` ->
                 # `undefined4 param_1`).
+                # Se expande a traves del ensanchado de la recarga
+                # (INT_ZEXT/INT_SEXT de `ldr w`): si el valor ensanchado
+                # alimenta compares/aritmetica (clampi/divconst -O0:
+                # recarga + INT_LESSEQUAL) no hay passthrough, por mucho
+                # que el unico op directo sea el ZEXT.
+                _expanded = set(forwarded_ids)
+                _frontier = list(_expanded)
+                while _frontier:
+                    _cur = _frontier.pop()
+                    for _u in ssa_users.get(_cur, ()):
+                        if isinstance(_u, int):
+                            continue
+                        if hasattr(_u, "identifier") and hasattr(_u, "source"):
+                            if _u.identifier not in _expanded:
+                                _expanded.add(_u.identifier)
+                                _frontier.append(_u.identifier)
+                            continue
+                        if getattr(_u, "opcode", None) in {
+                            "COPY", "SUBPIECE", "INT_ZEXT", "INT_SEXT",
+                        } and _u.output_value is not None:
+                            if _u.output_value not in _expanded:
+                                _expanded.add(_u.output_value)
+                                _frontier.append(_u.output_value)
                 raw_users = _user_opcodes(
-                    ssa, forwarded_ids, ssa_users, ssa_return_ids
+                    ssa, _expanded, ssa_users, ssa_return_ids
                 )
                 # INT_ZEXT aqui es el ensanchado w->x de la escritura del
                 # registro (la carga de 4 bytes alimenta x0), no un uso
@@ -3511,6 +3539,27 @@ def _value_is_unsigned(
             for _inp in (_st.inputs or ()):
                 _vals |= set(_inp.values or ())
             _store_value_ids[_st.index] = _vals - _addr_vals
+    def _zext_from_load(_op) -> bool:
+        # El valor de entrada del ZEXT desciende (por slices) de la
+        # salida de un LOAD: es la recarga `ldr w` de un slot, no el
+        # ensanchado w->x del propio registro de entrada.
+        if not _op.inputs:
+            return False
+        for _vid in _op.inputs[0].values:
+            _cur = _vid
+            _seen_v = set()
+            while _cur not in _seen_v:
+                _seen_v.add(_cur)
+                _val = ssa.value(_cur)
+                if getattr(_val, "kind", None) == "slice" and _val.source is not None:
+                    _cur = _val.source
+                    continue
+                break
+            _def = defs_by_output.get(_cur)
+            if _def is not None and _def.opcode == "LOAD":
+                return True
+        return False
+
     check_ids = set(value_ids)
     for _round in range(8):
         _new_ids: set[int] = set()
@@ -3523,6 +3572,22 @@ def _value_is_unsigned(
                     and _u.opcode == "COPY"
                     and _u.output_value is not None
                 ):
+                    _new_ids.add(_u.output_value)
+                elif (
+                    isinstance(_u, SSAOperation)
+                    and _u.opcode == "INT_ZEXT"
+                    and _u.output_value is not None
+                    and _zext_from_load(_u)
+                ):
+                    # Solo si el ZEXT nace de una recarga de slot
+                    # (`ldr w` + INT_ZEXT en -O0): el ZEXT directo del
+                    # registro (`mov x0,w0` de mkpair PE) no propaga
+                    # (su salida alimenta INT_OR y LIVE tipa `int`).
+                    # el ensanchado la evidencia de los consumidores
+                    # reales (INT_DIV/INT_RIGHT tras el zext de udivf/
+                    # bswap32 -O0) nunca alcanza al valor recargado.
+                    # El ZEXT en si no es evidencia en 64b (el pool lo
+                    # filtra); solo aporta los ids de su salida.
                     _new_ids.add(_u.output_value)
         if _reach_of_load:
             _live_stores = {
