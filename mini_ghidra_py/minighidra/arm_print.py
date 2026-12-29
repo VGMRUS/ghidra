@@ -1885,7 +1885,65 @@ class ArmArtifactsBuilder:
                 return self._cfg_reaching_slot_store(load_operation)
         return candidate if candidate is not None else self._cfg_reaching_slot_store(load_operation)
 
+    def _slot_expr_read_keys(self, value_ids):
+        """Claves (offset, ancho) de slots de stack leidos por el arbol
+        SSA que define estos valores (camina defs; los phi no se
+        atraviesan)."""
+        keys = set()
+        seen = set()
+        stack = list(value_ids or ())
+        while stack:
+            vid = stack.pop()
+            if vid in seen:
+                continue
+            seen.add(vid)
+            value = self.ssa.value(vid)
+            if value is None:
+                continue
+            if value.kind == "slice" and value.source is not None:
+                stack.append(value.source)
+                continue
+            operation = self._defs.get(vid)
+            if operation is None:
+                continue
+            if operation.opcode == "LOAD":
+                key = self._load_slot_key(operation)
+                if key is not None:
+                    keys.add(key)
+                continue
+            for operand in operation.inputs or ():
+                stack.extend(operand.values or ())
+        return keys
+
+    def _slot_forward_blocked(self, load_operation):
+        """Store alcanzante si plegar esta carga cruzaria un STORE a un
+        slot que la expresion guardada lee (fib -O0: `local_20 =
+        local_10 + local_18` no se pliega sobre el `local_10 =
+        local_18;` interpuesto; Ghidra materializa el temp `lVar1`).
+        None en caso contrario."""
+        store = self._reaching_slot_store(load_operation)
+        if store is None or store.memory_write_value is None:
+            return None
+        reads = self._slot_expr_read_keys(store.memory_write_value.values)
+        if not reads:
+            return None
+        for operation in self.ssa.operations:
+            if not (store.index < operation.index < load_operation.index):
+                continue
+            if operation.opcode != "STORE":
+                continue
+            key = self._store_slot_key(operation)
+            if key is None:
+                continue
+            off, width = key
+            for roff, rwidth in reads:
+                if off < roff + rwidth and roff < off + width:
+                    return store
+        return None
+
     def _forwarded_store_operand(self, load_operation, bits: int):
+        if self._slot_forward_blocked(load_operation) is not None:
+            return None
         store = self._reaching_slot_store(load_operation)
         if store is None or store.memory_write_value is None:
             return None
@@ -1950,6 +2008,37 @@ class ArmArtifactsBuilder:
             for offset_loads in loads_by_offset.values()
             for load in offset_loads
         }
+        # Plegado bloqueado por interferencia: el par store/load se
+        # materializa como temp de registro (el nombre del display del
+        # valor guardado, `lVar1` en fib -O0), no como slot `local_N`.
+        self._slot_temp_names: dict[tuple[int, int], str] = {}
+        blocked_loads: set[int] = set()
+        for offset_loads in loads_by_key.values():
+            for load in offset_loads:
+                blk_store = self._slot_forward_blocked(load)
+                if blk_store is None:
+                    continue
+                blocked_loads.add(load.index)
+                key = self._load_slot_key(load)
+                if key is None or key in self._slot_temp_names:
+                    continue
+                if not blk_store.memory_write_value.values:
+                    continue
+                root = blk_store.memory_write_value.values[0]
+                seen_root = set()
+                while root not in seen_root:
+                    seen_root.add(root)
+                    root_value = self.ssa.value(root)
+                    if (
+                        root_value is None
+                        or root_value.kind != "slice"
+                        or root_value.source is None
+                    ):
+                        break
+                    root = root_value.source
+                # Nombre interno crudo: el display (`lVar1`) se asigna
+                # perezosamente al imprimir (renaming aun apagado aqui).
+                self._slot_temp_names[key] = self.renderer.name_of(root)
         for key, store in stores:
             if store.index in self._unaff_store_indexes:
                 continue
@@ -1959,7 +2048,11 @@ class ArmArtifactsBuilder:
                 continue
             # Muerto si cada carga del offset se pliega desde algun
             # store (este quedo sobreescrito o su valor se propaga).
-            if all(reaching.get(load.index) is not None for load in offset_loads):
+            if all(
+                reaching.get(load.index) is not None
+                and load.index not in blocked_loads
+                for load in offset_loads
+            ):
                 self._dead_slot_store_indexes.add(store.index)
         # Slots cuyas cargas se pliegan todas: ni declaracion (el nombre
         # in_stack_* no aparece en la salida). Los unaff_* no se pliegan.
@@ -1967,6 +2060,8 @@ class ArmArtifactsBuilder:
         for key, slot_loads in loads_by_key.items():
 
             def _is_forwarded(load) -> bool:
+                if load.index in blocked_loads:
+                    return False
                 store = self._reaching_slot_store(load)
                 return store is not None and (
                     store.index not in self._unaff_store_indexes
@@ -1976,6 +2071,10 @@ class ArmArtifactsBuilder:
                 use = self._stack_uses.get(key)
                 if use:
                     self._stack_forwarded_names.add(use.split(".")[0])
+            if key in self._slot_temp_names:
+                use = self._stack_uses.get(key)
+                if use:
+                    self._stack_loaded_names.discard(use.split(".")[0])
 
     def _slice_children_map(self) -> dict[int, list[int]]:
         cached = getattr(self, "_slice_children_cache", None)
@@ -2073,6 +2172,9 @@ class ArmArtifactsBuilder:
         offset = self._expr_stack_net(address)
         if offset is None:
             return None
+        temp = getattr(self, "_slot_temp_names", {}).get((offset, width_bytes))
+        if temp is not None:
+            return self._resolve_alias(temp)
         return self._stack_uses.get((offset, width_bytes))
 
     @staticmethod
@@ -6481,6 +6583,9 @@ class ArmArtifactsBuilder:
                 return forwarded
             _slot_key = self._load_slot_key(operation)
             if _slot_key is not None:
+                _temp = getattr(self, "_slot_temp_names", {}).get(_slot_key)
+                if _temp is not None:
+                    return _Expr("var", self._resolve_alias(_temp), (), bits)
                 # Carga de slot sin store unico alcanzante (variable de
                 # bucle derramada en -O0): es la variable del slot, no un
                 # deref de `entry_sp`.  En raiz ya lo resuelven

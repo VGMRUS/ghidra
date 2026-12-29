@@ -3047,6 +3047,11 @@ class PrintC(PrintLanguage):
         if form is not None:
             self.emit_for_loop(bl, form)
             return
+        # Rotacion de la cabecera (fib -O0): el auto-decremento de la
+        # condicion se imprime al final del cuerpo, no con coma.
+        rotated = _head_self_assign_stmt(self, bl)
+        if rotated is not None:
+            self._suppressed_stmt_ids.add(id(rotated))
         # whiledo block NEVER prints final branch
         self.push_mod()
         self.unset_mod(Modifier.no_branch.value | Modifier.only_branch.value)
@@ -3075,6 +3080,11 @@ class PrintC(PrintLanguage):
         id2 = self.emit.begin_block(bl.body_block)
         self.emit_deferred_statements(deferred.statements)
         self.emit_block(bl.body_block)
+        if rotated is not None:
+            self.emit_comment_group(rotated)
+            self.emit.tag_line()
+            self.emit_statement(rotated)
+            self._suppressed_stmt_ids.discard(id(rotated))
         self.emit.end_block(id2)
         self.emit.close_brace_indent(self.CLOSE_CURLY, indent)
         self.pop_mod()
@@ -3793,6 +3803,51 @@ def _expr_var_names(node: Any) -> set[str]:
     for arg in node.args or ():
         names.update(_expr_var_names(arg))
     return names
+
+
+def _head_self_assign_stmt(printer: "PrintC", bl: Any) -> Any:
+    """Auto-assign aritmetico unico de la cabecera de un whiledo
+    (`local_4 = local_4 - 1;` en fib -O0): Ghidra lo imprime al final
+    del cuerpo (`while (0 < local_4) { ...; local_4 = local_4 + -1; }`),
+    no como coma de la condicion. Puerta: la hoja de condicion tiene
+    exactamente ese statement y el terminador lee la variable."""
+    doc = getattr(printer, "doc", None)
+    if doc is None:
+        return None
+    cond_block = getattr(bl, "cond_block", None)
+    if cond_block is None:
+        return None
+    head = front_leaf(cond_block)
+    start = getattr(head, "start_addr", None)
+    if start is None:
+        return None
+    stmts = doc.statements_by_block.get(start, ())
+    if len(stmts) != 1:
+        return None
+    stmt = stmts[0]
+    if stmt.kind != "assign" or not stmt.out_name:
+        return None
+    expr = stmt.expression
+    if (
+        expr is None
+        or getattr(expr, "kind", None) != "op"
+        or getattr(expr, "name", None) not in {"sub", "add"}
+        or len(getattr(expr, "args", ()) or ()) != 2
+    ):
+        return None
+    first, second = expr.args
+    if (
+        getattr(first, "kind", None) != "var"
+        or getattr(first, "name", None) != stmt.out_name
+        or getattr(second, "kind", None) not in {"const", "const_unsigned"}
+    ):
+        return None
+    term = doc.terminators.get(start)
+    if term is None or getattr(term, "condition", None) is None:
+        return None
+    if stmt.out_name not in _expr_var_names(term.condition):
+        return None
+    return stmt
 
 
 def _for_loop_form(printer: "PrintC", bl: Any) -> Optional[ForLoopForm]:
