@@ -5832,6 +5832,8 @@ def _infer_return_type(
             )
             seen_fp: set[int] = set()
             stack_fp = list(seeds)
+            _fp_reaching = None
+            _ops_by_index = {op.index: op for op in ssa.operations}
             visited_phis: set[int] = set()
             direct_fp_input = False
             while stack_fp:
@@ -5870,6 +5872,23 @@ def _infer_return_type(
                 ):
                     for inp in node.inputs:
                         stack_fp.extend(inp.values)
+                    continue
+                if node.opcode == "LOAD":
+                    # A -O0 el acumulador float vive en un slot de
+                    # pila: el snapshot de s0 es la recarga
+                    # (`ldr s0,[sp,#-20]` en fsum) y el FLOAT_ADD
+                    # solo es alcanzable cruzando al store del slot
+                    # (store->recarga por reaching-defs CFG).  Los
+                    # stores candidatos son los que alcanzan esta
+                    # recarga (inicial 0.0f y `str s0` del bucle).
+                    if _fp_reaching is None:
+                        _fp_reaching = _slot_reaching_stores(
+                            ssa, defs_by_output, (registers or {}).get("sp")
+                        )
+                    for _sidx in _fp_reaching.get(node.index, ()): 
+                        _sop = _ops_by_index.get(_sidx)
+                        if _sop is not None and _sop.memory_write_value is not None:
+                            stack_fp.extend(_sop.memory_write_value.values)
             fp_evidence = direct_fp_input
             _float_compare_ops = {
                 "FLOAT_LESS", "FLOAT_LESSEQUAL", "FLOAT_GREATER",
