@@ -3316,3 +3316,44 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
 - Tests: `test_arm.py` actualizado a la evidencia viva (par r0:r1 ya
   no se infiere; muestra BE del ELF mínimo con palabras LE como las
   emite zig). Suite: 23 failed (baseline), 680 passed.
+
+## Inc.58-66 (cierre de la sesion de 1 h)
+
+- inc.58: punteros +0 en ARM32 (`_is_zero_offset_add` -> `loadfields` `int *`)
+  y firmas vec/float ARM32 (consumo no-RETURN + pares anchos); `call_ext`,
+  `faddf` exactos.
+- inc.59: signo de parametros ARM32 solo-32b (`_value_is_unsigned` con
+  precedencia de comparacion firmada, `_sign_compare_precedence`).
+- inc.60: guarda de par ancho sin cortocircuito (fallthrough escalar);
+  `glob_inc` ARM32 -> `void`.
+- inc.61: retorno float manda sobre entero parcial (`_prefer_float`).
+- inc.62: accesos offset-0 acumulan offset neto (solo 0 tipa puntero),
+  pointee float/double, puerta de puntero fuera de `observed`; `fsum` exacta.
+- inc.63: `fsel` ARM32 exacto: ancho float sin ops productoras =
+  `default_width` (s0=4, no la hermana s1 del snapshot) y phi de seleccion
+  raiz-en-inputs aporta sus offsets (`param_3`); el acumulador NEON de
+  `arrsum` no cuenta (entrante interno).
+- inc.64: regla LZCOUNT/POPCOUNT a cualquier ancho -> `clz2` `undefined4`.
+- inc.65: load de 1 byte comparado solo con igualdad y sin sext tipa
+  `byte` unsigned (strchr2 LE). La variante ARM32 (`cmp` con flags
+  LESSEQUAL/SBORROW) queda `char`: su discriminador frente al fixture
+  `char *` de s34 (mismos terminales {INT_SUB, INT_LESSEQUAL, INT_SBORROW},
+  zext sin sext) no se cerro en esta sesion; el intento con "partner no
+  constante" salio invertido en ambos casos y se revirtio.
+- Censos verificados (frente a verdad viva Ghidra 12.2, modo CMP):
+  LE -O2 47/47; LE -O3 47/47; BE 39/47 (sig 47/47, cuerpos DIFIERE:
+  arrmax, arrsum, dotp, fsum, loadfields, memcpy_fwd, memset_fwd, u16sum);
+  PE 24/47 (sig 34/47); -O0 8/47 (sig 12/47); ARM32 9/68 (sig 27/68 con el
+  parche byte LE; body 13/68); Thumb 8/68 (sig 27/68, body 11/68);
+  libz.so.1 x86: EXACT 1/146, sig 20/146, body 2/146, NOFUNC 9, EXC 0.
+- Anomalia -Os CERRADA como artefacto de build, no del mini: zig cc -Os
+  descarta las 47 funciones no referenciadas (ELF sin .symtab, .text de
+  3 funciones); ni `--no-gc-sections` ni `-Wl,-u,<func>` retienen el
+  codigo con el linker ELF propio de zig 0.17. El censo -Os (1/3) mide
+  ese binario recortado; regenerarlo exige retencion forzada en el
+  enlazado (p. ej. tabla root en corpus.c) o ld externo.
+- Abiertos al cierre: retorno `atomic_cas` ARM32 (walk de hojas: el DFS
+  por ancestros acierta ARM32 pero rompe LE `void`->`long`; falta el
+  discriminador ZEXT-de-widening), signo de retorno `fib`, arrays
+  `arrsum`/`dotp`, PE (retorno ancho fantasma `call_ext`, tipos puntero),
+  cuerpos -O0, formateador x86 (cuello en binarios reales).
