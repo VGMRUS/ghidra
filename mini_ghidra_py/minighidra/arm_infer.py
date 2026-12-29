@@ -1894,10 +1894,15 @@ def _integer_register_parameters(
             if (
                 users <= {"STORE"}
                 and forwarded_semantic
+                and forwarded_semantic & {"LZCOUNT", "POPCOUNT"}
                 and forwarded_semantic <= {"LZCOUNT", "POPCOUNT", "INT_ZEXT"}
             ):
                 # -O0: el conteo de bits consume la recarga del slot
-                # derramado, no el registro directo (clz2 -O0).
+                # derramado, no el registro directo (clz2 -O0).  Un
+                # forwarded_semantic de solo INT_ZEXT no basta: es la
+                # recarga `ldr w`+zext de paso hacia el siguiente store
+                # (atomic_cas -O0: x2 -> slot -> recarga -> slot ->
+                # stlxr; el tipo firmado por cobertura manda).
                 slot_type = f"undefined{width}"
             folded_unsigned = (
                 _value_is_unsigned(
@@ -2116,18 +2121,46 @@ def _integer_register_parameters(
                         # `str w` de 4B): el ancho efectivo es el del
                         # store desreferenciado mas estrecho
                         # (`undefined1`/`undefined4` en Ghidra).
-                        _deref_widths = {
-                            (_u.memory_write_bits or 0) // 8
+                        _deref_stores = [
+                            _u
                             for _vid in _expanded
                             for _u in ssa_users.get(_vid, ())
                             if getattr(_u, "opcode", None) == "STORE"
                             and _u.memory_write_value is not None
                             and (_u.memory_write_bits or 0) > 0
                             and set(_u.memory_write_value.values) & _expanded
+                            and _slot_store_key(ssa, _u, defs_by_output, sp_span)
+                            is None
+                        ]
+                        _deref_widths = {
+                            (_u.memory_write_bits or 0) // 8 for _u in _deref_stores
                         }
                         if _deref_widths:
                             effective = min(effective, min(_deref_widths))
-                        slot_type = f"undefined{effective}"
+                        # El store desreferenciado escribe a traves de
+                        # un puntero que tambien se CARGA en la funcion
+                        # (atomic_cas: el mismo valor recargado de `p`
+                        # es direccion del ldaxr y del stlxr): el
+                        # pointee queda tipado por la carga (`int *`) y
+                        # el valor almacenado hereda `int`.  En
+                        # storefields/memset_fwd el puntero solo se
+                        # escribe: el passthrough undefined manda.
+                        _deref_addrs = {
+                            _vid
+                            for _u in _deref_stores
+                            if _u.memory_write_address is not None
+                            for _vid in _u.memory_write_address.values
+                        }
+                        _loaded_deref = bool(_deref_addrs) and any(
+                            _op2.opcode == "LOAD"
+                            and any(
+                                set(_inp.values) & _deref_addrs
+                                for _inp in (_op2.inputs or ())
+                            )
+                            for _op2 in ssa.operations
+                        )
+                        if not _loaded_deref:
+                            slot_type = f"undefined{effective}"
         if (
             ssa is not None
             and value_ids
