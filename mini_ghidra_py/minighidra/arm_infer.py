@@ -1909,9 +1909,10 @@ def _vector_register_parameters(
         if coverage == 0:
             continue
         if index in wide_pairs and coverage >= 5:
-            starts[2 * index] = ("double", f"d{index}")
-            consumed.add(2 * index + 1)
-            highest = max(highest, 2 * index + 1)
+            # Bajo processEntry (verdad del corpus ARM32) los registros
+            # dN nunca se promueven a parametros `double`: quedan como
+            # in_dN libres (`undefined4 __aeabi_dadd(void)`); ni las
+            # mitades s tampoco se inventan como floats.
             continue
         for half in (0, 1):
             s_index = 2 * index + half
@@ -4733,6 +4734,12 @@ def _infer_return_type(
                     width = default_width
                 if width <= 4:
                     return "float", confidence, evidence
+                if _sign_compare_precedence(convention):
+                    # 32 bits: la produccion FP es solo ancha (d-reg);
+                    # el varnode del RETURN es la pieza de 4B
+                    # (`undefined4 __aeabi_dadd`: SUB84 del FLOAT_ADD).
+                    evidence.add("return-value-float-wide-piece")
+                    return "undefined4", confidence, evidence
                 return "double", confidence, evidence
 
     evidence.add("no-return-register-write-observed")
