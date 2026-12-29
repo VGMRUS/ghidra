@@ -1662,11 +1662,14 @@ def _vector_register_parameters(
     # cruza (faddf/fsel vs un verdadero argumento double).
     consumed_offsets: set[int] = set()
     wide_pairs: set[int] = set()
+    _consumed_ids: set[int] = set()
+    _phi_select_offsets: set[int] = set()
     if ssa is not None:
         for operation in ssa.operations:
             if operation.opcode == "RETURN":
                 continue
             for operand in operation.inputs or ():
+                _consumed_ids.update(operand.values or ())
                 offsets = []
                 for value_id in operand.values or ():
                     value = ssa.value(value_id)
@@ -1683,7 +1686,65 @@ def _vector_register_parameters(
                         rel = min(offsets) - pair_base.offset
                         if rel % 8 == 0 and rel // 8 < 8:
                             wide_pairs.add(rel // 8)
-    effective_bytes = (input_bytes & consumed_offsets) if ssa is not None else input_bytes
+    if ssa is not None:
+        # Phi de seleccion (vmov condicional): los entrantes son
+        # parametros que solo entran por el borde del phi (s2 en fsel
+        # ARM32). Solo si TODOS los entrantes raizan en inputs (sin
+        # produccion interna: el acumulador NEON de arrsum no cuenta).
+        _defs_local = _defs_by_output(ssa)
+
+        def _roots_to_input(vid: int, _seen=None) -> bool:
+            _seen = _seen or set()
+            if vid in _seen:
+                return False
+            _seen.add(vid)
+            _val = ssa.value(vid)
+            if _val is None:
+                return False
+            if _val.kind == "input":
+                return True
+            if _val.kind == "slice" and _val.source is not None:
+                return _roots_to_input(_val.source, _seen)
+            _node = _defs_local.get(vid)
+            if _node is not None and _node.opcode == "COPY" and _node.inputs:
+                return all(
+                    _roots_to_input(_iv, _seen)
+                    for _inp in _node.inputs
+                    for _iv in (_inp.values or ())
+                )
+            return False
+
+        _phi_select_offsets: set[int] = set()
+        _slice_kids: dict[int, list[int]] = {}
+        for _v in ssa.values:
+            if _v.kind == "slice" and _v.source is not None:
+                _slice_kids.setdefault(_v.source, []).append(_v.identifier)
+        for _phi in getattr(ssa, "phis", ()) or ():
+            if _phi.output_value not in _consumed_ids and not any(
+                _sid in _consumed_ids for _sid in _slice_kids.get(_phi.output_value, ())
+            ):
+                continue
+            _incoming_ids = [
+                _iid
+                for _blk, _inc in (_phi.incoming or ())
+                for _iid in (_inc if isinstance(_inc, (list, tuple)) else (_inc,))
+                if _iid is not None
+            ]
+            if _incoming_ids and all(_roots_to_input(_iid) for _iid in _incoming_ids):
+                for _iid in _incoming_ids:
+                    _val = ssa.value(_iid)
+                    _src = _val
+                    while _src is not None and _src.kind == "slice" and _src.source is not None:
+                        _src = ssa.value(_src.source)
+                    if _src is not None and _src.storage is not None and _src.storage.space == "register":
+                        base = _src.storage.offset
+                        for _off in range(base, base + max(1, (_src.size_bits or 8) // 8)):
+                            _phi_select_offsets.add(_off)
+    effective_bytes = (
+        (input_bytes | _phi_select_offsets) & consumed_offsets
+        if ssa is not None
+        else input_bytes
+    ) | _phi_select_offsets
     starts: dict[int, tuple[str, str]] = {}
     consumed: set[int] = set()
     highest = -1
@@ -4012,7 +4073,11 @@ def _infer_return_type(
                 elif chain_fp_widths:
                     width = min(chain_fp_widths)
                 else:
-                    width = family_widths.get(family, default_width)
+                    # Sin op FLOAT productora, el ancho es el del
+                    # registro primario (s0: 4): el ancho de familia
+                    # cuenta slices hermanas del snapshot (s1 en fsel
+                    # ARM32, consumida por el vcmp pero no devuelta).
+                    width = default_width
                 if width <= 4:
                     return "float", confidence, evidence
                 return "double", confidence, evidence
