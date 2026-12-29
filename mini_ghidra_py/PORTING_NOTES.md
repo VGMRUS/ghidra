@@ -3368,3 +3368,31 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
 - Precision inc.67: el `Analyzer` sobre libz.so.1 termina en ~1 s
   (232 funciones); el cuelgue >900 s esta en el decompilado/impresion
   por caso de `run_cmp` sobre alguna funcion x86 concreta.
+- inc.133 (cierra -O0 47/47): atomicos -O0 exactos (`atomic_cas`,
+  `atomic_add`). Piezas: (1) fix gototype en printc.emit_block_if (usa
+  `bl.get_goto_type()` en vez de F_GOTO_GOTO fijo: `break` correcto);
+  (2) en `_collect_implied_values`, LOAD de slot implicado directo sin
+  cover check (equivale a RuleLoadVarnode->COPY: fuera el fantasma
+  `uVar3 = param_3`); (3) `_peel_boolean_expression` suma rama `and`
+  con constante 1 -> peel del otro lado (`return iVar1 == iVar2`);
+  (4) `_load_pointee_type.collect` sigue LOADs de slot hasta el store
+  alcanzante (declara `int`, no `uint`); (5) renumeracion hibrida de
+  temporales (`_renumber_loc_temps` al final de build): solo si TODOS
+  los representantes son `unique`, ordena por (offset, size, deftime)
+  de la instancia representativa (clausura por COPYs/slices/grupos:
+  `_locrenum_instances`) y reasigna 1..N sin huecos — mata el
+  desfase por el LOAD fantasma muerto que consumia el contador 1;
+  el resto de corpus queda intacto por el gate; (6) coalescencia
+  bool `_coalesce_dead_bool` (emula Merge::mergeByDatatype,
+  merge.cc:359): un INT_EQUAL(SUB,0) que solo alimenta una cadena
+  bit-test -> CBRANCH se fusiona con un CALLOTHER bool muerto
+  (atomic_add: `bVar3 = iVar1 == local_18;` materializado);
+  (7) printc: fallback de `_if_condition_flipped` cuando
+  `fallthrough is None` (borde interno) y regla en
+  `_canonicalize_condition_node`: `ne(boolvar,0)` -> var pelada.
+  Censo: LE -O2/-O3 47/47, -O0 47/47, -Os 1/3, BE 39/47, PE 25/47,
+  ARM32 16/68, Thumb 14/68. Tests: 680 passed, 23 fallos
+  preexistentes identicos al baseline (verificado con git stash).
+  Nota: en artifacts.text aun se ve `(uint)(uchar)cVar3 != 0` en el
+  while de los atomicos; la ruta documento (print_function, la del
+  censo) imprime `cVar3 != '\0'` como LIVE.

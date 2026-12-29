@@ -560,6 +560,17 @@ def _peel_boolean_expression(expression: _Expr) -> _Expr | None:
         node = node.args[0]
     if node.kind == "flag_call":
         return node
+    if node.kind == "op" and node.value == "and" and len(node.args or ()) == 2:
+        # `(cmp) & 1` del ensanchado a registro: el booleano basta
+        # (`return iVar1 == iVar2;` en atomic_cas -O0).
+        for _side, _other in ((0, 1), (1, 0)):
+            _mask = node.args[_other]
+            if _mask.kind in ("const", "const_unsigned") and int(
+                _mask.value or 0
+            ) == 1:
+                _peeled = _peel_boolean_expression(node.args[_side])
+                if _peeled is not None:
+                    return _peeled
     if node.kind == "unary" and node.value == "boolnot":
         return node
     if node.kind == "op" and node.value in {
@@ -941,6 +952,17 @@ class ArmArtifactsBuilder:
                 for operand in operation.inputs:
                     for value_id in operand.values:
                         self._uses.setdefault(value_id, []).append(operation)
+        # Arboles slice/snapshot por raiz y COPYs hacia adelante (renumeracion inc.133).
+        self._value_tree = {}
+        for _v in self.ssa.values:
+            if _v.kind in ("slice", "snapshot") and _v.source is not None:
+                self._value_tree.setdefault(self._tree_root2(_v.identifier), []).append(_v)
+        self._fwd_copies = {}
+        for _blk in self.ssa.blocks:
+            for _op in _blk.operations:
+                if _op.opcode == "COPY" and _op.output_value is not None and _op.inputs:
+                    for _vid in (_op.inputs[-1].values or ()):
+                        self._fwd_copies.setdefault(self._tree_root2(_vid), []).append(_op)
         self._stack_uses: dict[tuple[int, int], str] = {}
         self._stack_var_types: dict[str, str] = {}
         self._slot_store_values: dict[str, list[tuple[int, tuple]]] = {}
@@ -2966,6 +2988,14 @@ class ArmArtifactsBuilder:
 
             for operation in load_candidates:
                 out = operation.output_value
+                if self._load_slot_key(operation) is not None:
+                    # LOAD de slot de stack: en Ghidra RuleLoadVarnode
+                    # lo convierte en COPY del varnode del slot, que
+                    # sigue la marca por defecto (sin cover de LOAD);
+                    # el forwarding rinde el parametro en atomic_cas
+                    # (`*param_1 = param_3`, no un temporal `uVar3`).
+                    self._implied.add(out)
+                    continue
                 addresses = use_addresses.get(out, [])
                 if not addresses:
                     continue
@@ -3278,6 +3308,7 @@ class ArmArtifactsBuilder:
         # minimo (`x << 1` de collatz_steps: 3 nodos con el grupo, mas
         # de 16 sin el).
         self._implied_candidates = candidates
+        self._coalesce_dead_bool(candidates)
 
     def _apply_implied_size_cap(self) -> None:
         """Size-capped propagation for pure expressions.
@@ -11083,6 +11114,20 @@ class ArmArtifactsBuilder:
         "le": ("lt", True),
     }
 
+    def _var_is_bool_display(self, name: str) -> bool:
+        try:
+            if self._variable_type_map().get(name) == "bool":
+                return True
+        except Exception:
+            pass
+        internal = (getattr(self, "_local_display_reverse", {}) or {}).get(name)
+        if internal and internal.startswith("v") and internal[1:].isdigit():
+            d = self._defs.get(int(internal[1:]))
+            if d is not None and d.opcode == "CALLOTHER":
+                v = self.ssa.value(int(internal[1:]))
+                return v is not None and v.size_bits == 8
+        return False
+
     def _collapse_bool(self, expr: _Expr) -> _Expr:
         """Ghidra's comparison rule chain on a boolean condition tree.
 
@@ -11104,6 +11149,19 @@ class ArmArtifactsBuilder:
         node = expr
         if args != (expr.args or ()):
             node = _Expr(expr.kind, expr.value, args, expr.bits)
+
+        # `(boolvar & 1)` del tbz sobre un bool ya materializado: el
+        # operando bool basta (`if (bVar3)`, atomic_add -O0). Solo para
+        # variables de tipo bool (las de datos imprimen `& 1` en LIVE).
+        if node.kind == "op" and node.value == "and" and len(node.args or ()) == 2:
+            for _side, _other in ((0, 1), (1, 0)):
+                _mask = node.args[_other]
+                if _mask.kind in ("const", "const_unsigned") and int(_mask.value or 0) == 1:
+                    _v = node.args[_side]
+                    while _v.kind in ("zext", "trunc", "sext", "cast") and len(_v.args or ()) == 1:
+                        _v = _v.args[0]
+                    if _v.kind == "var" and self._var_is_bool_display(_v.value):
+                        return _v
 
         def op_is(candidate: _Expr, name: str) -> bool:
             # Binary operators are kind "op"; unary ones kind "unary".
@@ -14653,7 +14711,51 @@ class ArmArtifactsBuilder:
         ]
         for terminator in self.engine._terminators.values():
             statement_texts.extend(terminator.text)
+        renumber_map = self._renumber_loc_temps(statement_texts)
+        if renumber_map:
+            from dataclasses import replace as _dc_replace3
+            token_pat = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+            def _renum_text(txt):
+                return token_pat.sub(lambda m: renumber_map.get(m.group(0), m.group(0)), txt)
+
+            _renamed = {}
+            _src_lines = getattr(self.engine, "_block_lines", statements_by_block) or {}
+            for _start, _records in _src_lines.items():
+                _renamed[_start] = tuple(
+                    _dc_replace3(_rec, text=_renum_text(_rec.text)) for _rec in _records
+                )
+            self.engine._block_lines = _renamed
+            body = [_renum_text(_line) for _line in body]
+            if fold_removed is not None:
+                statements_by_block = _renamed
+            _new_terms = {}
+            for _addr, _term in self.engine._terminators.items():
+                _new_terms[_addr] = _dc_replace3(
+                    _term,
+                    text=tuple(_renum_text(t) for t in _term.text),
+                    condition=self._renumber_expr(_term.condition, renumber_map),
+                    switch_value=self._renumber_expr(_term.switch_value, renumber_map),
+                    indirect=self._renumber_expr(_term.indirect, renumber_map),
+                )
+            self.engine._terminators = _new_terms
         local_declarations = self._local_declarations(statement_texts)
+        if renumber_map:
+            local_declarations = [(renumber_map.get(_n, _n), _t) for _n, _t in local_declarations]
+
+            def _decl_sort_key2(item):
+                m2 = re.search(r"Var(\d+)$", item[0])
+                if m2:
+                    return (0, int(m2.group(1)), "")
+                sm = re.fullmatch(r"local_([0-9a-f]+)", item[0])
+                if sm:
+                    return (1, -int(sm.group(1), 16), "")
+                sm = re.fullmatch(r"in_stack_([0-9a-f]+)", item[0])
+                if sm:
+                    return (1, int(sm.group(1), 16), "")
+                return (1, 0, item[0])
+
+            local_declarations.sort(key=_decl_sort_key2)
         return_start_fold = None  # (convencion resuelta en _artifacts_convention)
         if fold_removed is not None:
             stripped = [line.strip() for line in body if line.strip()]
@@ -14951,6 +15053,20 @@ class ArmArtifactsBuilder:
                 for sub in defining.inputs[-1].values:
                     collect(sub, seen)
                 return
+            if (
+                defining is not None
+                and defining.opcode == "LOAD"
+                and self._load_slot_key(defining) is not None
+            ):
+                # Recarga de spill (`ldr x0,[sp,#..]` del parametro
+                # puntero): seguir el store alcanzante hasta el input
+                # (`int *param_1` en atomic_cas -O0, no `uint`).
+                _store = self._reaching_slot_store(defining)
+                _mwv = getattr(_store, "memory_write_value", None) if _store else None
+                if _mwv is not None and (_mwv.values or ()):
+                    for sub in _mwv.values:
+                        collect(sub, seen)
+                    return
             ultimates.add(vid)
 
         for vid in operation.inputs[-1].values or ():
@@ -15191,6 +15307,340 @@ class ArmArtifactsBuilder:
             "double": "fVar",
         }.get(decl, "uVar")
         return decl, prefix
+
+    # -- renumeracion hibrida de temporales sin nombre (inc.133) ----------
+    # Ghidra numera sus HighVariables por (espacio, offset, tamano,
+    # tiempo de definicion) del representante (variable.cc
+    # compareName/getNameRepresentative; database.cc assignDefaultNames).
+    # En el corpus -O0 el orden de emision ya coincide con LIVE; el
+    # desfase de los atomicos viene de un temporal fantasma (LOAD a
+    # registro muerto) que consume el contador 1. Aqui renumeramos SOLO
+    # cuando todos los representantes son `unique` (temps puros): el
+    # orden por localizacion reproduce entonces el de Ghidra y deja el
+    # resto de corpus intacto.
+
+    def _tree_root2(self, vid):
+        seen = set()
+        while vid not in seen:
+            seen.add(vid)
+            v = self.ssa.value(vid)
+            if v is not None and v.kind in ("slice", "snapshot") and v.source is not None:
+                vid = v.source
+                continue
+            break
+        return vid
+
+    def _op_output(self, op):
+        pc = getattr(op, "pcode", None) if op is not None else None
+        return getattr(pc, "output", None) if pc is not None else None
+
+    def _op_deftime(self, op):
+        if op is None:
+            return (0, 0)
+        return (op.instruction_address or 0, op.sequence or 0)
+
+    def _input_root_unique(self, op):
+        if not op or not op.inputs:
+            return False
+        for vid in (op.inputs[-1].values or ()):
+            r = self._tree_root2(vid)
+            d = self._defs.get(r)
+            o = self._op_output(d)
+            if o is not None and o.space == "unique":
+                return True
+        return False
+
+    def _copy_crosses_block(self, op):
+        if op is None or op.output_value is None:
+            return False
+        ov = op.output_value
+        vals = [ov] + [v.identifier for v in self._value_tree.get(ov, ())]
+        for vid in vals:
+            for u in self._uses.get(vid, ()):
+                if hasattr(u, "opcode"):
+                    if u.block_id != op.block_id:
+                        return True
+                else:
+                    return True
+        return False
+
+    def _locrenum_roots(self, internal):
+        if not internal:
+            return ()
+        if internal.startswith("laneaddr"):
+            m = re.match(r"laneaddr(\d+)_", internal)
+            plans = getattr(self, "_lane_split_plans", ()) or ()
+            idx = int(m.group(1)) if m else -1
+            if 0 <= idx < len(plans):
+                roots = []
+                for ld in plans[idx].get("loads", ()):
+                    roots.append(ld.output_value)
+                    if ld.inputs:
+                        for vid in (ld.inputs[-1].values or ()):
+                            roots.append(self._tree_root2(vid))
+                return tuple(roots)
+            return ()
+        if internal.startswith("loadsplit"):
+            m = re.search(r"(\d+)", internal)
+            plans = getattr(self, "_load_split_plans", ()) or ()
+            idx = int(m.group(1)) if m else -1
+            if 0 <= idx < len(plans):
+                roots = []
+                for ld in plans[idx].get("loads", ()):
+                    roots.append(ld.output_value)
+                    if ld.inputs:
+                        for vid in (ld.inputs[-1].values or ()):
+                            roots.append(self._tree_root2(vid))
+                return tuple(roots)
+            return ()
+        if internal.startswith("v") and internal[1:].isdigit():
+            return (self._tree_root2(int(internal[1:])),)
+        return ()
+
+    def _locrenum_spaces_of(self, R, depth=0):
+        out = set()
+        d = self._defs.get(R)
+        o = self._op_output(d) if d is not None else None
+        if o is not None:
+            out.add(o.space)
+        v = self.ssa.value(R)
+        if v is not None:
+            if v.storage is not None:
+                out.add(v.storage.space)
+            if v.kind == "phi" and depth < 4:
+                for _blk, iv in (v.incoming or ()):
+                    out |= self._locrenum_spaces_of(self._tree_root2(iv), depth + 1)
+        return out
+
+    def _locrenum_instances(self, roots):
+        insts = []
+        seen = set()
+        stack = list(roots)
+        while stack:
+            R = stack.pop()
+            if R in seen:
+                continue
+            seen.add(R)
+            d = self._defs.get(R)
+            v = self.ssa.value(R)
+            out = self._op_output(d) if d is not None else None
+            if d is not None and d.opcode == "COPY" and out is not None:
+                if out.space == "register" and self._input_root_unique(d):
+                    for vid in (d.inputs[-1].values or ()):
+                        stack.append(self._tree_root2(vid))
+                elif out.space == "register":
+                    insts.append((out.space, out.offset, out.size, self._op_deftime(d), True))
+                else:
+                    insts.append((out.space, out.offset, out.size, self._op_deftime(d), True))
+                    for vid in (d.inputs[-1].values or ()):
+                        stack.append(self._tree_root2(vid))
+            elif out is not None:
+                insts.append((out.space, out.offset, out.size, self._op_deftime(d), True))
+            if v is not None and v.kind == "phi":
+                inc_roots = []
+                for _blk, iv in (v.incoming or ()):
+                    rr = self._tree_root2(iv)
+                    inc_roots.append(rr)
+                    stack.append(rr)
+                if v.storage is not None and v.storage.space != "__memory__":
+                    if all(v.storage.space in self._locrenum_spaces_of(rr) for rr in inc_roots):
+                        blk = self.ssa.block_by_id.get(v.block_id)
+                        if blk is not None and blk.operations:
+                            fe = blk.operations[0]
+                            bdt = (fe.instruction_address or 0, -1)
+                        else:
+                            bdt = self._op_deftime(d)
+                        insts.append((v.storage.space, v.storage.offset, (v.size_bits or 0) // 8, bdt, True))
+            for cop in self._fwd_copies.get(R, ()):
+                cout = self._op_output(cop)
+                if cout is None:
+                    continue
+                if cout.space == "register" and self._input_root_unique(cop):
+                    stack.append(cop.output_value)
+                    continue
+                if cout.space == "unique" or self._copy_crosses_block(cop):
+                    insts.append((cout.space, cout.offset, cout.size, self._op_deftime(cop), True))
+                    stack.append(cop.output_value)
+            for tv in self._value_tree.get(R, ()):
+                if tv.kind == "snapshot" and tv.storage is not None and tv.storage.space != "__memory__":
+                    insts.append((tv.storage.space, tv.storage.offset, (tv.size_bits or 0) // 8, self._op_deftime(d), False))
+        return insts
+
+    def _renumber_expr(self, expr, renumber_map):
+        if expr is None:
+            return None
+        try:
+            from dataclasses import replace as _dc_replace2
+            args = tuple(expr.args or ())
+            new_args = tuple(self._renumber_expr(a, renumber_map) for a in args)
+            if expr.kind == "var" and expr.value in renumber_map:
+                return _dc_replace2(expr, value=renumber_map[expr.value])
+            if new_args != args:
+                return _dc_replace2(expr, args=new_args)
+            return expr
+        except Exception:
+            return expr
+
+    def _renumber_loc_temps(self, statement_texts):
+        temp_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*Var)(\d+)$")
+        seen = {}
+        for txt in (statement_texts or ()):
+            for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", txt):
+                m = temp_re.match(tok)
+                if m and tok not in seen:
+                    seen[tok] = int(m.group(2))
+        if len(seen) < 2:
+            return {}
+        rev = getattr(self, "_local_display_reverse", {}) or {}
+        keys = {}
+        for disp, cur in seen.items():
+            internal = rev.get(disp)
+            roots = self._locrenum_roots(internal) if internal else ()
+            if not roots:
+                grp = None
+                for g in list(getattr(self, "_phi_groups", ())) + list(getattr(self, "_call_groups", ())):
+                    if g.get("name") == disp:
+                        grp = g
+                        break
+                if grp is not None:
+                    _roots = []
+                    for run in grp.get("incoming", ()):
+                        if run:
+                            _roots.append(self._tree_root2(run[0]))
+                    inn = grp.get("internal_name") or ""
+                    if inn.startswith("v") and inn[1:].isdigit():
+                        _roots.append(self._tree_root2(int(inn[1:])))
+                    roots = tuple(_roots)
+            if not roots:
+                return {}
+            insts = self._locrenum_instances(roots)
+            if not insts:
+                return {}
+
+            def _pref(it, _u="unique"):
+                space, off, size, dt, written = it
+                return (1 if space == _u else 0, 0 if written else 1, dt, off, size)
+
+            rep = min(insts, key=_pref)
+            if rep[0] != "unique":
+                return {}
+            keys[disp] = (rep[1], rep[2], rep[3][0], cur)
+        if not keys or len(keys) != len(seen):
+            return {}
+        order = sorted(keys.keys(), key=lambda d: keys[d])
+        mapping = {}
+        for i, disp in enumerate(order, start=1):
+            m = temp_re.match(disp)
+            new = "%s%d" % (m.group(1), i)
+            if new != disp:
+                mapping[disp] = new
+        return mapping
+
+    def _coalesce_dead_bool(self, candidates) -> None:
+        """Emula `Merge::mergeByDatatype` (merge.cc:359) para el patron
+        cset+tbz: una comparacion INT_EQUAL(SUB(a,b),0) de 1 byte que
+        solo alimenta (via COPY/ZEXT/AND1...) una cadena
+        INT_EQUAL(x,1)->CBRANCH se fusiona con un temporal bool
+        CALLOTHER ya muerto (Ghidra imprime `bVarN = a == b;` y luego
+        `if (bVarN)`; p. ej. atomic_add -O0)."""
+        for out, op in candidates:
+            if op.opcode != "INT_EQUAL" or len(op.inputs) < 2:
+                continue
+            val = self.ssa.value(out)
+            if val is None or val.size_bits != 8:
+                continue
+            last = op.inputs[-1]
+            if last.kind != "constant" or last.constant != 0:
+                continue
+            # Cadena de usuarios de `out`: solo INT_EQUAL(x,1) -> CBRANCH.
+            users = [u for u in self._uses.get(out, ()) if hasattr(u, "opcode")]
+            if len(users) != len(self._uses.get(out, ())) or not users:
+                continue
+            ok = True
+            for u in users:
+                if u.opcode != "INT_EQUAL" or len(u.inputs) < 2:
+                    ok = False
+                    break
+                c1 = u.inputs[-1]
+                if c1.kind != "constant" or c1.constant != 1:
+                    ok = False
+                    break
+                sub_users = [x for x in self._uses.get(u.output_value, ()) if hasattr(x, "opcode")]
+                if not sub_users or any(x.opcode != "CBRANCH" for x in sub_users):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            # Hacia atras por passthroughs hasta INT_EQUAL(SUB,0).
+            cur_op = op
+            target = None
+            for _step in range(8):
+                in_vals = cur_op.inputs[0].values or ()
+                if not in_vals:
+                    break
+                r = self._tree_root2(in_vals[0])
+                d = self._defs.get(r)
+                if d is None:
+                    break
+                if d.opcode in ("INT_EQUAL", "INT_NOTEQUAL") and len(d.inputs) >= 2:
+                    c0 = d.inputs[-1]
+                    iv = d.inputs[0].values or ()
+                    if c0.kind == "constant" and c0.constant == 0 and iv:
+                        sd = self._defs.get(self._tree_root2(iv[0]))
+                        if sd is not None and sd.opcode == "INT_SUB":
+                            target = (r, d)
+                    break
+                if d.opcode in ("COPY", "INT_ZEXT", "INT_SEXT"):
+                    cur_op = d
+                    continue
+                if d.opcode in ("INT_RIGHT", "INT_LEFT", "INT_SRIGHT") and len(d.inputs) >= 2:
+                    cc = d.inputs[-1]
+                    if cc.kind == "constant" and cc.constant == 0:
+                        cur_op = d
+                        continue
+                    break
+                if d.opcode == "INT_AND" and len(d.inputs) >= 2:
+                    cc = d.inputs[-1]
+                    if cc.kind == "constant" and cc.constant == 1:
+                        cur_op = d
+                        continue
+                    break
+                break
+            if target is None:
+                continue
+            t_out, t_op = target
+            if t_out not in self._implied:
+                continue
+            # Temporal bool muerto: CALLOTHER de 1 byte sin usos en o
+            # despues de la definicion de la comparacion.
+            best = None
+            best_last = -1
+            for blk in self.ssa.blocks:
+                for wop in blk.operations:
+                    if wop.opcode not in ("CALLOTHER", "CAST"):
+                        continue
+                    w = wop.output_value
+                    if w is None or w == t_out:
+                        continue
+                    wval = self.ssa.value(w)
+                    if wval is None or wval.size_bits != 8:
+                        continue
+                    wall = self._uses.get(w, ())
+                    if not wall or any(not hasattr(u, "opcode") for u in wall):
+                        continue
+                    last_use = max(u.instruction_address or 0 for u in wall)
+                    if last_use >= (t_op.instruction_address or 0):
+                        continue
+                    if last_use > best_last:
+                        best, best_last = wop, last_use
+            if best is None:
+                continue
+            self._implied.discard(t_out)
+            self._implied_candidates = [
+                (_o, _p) for (_o, _p) in getattr(self, "_implied_candidates", [])
+                if _o != t_out
+            ]
+            self._alias[self.renderer.name_of(t_out)] = self.renderer.name_of(best.output_value)
 
     def _local_declarations(self, texts: list[str]) -> list[tuple[str, str]]:
         import re as _re

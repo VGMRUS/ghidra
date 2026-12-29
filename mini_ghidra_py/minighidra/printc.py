@@ -2982,8 +2982,12 @@ class PrintC(PrintLanguage):
         if block_type == "ifgoto":
             self.emit.spaces(1)
             id = self.emit.begin_statement(None)
+            _goto_type = F_GOTO_GOTO
+            _get_goto_type = getattr(bl, "get_goto_type", None)
+            if callable(_get_goto_type):
+                _goto_type = _get_goto_type()
             self.emit_goto_statement(
-                cond_block, getattr(bl, "gototarget", None), F_GOTO_GOTO
+                cond_block, getattr(bl, "gototarget", None), _goto_type
             )
             self.emit.end_statement(id)
         else:
@@ -4173,6 +4177,18 @@ def _canonicalize_condition_node(node: PrintExpr) -> PrintExpr:
             op=node.op,
             create_index=node.create_index,
         )
+    # `boolvar != 0` tras un flip: Ghidra imprime el varnode bool pelado
+    # como condicion (`if (bVar3)`, atomic_add -O0).
+    if op == "ne":
+        for _var_side, _const_side in ((left, right), (right, left)):
+            if (
+                _var_side.kind == "var"
+                and _const_side.kind == "const"
+                and int(_const_side.int_value or 0) == 0
+                and _var_side.ctype is not None
+                and getattr(_var_side.ctype, "metatype", "") == "bool"
+            ):
+                return _var_side
     if op in _GREATER_TO_LESS:
         op = _GREATER_TO_LESS[op]
         left, right = right, left
@@ -4275,7 +4291,13 @@ def _if_condition_flipped(printer: "PrintC", bl: Any) -> bool:
         return False
     if term.true_target == entry:
         return False
-    return term.fallthrough == entry
+    if term.fallthrough == entry:
+        return True
+    # Fallthrough no registrado (borde interno del mismo bloque
+    # maquina): si el cuerpo no es el destino verdadero, solo puede
+    # ser el borde fallthrough y la condicion debe invertirse
+    # (`if (bVar3) return ...` en atomic_add -O0).
+    return term.true_target is not None and term.fallthrough is None
 
 
 def _bare_type_name(ct: PrintType) -> str:
