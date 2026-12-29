@@ -10496,7 +10496,7 @@ class ArmArtifactsBuilder:
         def bool_inner(inner: _Expr) -> _Expr:
             # Boolean values reach the tree as zext/trunc-wrapped 1-bit
             # compares; peel the wrappers for pattern matching.
-            while inner.kind in ("zext", "trunc", "sext") and len(inner.args) == 1:
+            while inner.kind in ("zext", "trunc", "sext", "cast") and len(inner.args) == 1:
                 inner = inner.args[0]
             return inner
 
@@ -10571,6 +10571,21 @@ class ArmArtifactsBuilder:
                 if zero.kind != "const" or int(zero.value or 0) != 0:
                     continue
                 inner = bool_inner(args[idx])
+                if inner.kind == "var":
+                    # El SUB puede no estar implied (fuera del tope de
+                    # nodos): se resuelve su definicion, como en el
+                    # patron SBORROW (`lVar2 == 0` con lVar2 = a - b).
+                    internal = self._local_display_reverse.get(str(inner.value))
+                    defining = None
+                    if internal is not None and internal[1:].isdigit():
+                        defining = self._defs.get(int(internal[1:]))
+                    if defining is not None and defining.opcode == "INT_SUB":
+                        inner = bool_inner(
+                            self._operation_expr(
+                                defining,
+                                defining.inputs[0].size_bits or self.bits,
+                            )
+                        )
                 if op_is(inner, "sub") and len(inner.args) == 2:
                     left, right = inner.args
                     return make_op(node.value, (left, right), node.bits)
@@ -10633,14 +10648,38 @@ class ArmArtifactsBuilder:
                 if not (op_is(sub, "sub") and len(sub.args) == 2):
                     continue
                 a, b = sub.args
+                flag_inner = bool_inner(flag_node)
                 if (
-                    flag_node.kind == "flag_call"
-                    and str(flag_node.value).startswith("SBORROW")
-                    and len(flag_node.args or ()) == 2
-                    and same_operand(a, flag_node.args[0])
-                    and same_operand(b, flag_node.args[1])
+                    flag_inner.kind == "flag_call"
+                    and str(flag_inner.value).startswith("SBORROW")
+                    and len(flag_inner.args or ()) == 2
+                    and same_operand(a, flag_inner.args[0])
+                    and same_operand(b, flag_inner.args[1])
                 ):
                     return make_op("slt", (a, b), node.bits)
+        # `(a == b) || (a < b)` es `a <= b` (y el analogo unsigned):
+        # la disyuncion de flags de un cmp (`eq(sub,0)` ya paso a
+        # `eq(a,b)` por RuleEqual2Zero; el segundo termino colapso de
+        # `ne(slt(sub,0), sborrow)` a `slt(a,b)` mas arriba).  Al
+        # volver al final, `lessequal_to_less` lo pasa a `< c+1` si hay
+        # constante (signum: `(x == 0) || (x < 0)` -> `x < 1`).
+        if op_is(node, "lor") and len(args) == 2:
+            for eq_node, less_node in ((args[0], args[1]), (args[1], args[0])):
+                eq_inner = bool_inner(eq_node)
+                less_inner = bool_inner(less_node)
+                if (
+                    op_is(eq_inner, "eq")
+                    and len(eq_inner.args or ()) == 2
+                    and len(less_inner.args or ()) == 2
+                    and less_inner.value in ("slt", "ult")
+                    and same_operand(eq_inner.args[0], less_inner.args[0])
+                    and same_operand(eq_inner.args[1], less_inner.args[1])
+                ):
+                    return make_op(
+                        "sle" if less_inner.value == "slt" else "ule",
+                        less_inner.args,
+                        node.bits,
+                    )
         # RuleLessNotEqual: (s)lessequal AND notequal -> (s)less.
         if op_is(node, "land") and len(args) == 2:
             left = bool_inner(args[0])

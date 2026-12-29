@@ -1325,12 +1325,15 @@ class BlockIfElse(BlockIf):
             return False
         if split.flip_in_place_test(allow_op_removal) != 0:
             return False
-        # Las formas con signo (``slt(10, edi)`` del `jg` x86 verificado
-        # con Ghidra 12.2: el `if` cubre la rama tomada sin voltear) no
-        # voltean en la síntesis del mini; el caso corpus es siempre la
-        # tier sin signo (`ult(7, param)` -> `param < 8`).
+        # Las formas con signo con constante (``slt(10, edi)`` del `jg`
+        # x86 verificado con Ghidra 12.2: el `if` cubre la rama tomada
+        # sin voltear; la sintesis del mini normaliza `sgt(x, c)` a
+        # `slt(c, x)` y el test de volteo daria 0 en falso) no voltean.
+        # Un `sle(a, b)` sin constantes si voltea (absdiff/clampi -O0:
+        # `param_2 < param_1` cubriendo el fallthrough); el caso corpus
+        # sin signo es la tier (`ult(7, param)` -> `param < 8`).
         node = condition
-        while getattr(node, "kind", None) in ("zext", "trunc", "sext") and len(
+        while getattr(node, "kind", None) in ("zext", "trunc", "sext", "cast") and len(
             getattr(node, "args", ()) or ()
         ) == 1:
             node = node.args[0]
@@ -1343,7 +1346,17 @@ class BlockIfElse(BlockIf):
             "sgt",
             "sge",
         ):
-            return False
+            def _is_const_arg(arg) -> bool:
+                while getattr(arg, "kind", None) in (
+                    "zext", "trunc", "sext", "cast",
+                ) and len(getattr(arg, "args", ()) or ()) == 1:
+                    arg = arg.args[0]
+                return getattr(arg, "kind", None) in (
+                    "const", "const_unsigned", "fp_const",
+                )
+            _cargs = getattr(node, "args", ()) or ()
+            if op_name != "sle" or any(_is_const_arg(a) for a in _cargs):
+                return False
         split.flip_in_place_execute()
         self.blocks[1], self.blocks[2] = self.blocks[2], self.blocks[1]
         return True
