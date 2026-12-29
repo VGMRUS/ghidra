@@ -5141,31 +5141,37 @@ def _infer_return_type(
             # devuelto es el del store (`str w0,[sp,#8]; ldr x0,[sp,#8];
             # ret` -> `undefined4 fn(undefined4 param_1)`, verdad
             # Ghidra 12.2).
-            def _stored_is_computed(_vid, _seen):
+            def _stored_is_computed(_vid, _seen, _via_widening=False):
                 if _vid in _seen:
                     return False
                 _seen.add(_vid)
                 _val = ssa.value(_vid)
                 if _val is not None and _val.source is not None:
-                    return _stored_is_computed(_val.source, _seen)
+                    return _stored_is_computed(_val.source, _seen, _via_widening)
                 if _val is not None and _val.kind == "phi":
                     return any(
-                        _stored_is_computed(_inc, _seen)
+                        _stored_is_computed(_inc, _seen, True)
                         for _blk, _inc in (_val.incoming or ())
                         if _inc is not None
                     )
                 if _val is not None and _val.kind == "input":
-                    # Origen en un parametro de entrada: el valor ya
-                    # viene tipado por su registro (clampi -O0: el
-                    # resultado devuelto es uno de los parametros
-                    # recargado; `int`, no `undefined4`).
-                    return True
+                    # Origen en un parametro de entrada: computado solo
+                    # si el camino ya paso un ensanchado/seleccion
+                    # (clampi -O0: el resultado es un parametro
+                    # recargado y re-ensanchado -> `int`); la identidad
+                    # pelada por slot (`str x0; ldr w0; ret`) sigue
+                    # `undefined4` (verdad Ghidra 12.2).
+                    return _via_widening
                 _nd = defs_by_output.get(_vid)
                 if _nd is None:
                     return False
                 if _nd.opcode in {"COPY", "SUBPIECE", "INT_ZEXT", "INT_SEXT"}:
+                    _next_via = _via_widening or _nd.opcode in {
+                        "INT_ZEXT",
+                        "INT_SEXT",
+                    }
                     return any(
-                        _stored_is_computed(_iv, _seen)
+                        _stored_is_computed(_iv, _seen, _next_via)
                         for _inp in (_nd.inputs or ())
                         for _iv in (_inp.values or ())
                     )
@@ -5282,7 +5288,7 @@ def _infer_return_type(
                         if _sk is None or _sk[0] != _key[0]:
                             continue
                         if any(
-                            _stored_is_computed(_sv, _seen)
+                            _stored_is_computed(_sv, _seen, _via_widening)
                             for _sv in _op.memory_write_value.values
                         ):
                             return True
@@ -5488,22 +5494,18 @@ def _infer_return_type(
         # Retorno ensamblado por piezas (`(a<<32)|b`): Ghidra lo
         # simplifica a CONCAT44/CONCAT22 y tipa `undefinedN` (mkpair
         # PE: `return CONCAT44(param_1 + 1,param_1)` -> `undefined8`).
-        # Con evidencia uint del propio valor (bitmask -O0: AND/OR
-        # sobre recargas, `return-value-unsigned-usage`) manda el
-        # signo y no hay ensamblado:
+        # Sin pieza sub-ancho visitada no hay ensamblado: el OR de
+        # piezas a ancho completo con evidencia uint (bitmask -O0:
+        # AND/OR sobre recargas) tipa por el flujo normal.
         # el mini ve la cadena INT_OR/INT_LEFT/INT_ZEXT/COPY a ancho
         # completo sin aritmetica a ese ancho.
-        if (
-            width >= 2
-            and semantic_ids
-            and not unsigned
-            and not any(
-                ssa.value(_vid) is not None and ssa.value(_vid).kind == "phi"
-                for _vid in semantic_ids
-            )
+        if width >= 2 and semantic_ids and not any(
+            ssa.value(_vid) is not None and ssa.value(_vid).kind == "phi"
+            for _vid in semantic_ids
         ):
             _comp_ops: set[str] = set()
             _comp_ok = True
+            _piece_boundary = False
             _frontier = list(semantic_ids)
             _seen_comp: set[int] = set()
             while _frontier and _comp_ok:
@@ -5516,6 +5518,16 @@ def _infer_return_type(
                     continue
                 _out_val = ssa.value(_node.output_value)
                 if _out_val is None or (_out_val.size_bits or 0) != width * 8:
+                    # Pieza sub-ancho visitada (el ADD de 4B bajo el
+                    # CONCAT de 8B en mkpair PE): hay frontera de
+                    # ensamblado real.  Los ensanchados w->x mas
+                    # anchos que el retorno (bitmask: ZEXT de 8B con
+                    # retorno de 4B) no cuentan.
+                    if (
+                        _out_val is not None
+                        and 0 < (_out_val.size_bits or 0) < width * 8
+                    ):
+                        _piece_boundary = True
                     continue
                 if _node.opcode not in {"COPY", "INT_ZEXT", "INT_LEFT", "INT_OR"}:
                     _comp_ok = False
@@ -5523,7 +5535,7 @@ def _infer_return_type(
                 _comp_ops.add(_node.opcode)
                 for _inp in _node.inputs or ():
                     _frontier.extend(_inp.values)
-            if _comp_ok and "INT_OR" in _comp_ops:
+            if _comp_ok and "INT_OR" in _comp_ops and _piece_boundary:
                 evidence.add("return-value-piece-assembly")
                 return f"undefined{width}", confidence, evidence
         return _signed_type_name(width, not unsigned, convention), confidence, evidence
