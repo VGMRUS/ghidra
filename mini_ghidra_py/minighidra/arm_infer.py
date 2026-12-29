@@ -3328,7 +3328,17 @@ def _infer_return_type(
 
     primary = convention.integer_return_registers[0]
     integer_state = state_of(_family_of(primary))
-    if integer_state != "none":
+    # Retorno float con entero parcial (`fsum` ARM32: s0 producido en
+    # todos los sitios, r0 solo reescrito por el vldmia de incremento
+    # en el bucle): si el primario float esta definido en todos los
+    # sitios y el entero no, manda el float (Ghidra tipa la salida
+    # desde el varnode de s0). Si el float no supera su produccion
+    # FP real, el bloque float cae al void final.
+    _float_state = "none"
+    if convention.floating_return_registers:
+        _float_state = state_of(_family_of(convention.floating_return_registers[0]))
+    _prefer_float = _float_state == "all" and integer_state != "all"
+    if integer_state != "none" and not _prefer_float:
         confidence = 0.7 if integer_state == "all" else 0.55
         evidence.add(f"return-register-defined:{primary}")
         if integer_state != "all":
