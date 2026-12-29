@@ -1335,6 +1335,7 @@ class ArmArtifactsBuilder:
         recibe `param_3 + 3`; Ghidra lo declara `long`, MINI
         `undefined8`).  Solo slots cuyo tipo quedo `undefinedN`."""
         signed_names = {1: "char", 2: "short", 4: "int", 8: "long"}
+        unsigned_names = {1: "byte", 2: "ushort", 4: "uint", 8: "ulong"}
         arith = {
             "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "INT_2COMP",
             "INT_AND", "INT_OR", "INT_XOR", "INT_LEFT", "INT_RIGHT",
@@ -1371,6 +1372,8 @@ class ArmArtifactsBuilder:
                         return "other"
             return "other"
 
+        _op_by_index = {op.index: op for op in self.ssa.operations}
+
         def walk(vid, seen, terms, state):
             if vid in seen:
                 return
@@ -1395,11 +1398,38 @@ class ArmArtifactsBuilder:
                         walk(sub, seen, terms, state)
                 return
             if operation.opcode == "LOAD":
-                store = self._reaching_slot_store(operation)
-                if store is not None and getattr(store, "memory_write_value", None):
-                    walk(store.memory_write_value.values[0], seen, terms, state)
+                # Union sobre todos los stores alcanzantes (variable de
+                # bucle derramada: la recarga en el cuerpo ve el store
+                # inicial y el del latch).
+                self._cfg_reaching_slot_store(operation)
+                candidates = (
+                    getattr(self, "_cfg_reaching_cache", None) or {}
+                ).get(operation.index)
+                if candidates:
+                    for _idx in candidates:
+                        _store = _op_by_index.get(_idx)
+                        if _store is not None and getattr(
+                            _store, "memory_write_value", None
+                        ):
+                            walk(
+                                _store.memory_write_value.values[0],
+                                seen,
+                                terms,
+                                state,
+                            )
                 else:
-                    terms.add("other")
+                    store = self._reaching_slot_store(operation)
+                    if store is not None and getattr(
+                        store, "memory_write_value", None
+                    ):
+                        walk(
+                            store.memory_write_value.values[0],
+                            seen,
+                            terms,
+                            state,
+                        )
+                    else:
+                        terms.add("other")
                 return
             if operation.opcode in arith:
                 state["arith"] = True
@@ -1416,29 +1446,126 @@ class ArmArtifactsBuilder:
                 return
             terms.add("other")
 
-        for var_name in sorted(self._slot_unresolved):
-            current = self._stack_var_types.get(var_name, "")
-            if not current.startswith("undefined"):
+        # Cargas por (offset, ancho) para la regla de retorno.
+        loads_by_key: dict[tuple[int, int], list[int]] = {}
+        for operation in self.ssa.operations:
+            if operation.opcode != "LOAD":
                 continue
-            try:
-                var_bytes = int(current[len("undefined"):])
-            except ValueError:
+            _k = self._load_slot_key(operation)
+            if _k is not None and operation.output_value is not None:
+                loads_by_key.setdefault(_k, []).append(operation.output_value)
+        keys_by_use: dict[str, list[tuple[int, int]]] = {}
+        for _key, _use in self._stack_uses.items():
+            keys_by_use.setdefault(_use, []).append(_key)
+        slice_children = self._slice_children_map()
+        # Los snapshots de registro (restauracion w0 -> x0 del RETURN)
+        # enlazan la recarga con el COPY de retorno como los slices.
+        for _value in self.ssa.values:
+            if (
+                _value.kind == "snapshot"
+                and _value.source is not None
+            ):
+                slice_children.setdefault(_value.source, []).append(
+                    _value.identifier
+                )
+
+        def reaches_return(load_outputs) -> bool:
+            seen: set[int] = set()
+            stack = list(load_outputs)
+            while stack:
+                current = stack.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                stack.extend(slice_children.get(current, ()))
+                for user in self._uses.get(current, ()):
+                    opcode = getattr(user, "opcode", None)
+                    if opcode == "RETURN":
+                        return True
+                    if opcode in {"COPY", "SUBPIECE", "INT_ZEXT", "INT_SEXT"} and (
+                        getattr(user, "output_value", None) is not None
+                    ):
+                        stack.append(user.output_value)
+                        stack.extend(user.output_parts or ())
+            return False
+
+        ret_bytes = {
+            "char": 1, "byte": 1, "short": 2, "ushort": 2,
+            "int": 4, "uint": 4, "long": 8, "ulong": 8,
+        }
+        scalar_bytes = {}
+        for _b, _n in signed_names.items():
+            scalar_bytes[_n] = _b
+        for _b, _n in unsigned_names.items():
+            scalar_bytes[_n] = _b
+
+        for var_name in sorted(self._stack_var_types):
+            current = self._stack_var_types.get(var_name, "")
+            if current.startswith("undefined"):
+                try:
+                    var_bytes = int(current[len("undefined"):])
+                except ValueError:
+                    continue
+            elif current in scalar_bytes:
+                var_bytes = scalar_bytes[current]
+            else:
                 continue
             if var_bytes not in signed_names:
                 continue
             stores = self._slot_store_values.get(var_name) or []
-            if not stores:
-                continue
-            ok = True
-            for _w, vids in stores:
-                terms: set[str] = set()
-                state = {"arith": False}
-                walk(vids[0], set(), terms, state)
-                if not state["arith"] or not terms or terms != {"signed"}:
-                    ok = False
-                    break
-            if ok:
-                self._stack_var_types[var_name] = signed_names[var_bytes]
+            applied = False
+            # Copia directa de un parametro tipado: el tipo del slot es
+            # el del parametro (`uint local_4` en popcnt: el spill de
+            # `param_1` aunque sus cargas alimenten un `!= 0`; el otro
+            # store es el shift del latch de la misma variable).
+            if stores:
+                copy_kinds: set[str] = set()
+                for _w, vids in stores:
+                    terms: set[str] = set()
+                    state = {"arith": False}
+                    walk(vids[0], set(), terms, state)
+                    if (
+                        not state["arith"]
+                        and len(terms) == 1
+                        and terms != {"other"}
+                    ):
+                        copy_kinds |= terms
+                if len(copy_kinds) == 1:
+                    kind = next(iter(copy_kinds))
+                    if kind in ("signed", "unsigned"):
+                        target = (
+                            signed_names if kind == "signed" else unsigned_names
+                        )[var_bytes]
+                        self._stack_var_types[var_name] = target
+                        applied = True
+            # Aritmetica con signo sobre parametros con signo (slots sin
+            # resolver por sus cargas: el retorno de nested_if).
+            if not applied and current.startswith("undefined") and stores:
+                ok = True
+                for _w, vids in stores:
+                    terms = set()
+                    state = {"arith": False}
+                    walk(vids[0], set(), terms, state)
+                    if not state["arith"] or not terms or terms != {"signed"}:
+                        ok = False
+                        break
+                if ok:
+                    self._stack_var_types[var_name] = signed_names[var_bytes]
+                    applied = True
+            # El tipo de retorno manda cuando una carga del slot lo
+            # alcanza (`int local_8` en popcnt frente al uint que sugiere
+            # el ZEXT de snapshot de la recarga del acumulador).
+            if not applied:
+                ret = self.signature.return_type or ""
+                if ret_bytes.get(ret) == var_bytes:
+                    load_outputs: list[int] = []
+                    for _key in keys_by_use.get(var_name, []):
+                        load_outputs.extend(loads_by_key.get(_key, []))
+                    if load_outputs and reaches_return(load_outputs):
+                        self._stack_var_types[var_name] = (
+                            signed_names if ret in signed_names.values()
+                            else unsigned_names
+                        )[var_bytes]
 
     def _resolve_slot_type(
         self, load_outputs, var_bytes: int, *, frame: bool = False
@@ -14036,6 +14163,39 @@ class ArmArtifactsBuilder:
             (name, self._local_decl_type(name, width))
             for name, width in sorted(widths.items())
         ]
+        # El tipo de retorno manda para el slot devuelto directamente
+        # (`return local_8;` con retorno int declara `int local_8` en
+        # popcnt, pese al ZEXT de snapshot de la recarga).  La cadena
+        # SSA se corta en los snapshots de registro del bloque de
+        # salida, asi que la evidencia es el texto del return.
+        _ret_bytes_map = {
+            "char": 1, "byte": 1, "short": 2, "ushort": 2,
+            "int": 4, "uint": 4, "long": 8, "ulong": 8,
+        }
+        _ret_type = self.signature.return_type or ""
+        if _ret_type in _ret_bytes_map:
+            _ret_signed = _ret_type in {"char", "short", "int", "long"}
+            for _var_name, _cur_type in list(self._stack_var_types.items()):
+                if _cur_type.startswith("undefined"):
+                    try:
+                        _vb = int(_cur_type[len("undefined"):])
+                    except ValueError:
+                        continue
+                elif _cur_type in _ret_bytes_map:
+                    _vb = _ret_bytes_map[_cur_type]
+                    if (_cur_type in {"char", "short", "int", "long"}) == _ret_signed:
+                        continue
+                else:
+                    continue
+                if _vb != _ret_bytes_map[_ret_type]:
+                    continue
+                _ret_re = _re.compile(
+                    r"return\s+(?:\([^)]*\)\s*)?"
+                    + _re.escape(_var_name)
+                    + r"\s*;"
+                )
+                if any(_ret_re.search(_t) for _t in texts):
+                    self._stack_var_types[_var_name] = _ret_type
         # La ruta de texto del builder solo nombra el slot en un LOAD
         # directo (el ADD anidado imprime el deref de entry_sp), pero el
         # conversor PrintC renderiza in_stack_* en todo acceso: la
