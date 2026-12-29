@@ -104,7 +104,7 @@ def decompile_arm(analyzer, function, *, ssa=None, signature=None) -> str:
 
 class _ArmRenderer:
     def __init__(self, analyzer, function, ssa: SSAFunction, signature) -> None:
-        self.convention = None
+        self.convention = calling_convention_for(analyzer, function)
         self.analyzer = analyzer
         self.function = function
         self.ssa = ssa

@@ -11,7 +11,11 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from .abi import PROCESS_ENTRY_CALLING_CONVENTION_NAME, CallingConvention
+from .abi import (
+    PROCESS_ENTRY_CALLING_CONVENTION_NAME,
+    CallingConvention,
+    process_entry_calling_convention,
+)
 from .model import FunctionParameter, FunctionSignature
 from .prototype import PrototypeLayout
 from .typesys import CType, StorageLocation, TypeDatabase, TypeKind
@@ -173,6 +177,11 @@ def arm_calling_convention(
         "win_arm64",
     }:
         return ARM64_WIN
+    if normalized_name == PROCESS_ENTRY_CALLING_CONVENTION_NAME.lower():
+        # El modelo de entrada (ARM.cspec:288): print_name=True para que
+        # PrintC anteponga `processEntry` al prototipo.  Sin esto,
+        # print_function degradaba al fallback experimental.
+        return process_entry_calling_convention(selected)
     if is_aarch64 and normalized_name == "__cdecl":
         return selected
     if not is_aarch64:

@@ -1094,6 +1094,33 @@ def _integer_register_parameters(
                             value.identifier
                         )
                         break
+    # Registros escritos por la propia funcion (ids de operacion/phi en
+    # su span): un slot final sin ids de entrada pero escrito antes de
+    # leerse no es parametro (`mov r2,r0; blx r2`); uno nunca escrito se
+    # retiene como hueco ABI (fixture ldr/add/bx: param_4/param_5).
+    written_registers: set[str] = set()
+    if ssa is not None:
+        for _wv in ssa.values:
+            if _wv.kind == "slice" and _wv.source is not None:
+                # Las partes de un LOAD reciben storage del espacio de
+                # registros por alocacion del builder (temporales), no
+                # son una escritura del registro: no cuentan.
+                _src_v = ssa.value(_wv.source)
+                if (
+                    _src_v is None
+                    or _src_v.kind not in {"operation", "phi"}
+                    or getattr(_src_v, "opcode", None) == "LOAD"
+                ):
+                    continue
+            elif _wv.kind not in {"operation", "phi"}:
+                continue
+            _wst = getattr(_wv, "storage", None)
+            if _wst is None or _wst.space != "register":
+                continue
+            for _reg_name, _reg_span in registers.items():
+                if _reg_span.offset <= _wst.offset < _reg_span.offset + _reg_span.size:
+                    written_registers.add(_reg_name)
+                    break
     defs_by_output = _defs_by_output(ssa) if ssa is not None else {}
     ssa_users = _value_users(ssa) if ssa is not None else {}
     ssa_return_ids: set[int] = set()
@@ -1366,6 +1393,18 @@ def _integer_register_parameters(
                 forwarded_semantic = _user_opcodes(
                     ssa, forwarded_ids, ssa_users, ssa_return_ids
                 ) - {"STORE", "RETURN", "LOAD"}
+        if (
+            not value_ids
+            and not users
+            and not forwarded_ids
+            and index > last_kept_slot
+            and register in written_registers
+        ):
+            # Slot final sin ids de entrada ni usos (call_fp: r2 se
+            # sobrescribe con el puntero antes de `blx r2`; el slot de
+            # entrada nunca se lee): no es parametro.  Un hueco intermedio
+            # (index <= last_kept_slot) se conserva por orden ABI.
+            continue
         coverage_width = (
             1
             if coverage <= 1
@@ -1592,7 +1631,7 @@ def _integer_register_parameters(
             # tipa con el rango del registro (`undefined8` en bitmask),
             # no con el ancho de las lecturas tipadas.
             slot_type = f"undefined{slot_bytes}"
-        if ssa is not None and value_ids and "CALLIND" in users:
+        if ssa is not None and value_ids and _reaches_call_target(ssa, value_ids, ssa_users):
             # El slot alimenta el blanco de una llamada indirecta:
             # Ghidra lo tipa `code *` (verdad 12.2: `code *param_1`
             # en call_fp para `mov x8,x0; blr x8`).
@@ -2162,6 +2201,34 @@ _ARITHMETIC_OPS = {
     "INT_AND", "INT_OR", "INT_XOR", "INT_LEFT", "INT_RIGHT", "INT_SRIGHT",
     "INT_DIV", "INT_SDIV", "INT_REM", "INT_SREM",
 }
+
+
+def _reaches_call_target(ssa, value_ids, users) -> bool:
+    """True si los ids alcanzan el blanco de un CALLIND/BRANCHIND a
+    traves de COPYs, slices y ANDs de alineacion (`mov r2,r0;
+    blx r2`: el blanco llega como `r0 & ~1` y `_user_opcodes` se
+    detiene en el INT_AND, call_fp ARM32)."""
+    closure = set(value_ids)
+    stack = list(value_ids)
+    while stack:
+        vid = stack.pop()
+        for user in users.get(vid, ()):
+            if hasattr(user, "source") and hasattr(user, "identifier"):
+                if user.identifier not in closure:
+                    closure.add(user.identifier)
+                    stack.append(user.identifier)
+                continue
+            opcode = getattr(user, "opcode", None)
+            if opcode in {"CALLIND", "BRANCHIND"}:
+                for inp in (getattr(user, "inputs", None) or ()):
+                    if closure.intersection(getattr(inp, "values", None) or ()):
+                        return True
+            elif opcode in {"COPY", "INT_AND"}:
+                out = getattr(user, "output_value", None)
+                if out is not None and out not in closure:
+                    closure.add(out)
+                    stack.append(out)
+    return False
 
 
 def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
@@ -3749,6 +3816,7 @@ def _infer_return_type(
         # (`mov x0,#1; ret` -> `undefined8`) o cualquier hoja de op
         # (LOAD, aritmetica, llamada, input) tipa el retorno.
         _leaves: set[str] = set()
+        _leaf_ids: set[int] = set()
         _saw_phi = False
         _phi_cycle = False
         _leaf_stack = list(returned_ids)
@@ -3759,6 +3827,7 @@ def _infer_return_type(
                 _phi_cycle = True
                 continue
             _leaf_seen.add(_vid)
+            _leaf_ids.add(_vid)
             _value = ssa.value(_vid)
             if _value is None:
                 _leaves.add("none")
@@ -4057,27 +4126,59 @@ def _infer_return_type(
                 width = non_filler
         if unsigned:
             evidence.add("return-value-unsigned-usage")
+        _signed_ev = False
         if (
             _ret_prec
             and not unsigned
             and _leaves
             and _leaves <= {"const", "LOAD", "input"}
-            and not (
-                _user_opcodes(
-                    ssa,
-                    _ret_ids,
-                    _value_users(ssa),
-                    _return_value_ids(ssa),
-                )
-                & {
-                    "INT_SLESS",
-                    "INT_SLESSEQUAL",
-                    "INT_SRIGHT",
-                    "INT_SDIV",
-                    "INT_SREM",
-                    "INT_SEXT",
-                }
-            )
+        ):
+            # Evidencia firmada sobre el retorno o sobre las hojas del
+            # phi (clampi: los compares van sobre los parametros
+            # entrantes, dos niveles mas abajo: SUB -> SLESS vivo).
+            # Los SLESS muertos del paquete de flags no cuentan
+            # (early_ret compara contra 0 con EQUAL).
+            _users_map_p3 = _value_users(ssa)
+            _rids_p3 = _return_value_ids(ssa)
+            _reached_p3 = set(_ret_ids) | set(_leaf_ids)
+            _frontier_p3 = list(_reached_p3)
+            for _depth_p3 in range(3):
+                _nxt_p3: list[int] = []
+                for _vid_p3 in _frontier_p3:
+                    for _u_p3 in _users_map_p3.get(_vid_p3, ()):
+                        if isinstance(_u_p3, SSAOperation):
+                            if _u_p3.opcode in {
+                                "INT_SLESS",
+                                "INT_SLESSEQUAL",
+                                "INT_SRIGHT",
+                                "INT_SDIV",
+                                "INT_SREM",
+                                "INT_SEXT",
+                            } and _u_p3.output_value is not None and _output_has_semantic_use(
+                                _u_p3.output_value, _users_map_p3, _rids_p3, ssa
+                            ):
+                                _signed_ev = True
+                            if (
+                                _u_p3.opcode
+                                in {"COPY", "INT_ADD", "INT_SUB", "INT_NEGATE"}
+                                and _u_p3.output_value is not None
+                                and _u_p3.output_value not in _reached_p3
+                            ):
+                                _reached_p3.add(_u_p3.output_value)
+                                _nxt_p3.append(_u_p3.output_value)
+                        elif hasattr(_u_p3, "identifier"):
+                            if _u_p3.identifier not in _reached_p3:
+                                _reached_p3.add(_u_p3.identifier)
+                                _nxt_p3.append(_u_p3.identifier)
+                _frontier_p3 = _nxt_p3
+                if not _frontier_p3 or _signed_ev:
+                    break
+        if (
+            _ret_prec
+            and not unsigned
+            and _leaves
+            and _leaves <= {"const", "LOAD", "input"}
+            and not _signed_ev
         ):
             # Phi de constantes y LOADs pelados sin evidencia firmada:
             # Ghidra deja el `undefined4` del cspec (early_ret ARM32:

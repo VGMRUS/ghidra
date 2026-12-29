@@ -12038,6 +12038,18 @@ class ArmArtifactsBuilder:
                 ),
             )
 
+    def _artifacts_convention(self):
+        # El motor de expresion conserva la convencion por defecto
+        # (aapcs): para la funcion de entrada ELF el modelo es
+        # `processEntry` (print_name=True) y PrintC debe anteponerlo
+        # al prototipo (`int processEntry _start(...)`, ARM.cspec:288).
+        try:
+            from .abi import calling_convention_for
+
+            return calling_convention_for(self.analyzer, self.function)
+        except Exception:
+            return self.engine._calling_convention
+
     def build(self) -> DecompileArtifacts:
         order = self.renderer._rpo_order()
         block_starts = set(self.engine._block_by_start)
@@ -13124,7 +13136,7 @@ class ArmArtifactsBuilder:
         for terminator in self.engine._terminators.values():
             statement_texts.extend(terminator.text)
         local_declarations = self._local_declarations(statement_texts)
-        return_start_fold = None
+        return_start_fold = None  # (convencion resuelta en _artifacts_convention)
         if fold_removed is not None:
             stripped = [line.strip() for line in body if line.strip()]
             if len(stripped) == 1 and stripped[0].startswith("return "):
@@ -13144,7 +13156,7 @@ class ArmArtifactsBuilder:
                 + "\n"
             ),
             bits=self.bits,
-            calling_convention=self.engine._calling_convention,
+            calling_convention=self._artifacts_convention(),
             signature=self.signature,
             return_type=return_type,
             parameters=parameters,
