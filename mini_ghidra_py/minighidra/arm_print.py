@@ -5666,6 +5666,38 @@ class ArmArtifactsBuilder:
                         _const(factor + sign, bits),
                         bits,
                     )
+            if opcode == "INT_SUB":
+                # TermOrder de Ghidra: el segundo termino de una resta
+                # lleva coeficiente multiplicador; con factor constante
+                # se imprime sumando (`a - b * 3` -> `a + b * -3`,
+                # verdad Ghidra 12.2 en submix -O0).
+                _rnode = right
+                while _rnode.kind in {"trunc", "zext", "sext"} and _rnode.args:
+                    _rnode = _rnode.args[0]
+                if (
+                    _rnode.kind == "op"
+                    and _rnode.value == _BINARY_OPS["INT_MULT"]
+                    and len(_rnode.args or ()) == 2
+                ):
+                    for _base_arg, _const_arg in (
+                        (_rnode.args[0], _rnode.args[1]),
+                        (_rnode.args[1], _rnode.args[0]),
+                    ):
+                        if _const_arg.kind in {"const", "const_unsigned"}:
+                            _factor = int(_const_arg.value or 0)
+                            if _factor > 1:
+                                return _binary(
+                                    _BINARY_OPS["INT_ADD"],
+                                    left,
+                                    _binary(
+                                        _BINARY_OPS["INT_MULT"],
+                                        _base_arg,
+                                        _const(-_factor, bits),
+                                        bits,
+                                    ),
+                                    bits,
+                                )
+                            break
             # Los smart constructors pliegan identidades (x + 0 -> x) ANTES
             # de cualquier marca, como en Ghidra (RuleAdd0 corre antes de
             # ActionSetCasts/markExplicitUnsigned).  La marca se aplica solo
