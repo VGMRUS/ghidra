@@ -2068,20 +2068,40 @@ def _stack_parameters(
         width = 8
         if operation.output_value is not None:
             width = max(1, (ssa.value(operation.output_value).size_bits or 8) // 8)
-        loads.append((offset, width))
+        _load_ids = set(operation.output_parts or ())
+        if operation.output_value is not None:
+            _load_ids.add(operation.output_value)
+        loads.append((offset, width, _load_ids))
 
-    merged: list[list[int]] = []
-    for offset, width in sorted(loads):
+    merged: list[list] = []
+    for offset, width, load_ids in sorted(loads, key=lambda item: item[0]):
         if merged and offset < merged[-1][0] + merged[-1][1]:
             previous = merged[-1]
             previous[1] = max(previous[1], offset + width - previous[0])
+            previous[2] |= load_ids
         else:
-            merged.append([offset, width])
+            merged.append([offset, width, set(load_ids)])
+    _stack_users = _value_users(ssa)
     specs: list[dict] = []
-    for offset, width in merged[:_MAX_STACK_PARAMS]:
+    for offset, width, load_ids in merged[:_MAX_STACK_PARAMS]:
         type_name = {1: "uint8_t", 2: "uint16_t", 4: "uint32_t"}.get(
             width, "uint64_t"
         )
+        # Un slot de stack usado como direccion (offset neto 0) es un
+        # parametro puntero, igual que los de registro (`int *param_5`
+        # en __aeabi_ldivmod: el slot se carga y se almacena a traves
+        # de el); sin esto caia a uint32_t por el ancho del LOAD.
+        _ptr_bytes = _direct_store_bytes(ssa, load_ids, _stack_users)
+        if _ptr_bytes is None:
+            _ptr_bytes = _direct_load_bytes(ssa, load_ids, _stack_users)
+        if _ptr_bytes is not None:
+            _pointee = _pointer_pointee_type(
+                ssa, load_ids, _stack_users, _ptr_bytes
+            )
+            if _pointee is not None and _pointee.endswith("[16]"):
+                type_name = _pointee
+            else:
+                type_name = f"{_pointee or f'undefined{_ptr_bytes}'} *" 
         specs.append(
             {
                 "name": f"stack@{offset}",
@@ -3911,6 +3931,28 @@ def _infer_return_type(
                 for value_id in operand.values:
                     if ssa.value(value_id).kind != "input":
                         returned_ids.add(value_id)
+        # Retorno que es solo la salida de una llamada autorrecursiva
+        # (`__aeabi_ldivmod` se llama a si mismo): Ghidra no puede
+        # tipar la salida del CALL antes de fijar el prototipo y
+        # declara `void` pese al par r0:r1 de la llamada.
+        if returned_ids and all(
+            (ssa.value(_vid) is not None and ssa.value(_vid).kind == "call_return")
+            for _vid in returned_ids
+        ):
+            _call_ops = [
+                _op
+                for _op in ssa.operations
+                if _op.opcode in {"CALL", "CALLIND", "CALLOTHER"}
+            ]
+            if (
+                len(_call_ops) == 1
+                and _call_ops[0].opcode == "CALL"
+                and _call_ops[0].inputs
+                and _call_ops[0].inputs[0].kind == "address"
+                and _call_ops[0].inputs[0].address == ssa.address
+            ):
+                evidence.add("return-value-self-recursive-call")
+                return "void", confidence, evidence
         # Retorno puntero: si todo valor devuelto deriva (COPY/phi/
         # slices/aritmetica con constante) de un unico parametro
         # puntero, o es constante cero, el retorno es ese puntero
