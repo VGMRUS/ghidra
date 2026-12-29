@@ -3998,6 +3998,7 @@ def _infer_return_type(
         # (LOAD, aritmetica, llamada, input) tipa el retorno.
         _leaves: set[str] = set()
         _leaf_ids: set[int] = set()
+        _const_vals: set[int] = set()
         _saw_phi = False
         _phi_cycle = False
         # Discriminador ARM32 vs Thumb/LE en atomic_cas: en ARM32 una
@@ -4043,6 +4044,7 @@ def _infer_return_type(
                 and _node.inputs[0].kind == "constant"
             ):
                 _leaves.add("const")
+                _const_vals.add(_node.inputs[0].constant)
                 continue
             if (
                 _node is not None
@@ -4066,6 +4068,69 @@ def _infer_return_type(
                     _leaf_stack.extend(_inp.values or ())
                 continue
             _leaves.add(_node.opcode if _node is not None else _value.kind)
+        if _leaves == {"const"} and _saw_phi and _const_vals == {0, 1}:
+            # Phi de constantes {0,1} en el bloque del RETURN y sin
+            # otro consumidor: el varnode de salida es el bool de un
+            # compare (`__aeabi_fcmpgt`: `bool (float,float)`).  Con
+            # consumidor intermedio (atomic_cas: el compare del
+            # estado) o phi en otro bloque, Ghidra no lo tipa bool.
+            _site_block_of: dict[int, int] = {}
+            for _site in ssa.return_sites:
+                for _fam, _operand in _site.register_values:
+                    if _fam == _family_of(primary):
+                        for _vid in _operand.values:
+                            _site_block_of[_vid] = _site.block_id
+            _users_bool = _value_users(ssa)
+            _bool_case = bool(_site_block_of)
+            for _vid in returned_ids:
+                _root = _vid
+                _root_val = ssa.value(_root)
+                _guard = 0
+                while (
+                    _root_val is not None
+                    and _root_val.kind == "slice"
+                    and _root_val.source is not None
+                    and _guard < 8
+                ):
+                    _root = _root_val.source
+                    _root_val = ssa.value(_root)
+                    _guard += 1
+                if _root_val is None or _root_val.kind != "phi":
+                    _bool_case = False
+                    break
+                if _root_val.block_id != _site_block_of.get(_vid):
+                    _bool_case = False
+                    break
+                # Entrantes directos COPY-const (sin phi aninado ni
+                # ZEXT: el phi externo de atomic_cas LE tiene un
+                # entrante phi y Ghidra declara void, no bool).
+                for _blk_inc, _inc_id in (_root_val.incoming or ()):
+                    _inc_val = ssa.value(_inc_id)
+                    _inc_src = (
+                        _inc_val.source
+                        if _inc_val is not None and _inc_val.kind == "slice"
+                        else _inc_id
+                    )
+                    _inc_node = defs_by_output.get(_inc_src)
+                    if not (
+                        _inc_node is not None
+                        and _inc_node.opcode == "COPY"
+                        and _inc_node.inputs
+                        and _inc_node.inputs[0].kind == "constant"
+                    ):
+                        _bool_case = False
+                        break
+                if not _bool_case:
+                    break
+                for _u in _users_bool.get(_root, ()):
+                    if isinstance(_u, SSAOperation) and _u.opcode != "RETURN":
+                        _bool_case = False
+                        break
+                if not _bool_case:
+                    break
+            if _bool_case:
+                evidence.add("return-value-bool-phi-const")
+                return "bool", confidence, evidence
         if (
             _leaves == {"const"}
             and _saw_phi
