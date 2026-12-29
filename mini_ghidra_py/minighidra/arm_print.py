@@ -1260,7 +1260,14 @@ class ArmArtifactsBuilder:
                     for off, _w, out, _s in slot_accesses
                     if out is not None
                 ]
-                resolved = self._resolve_slot_type(loads, var_bytes, frame=is_frame)
+                resolved = self._resolve_slot_type(
+                    loads, var_bytes, frame=is_frame,
+                    store_value_ids=[
+                        _vid
+                        for _w, _vids in self._slot_store_values.get(var_name, ())
+                        for _vid in _vids
+                    ],
+                )
                 if resolved is not None:
                     self._stack_var_types[var_name] = resolved
             if self._stack_var_types[var_name].startswith("undefined"):
@@ -1363,12 +1370,19 @@ class ArmArtifactsBuilder:
             if not mapping:
                 return "other"
             register = mapping[0]
+            # El banco vectorial se nombra zN en el mapa de bytes y
+            # vN en las locations de la firma (params float de fsel).
+            _reg_aliases = {register}
+            if register.startswith("z") and register[1:].isdigit():
+                _reg_aliases.add("v" + register[1:])
             for parameter in self.signature.parameters:
                 for location in parameter.locations:
-                    if location.register == register:
+                    if location.register in _reg_aliases:
                         tname = parameter.type_name or ""
                         if "*" in tname:
                             return "other"
+                        if tname in ("float", "double"):
+                            return "float"
                         if tname in signed_names.values():
                             return "signed"
                         if tname in {
@@ -1538,7 +1552,14 @@ class ArmArtifactsBuilder:
                         copy_kinds |= terms
                 if len(copy_kinds) == 1:
                     kind = next(iter(copy_kinds))
-                    if kind in ("signed", "unsigned"):
+                    if kind == "float":
+                        # Copia de parametro float (a traves de su
+                        # slot de spill): `float local_10` en fsel -O0.
+                        self._stack_var_types[var_name] = (
+                            "float" if var_bytes <= 4 else "double"
+                        )
+                        applied = True
+                    elif kind in ("signed", "unsigned"):
                         target = (
                             signed_names if kind == "signed" else unsigned_names
                         )[var_bytes]
@@ -1574,7 +1595,8 @@ class ArmArtifactsBuilder:
                         )[var_bytes]
 
     def _resolve_slot_type(
-        self, load_outputs, var_bytes: int, *, frame: bool = False
+        self, load_outputs, var_bytes: int, *, frame: bool = False,
+        store_value_ids=(),
     ) -> str | None:
         """Tipo C del slot segun el uso de sus cargas (ver _collect_stack_slots)."""
         signed_names = {1: "char", 2: "short", 4: "int", 8: "long"}
@@ -1591,11 +1613,23 @@ class ArmArtifactsBuilder:
             "INT_AND", "INT_OR", "INT_XOR", "INT_LEFT", "INT_RIGHT",
             "INT_SRIGHT", "INT_DIV", "INT_SDIV", "INT_REM", "INT_SREM",
         }
-        seeds = set(load_outputs)
+        seeds = set(load_outputs) | set(store_value_ids or ())
         slice_children: dict[int, list[int]] = {}
+        slice_parent: dict[int, int] = {}
         for value in self.ssa.values:
             if value.kind == "slice" and value.source is not None:
                 slice_children.setdefault(value.source, []).append(value.identifier)
+                slice_parent[value.identifier] = value.source
+        # Ancestros slice de las semillas (los valores almacenados en
+        # fsel son slices del registro del parametro: sus usuarios
+        # FLOAT_* cuelgan de la raiz).
+        frontier = list(seeds)
+        while frontier:
+            current = frontier.pop()
+            parent = slice_parent.get(current)
+            if parent is not None and parent not in seeds:
+                seeds.add(parent)
+                frontier.append(parent)
         frontier = list(seeds)
         while frontier:
             current = frontier.pop()
@@ -1631,9 +1665,14 @@ class ArmArtifactsBuilder:
                         walk.append(user.output_value)
                 else:
                     terminals.add(opcode)
-        if terminals & {"FLOAT_ADD", "FLOAT_SUB", "FLOAT_MUL", "FLOAT_DIV"}:
-            # Slot flotante: las cargas alimentan aritmetica FLOAT_*
-            # (`float local_14` en fsum -O0, no undefined4).
+        if terminals & {
+            "FLOAT_ADD", "FLOAT_SUB", "FLOAT_MUL", "FLOAT_DIV",
+            "FLOAT_LESS", "FLOAT_LESSEQUAL", "FLOAT_EQUAL", "FLOAT_NOTEQUAL",
+            "FLOAT_GREATER", "FLOAT_GREATEREQUAL",
+        }:
+            # Slot flotante: cargas/almacenamientos alimentan ops
+            # FLOAT_* (`float local_14` en fsum -O0; `float local_10`
+            # en fsel -O0 guarda params comparados con FLOAT_LESS).
             return "float" if var_bytes <= 4 else "double"
         if terminals & comparisons:
             return signed_names[var_bytes]
@@ -2350,6 +2389,7 @@ class ArmArtifactsBuilder:
         single-use ``COPY`` chain the flag lowering inserts.
         """
         self._condition_by_cbranch: dict[tuple[int, int], int] = {}
+        self._cbranch_negated: dict[tuple[int, int], bool] = {}
         self._nan_ignored_phis: dict[int, int] = {}
         for block in self.ssa.blocks:
             for operation in block.operations:
@@ -2360,6 +2400,7 @@ class ArmArtifactsBuilder:
                     continue
                 value_id = cond_ids[0]
                 chain = []
+                negated = False
                 while True:
                     uses = self._uses.get(value_id, ())
                     if len(uses) != 1:
@@ -2370,11 +2411,29 @@ class ArmArtifactsBuilder:
                         if cmp_vid is None:
                             break
                         self._nan_ignored_phis[value_id] = cmp_vid
+                        _cmp_def = self._defs.get(cmp_vid)
+                        if _cmp_def is not None:
+                            chain.append(_cmp_def)
                         value_id = cmp_vid
-                        continue
+                        break
                     defining = self._defs.get(value_id)
                     if defining is None:
                         break
+                    if defining.opcode == "BOOL_NEGATE" and len(defining.inputs) == 1:
+                        _srcs = defining.inputs[0].values or ()
+                        _src_val = self.ssa.value(_srcs[0]) if len(_srcs) == 1 else None
+                        if (
+                            _src_val is not None
+                            and _src_val.kind == "phi"
+                            and self._nan_guarded_cmp(_srcs[0]) is not None
+                        ):
+                            # `!phi(0, cmp)`: la condicion condensada es
+                            # la comparacion negada (fsel -O0: el phi de
+                            # `FLOAT_LESS` tras la guardia NaN).
+                            chain.append(defining)
+                            negated = not negated
+                            value_id = _srcs[0]
+                            continue
                     chain.append(defining)
                     if defining.opcode == "COPY" and len(defining.inputs) == 1:
                         sources = defining.inputs[0].values
@@ -2389,6 +2448,12 @@ class ArmArtifactsBuilder:
                 self._condition_by_cbranch[
                     (operation.block_id, operation.sequence)
                 ] = value_id
+                if negated:
+                    if not hasattr(self, "_cbranch_negated"):
+                        self._cbranch_negated = {}
+                    self._cbranch_negated[
+                        (operation.block_id, operation.sequence)
+                    ] = True
                 self._condensed_chain.update(item.index for item in chain)
                 self._dropped_statements.update(item.index for item in chain)
 
@@ -10935,6 +11000,9 @@ class ArmArtifactsBuilder:
         "ule": ("ult", True),
         "slt": ("sle", True),
         "sle": ("slt", True),
+        # Float: `!(a < b)` se imprime `b <= a` (fsel -O0).
+        "lt": ("le", True),
+        "le": ("lt", True),
     }
 
     def _collapse_bool(self, expr: _Expr) -> _Expr:
@@ -11153,13 +11221,15 @@ class ArmArtifactsBuilder:
                 # de `stlxr` en atomic_add -> `bVar3`).
                 return inner.args[0]
             flip = None
-            if inner.kind in ("op", "unary"):
+            if inner.kind in ("op", "unary", "fp_compare"):
                 flip = self._BOOLNEGATE_FLIP.get(inner.value)
             if flip is not None and len(inner.args) == 2:
                 flipped, swap = flip
                 in0, in1 = inner.args
                 if swap:
                     in0, in1 = in1, in0
+                if inner.kind == "fp_compare":
+                    return _Expr("fp_compare", flipped, (in0, in1), inner.bits)
                 return lessequal_to_less(
                     make_op(flipped, (in0, in1), inner.bits)
                 )
@@ -11265,11 +11335,14 @@ class ArmArtifactsBuilder:
             )
             if condensed is not None:
                 defining = self._defs[condensed]
-                return self._collapse_bool(
-                    self._operation_expr(
-                        defining, defining.inputs[0].size_bits or 1
-                    )
+                _expr = self._operation_expr(
+                    defining, defining.inputs[0].size_bits or 1
                 )
+                if (self._cbranch_negated or {}).get(
+                    (operation.block_id, operation.sequence)
+                ):
+                    _expr = _Expr("unary", "boolnot", (_expr,), _expr.bits or 1)
+                return self._collapse_bool(_expr)
             return self._collapse_bool(self._operand_expr(operation.inputs[1], 1))
         finally:
             self._condition_refs = previous_refs
