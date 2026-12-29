@@ -714,6 +714,86 @@ def infer_arm_signature(
         analyzer.image.architecture,
         big_endian=big_endian,
     ).resolve(signature, convention)
+
+    # Parametro fusionado con el retorno (mismo registro primario):
+    # si el input del slot atraviesa solo COPY/phi hasta un RETURN y
+    # el retorno es un entero mas ancho que la lectura tipada del
+    # slot, Ghidra le da al parametro el tipo del retorno (early_ret
+    # PE: `ulonglong param_1` pese al compare de 4 bytes
+    # `(int)param_1 != 0`).  En LE el retorno es `undefined8` (no
+    # entero) y no hay adopcion: el parametro queda `long`.  Va tras
+    # el layout porque las locations se asignan en el resolver.
+    _resolved = layout.signature
+    if convention.integer_return_registers and _resolved.parameters:
+        _primary_reg = convention.integer_return_registers[0]
+        try:
+            _ret_ctype = analyzer.type_database.resolve(return_type)
+        except Exception:
+            _ret_ctype = None
+        if (
+            _ret_ctype is not None
+            and getattr(_ret_ctype.kind, "name", "") == "INTEGER"
+            and _ret_ctype.size
+        ):
+            _span = registers.get(_primary_reg) if registers else None
+            if _span is not None:
+                _slot_ids = {
+                    _v.identifier
+                    for _v in ssa.values
+                    if _v.kind == "input"
+                    and _v.storage is not None
+                    and _v.storage.space == "register"
+                    and _span.offset <= _v.storage.offset < _span.offset + _span.size
+                }
+                if _slot_ids and _passthrough_to_return(ssa, _slot_ids):
+                    _new_params = []
+                    _changed = False
+                    for _param in _resolved.parameters:
+                        if not any(
+                            getattr(_loc, "kind", None) == "register"
+                            and getattr(_loc, "register", None) == _primary_reg
+                            for _loc in _param.locations
+                        ):
+                            _new_params.append(_param)
+                            continue
+                        try:
+                            _p_ctype = analyzer.type_database.resolve(
+                                _param.type_name
+                            )
+                        except Exception:
+                            _new_params.append(_param)
+                            continue
+                        if (
+                            getattr(_p_ctype.kind, "name", "") == "INTEGER"
+                            and _p_ctype.size
+                            and _ret_ctype.size > _p_ctype.size
+                        ):
+                            _changed = True
+                            _new_params.append(
+                                FunctionParameter(
+                                    name=_param.name,
+                                    type_name=_ret_ctype.name,
+                                    data_type=_ret_ctype,
+                                    locations=_param.locations,
+                                    implicit=_param.implicit,
+                                    fixed=_param.fixed,
+                                    confidence=_param.confidence,
+                                    evidence=_param.evidence,
+                                )
+                            )
+                        else:
+                            _new_params.append(_param)
+                    if _changed:
+                        return replace(
+                            _resolved,
+                            parameters=tuple(_new_params),
+                            inference_evidence=tuple(
+                                sorted(
+                                    set(_resolved.inference_evidence or ())
+                                    | {"parameter-merged-with-return"}
+                                )
+                            ),
+                        )
     return layout.signature
 
 
@@ -2706,6 +2786,7 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
             return _POINTEE_SIGNED[width_bytes]
         return None
     has_zext = has_sext = False
+    zext_candidates: list[int] = []
     terminals: set[str] = set()
     _ret_ids = _return_value_ids(ssa)
     _nonconst_partner = False
@@ -2745,6 +2826,8 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
                     )
                     if in_bits < 32:
                         has_zext = True
+                    elif in_bits == width_bytes * 8 and user.output_value is not None:
+                        zext_candidates.append(user.output_value)
                     if user.output_value is not None:
                         walk.append(user.output_value)
                 elif opcode == "INT_SEXT":
@@ -2866,6 +2949,41 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
                         }:
                             if _user.output_value is not None:
                                 _stack.append(_user.output_value)
+    if not terminals and not has_sext and zext_candidates:
+        # La carga se ensancha con zext de su ancho exacto y el valor
+        # ancho solo llega al RETURN por COPY/SUBPIECE/phi (early_ret
+        # PE: `ldr w0,[x1]` -> zext -> phi -> return): el pointee
+        # hereda la evidencia unsigned del zext (`uint *`), sin signo
+        # en ninguna otra parte.  En LE la carga es de 8 bytes sin zext
+        # y el pointee queda `undefined8 *`.
+        _phi_fwd2: dict[int, list[int]] = {}
+        for _phi in getattr(ssa, "phis", ()) or ():
+            for _blk, _inc in (_phi.incoming or ()):
+                _incs2 = _inc if isinstance(_inc, (list, tuple)) else (_inc,)
+                for _iv in _incs2:
+                    _phi_fwd2.setdefault(_iv, []).append(_phi.output_value)
+        for _zc in zext_candidates:
+            _stk = [_zc]
+            _seen2: set[int] = set()
+            while _stk:
+                _cur = _stk.pop()
+                if _cur in _seen2:
+                    continue
+                _seen2.add(_cur)
+                if _cur in _ret_ids:
+                    break
+                _stk.extend(_phi_fwd2.get(_cur, ()))
+                for _user in users.get(_cur, ()):
+                    if hasattr(_user, "source") and hasattr(_user, "identifier"):
+                        _stk.append(_user.identifier)
+                    elif getattr(_user, "opcode", None) in {
+                        "COPY",
+                        "SUBPIECE",
+                    } and _user.output_value is not None:
+                        _stk.append(_user.output_value)
+                        _stk.extend(_user.output_parts or ())
+            if _ret_ids & _seen2:
+                return _POINTEE_UNSIGNED[width_bytes]
     _float_terminals = {
         t for t in terminals if t.startswith("FLOAT_") and t not in _COMPARISON_OPS
     }
@@ -3938,6 +4056,49 @@ def _return_value_ids(ssa: SSAFunction) -> set[int]:
     return ids
 
 
+def _passthrough_to_return(ssa: SSAFunction, start_ids: set[int]) -> bool:
+    """True si algun id de entrada alcanza un RETURN atravesando solo
+    COPY/SUBPIECE, slices y aristas de phi (passthrough sin
+    aritmetica: el slot es el mismo varnode que el valor devuelto)."""
+    targets = _return_value_ids(ssa)
+    if not targets:
+        return False
+    users = _value_users(ssa)
+    phi_forward: dict[int, list[int]] = {}
+    for phi in getattr(ssa, "phis", ()) or ():
+        for _blk, inc in phi.incoming or ():
+            incs = inc if isinstance(inc, (list, tuple)) else (inc,)
+            for iv in incs:
+                phi_forward.setdefault(iv, []).append(phi.output_value)
+    seen = set(start_ids)
+    stack = list(start_ids)
+    while stack:
+        cur = stack.pop()
+        if cur in targets:
+            return True
+        for nxt in phi_forward.get(cur, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+        for user in users.get(cur, ()):
+            if isinstance(user, SSAOperation):
+                if user.opcode not in {"COPY", "SUBPIECE"}:
+                    continue
+                nxts: list[int] = []
+                if user.output_value is not None:
+                    nxts.append(user.output_value)
+                nxts.extend(user.output_parts or ())
+            elif hasattr(user, "identifier"):
+                nxts = [user.identifier]
+            else:
+                continue
+            for nxt in nxts:
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+    return False
+
+
 def _infer_return_type(
     ssa: SSAFunction, convention, registers=None, parameter_types=None
 ) -> tuple[str, float, set[str]]:
@@ -4643,6 +4804,67 @@ def _infer_return_type(
             width = 4
         else:
             width = 8
+        if not unsigned and width >= 2:
+            # Ensanchado por zext de una carga en el camino del retorno
+            # (`ldr w0,[x1]` en early_ret PE): el varnode fusionado
+            # param/return hereda la evidencia unsigned del zext
+            # (`ulonglong`), aunque la otra pata del phi sea el input
+            # pelado.  Solo caminos COPY/phi/slices/zext hasta el LOAD.
+            _frontier = list(_ret_ids)
+            _seen_zext = set(_frontier)
+            while _frontier and not unsigned:
+                _vid = _frontier.pop()
+                _val = ssa.value(_vid)
+                if (
+                    _val is not None
+                    and _val.kind == "slice"
+                    and _val.source is not None
+                ):
+                    if _val.source not in _seen_zext:
+                        _seen_zext.add(_val.source)
+                        _frontier.append(_val.source)
+                    continue
+                if _val is not None and _val.kind == "phi":
+                    for _blk, _inc in getattr(_val, "incoming", ()) or ():
+                        _incs3 = _inc if isinstance(_inc, (list, tuple)) else (_inc,)
+                        for _iv in _incs3:
+                            if _iv is not None and _iv not in _seen_zext:
+                                _seen_zext.add(_iv)
+                                _frontier.append(_iv)
+                    continue
+                _node = defs_by_output.get(_vid)
+                if _node is None:
+                    continue
+                if _node.opcode == "COPY":
+                    for _inp in _node.inputs or ():
+                        for _iv in _inp.values or ():
+                            if _iv not in _seen_zext:
+                                _seen_zext.add(_iv)
+                                _frontier.append(_iv)
+                    continue
+                if _node.opcode == "INT_ZEXT" and _node.output_value is not None:
+                    _ov = ssa.value(_node.output_value)
+                    if _ov is not None and (_ov.size_bits or 0) == width * 8:
+                        _stk = [
+                            _iv
+                            for _inp in (_node.inputs or ())
+                            for _iv in (_inp.values or ())
+                        ]
+                        _seen_ld: set[int] = set()
+                        while _stk and not unsigned:
+                            _cv = _stk.pop()
+                            if _cv in _seen_ld:
+                                continue
+                            _seen_ld.add(_cv)
+                            _cn = defs_by_output.get(_cv)
+                            if _cn is None:
+                                continue
+                            if _cn.opcode == "LOAD":
+                                unsigned = True
+                                break
+                            if _cn.opcode in {"COPY", "SUBPIECE"}:
+                                for _inp in _cn.inputs or ():
+                                    _stk.extend(_inp.values or ())
         if load_only and not typed:
             # Ghidra: un retorno de LOAD sin tipo conocido es undefinedN con
             # el ancho semantico del LOAD, no el int/long por defecto. Si
