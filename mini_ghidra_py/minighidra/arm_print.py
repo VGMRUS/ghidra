@@ -2979,10 +2979,11 @@ class ArmArtifactsBuilder:
                 if vid in seen:
                     continue
                 seen.add(vid)
-                if vid in self._uses or vid in self._return_uses:
-                    return True
                 stack.extend(slice_children.get(vid, ()))
-            return False
+            group["used_nonreturn"] = any(v in self._uses for v in seen)
+            return group["used_nonreturn"] or any(
+                v in self._return_uses for v in seen
+            )
 
         for block in self.ssa.blocks:
             for operation in block.operations:
@@ -6013,7 +6014,16 @@ class ArmArtifactsBuilder:
             result = _Expr("var", result_name, (), self.bits)
         elif operation.index in self._call_primary_by_op:
             group = self._call_primary_by_op[operation.index]
-            if group.get("used"):
+            # Salida de llamada cuyo unico uso es el snapshot de
+            # retorno de una funcion `void` (`bl ext_fn; ret` en
+            # tail_wrap/_start -O0): Ghidra la imprime como sentencia
+            # pelada (`ext_fn(param_1);`), sin temporal muerto.
+            _dead_return_only = (
+                group.get("used")
+                and not group.get("used_nonreturn")
+                and (self.signature.return_type or "") in ("", "void")
+            )
+            if group.get("used") and not _dead_return_only:
                 result_name = group["name"]
                 result = _Expr("var", result_name, (), group["size_bits"])
         no_return = False
