@@ -1338,6 +1338,10 @@ def _integer_register_parameters(
         span = registers.get(register)
         slot_bytes = span.size if span is not None else (8 if any(
             name.startswith("x") for name in slots) else 4)
+        # Defaults de la iteracion: la rama no-observada no los fija y
+        # la puerta de puntero (fuera de la rama) los necesita ligados.
+        width = slot_bytes
+        unsigned = False
         if dead_only_flags.get(index, False) and index > last_kept_slot:
             # Parametro cuyo unico uso es un store muerto a un slot sin
             # cargas: Ghidra no lo declara (solo slots finales; un hueco
@@ -1537,28 +1541,33 @@ def _integer_register_parameters(
                         )
                         effective = min(base_width, min(load_widths))
                         slot_type = f"undefined{effective}"
-            # Ghidra tipa un parametro usado como puntero directo de un LOAD
-            # (sin aritmetica previa: solo COPYs de por medio, que es lo que
-            # _value_users sigue) como puntero al tipo del ancho del load
-            # (verdad Ghidra 12.2 capturada sobre a64_load_store:
-            # `void a64_load_store(undefined8 *param_1,long param_2)` para
-            # `ldr x8,[x0]` -- el ancho del load de 8 bytes da `undefined8 *`;
-            # un parametro usado solo con offsets como `[x1,#0x18]` queda
-            # `long`, como param_2 en esa misma verdad).
-            if ssa is not None:
-                direct_load = _direct_load_bytes(ssa, value_ids, ssa_users)
-                if direct_load is None:
-                    direct_store = _direct_store_bytes(ssa, value_ids, ssa_users)
-                    if direct_store is not None:
-                        slot_type = f"undefined{direct_store} *"
-                        direct_load = direct_store
-                if direct_load is not None and slot_type == _signed_type_name(
-                    width, not unsigned
-                ):
-                    pointee = _pointer_pointee_type(
-                        ssa, value_ids, ssa_users, direct_load
-                    )
-                    slot_type = f"{pointee or f'undefined{direct_load}'} *"
+        # Ghidra tipa un parametro usado como puntero directo de un LOAD
+        # (tambien fuera de la rama observed: un parametro que solo entra
+        # por el borde de un phi de direccion, fsum, no esta observado
+        # pero su carga a offset 0 lo tipa puntero)
+        # (sin aritmetica previa: solo COPYs de por medio, que es lo que
+        # _value_users sigue) como puntero al tipo del ancho del load
+        # (verdad Ghidra 12.2 capturada sobre a64_load_store:
+        # `void a64_load_store(undefined8 *param_1,long param_2)` para
+        # `ldr x8,[x0]` -- el ancho del load de 8 bytes da `undefined8 *`;
+        # un parametro usado solo con offsets como `[x1,#0x18]` queda
+        # `long`, como param_2 en esa misma verdad).
+        if ssa is not None:
+            direct_load = _direct_load_bytes(ssa, value_ids, ssa_users)
+            if direct_load is None:
+                direct_store = _direct_store_bytes(ssa, value_ids, ssa_users)
+                if direct_store is not None:
+                    slot_type = f"undefined{direct_store} *"
+                    direct_load = direct_store
+            if direct_load is not None and slot_type in (
+                _signed_type_name(width, not unsigned),
+                f"undefined{width}",
+                f"undefined{slot_bytes}",
+            ):
+                pointee = _pointer_pointee_type(
+                    ssa, value_ids, ssa_users, direct_load
+                )
+                slot_type = f"{pointee or f'undefined{direct_load}'} *"
         if (
             ssa is not None
             and value_ids
@@ -2097,10 +2106,21 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
     if ssa is None or width_bytes not in _POINTEE_SIGNED:
         return None
     # Cierre hacia adelante: copias y direcciones base+const del puntero.
+    _phi_forward: dict[int, list[int]] = {}
+    for _phi in getattr(ssa, "phis", ()) or ():
+        for _blk, _inc in _phi.incoming or ():
+            _incs = _inc if isinstance(_inc, (list, tuple)) else (_inc,)
+            for _iid in _incs:
+                if _iid is not None:
+                    _phi_forward.setdefault(_iid, []).append(_phi.output_value)
     closure = set(value_ids)
     stack = list(value_ids)
     while stack:
         value_id = stack.pop()
+        for _phi_out in _phi_forward.get(value_id, ()):
+            if _phi_out not in closure:
+                closure.add(_phi_out)
+                stack.append(_phi_out)
         for user in users.get(value_id, ()):
             if hasattr(user, "source") and hasattr(user, "identifier"):
                 if user.identifier not in closure:
@@ -2263,6 +2283,17 @@ def _pointer_pointee_type(ssa, value_ids, users, width_bytes) -> str | None:
                         }:
                             if _user.output_value is not None:
                                 _stack.append(_user.output_value)
+    _float_terminals = {
+        t for t in terminals if t.startswith("FLOAT_") and t not in _COMPARISON_OPS
+    }
+    if _float_terminals:
+        # La carga alimenta aritmetica float: el pointee es el tipo
+        # float del ancho del load (`float *param_1` en fsum ARM32:
+        # vldmia + vadd.f32 en bucle).
+        if width_bytes == 4:
+            return "float"
+        if width_bytes == 8:
+            return "double"
     comparison_terminals = terminals & _COMPARISON_OPS
     if (
         comparison_terminals
@@ -2407,117 +2438,121 @@ def _param_cover_widened_undefined(ssa, users, value_ids, reg_bits) -> bool:
 
 
 def _direct_store_bytes(ssa: SSAFunction, value_ids: set[int], users: dict[int, list]) -> int | None:
-    """Bytes del primer STORE cuya direccion es exactamente uno de
-    ``value_ids`` (solo COPYs de por medio).  Espejo de
-    ``_direct_load_bytes`` para el destino: verdad Ghidra 12.2
+    """Bytes del primer STORE cuya direccion es el parametro con
+    offset neto 0 (cadena COPY/slice/phi/+const desde ``value_ids``).
+    Espejo de ``_direct_load_bytes`` para el destino: verdad Ghidra 12.2
     (`ldrb w8,[x0]; strb w8,[x1]; ret` -> `void fn(undefined1
     *param_1,undefined1 *param_2)`; con offset `[x1,#3]` el parametro
     queda `long`, como en `str_b_off3`)."""
-    # Cierre COPY/slice primero (como _direct_load_bytes): el STORE consume
-    # tambien el VALOR almacenado, asi que hay que mirar si ``value_ids``
-    # alcanza el operando de DIRECCION (inputs[1]), no cualquier input.
-    seen: set[int] = set()
-    queue = list(value_ids)
-    stores: list = []
-    while queue:
-        value_id = queue.pop()
-        if value_id in seen:
-            continue
-        seen.add(value_id)
-        for user in users.get(value_id, ()):
+    # El STORE consume tambien el VALOR almacenado: solo cuenta el
+    # operando de DIRECCION (inputs[1] tras el espacio constante).
+    result = _offset_zero_access(ssa, value_ids, users, "STORE")
+    return result
+
+
+def _offset_zero_access(ssa, value_ids, users, wanted_opcode):
+    """Ancho del primer LOAD/STORE alcanzado desde ``value_ids`` con
+    offset neto 0, siguiendo COPYs, slices, phis y INT_ADD/INT_SUB de
+    constante (el offset se acumula; solo 0 cuenta como acceso directo
+    a la base: `[x1,#24]` no tipa puntero, `[x0]` si, y el bucle
+    `vldmia r0!, {...}` de fsum entra por el entrante phi = parametro).
+    BFS por profundidades con offsets acotados (ciclos phi+incremento).
+    """
+    from collections import deque
+
+    phi_forward: dict[int, list[int]] = {}
+    for phi in getattr(ssa, "phis", ()) or ():
+        for _blk, inc in phi.incoming or ():
+            inc_ids = inc if isinstance(inc, (list, tuple)) else (inc,)
+            for iid in inc_ids:
+                if iid is not None:
+                    phi_forward.setdefault(iid, []).append(phi.output_value)
+
+    def _const_of(operand):
+        return (
+            operand.constant
+            if getattr(operand, "kind", None) == "constant"
+            and getattr(operand, "constant", None) is not None
+            else None
+        )
+
+    seen: dict[int, set[int]] = {}
+    queue: deque[tuple[int, int]] = deque()
+    for vid in value_ids:
+        queue.append((vid, 0))
+        seen.setdefault(vid, set()).add(0)
+    visits = 0
+    while queue and visits < 20000:
+        vid, offset = queue.popleft()
+        visits += 1
+
+        def _enqueue(nvid, noffset):
+            if nvid is None or abs(noffset) > 8192:
+                return
+            bucket = seen.setdefault(nvid, set())
+            if noffset not in bucket:
+                bucket.add(noffset)
+                queue.append((nvid, noffset))
+
+        for out_id in phi_forward.get(vid, ()):
+            _enqueue(out_id, offset)
+        for user in users.get(vid, ()):
             if isinstance(user, int):
                 continue
             is_operation = hasattr(user, "inputs") and hasattr(user, "output_value")
-            if is_operation and getattr(user, "opcode", None) == "STORE":
-                stores.append(user)
-            elif is_operation and getattr(user, "opcode", None) == "COPY":
-                output = getattr(user, "output_value", None)
-                if output is not None:
-                    queue.append(output)
-            elif is_operation and getattr(user, "opcode", None) in (
-                "INT_ADD",
-                "INT_SUB",
-            ) and _is_zero_offset_add(user, value_id):
-                # ARM32 SLEIGH baja `[r0]` a INT_ADD(r0, 0): el +0 es
-                # artefacto de la bajada, no aritmetica semantica (con
-                # offset != 0 el parametro queda escalar, como en
-                # `str_b_off3` / a64_load_store param_2).
-                output = getattr(user, "output_value", None)
-                if output is not None:
-                    queue.append(output)
-            elif hasattr(user, "identifier") and hasattr(user, "source"):
-                queue.append(user.identifier)
-    for operation in stores:
-        if len(operation.inputs) >= 2 and any(
-            v in seen for v in operation.inputs[1].values
-        ):
-            return max(1, (operation.memory_write_bits or 8) // 8)
+            if not is_operation:
+                # SSAValue (slice): el operando del acceso usa slices
+                identifier = getattr(user, "identifier", None)
+                if identifier is not None:
+                    _enqueue(identifier, offset)
+                continue
+            opcode = getattr(user, "opcode", None)
+            if opcode == "LOAD" and wanted_opcode == "LOAD":
+                if offset == 0:
+                    parts = getattr(user, "output_parts", ()) or ()
+                    if parts:
+                        return len(parts)
+                    output = getattr(user, "output_value", None)
+                    value = ssa.value(output) if output is not None else None
+                    if value is not None:
+                        size = getattr(value, "size_bits", None)
+                        if size:
+                            return size // 8
+                continue
+            if opcode == "STORE" and wanted_opcode == "STORE":
+                inputs = getattr(user, "inputs", ()) or ()
+                addr_values = inputs[1].values if len(inputs) > 1 else ()
+                if offset == 0 and vid in addr_values:
+                    return max(1, (user.memory_write_bits or 8) // 8)
+                continue
+            if opcode == "COPY":
+                _enqueue(getattr(user, "output_value", None), offset)
+                continue
+            if opcode in ("INT_ADD", "INT_SUB"):
+                inputs = getattr(user, "inputs", ()) or ()
+                if len(inputs) != 2:
+                    continue
+                first, second = inputs
+                out = getattr(user, "output_value", None)
+                if vid in (first.values or ()) and _const_of(second) is not None:
+                    delta = _const_of(second)
+                    _enqueue(out, offset + delta if opcode == "INT_ADD" else offset - delta)
+                elif (
+                    opcode == "INT_ADD"
+                    and vid in (second.values or ())
+                    and _const_of(first) is not None
+                ):
+                    _enqueue(out, offset + _const_of(first))
+                continue
     return None
 
-
-def _is_zero_offset_add(operation, value_id: int) -> bool:
-    """True si ``value_id`` alimenta un INT_ADD/INT_SUB con el otro
-    operando constante 0 (direccion base sin desplazamiento)."""
-    inputs = getattr(operation, "inputs", ()) or ()
-    if len(inputs) != 2:
-        return False
-    first, second = inputs
-    def _is_zero_const(operand) -> bool:
-        return (
-            getattr(operand, "kind", None) == "constant"
-            and (getattr(operand, "constant", None) or 0) == 0
-        )
-    if _is_zero_const(second) and value_id in (first.values or ()):
-        return True
-    # INT_SUB(const, x) no es base+0; INT_ADD si admite conmutar.
-    return (
-        getattr(operation, "opcode", None) == "INT_ADD"
-        and _is_zero_const(first)
-        and value_id in (second.values or ())
-    )
 
 
 def _direct_load_bytes(ssa: SSAFunction, value_ids: set[int], users: dict[int, list]) -> int | None:
-    """Bytes del primer LOAD cuyo puntero es exactamente uno de ``value_ids``
-    (solo COPYs de por medio).  None si no hay tal load."""
-    seen: set[int] = set()
-    queue = list(value_ids)
-    while queue:
-        value_id = queue.pop()
-        if value_id in seen:
-            continue
-        seen.add(value_id)
-        for user in users.get(value_id, ()):
-            if isinstance(user, int):
-                continue
-            is_operation = hasattr(user, "inputs") and hasattr(user, "output_value")
-            if is_operation and getattr(user, "opcode", None) == "LOAD":
-                parts = getattr(user, "output_parts", ()) or ()
-                if parts:
-                    return len(parts)
-                output = getattr(user, "output_value", None)
-                value = ssa.value(output) if output is not None else None
-                if value is not None:
-                    size = getattr(value, "size_bits", None)
-                    if size:
-                        return size // 8
-            elif is_operation and getattr(user, "opcode", None) == "COPY":
-                output = getattr(user, "output_value", None)
-                if output is not None:
-                    queue.append(output)
-            elif is_operation and getattr(user, "opcode", None) in (
-                "INT_ADD",
-                "INT_SUB",
-            ) and _is_zero_offset_add(user, value_id):
-                output = getattr(user, "output_value", None)
-                if output is not None:
-                    queue.append(output)
-            else:
-                # SSAValue (slice): el operando del load usa los slices del COPY
-                identifier = getattr(user, "identifier", None)
-                if identifier is not None:
-                    queue.append(identifier)
-    return None
+    """Bytes del primer LOAD cuyo puntero es el parametro con offset
+    neto 0 (ver ``_offset_zero_access``)."""
+    return _offset_zero_access(ssa, value_ids, users, "LOAD")
+
 
 
 def _value_users(ssa: SSAFunction) -> dict[int, list]:
@@ -3078,6 +3113,14 @@ def _live_read_value_ids(ssa: SSAFunction, convention) -> set[int]:
                 if _value_has_real_definition(ssa, value_id, users):
                     live.add(value_id)
 
+    # Slices de cada valor salida (los ops consumen slices, no el
+    # output_value entero: un phi de direccion de bucle solo aparece
+    # vivo via sus slices, y su entrante inicial es el parametro).
+    _slice_children: dict[int, list[int]] = {}
+    for _v in ssa.values:
+        if _v.kind == "slice" and _v.source is not None:
+            _slice_children.setdefault(_v.source, []).append(_v.identifier)
+
     changed = True
     while changed:
         changed = False
@@ -3093,7 +3136,9 @@ def _live_read_value_ids(ssa: SSAFunction, convention) -> set[int]:
                 if len(live) != before:
                     changed = True
         for phi in ssa.phis:
-            if phi.output_value in live:
+            if phi.output_value in live or any(
+                _sid in live for _sid in _slice_children.get(phi.output_value, ())
+            ):
                 for _block, incoming_id in phi.incoming:
                     if incoming_id not in live:
                         live.add(incoming_id)
