@@ -3781,6 +3781,26 @@ class ArmArtifactsBuilder:
                     return False
         return True
 
+    def _group_single_copy_use(self, group):
+        """Uso SSA unico del grupo: un COPY (snapshot) sin otros
+        consumidores. None si hay cualquier otro uso (phi incluido)."""
+        if any(
+            vid in getattr(self, "_snapshot_refs", {})
+            for vid in (group.get("bytes") or ())
+        ):
+            return None
+        users = []
+        for vid in group.get("bytes") or ():
+            for user in self._uses.get(vid, ()):
+                if not hasattr(user, "opcode"):
+                    return None
+                users.append(user)
+        if not users:
+            return None
+        if len({user.index for user in users}) != 1:
+            return None
+        return users[0] if users[0].opcode == "COPY" else None
+
     def _diamond_phi_lines(self, group, rendered: list[str]) -> list[str] | None:
         """Estructura un phi de diamante como ``default + if`` (estilo Ghidra).
 
@@ -3839,10 +3859,26 @@ class ArmArtifactsBuilder:
                     # B (entrant 1-pos_a); si muere B, va directo al
                     # join (entrant pos_a). Guia: el mapa de muertos,
                     # sin asumir polaridad del CBRANCH interno.
+                    _live_pos = None
                     if join_id in _dead_succ.get(a_id, ()):
-                        return [f"{group['name']} = {rendered[1 - pos_a]};"]
-                    if b_id in _dead_succ.get(a_id, ()):
-                        return [f"{group['name']} = {rendered[pos_a]};"]
+                        _live_pos = 1 - pos_a
+                    elif b_id in _dead_succ.get(a_id, ()):
+                        _live_pos = pos_a
+                    if _live_pos is not None:
+                        # Uso unico por COPY (al slot): el grupo no
+                        # se materializa; el entrante vivo sustituye
+                        # a la var en _phi_run_expr (`local_8 =
+                        # local_8 / 2;` directo, sin `lVar1`).
+                        if self._group_single_copy_use(group) is not None:
+                            _subst = getattr(self, "_group_subst_exprs", None)
+                            if _subst is None:
+                                _subst = self._group_subst_exprs = {}
+                            _subst[id(group)] = self._pieces_expr(
+                                list(group["incoming"][_live_pos]),
+                                group["size_bits"],
+                            )
+                            return []
+                        return [f"{group['name']} = {rendered[_live_pos]};"]
             if fallthrough is None:
                 continue
             condition = self._cbranch_condition(cbranch)
@@ -4515,6 +4551,9 @@ class ArmArtifactsBuilder:
         snap = self._snapshot_refs.get(ids[0])
         if snap is not None:
             return _var(snap, group["size_bits"])
+        _subst = getattr(self, "_group_subst_exprs", None) or {}
+        if id(group) in _subst:
+            return _subst[id(group)]
         _suppressed = getattr(self, "_suppressed_phi_groups", None) or {}
         if id(group) in _suppressed:
             return _var(
@@ -13881,6 +13920,34 @@ class ArmArtifactsBuilder:
                         if record.result is not None
                     ),
                 )
+            # Reorden de inits a slot de frame en el chunk de entrada:
+            # Ghidra las imprime por offset descendente (`local_10 = 0;`
+            # antes que `local_8 = param_1;` en collatz_steps -O0). Solo
+            # si ninguna linea del chunk lee un slot escrito en el mismo
+            # chunk y todas las lineas son stores a `local_<offset>`.
+            if position == 0 and len(block_lines) > 1:
+                _off_re = re.compile(r"^(local_([0-9a-fA-F]+)) = ")
+                _offs = []
+                _reok = True
+                for _ln in block_lines:
+                    _txt = _ln.split("*/ ", 1)[-1] if "*/ " in _ln else _ln
+                    _m = _off_re.match(_txt)
+                    if _m is None:
+                        _reok = False
+                        break
+                    _offs.append(-int(_m.group(2), 16))
+                if _reok and _offs != sorted(_offs):
+                    _names = {f"local_{-o:x}" for o in _offs}
+                    _dep = False
+                    for _ln in block_lines:
+                        _txt = _ln.split("*/ ", 1)[-1] if "*/ " in _ln else _ln
+                        _rhs = _txt.split(" = ", 1)[-1]
+                        for _nm in _names:
+                            if re.search(rf"\b{re.escape(_nm)}\b", _rhs):
+                                _dep = True
+                    if not _dep:
+                        _pairs = sorted(zip(_offs, block_lines), key=lambda _x: _x[0])
+                        block_lines = [_l for _o, _l in _pairs]
             body.extend(block_lines)
             self._block_terminator(ssa_blocks, body, block_starts, next_start)
             statements_by_block[start] = [

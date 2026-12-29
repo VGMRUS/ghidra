@@ -1364,6 +1364,35 @@ class ExpressionConverter:
                     widths.append(arg.bits)
             width = max(widths + [bits, 8])
             ctype = self.resolver.integer(1 if _is_boolean_op(operator) else width, signed)
+            if operator in {"sdiv", "srem"} and len(converted) == 2:
+                # INT_SDIV/INT_SREM sobre operando sin signo del mismo
+                # ancho: el tipo de entrada del op es con signo y se
+                # imprime el cast (`local_8 = (long)local_8 / 2;` en
+                # collatz_steps -O0, con local_8 ulong).
+                _adjusted = []
+                for _arg in converted:
+                    _at = getattr(_arg, "ctype", None)
+                    if (
+                        _arg.kind not in ("const", "const_unsigned")
+                        and _at is not None
+                        and getattr(_at, "size", None)
+                        and _at.size * 8 == width
+                        and not getattr(_at, "signed", False)
+                        and getattr(_at, "metatype", None)
+                        in (METATYPE_UINT, METATYPE_INT, METATYPE_UNKNOWN)
+                    ):
+                        _adjusted.append(
+                            self._synth(
+                                "cast",
+                                op=op,
+                                args=(_arg,),
+                                ctype=ctype,
+                                bits=width,
+                            )
+                        )
+                    else:
+                        _adjusted.append(_arg)
+                converted = tuple(_adjusted)
             # CastStrategyC::isExtensionCastImplied (cast.cc): una extension
             # cuyo resultado alimenta un op binario aritmetico/de comparacion
             # junto a una constante (<= promoteSize) o una variable explicita
@@ -1410,6 +1439,23 @@ class ExpressionConverter:
                         and other.kind == "const"
                     ):
                         other.ctype = self.resolver.from_spec("char")
+            # Orden canonico de operandos de Ghidra para las operaciones
+            # conmutativas (TypeOpBinary::orderInputs): la constante va
+            # tras el operando no constante (`local_8 * 3` en
+            # collatz_steps -O0, `param_2 * 2` en arrsum). Los compares
+            # no se reordenan (su orden es semantico).
+            if (
+                operator
+                in {
+                    "add", "mul", "and", "or", "xor", "eq", "ne",
+                    "band", "bor", "bxor", "mult",
+                }
+                and len(converted) == 2
+            ):
+                _c0 = converted[0].kind in {"const", "const_unsigned"}
+                _c1 = converted[1].kind in {"const", "const_unsigned"}
+                if _c0 and not _c1:
+                    converted = (converted[1], converted[0])
             return PrintExpr(
                 kind="op",
                 args=converted,

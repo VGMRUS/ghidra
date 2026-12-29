@@ -1563,7 +1563,9 @@ class PrintC(PrintLanguage):
             or name in PrintC._SIGNED_COMPARISONS
             # TypeOpIntRight/IntSright::getInputCast (typeop.cc:1565,1604)
             # tambien piden care_uint_int=true: `(long)param_1 >> 1`.
-            or name in {">>", "ashr", "lshr"}
+            # INT_SDIV/INT_SREM igual: el operando sin signo se castea
+            # (`(long)local_8 / 2` en collatz_steps -O0).
+            or name in {">>", "ashr", "lshr", "sdiv", "srem"}
         )
 
     def op_hidden_func(self, node: PrintExpr, op: Any) -> None:
