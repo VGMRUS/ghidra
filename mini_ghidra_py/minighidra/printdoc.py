@@ -1570,6 +1570,20 @@ class ExpressionConverter:
                     # `*param_1` sin cast para `char *param_1`), no el
                     # genérico `undefinedN`.
                     ctype = pointer.ctype.pointer_to
+                elif (
+                    pointer is not None
+                    and pointer.kind == "ptradd"
+                    and pointer.args
+                    and pointer.args[0].kind == "var"
+                    and pointer.args[0].ctype is not None
+                    and pointer.args[0].ctype.pointer_to is not None
+                    and pointer.args[0].ctype.pointer_to.size == load_bits // 8
+                ):
+                    # Subindice absorbido (`param_1[i]`): el valor del
+                    # load es el pointee declarado, sin cast de
+                    # unificacion en comparaciones (`local_18 <
+                    # param_1[i]`, no `(long)param_1[i]`; arrmax -O0).
+                    ctype = pointer.args[0].ctype.pointer_to
                 elif value == "signed":
                     # El builder marco el load cuyo valor alimenta
                     # aritmetica generica: Ghidra propaga el signo al

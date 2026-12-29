@@ -6047,6 +6047,71 @@ class ArmArtifactsBuilder:
             return None
         return peel(inner_left.args[0])
 
+    def _load_subscript_ptradd(self, address, bits: int):
+        """`base + idx * escala` sobre un puntero tipado con pointee
+        nombrado del tamano de la escala -> `ptradd(base, idx)` para
+        que los conversores impriman `param_1[local_20]` (verdad
+        Ghidra 12.2 -O0: el load de elemento se inlinea como
+        subindice en condicion y cuerpo; con escala distinta del
+        pointee queda el deref con cast, p. ej. dotp `*(int *)`)."""
+        if (
+            address is None
+            or address.kind != "op"
+            or address.value != "add"
+            or len(address.args or ()) != 2
+        ):
+            return None
+        for base, scaled in (
+            (address.args[0], address.args[1]),
+            (address.args[1], address.args[0]),
+        ):
+            if base.kind != "var":
+                continue
+            if (
+                scaled.kind != "op"
+                or scaled.value != "mul"
+                or len(scaled.args or ()) != 2
+            ):
+                continue
+            idx = scale_node = None
+            for arg in scaled.args:
+                if arg.kind in {"const", "const_unsigned"}:
+                    scale_node = arg
+                elif idx is None:
+                    idx = arg
+            if idx is None or scale_node is None:
+                continue
+            try:
+                scale = int(scale_node.value)
+            except (TypeError, ValueError):
+                continue
+            if scale <= 0 or bits != scale * 8:
+                continue
+            type_name = None
+            for param in self.signature.parameters:
+                if param.name == base.value:
+                    type_name = param.type_name
+                    break
+            if type_name is None:
+                try:
+                    type_name = self._local_decl_type(
+                        base.value, address.bits or self.bits
+                    )
+                except Exception:
+                    type_name = None
+            if not type_name:
+                continue
+            pointee = type_name.strip()
+            if not pointee.endswith("*"):
+                continue
+            pointee = pointee[:-1].strip()
+            if pointee.endswith("*") or pointee.startswith("undefined"):
+                continue
+            if self._GLOBAL_TYPE_BYTES.get(pointee) != scale:
+                continue
+            return _Expr("ptradd", None, (base, idx), address.bits or bits)
+        return None
+
     def _operation_expr(self, operation, bits: int) -> _Expr:
         """Expression tree for the operation's right-hand side.
 
@@ -6406,6 +6471,9 @@ class ArmArtifactsBuilder:
                 ):
                     return _Expr("var", f"DAT_{_addr_value:08x}", (), bits)
             signed_marker = self._load_result_sign(operation)
+            _ptradd = self._load_subscript_ptradd(address, bits)
+            if _ptradd is not None:
+                return _Expr("load", signed_marker, (_ptradd,), bits)
             return _Expr("load", signed_marker, (address,), bits)
         if opcode in {"INT_CARRY", "INT_SCARRY", "INT_SBORROW"} and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
