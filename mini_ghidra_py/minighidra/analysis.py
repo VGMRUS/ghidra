@@ -45,6 +45,7 @@ from .model import (
 from .noreturn import NoReturnCatalog
 from .ssa import SSAFunction, SSAHeritage
 from .typesys import TypeDatabase, TypeKind
+from .progress import coerce_progress
 
 # Centinela: ``compiler_hint`` sin valor ⇒ detección automática.
 _COMPILER_HINT_UNSET: object = object()
@@ -238,6 +239,20 @@ _NORETURN_WRAPPER_EVIDENCE = (
 )
 
 
+#: Pesos de las fases del análisis x86 para el informe de progreso.
+_X86_ANALYSIS_PHASES = {
+    "índices": 1.0,
+    "desensamblado": 55.0,
+    "resincronización": 4.0,
+    "cadenas": 2.0,
+    "semillas": 4.0,
+    "funciones": 16.0,
+    "patrones": 6.0,
+    "tablas": 4.0,
+    "punto fijo": 8.0,
+}
+
+
 class Analyzer:
     """Build an in-memory static-analysis index for one :class:`BinaryImage`."""
 
@@ -256,8 +271,10 @@ class Analyzer:
         noreturn_evidence_threshold: int = 3,
         analysis_ranges: Iterable[tuple[int, int]] | None = None,
         compiler_hint: str | None | object = _COMPILER_HINT_UNSET,
+        progress=None,
     ) -> None:
         self._compiler_hint = compiler_hint
+        self._progress = coerce_progress(progress)
         if (
             not isinstance(noreturn_evidence_threshold, int)
             or isinstance(noreturn_evidence_threshold, bool)
@@ -359,16 +376,25 @@ class Analyzer:
         self.no_return_evidence: dict[int, list[str]] = {}
         self.no_return_imports: list[tuple[object, str]] = []
         self._name_by_address: dict[int, str] = {}
+        self._progress.declare(_X86_ANALYSIS_PHASES)
+        self._progress.begin("índices")
         self._index_names()
+        self._progress.begin("desensamblado")
         self._disassemble_sections()
+        self._progress.begin("resincronización")
         self.resynced_flow_boundaries = self._resync_flow_boundaries()
+        self._progress.begin("cadenas")
         self._find_strings()
+        self._progress.begin("semillas")
         self._find_function_seeds()
         self._mark_known_noreturns()
         self._catalog_noreturns = set(self.no_return_addresses)
+        self._progress.begin("funciones")
         self._recover_functions()
+        self._progress.begin("patrones")
         self._discover_macho_function_starts()
         self._discover_pattern_function_starts()
+        self._progress.begin("tablas")
         self._record_scalar_reference_xrefs()
         # Las promociones van después de haber reunido *todas* las semillas
         # (símbolos, llamadas, patrones, escalares): si corren antes, un thunk
@@ -385,6 +411,7 @@ class Analyzer:
         # Subroutine References (FunctionAnalyzer, CODE_ANALYSIS.before()) +
         # Shared Return Calls iterados hasta punto fijo: en Ghidra la creación
         # de funciones por calls es TEMPRANA y la evidencia noreturn la ve.
+        self._progress.begin("punto fijo")
         self._promote_by_flow_fixpoint()
         self._infer_no_return_functions()
         # Las llamadas no retornantes cierran el cuerpo en el sitio de llamada;
@@ -399,6 +426,7 @@ class Analyzer:
         self._promote_by_flow_fixpoint()
         self._infer_stack_purge_sizes()
         self.instruction_addresses = sorted(self.instructions)
+        self._progress.finish()
 
     def _index_names(self) -> None:
         # Prefer user names, then exports/functions, then other symbols.
@@ -427,6 +455,13 @@ class Analyzer:
             self._name_by_address.setdefault(address, name)
 
     def _disassemble_sections(self) -> None:
+        _sections = list(self.image.executable_sections)
+        _total_bytes = sum(len(section.data) for section in _sections)
+        _prefix: dict[int, int] = {}
+        _running = 0
+        for section in _sections:
+            _prefix[id(section)] = _running
+            _running += len(section.data)
         for section in self.image.executable_sections:
             try:
                 # capstone-python materializa todas las CsInsn de una llamada a
@@ -452,6 +487,11 @@ class Analyzer:
                             self.instructions[instruction.address] = instruction
                             self._record_instruction_xrefs(instruction)
                     pos = last_end if last_end > pos else pos + _DECODE_CHUNK
+                    self._progress.advance(
+                        _prefix[id(section)] + pos,
+                        _total_bytes,
+                        f"{section.name} {pos}/{total}",
+                    )
             except Exception as exc:
                 raise RuntimeError(
                     f"Error desensamblando la sección {section.name} en {section.start:#x}: {exc}"

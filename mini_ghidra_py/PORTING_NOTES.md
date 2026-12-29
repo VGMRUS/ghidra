@@ -3239,3 +3239,18 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
 (lanes de 16b, tres fases, CONCAT24 de upstream) y `arrmax`
 (variables 128b como arrays `undefined1 [16]`, blend y
 `NEON_ext`). Suite en baseline: 23/658/288.
+
+## Inc.55 — informes de progreso porcentual para procesos largos
+
+- Nuevo `minighidra/progress.py`: `ProgressTracker` (fases ponderadas,
+  porcentaje monótono 0..100 con emisión por cambio de entero e
+  intervalo mínimo), `StderrProgress` (barra `\r` en tty, líneas por
+  hito fuera de tty) e `iter_progress` para bucles propios largos.
+- `Analyzer(..., progress=None|callback|tracker)`: en x86 se declaran
+  índices/desensamblado (sub-progreso por bytes)/resincronización/
+  cadenas/semillas/funciones/patrones/tablas/punto fijo; en ARM,
+  desensamblado (bytes)/tablas de salto/semillas/prólogos/funciones.
+  Sin callback el coste es nulo y el comportamiento, idéntico.
+- CLI: `--progress` muestra la barra en stderr durante el análisis.
+- Tests: `tests/test_progress.py` (9). Suite: 23 failed (baseline),
+  667 passed. Censo ARM intacto: 47/47.

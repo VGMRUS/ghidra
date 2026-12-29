@@ -13,6 +13,7 @@ from typing import Optional
 from .analysis import Analyzer
 from .image import BinaryImage, LoadError
 from .project import ProjectState
+from .progress import StderrProgress
 
 HELP_TEXT = """Comandos disponibles:
   info                              resumen del binario y del análisis
@@ -62,11 +63,14 @@ class Console:
         project_path: Path,
         *,
         analysis_ranges: list[tuple[int, int]] | None = None,
+        progress=None,
     ) -> None:
         self.image = image
         self.state = state
         self.project_path = project_path
-        self.analyzer = Analyzer(image, state, analysis_ranges=analysis_ranges)
+        self.analyzer = Analyzer(
+            image, state, analysis_ranges=analysis_ranges, progress=progress
+        )
 
     def execute(self, line: str) -> bool:
         """Run one command. Return False when the console should exit."""
@@ -1104,6 +1108,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="ejecuta un comando y termina; sin esta opción abre la consola",
     )
     parser.add_argument(
+        "--progress",
+        action="store_true",
+        help="muestra el porcentaje de avance del análisis en stderr",
+    )
+    parser.add_argument(
         "--gui", action="store_true", help="abre la interfaz gráfica Tkinter"
     )
     return parser
@@ -1131,7 +1140,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             state = ProjectState()
         console = Console(
-            image, state, project_path, analysis_ranges=args.analysis_ranges
+            image,
+            state,
+            project_path,
+            analysis_ranges=args.analysis_ranges,
+            progress=StderrProgress() if args.progress else None,
         )
     except (LoadError, ValueError, RuntimeError) as exc:
         print(f"minighidra: error: {exc}", file=sys.stderr)

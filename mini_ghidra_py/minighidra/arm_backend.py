@@ -30,6 +30,28 @@ from capstone import (
 from capstone.arm import ARM_OP_IMM, ARM_OP_MEM
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM
 
+#: Pesos de las fases del análisis ARM/AArch64 para el progreso.
+_ARM_ANALYSIS_PHASES = {
+    "índices": 1.0,
+    "desensamblado": 55.0,
+    "tablas de salto": 8.0,
+    "semillas": 6.0,
+    "prólogos y patrones": 10.0,
+    "funciones": 20.0,
+}
+
+
+def _progress_of(analyzer):
+    """Tracker de progreso del analyzer (mudo si no se configuró)."""
+    tracker = getattr(analyzer, "_progress", None)
+    if tracker is None:
+        from .progress import ProgressTracker
+
+        tracker = ProgressTracker()
+        analyzer._progress = tracker
+    return tracker
+
+
 from .model import (
     ARMLandingPad,
     ARMUnwindInfo,
@@ -83,6 +105,9 @@ def initialize_arm_analyzer(analyzer, noreturn_evidence_threshold: int = 3) -> N
     analyzer._imports_by_address = defaultdict(list)
     analyzer._import_name_by_address = {}
     analyzer._name_by_address = {}
+    _tracker = _progress_of(analyzer)
+    _tracker.declare(_ARM_ANALYSIS_PHASES)
+    _tracker.begin("índices")
     analyzer._index_names()
 
     is_arm32 = image.bits == 32
@@ -107,13 +132,16 @@ def initialize_arm_analyzer(analyzer, noreturn_evidence_threshold: int = 3) -> N
             disassembler.detail = True
             disassembler.skipdata = True
 
+    _tracker.begin("desensamblado")
     _disassemble(analyzer)
+    _tracker.begin("tablas de salto")
     if is_arm32:
         _recover_arm32_jump_tables(analyzer)
         _recover_arm32_pc_literal_branches(analyzer)
     else:
         _recover_aarch64_jump_tables(analyzer)
     _recover_arm_register_branches(analyzer)
+    _tracker.begin("semillas")
     analyzer.instruction_addresses = sorted(analyzer.instructions)
     _find_seeds(analyzer)
     _discover_thumb_switch_helpers(analyzer)
@@ -124,9 +152,11 @@ def initialize_arm_analyzer(analyzer, noreturn_evidence_threshold: int = 3) -> N
         _recover_switch8_callfixups(analyzer)
         analyzer.instruction_addresses = sorted(analyzer.instructions)
     _promote_arm_tail_branch_targets(analyzer)
+    _tracker.begin("prólogos y patrones")
     _discover_arm_prologues(analyzer)
     _discover_pointer_function_starts(analyzer)
     _discover_arm_exidx_functions(analyzer)
+    _tracker.begin("funciones")
     _recover_functions(analyzer)
     # FunctionStartPatterns de Ghidra: la tabla completa portada también se
     # aplica en ARM/AArch64 (ARM_BE/LE_patterns.xml, AARCH64_LE_patterns.xml).
@@ -141,6 +171,7 @@ def initialize_arm_analyzer(analyzer, noreturn_evidence_threshold: int = 3) -> N
     analyzer.resynced_flow_boundaries = 0
     analyzer.noreturn_catalog = None
     analyzer._catalog_noreturns = set()
+    _tracker.finish()
 
 
 def _thumb_ranges(image) -> list[tuple[int, bool | None]]:
@@ -196,6 +227,21 @@ def _normalize_analysis_ranges(image, ranges):
 
 
 def _disassemble(analyzer) -> None:
+    _tracker = _progress_of(analyzer)
+    _requested = analyzer._active_analysis_ranges
+    _total_bytes = 0
+    for _section in analyzer.image.executable_sections:
+        _ss = _section.start
+        _se = _ss + len(_section.data)
+        if _requested is None:
+            _total_bytes += len(_section.data)
+        else:
+            _total_bytes += sum(
+                min(_se, end) - max(_ss, start)
+                for start, end in _requested
+                if start < _se and _ss < end
+            )
+    _done_bytes = 0
     for section in analyzer.image.executable_sections:
         section_start = section.start
         section_end = section.start + len(section.data)
@@ -215,6 +261,8 @@ def _disassemble(analyzer) -> None:
             for start, end in ranges:
                 data = section.data[start - section_start : end - section_start]
                 _decode_range(analyzer, data, start, start, end, False)
+                _done_bytes += len(data)
+                _tracker.advance(_done_bytes, _total_bytes, section.name)
             continue
         # Mapping symbols in ELF specify ARM ($a), Thumb ($t), and data ($d)
         # ranges. Carry the last mode hint into a requested window that begins
@@ -246,6 +294,8 @@ def _disassemble(analyzer) -> None:
                 data = section.data[start - section_start : end - section_start]
                 if data:
                     _decode_range(analyzer, data, start, start, end, thumb)
+                    _done_bytes += len(data)
+                    _tracker.advance(_done_bytes, _total_bytes, section.name)
 
 
 def _recover_arm32_jump_tables(analyzer) -> None:
