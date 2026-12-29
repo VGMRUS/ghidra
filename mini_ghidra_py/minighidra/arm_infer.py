@@ -4780,6 +4780,72 @@ def _infer_return_type(
                 # (bool, puntero, solo-almacenado, phi-const) que
                 # tambien aplican en ARM32 (glob_inc: `void`).
                 if not primary.startswith("r"):
+                    # Par ancho real (struct devuelta en x0:x1):
+                    # ambos registros definidos en TODOS los sitios
+                    # con valores reales (raiz no call_return/input;
+                    # la x1 tras un CALL es basura call_return del
+                    # snapshot y no cuenta: call_ext/call_fp).  En
+                    # mkpair -O0 ambas mitades son recargas de slots
+                    # adyacentes del struct local y Ghidra tipa la
+                    # salida compuesta `undefined1 [16]`.
+                    def _root_opcode(_vid):
+                        # Opcode del valor raiz tras los slices del
+                        # snapshot (None si la raiz no es operacion).
+                        _v = ssa.value(_vid)
+                        _seen_r = set()
+                        while (
+                            _v is not None
+                            and _v.source is not None
+                            and _v.identifier not in _seen_r
+                        ):
+                            _seen_r.add(_v.identifier)
+                            _v = ssa.value(_v.source)
+                        if _v is None or _v.kind != "operation":
+                            return None
+                        _node_r = defs_by_output.get(_v.identifier)
+                        return _node_r.opcode if _node_r is not None else None
+
+                    _sec_family = _family_of(secondary)
+                    _prim_family = _family_of(primary)
+                    _pair_real = state_of(_sec_family) == "all" and bool(
+                        ssa.return_sites
+                    )
+                    if _pair_real:
+                        # Solo el patron struct-en-slots recargada en
+                        # ambos registros (mkpair -O0: dos `ldr` de
+                        # slots adyacentes): un contador phi en x0 con
+                        # el parametro x1 todavia vivo en el snapshot
+                        # NO es un par (fixture de bucle: devuelve int).
+                        for _site in ssa.return_sites:
+                            _vals = {}
+                            for _fam, _opnd in _site.register_values:
+                                _vals.setdefault(_fam, []).extend(_opnd.values)
+                            _sec_vals = _vals.get(_sec_family, [])
+                            _prim_vals = _vals.get(_prim_family, [])
+                            if (
+                                not _sec_vals
+                                or not _prim_vals
+                                or not any(
+                                    _root_opcode(_vid) == "LOAD"
+                                    for _vid in _sec_vals
+                                )
+                                or not any(
+                                    _root_opcode(_vid) == "LOAD"
+                                    for _vid in _prim_vals
+                                )
+                            ):
+                                _pair_real = False
+                                break
+                    if _pair_real:
+                        _total = family_widths.get(
+                            _family_of(primary), 0
+                        ) + family_widths.get(_sec_family, 0)
+                        if _total > family_widths.get(_family_of(primary), 0):
+                            evidence.add(
+                                f"second-return-register-defined:{secondary}"
+                            )
+                            evidence.add("return-value-wide-pair")
+                            return f"undefined1 [{_total}]", confidence, evidence
                     evidence.add(f"second-return-register-defined:{secondary}")
                     confidence = min(confidence, 0.5)
                     evidence.add("wide-return-approximated")
