@@ -3438,9 +3438,8 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   LE conserva el veto uVar1=0); cast de extension win64 en el
   entrante del diamante (ulonglong, sin tocar or-trees de concat);
   BlockIf sobre cuerpo sin statements no se emite si el join ya
-  trae el pliegue textual : PE early_ret exacto.
+  trae el pliegue textual del diamante: PE early_ret exacto.
   PE 34/47; resto intacto; tests 680/23.
-  Pendiente loadfields PE: subscript con paréntesis corrupto
-  () y casts  en
-  vez de  / : ruta ptradd de
-  printdoc/printc en win64 (el arbol SSA es sano, probe76).
+  Pendiente loadfields PE: subscript con parentesis corrupto y
+  casts de extension en vez de subindices tipados: ruta ptradd
+  de printdoc/printc en win64 (el arbol SSA es sano, probe76).
