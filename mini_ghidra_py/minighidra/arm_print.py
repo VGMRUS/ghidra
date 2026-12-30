@@ -5419,11 +5419,15 @@ class ArmArtifactsBuilder:
                 names = set()
                 _ok = True
                 for vid in incoming[entry_idx]:
-                    value = self.ssa.value(vid)
-                    if value is None or value.kind != "input":
+                    # Slices/COPYs del input del parametro: seguir
+                    # la cadena (`_flow_param_name`) en vez de exigir
+                    # bytes `input` puros (strchr2/popcnt: el entrante
+                    # de entrada es slice de un COPY `mov`).
+                    _nm = self._flow_param_name(vid, {})
+                    if _nm is None:
                         _ok = False
                         break
-                    names.add(self.renderer.name_of(vid))
+                    names.add(_nm)
                 if _ok and len(names) == 1:
                     only = next(iter(names))
                     if only in param_names:
@@ -13027,10 +13031,13 @@ class ArmArtifactsBuilder:
                 return None
             names = set()
             for vid in ids:
-                value = self.ssa.value(vid)
-                if value is None or value.kind != "input":
+                # Los bytes entrantes llegan como slices/COPYs del
+                # input del parametro (`mov` de prologo, snapshots):
+                # `_flow_param_name` los sigue hasta el parametro.
+                nm = self._flow_param_name(vid, {})
+                if nm is None:
                     return None
-                names.add(self.renderer.name_of(vid))
+                names.add(nm)
             if len(names) == 1:
                 only = next(iter(names))
                 if only in param_names:
@@ -15826,6 +15833,15 @@ class ArmArtifactsBuilder:
             if fold_removed is not None
             else getattr(self.engine, "_block_lines", statements_by_block)
         )
+        _sweep_dicts = []
+        for _d in (
+            final_statements,
+            getattr(self.engine, "_block_lines", None),
+            statements_by_block,
+        ):
+            if _d is not None and all(_d is not _x for _x in _sweep_dicts):
+                _sweep_dicts.append(_d)
+        self._sweep_dead_assignments(_sweep_dicts, body, final_statements)
         statement_texts = [
             record.text for records in final_statements.values() for record in records
         ]
@@ -16906,6 +16922,140 @@ class ArmArtifactsBuilder:
                 if _o != t_out
             ]
             self._alias[self.renderer.name_of(t_out)] = self.renderer.name_of(best.output_value)
+
+    def _sweep_dead_assignments(self, dicts, body, authoritative) -> None:
+        """Barrido de asignaciones muertas (espejo de `ActionDeadCode`).
+
+        Elimina lineas ``NAME = RHS;`` cuyo NAME no aparece en ningun
+        otro texto (records + terminadores + arboles de condicion) y
+        cuyo RHS no tiene llamadas.  Corta las asignaciones phi de
+        flags de bucle que la condicion renderiza por colapso
+        (`cVar3 = cVar6;` en popcnt no tiene lector impreso: la
+        condicion es `while (uVar2 != 0)`).  Los parametros y slots de
+        stack quedan protegidos (su vivacidad la deciden otros pases).
+        """
+        import re as _re
+
+        params = {p.name for p in self.signature.parameters}
+        sweepable = set()
+        for _v in (getattr(self, "_local_display", {}) or {}).values():
+            sweepable.add(str(_v))
+        for _g in tuple(getattr(self, "_phi_groups", ()) or ()) + tuple(
+            getattr(self, "_call_groups", ()) or ()
+        ):
+            if _g.get("name"):
+                sweepable.add(str(_g["name"]))
+
+        def _protected(name: str) -> bool:
+            return (
+                name in params
+                or name.startswith(
+                    ("local_", "in_stack_", "unaff_", "in_", "entry_")
+                )
+            )
+
+        extra_used: set[str] = set()
+
+        def _walk_expr(node) -> None:
+            if node is None:
+                return
+            if getattr(node, "kind", None) == "var":
+                extra_used.add(str(node.value))
+            for _a in getattr(node, "args", None) or ():
+                _walk_expr(_a)
+
+        for _term in (getattr(self.engine, "_terminators", {}) or {}).values():
+            for _attr in ("condition", "switch_value", "indirect"):
+                _walk_expr(getattr(_term, _attr, None))
+
+        _assign_re = _re.compile(
+            r"^\s*(?:/\*\s*0x[0-9a-fA-F]+\s*\*/\s*)?"
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);\s*$"
+        )
+        _call_re = _re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+        _casts = {
+            "int", "uint", "char", "byte", "uchar", "short", "ushort",
+            "bool", "long", "ulong", "longlong", "ulonglong", "float",
+            "double", "void", "code", "signed", "unsigned",
+        }
+
+        def _has_call(rhs: str) -> bool:
+            for _m in _call_re.finditer(rhs):
+                _nm = _m.group(1).lower()
+                if _nm in _casts or _nm.startswith("undefined"):
+                    continue
+                return True
+            if _re.search(r"\)\s*\(", rhs) and not _re.match(
+                r"\((?:[A-Za-z_][\w ]*\*?\s*)\)\s*\(", rhs.lstrip()
+            ):
+                return True
+            return False
+
+        def _all_texts() -> list[str]:
+            out: list[str] = []
+            for _records in (authoritative or {}).values():
+                for _rec in _records or ():
+                    out.append(_rec.text)
+            for _term in (getattr(self.engine, "_terminators", {}) or {}).values():
+                out.extend(getattr(_term, "text", ()) or ())
+            return out
+
+        _token_re = _re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+        removed_texts: set[str] = set()
+        _changed = True
+        while _changed:
+            _changed = False
+            # Lecturas = apariciones fuera del LHS de una asignacion
+            # (`NAME =` inicial).  Un nombre sin lecturas nunca llega
+            # a un valor impreso: flags phi referencias mutuas entre
+            # si (`cVar3 = cVar9`) caen por fixpoint.
+            _reads: dict[str, int] = {}
+            for _t in _all_texts():
+                if _t in removed_texts:
+                    continue
+                _m0 = _assign_re.match(_t)
+                _body = _m0.group(2) if _m0 is not None else _t
+                for _tok in _token_re.findall(_body):
+                    _reads[_tok] = _reads.get(_tok, 0) + 1
+            for _records in (authoritative or {}).values():
+                for _rec in _records or ():
+                    if _rec.text in removed_texts:
+                        continue
+                    _m = _assign_re.match(_rec.text)
+                    if _m is None:
+                        continue
+                    _name, _rhs = _m.group(1), _m.group(2)
+                    if (
+                        _name not in sweepable
+                        or _protected(_name)
+                        or _name in extra_used
+                        or _reads.get(_name, 0) > 0
+                        or "=" in _rhs.split("(")[0]
+                        or _has_call(_rhs)
+                    ):
+                        continue
+                    removed_texts.add(_rec.text)
+                    _changed = True
+        if not removed_texts:
+            return
+        for _d in dicts:
+            if not _d:
+                continue
+            for _start in list(_d.keys()):
+                _recs = _d[_start]
+                _kept = tuple(
+                    _r for _r in _recs if _r.text not in removed_texts
+                )
+                if len(_kept) != len(_recs):
+                    _d[_start] = _kept
+        _still = set(removed_texts)
+        _new_body = []
+        for _line in body:
+            if _line in _still:
+                _still.discard(_line)
+                continue
+            _new_body.append(_line)
+        body[:] = _new_body
 
     def _local_declarations(self, texts: list[str]) -> list[tuple[str, str]]:
         import re as _re
