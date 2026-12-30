@@ -1167,6 +1167,7 @@ class ArmArtifactsBuilder:
         self._collect_u16_split()
         self._collect_vec128()
         self._rename_phi_groups()
+        self._materialize_multiuse_subadd()
         self._collect_cover_explicit_values()
         self._cover_redefine_explicit()
         self._collect_tower_temps()
@@ -17791,6 +17792,102 @@ class ArmArtifactsBuilder:
                 (_o, _p)
                 for (_o, _p) in getattr(self, "_implied_candidates", [])
                 if _o not in self._materialized_conds
+            ]
+
+    def _subadd_is_param_writeback(self, out: int) -> bool:
+        """True si la salida del SUB/ADD alcanza (via COPY/slices) un
+        snapshot en el registro de un parametro: el resultado es la
+        nueva version del parametro en Ghidra (signum `subs x0,x0,#0`,
+        absdiff LE `sub x0,x0,x1`), no un temporal propio.  En
+        absdiff PE el destino es un registro nuevo sin snapshot."""
+        from .arm_infer import _value_users
+        from .ssa import SSAOperation
+
+        param_regs = set()
+        for _p in getattr(self.signature, "parameters", ()) or ():
+            _locs = getattr(_p, "locations", None) or ()
+            if _locs:
+                param_regs.add(_locs[0].register)
+        if not param_regs:
+            return False
+        users = _value_users(self.ssa)
+        byte_register = getattr(self.renderer, "byte_register", {})
+        slice_children = self._slice_children_map()
+        stack = [out]
+        seen: set[int] = set()
+        while stack:
+            vid = stack.pop()
+            if vid in seen:
+                continue
+            seen.add(vid)
+            stack.extend(slice_children.get(vid, ()))
+            for user in users.get(vid, ()) or ():
+                if not isinstance(user, SSAOperation) or user.opcode != "COPY":
+                    continue
+                if user.output_value is None:
+                    continue
+                _parts = user.output_parts or (user.output_value,)
+                _ost = None
+                for _pv in _parts:
+                    _val = self.ssa.value(_pv)
+                    _ost = getattr(_val, "storage", None) if _val else None
+                    if _ost is not None:
+                        break
+                if _ost is not None and _ost.space == "register":
+                    _reg = byte_register.get(_ost.offset, (None,))[0]
+                    if _reg in param_regs:
+                        return True
+                stack.append(user.output_value)
+        return False
+
+    def _materialize_multiuse_subadd(self) -> None:
+        """INT_SUB implicito (arm64_win) con >=2 usuarios semanticos,
+        al menos uno de datos, y sin flujo de parametro: explicito
+        (espejo de `_materialize_multiuse_mults` para INT_MULT).
+
+        El SUB de absdiff (PE) alimenta el SLESS de la condicion y el
+        ZEXT del 2COMP: `iVar2 = param_1 - param_2;` materializado y
+        usos por nombre.  Fuera quedan: los writebacks de parametro
+        (snapshot COPY al registro del parametro), los SUB que solo
+        alimentan compares (signum: SLESS+EQUAL de los movcc), los
+        ADD (divconst PE perderia su fold a `/ 7`), y el resto de
+        convenciones (absdiff LE coalesce con param_1 via su COPY de
+        snapshot).  Va tras `_rename_phi_groups`."""
+        if self._cc_name() != "arm64_win":
+            return
+        _CMP_OPS = {
+            "INT_LESS", "INT_SLESS", "INT_GREAT", "INT_SGREAT",
+            "INT_LESSEQUAL", "INT_SLESSEQUAL", "INT_GREATER", "INT_SGREATER",
+            "INT_EQUAL", "INT_NOTEQUAL",
+        }
+        dropped: set[int] = set()
+        for out, op in list(self._defs.items()):
+            if op.opcode != "INT_SUB" or out not in self._implied:
+                continue
+            if self._subadd_is_param_writeback(out):
+                continue
+            _sem_users = [
+                user
+                for _opc, user in self._semantic_user_ops(out)
+                if user is not None
+            ]
+            if len({user.index for user in _sem_users}) < 2:
+                continue
+            # Al menos un usuario de datos (no compare): el SUB de
+            # signum solo alimenta compares (SLESS+EQUAL de los movcc)
+            # y es writeback del parametro; el de absdiff alimenta el
+            # 2COMP ademas de la condicion.
+            if not any(
+                _opc not in _CMP_OPS for _opc, _u in self._semantic_user_ops(out)
+            ):
+                continue
+            self._implied.discard(out)
+            dropped.add(out)
+        if dropped:
+            self._implied_candidates = [
+                (_o, _p)
+                for (_o, _p) in getattr(self, "_implied_candidates", [])
+                if _o not in dropped
             ]
 
     def _materialize_multiuse_mults(self, candidates) -> None:
