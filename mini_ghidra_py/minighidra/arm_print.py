@@ -17028,6 +17028,74 @@ class ArmArtifactsBuilder:
                 if _pointee is not None:
                     return _pointee
             signed = self._producer_signedness(vid)
+            if (
+                signed is False
+                and width == 64
+                and operation is not None
+                and operation.opcode == "INT_MULT"
+            ):
+                # El mul de 64 bits de __aeabi_ldivmod declara
+                # `longlong`: su mitad alta alimenta la suma del
+                # resto, con parametro con signo en la misma suma
+                # (directo o dentro de un INT_MULT hermano, `mla`
+                # con param_4).  La propagacion de tipos de Ghidra
+                # fija el signo del varnode desde ese uso.
+                _targets = [vid]
+                _sc_map: dict = {}
+                try:
+                    _sc_map = self._slice_children_map()
+                    _targets.extend(_sc_map.get(vid, ()))
+                except Exception:
+                    pass
+                _seen_c: set[int] = set()
+                _stack_c = [(t, 0) for t in _targets]
+                while _stack_c and signed is False:
+                    _cur, _depth = _stack_c.pop()
+                    if _cur in _seen_c:
+                        continue
+                    _seen_c.add(_cur)
+                    for _u in self._uses.get(_cur, ()):
+                        if _depth >= 3 or not hasattr(_u, "opcode"):
+                            continue
+                        if _u.opcode in {"INT_ADD", "INT_SUB", "INT_MULT"}:
+                            for _operand in _u.inputs or ():
+                                for _v in _operand.values or ():
+                                    if self._tree_root2(_v) == vid:
+                                        continue
+                                    if self._value_is_signed_param(_v):
+                                        signed = True
+                                        break
+                                    _d2 = self._defs.get(
+                                        self._tree_root2(_v)
+                                    )
+                                    if (
+                                        _d2 is not None
+                                        and _d2.opcode == "INT_MULT"
+                                    ):
+                                        for _op2 in _d2.inputs or ():
+                                            for _v2 in (
+                                                _op2.values or ()
+                                            ):
+                                                if (
+                                                    self._value_is_signed_param(
+                                                        _v2
+                                                    )
+                                                ):
+                                                    signed = True
+                                                    break
+                                            if signed is not False:
+                                                break
+                                if signed is not False:
+                                    break
+                        if (
+                            signed is False
+                            and _u.opcode
+                            in {"SUBPIECE", "COPY", "INT_ADD", "INT_SUB", "INT_MULT"}
+                            and _u.output_value is not None
+                        ):
+                            _stack_c.append((_u.output_value, _depth + 1))
+                            for _child in _sc_map.get(_u.output_value, ()):
+                                _stack_c.append((_child, _depth + 1))
         if signed is None:
             ret = self.signature.return_type or ""
             if ret.startswith("undefined"):
