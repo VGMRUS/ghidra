@@ -5578,6 +5578,33 @@ class ArmArtifactsBuilder:
                 )
         return name
 
+    def _call_group_declared_width(self, group: dict) -> int:
+        """Ancho con el que Ghidra declara el resultado de una llamada:
+        el ancho realmente consumido por los usos (PE call_ext: solo
+        se consumen los 4 bytes bajos -> `int iVar1`; LE: el ADD y el
+        retorno consumen 8 -> `long lVar1`). Sin usos, el tamano del
+        grupo."""
+        cached = group.get("decl_width")
+        if cached is not None:
+            return cached
+        widths: list[int] = []
+        slice_children = self._slice_children_map()
+        stack = list(group["bytes"])
+        seen: set[int] = set()
+        while stack:
+            vid = stack.pop()
+            if vid in seen:
+                continue
+            seen.add(vid)
+            for user in self._uses.get(vid, ()) or ():
+                for operand in user.inputs or ():
+                    if vid in (operand.values or ()) and operand.size_bits:
+                        widths.append(operand.size_bits)
+            stack.extend(slice_children.get(vid, ()))
+        width = max(widths) if widths else group["size_bits"]
+        group["decl_width"] = width
+        return width
+
     def _local_width_for_name(self, name: str) -> int:
         group = next(
             (
@@ -5588,6 +5615,8 @@ class ArmArtifactsBuilder:
             None,
         )
         if group is not None:
+            if not group.get("incoming"):
+                return self._call_group_declared_width(group)
             return group["size_bits"]
         vid = int(name[1:])
         value = self.ssa.value(vid)
@@ -6542,7 +6571,12 @@ class ArmArtifactsBuilder:
             mems = supers[root_id]
             rep = min(mems, key=_first_byte)
             display = self._assign_local_display(
-                rep["internal_name"], rep["size_bits"]
+                rep["internal_name"],
+                (
+                    self._call_group_declared_width(rep)
+                    if not rep.get("incoming")
+                    else rep["size_bits"]
+                ),
             )
             for m in mems:
                 m["name"] = display
@@ -6556,7 +6590,12 @@ class ArmArtifactsBuilder:
                 # de _local_display previo (el plan de bucle fija el
                 # nombre del parámetro sobre group["name"]).
                 group["name"] = self._assign_local_display(
-                    group["internal_name"], group["size_bits"]
+                    group["internal_name"],
+                    (
+                        self._call_group_declared_width(group)
+                        if not group.get("incoming")
+                        else group["size_bits"]
+                    ),
                 )
         # Alias de lecturas de varnodes AND fusionados por
         # mergeType (`param_3 & 0x...e0` leido como `uVar1` en
@@ -8220,7 +8259,7 @@ class ArmArtifactsBuilder:
     def _append_statement(self, block_lines: list, address: int, text: str) -> None:
         block_lines.append(f"/* {address:#x} */ {text}")
 
-    def _call_slot_defined(self, value_ids) -> bool:
+    def _call_slot_defined(self, value_ids, direct: bool = False, slot_name: str = "") -> bool:
         """True si el varnode actual del slot esta escrito en el caller.
 
         Verdad Ghidra 12.2: en `call_ext` se imprime `ext_fn()` sin
@@ -8245,6 +8284,15 @@ class ArmArtifactsBuilder:
                 or root_id in self._call_group_of_byte
             ):
                 return True
+            # El parametro propio de la funcion ocupando SU slot en un
+            # CALL directo SI es argumento (PE call_ext:
+            # `ext_fn(param_1)`; el snapshot de entrada no escrito
+            # sigue fuera, ARM32/LE `ext_fn()`; en CALLIND el slot
+            # x1=param_2 de call_fp no cuenta).
+            if direct:
+                _root_name = self.renderer.name_of(root_id)
+                if _root_name.startswith("param_") and _root_name == slot_name:
+                    return True
             if self.ssa.value(root_id).kind not in {"input", "memory_input"}:
                 return True
         return False
@@ -8316,7 +8364,11 @@ class ArmArtifactsBuilder:
         for _name, value_ids in getattr(operation, "call_argument_values", ()) or ():
             if (
                 value_ids
-                and self._call_slot_defined(value_ids)
+                and self._call_slot_defined(
+                    value_ids,
+                    direct=operation.opcode == "CALL",
+                    slot_name=_name,
+                )
                 and not all(
                     self._tree_root2(_v) in _target_roots for _v in value_ids
                 )
@@ -17977,7 +18029,8 @@ class ArmArtifactsBuilder:
         for group in self._call_groups:
             if group["name"] in used and group["name"] not in declared:
                 widths[group["name"]] = max(
-                    widths.get(group["name"], 0), group["size_bits"]
+                    widths.get(group["name"], 0),
+                    self._call_group_declared_width(group),
                 )
         for value in self.ssa.values:
             name = self._resolve_alias(self.renderer.name_of(value.identifier))
