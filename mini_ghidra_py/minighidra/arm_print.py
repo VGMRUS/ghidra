@@ -15369,6 +15369,12 @@ class ArmArtifactsBuilder:
         def _is_flag_def(_vid, _depth=0):
             if _depth > 6:
                 return False
+            _val_f = self.ssa.value(_vid)
+            if _val_f is not None and _val_f.kind == "phi":
+                _inc_f = [v for _b, v in (_val_f.incoming or ()) if v is not None]
+                return bool(_inc_f) and all(
+                    _is_flag_def(_v, _depth + 1) for _v in _inc_f
+                )
             _d = self._defs.get(_vid)
             if _d is None:
                 return False
@@ -15384,6 +15390,22 @@ class ArmArtifactsBuilder:
                 _srcs = _d.inputs[0].values or ()
                 return len(_srcs) == 1 and _is_flag_def(_srcs[0], _depth + 1)
             return False
+
+        def _run_is_flag(_run):
+            if not _run:
+                return False
+            for _ev in _run:
+                _w = _ev
+                _seenw = set()
+                while _w not in _seenw:
+                    _seenw.add(_w)
+                    _vv = self.ssa.value(_w)
+                    if _vv is None or _vv.kind != "slice" or _vv.source is None:
+                        break
+                    _w = _vv.source
+                if not _is_flag_def(_w):
+                    return False
+            return True
 
         for _entry_plan in loop_plan.get("groups", {}).values():
             _entry_blk = self.ssa.block_by_id.get(_entry_plan.get("entry"))
@@ -15629,6 +15651,10 @@ class ArmArtifactsBuilder:
                         continue
                     if id(group) in getattr(
                         self, "_suppressed_phi_groups", {}
+                    ):
+                        continue
+                    if _run_is_flag(
+                        [v for run in group["incoming"] for v in run]
                     ):
                         continue
                     rendered_list = [
@@ -15918,6 +15944,11 @@ class ArmArtifactsBuilder:
                         else:
                             _entry_lines_here.sort(key=_entry_root_key)
             for entry in _entry_lines_here:
+                # Grupo NZCV (bytes de flags entrando al bucle): sin
+                # linea init (`cVar7 = 5 <= param_2;` seria espuria;
+                # solo la condicion del guard consume el valor).
+                if _run_is_flag(entry.get("entry_run") or ()):
+                    continue
                 _vplans = getattr(self, "_vec128_plans", None) or []
                 _vgrp = entry.get("group") if isinstance(entry, dict) else None
                 if _vplans and _vgrp is not None and entry.get("kind") == "group":
@@ -16035,6 +16066,8 @@ class ArmArtifactsBuilder:
             back_assignments = []
             for entry in loop_plan["order"]:
                 if entry["back"] in block_ids_here:
+                    if _run_is_flag(entry.get("back_run") or ()):
+                        continue
                     _saved_disp = (
                         self._local_counter,
                         dict(self._local_display),
