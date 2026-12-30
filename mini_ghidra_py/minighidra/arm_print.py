@@ -6892,11 +6892,51 @@ class ArmArtifactsBuilder:
             name = names.pop()
             if offsets[0] == span_start and run_bits >= span_bits:
                 return _Expr("var", name, (), span_bits)
+            _dname = self._d64_name_for_input_run(ids, offsets, name)
+            if _dname is not None:
+                return _Expr("var", _dname, (), run_bits)
             base = _Expr("var", name, (), span_bits)
             return _extract(base, (offsets[0] - span_start) * 8, run_bits)
         if span[1] != len(offsets):
             return None
         return _Expr("var", names.pop(), (), self.ssa.value(ids[0]).size_bits * len(ids))
+
+    def _d64_name_for_input_run(self, ids, offsets, fallback_name):
+        """Nombre `in_d0`/`in_d1` para una corrida input AAPCS64 completa.
+
+        Ghidra nombra los dobles de entrada por lane (d0/d1), no por el
+        registro q0 compartido: dos corridas de 8 bytes sobre q0 son
+        in_d0+in_d1.  Una corrida de 16 bytes (un q entero) conserva
+        `q0_in`; otros anchos tampoco cambian.
+        """
+        if not fallback_name.endswith("_in"):
+            # Corridas nombradas por parametro (`param_1` double en d0):
+            # el nombre del parametro manda, no la lane.
+            return None
+        if len(offsets) != 8:
+            return None
+        runs = []
+        for value_id in ids:
+            value = self.ssa.value(value_id)
+            runs.append(value.size_bits or 8)
+        if any(size != 8 for size in runs):
+            return None
+        base = offsets[0]
+        registers = getattr(self.renderer, "registers", {}) or {}
+        for lane in range(2):
+            span = registers.get(f"d{lane}")
+            if (
+                span is not None
+                and span.offset == base
+                and span.size == 8
+            ):
+                name = f"in_d{lane}"
+                decls = getattr(self, "_entry_double_decls", None)
+                if decls is None:
+                    decls = self._entry_double_decls = {}
+                decls[name] = "double"
+                return name
+        return None
 
     def _semantic_user_ops(self, value_id: int) -> list:
         """Usos reales del valor siguiendo cadenas COPY/slice (el loneDescend
@@ -13100,6 +13140,44 @@ class ArmArtifactsBuilder:
             _name, operand = site.register_values[0]
             ret_width = self.bits
             ret_type = self.signature.return_type
+            _sub84_wrap = False
+            if ret_type not in {"float", "double"} and operand.values:
+                # `__aeabi_dadd` y familia: firma `undefined4` pero el
+                # valor devuelto es el doble de la lane baja de arm_vec0
+                # (r0 intacto); Ghidra lo imprime `SUB84(expr,0)`.
+                _vec_operand = None
+                for _fam_name, _fam_operand in site.register_values:
+                    if _fam_name == "arm_vec0":
+                        _vec_operand = _fam_operand
+                        break
+                _first_val = self.ssa.value(operand.values[0])
+                if (
+                    _vec_operand is not None
+                    and _vec_operand.values
+                    and _first_val is not None
+                    and _first_val.kind == "input"
+                ):
+                    _whole = self.ssa.value(_vec_operand.values[0])
+                    _seen_w = set()
+                    while (
+                        _whole is not None
+                        and _whole.kind == "slice"
+                        and _whole.source not in _seen_w
+                    ):
+                        _seen_w.add(_whole.source)
+                        _whole = self.ssa.value(_whole.source)
+                    _root_op = (
+                        self._defs.get(_whole.identifier)
+                        if _whole is not None
+                        else None
+                    )
+                    if (
+                        _root_op is not None
+                        and _root_op.opcode.startswith("FLOAT_")
+                    ):
+                        operand = _vec_operand
+                        ret_width = 64
+                        _sub84_wrap = True
             if ret_type in {"float", "double"}:
                 # El valor devuelto vive en el snapshot del primer
                 # registro vectorial (v0/s0/d0 -> arm_vec0), no en x0:
@@ -13120,6 +13198,12 @@ class ArmArtifactsBuilder:
                     operand = _dc_replace(
                         operand, values=operand.values[:keep], size_bits=ret_width
                     )
+            if _sub84_wrap and len(operand.values) > 8:
+                from dataclasses import replace as _dc_replace2
+
+                operand = _dc_replace2(
+                    operand, values=operand.values[:8], size_bits=64
+                )
             if ret_type.startswith(("uint", "int")) and ret_type.endswith("_t"):
                 digits = ret_type[4:-2] if ret_type.startswith("uint") else ret_type[3:-2]
                 try:
@@ -13163,7 +13247,10 @@ class ArmArtifactsBuilder:
                     and getattr(_inner, "value", None) == 0
                 ):
                     return f"return ({ret_type})0x0;"
-            return f"return {self._render_expr(expression)};"
+            _ret_text = self._render_expr(expression)
+            if _sub84_wrap:
+                _ret_text = f"SUB84({_ret_text},0)"
+            return f"return {_ret_text};"
         return "return;"
 
     # -- body assembly ---------------------------------------------------
@@ -17557,6 +17644,9 @@ class ArmArtifactsBuilder:
             return (1, 0, item[0])
 
         for _pname, _ptype in getattr(self, "_pair_return_decls", {}).items():
+            if _pname in used and _pname not in declared:
+                declarations.append((_pname, _ptype))
+        for _pname, _ptype in getattr(self, "_entry_double_decls", {}).items():
             if _pname in used and _pname not in declared:
                 declarations.append((_pname, _ptype))
         declarations.sort(key=_decl_sort_key)

@@ -634,6 +634,7 @@ class SemanticDecompiler:
         "imul": "*",
         "udiv": "/",
         "sdiv": "/",
+        "fdiv": "/",
         "urem": "%",
         "srem": "%",
         "and": "&",
