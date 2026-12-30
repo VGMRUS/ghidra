@@ -7794,7 +7794,43 @@ class ArmArtifactsBuilder:
         if opcode in _UNARY_OPS and inputs:
             return _unary(_UNARY_OPS[opcode], self._operand_expr(inputs[0], bits), bits)
         if opcode == "INT_ZEXT" and inputs:
-            return _zero_extend(self._operand_expr(inputs[0], 0), bits)
+            _ze_operand = self._operand_expr(inputs[0], 0)
+            # RuleSubZext (ruleaction.cc): `zext(sub(V, 0)) => V & mask`
+            # cuando la base tiene el ancho de la salida (`param_1 &
+            # 0xff` en bitmask Thumb; con anchos distintos se conserva
+            # la torre (uint)(ushort)(...) de u16sum).
+            _ze_def = None
+            if inputs[0].values:
+                _ze_root = inputs[0].values[0]
+                _ze_seen: set[int] = set()
+                while _ze_root not in _ze_seen:
+                    _ze_seen.add(_ze_root)
+                    _ze_val = self.ssa.value(_ze_root)
+                    if (
+                        _ze_val is None
+                        or _ze_val.kind != "slice"
+                        or _ze_val.source is None
+                    ):
+                        break
+                    _ze_root = _ze_val.source
+                _ze_def = self._defs.get(_ze_root)
+            if (
+                _ze_def is not None
+                and _ze_def.opcode == "SUBPIECE"
+                and len(_ze_def.inputs) >= 2
+                and getattr(_ze_def.inputs[1], "constant", None) == 0
+                and _ze_operand.kind == "trunc"
+                and _ze_operand.args
+                and (_ze_operand.args[0].bits or 0) == bits
+                and 0 < (_ze_operand.bits or 0) < bits
+            ):
+                return _binary(
+                    "and",
+                    _ze_operand.args[0],
+                    _const((1 << _ze_operand.bits) - 1, bits),
+                    bits,
+                )
+            return _zero_extend(_ze_operand, bits)
         if opcode == "INT_SEXT" and inputs:
             _sext_operand = self._operand_expr(inputs[0], 0)
             # `sext(trunc(sext(x)))` con el trunc al ancho de x es la
