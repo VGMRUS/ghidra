@@ -290,6 +290,7 @@ class PrintTerminator:
     tail_call: Optional[str] = None
     tail_call_address: Optional[int] = None
     tail_call_no_return: bool = False
+    tail_call_statement: bool = False
     return_value: Optional[PrintExpr] = None
     text: tuple[str, ...] = ()
 
@@ -864,6 +865,7 @@ class ExpressionConverter:
         catalog: dict[str, Any],
         undefined_loads: bool = False,
         stack_slots: Any = None,
+        big_endian: bool = False,
     ) -> None:
         self.resolver = resolver
         self.symbols = symbols
@@ -875,6 +877,7 @@ class ExpressionConverter:
         # no ``uint64_t``; y ``base_puntero + off`` multiplo del elemento
         # pasa a PTRADD (``param_1[1]``, opPtradd de printc.cc).
         self.undefined_loads = undefined_loads
+        self.big_endian = bool(big_endian)
         self._reverse: dict[int, str] = {}
         self._by_value: dict[Any, str] = {}
         for rendered, expr in catalog.items():
@@ -1093,6 +1096,11 @@ class ExpressionConverter:
             if not named:
                 return pointer, False
             if bits > elem * 8:
+                return rebuild(base, index_value), False
+            if getattr(self, "big_endian", False):
+                # BE: el load estrecho no se absorbe como subindice
+                # (`*(short *)(param_1 + 4)`, loadfields BE; en LE sale
+                # `(short)param_1[4]`).
                 return rebuild(base, index_value), False
             # Load mas estrecho que el elemento: subindice con cast de
             # valor (el caller envuelve el load en un trunc).
@@ -2194,6 +2202,7 @@ class DocumentBuilder:
                 "aarch64_be",
             },
             stack_slots=getattr(artifacts, "stack_slots", None),
+            big_endian=str(_arch).endswith("_be"),
         )
         self._op_time = 0
         self._statements: dict[int, list[PrintStatement]] = {}
@@ -2528,6 +2537,7 @@ class DocumentBuilder:
                 tail_call=record.tail_call,
                 tail_call_address=record.tail_call_address,
                 tail_call_no_return=record.tail_call_no_return,
+                tail_call_statement=getattr(record, "tail_call_statement", False),
                 text=tuple(record.text),
             )
 

@@ -2618,7 +2618,27 @@ class PrintC(PrintLanguage):
             return
         if kind == "tail_call":
             id = self.emit.begin_statement(term.op)
-            if term.tail_call_no_return:
+            if getattr(term, "tail_call_statement", False):
+                # Tail-call void->void: sentencia pelada + return
+                # (`__aeabi_idiv(); return;`, sdivf ARM32).
+                self.push_op(PrintC.function_call, term.op)
+                self.push_atom(
+                    Atom(
+                        term.tail_call or "",
+                        TagType.functoken,
+                        SyntaxHighlight.funcname_color,
+                        op=term.op,
+                    )
+                )
+                self.push_atom(
+                    Atom(self.EMPTY_STRING, TagType.blanktoken, SyntaxHighlight.no_color)
+                )
+                self.recurse()
+                self.emit.print(self.SEMICOLON)
+                self.emit.tag_line()
+                self.emit.tag_op(self.KEYWORD_RETURN, SyntaxHighlight.keyword_color, term.op)
+                self.emit.print(self.SEMICOLON)
+            elif term.tail_call_no_return:
                 self.push_op(PrintC.function_call, term.op)
                 self.push_atom(
                     Atom(

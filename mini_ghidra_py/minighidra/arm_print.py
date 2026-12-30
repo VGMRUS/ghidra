@@ -80,7 +80,7 @@ _BINARY_OPS = {
     "FLOAT_ADD": "add",
     "FLOAT_SUB": "sub",
     "FLOAT_MULT": "mul",
-    "FLOAT_DIV": "div",
+    "FLOAT_DIV": "fdiv",
 }
 
 # Opcodes cuyo TypeOp tiene inherits_sign (typeop.cc addlflags).  Un
@@ -979,6 +979,9 @@ class ArmArtifactsBuilder:
                 self._uses.setdefault(value_id, []).append(phi)
         self._refine_slot_types_from_stores()
         self._dropped_statements: set[int] = set()
+        self._drop_degenerate_frame_loop()
+        self._drop_push_frame_stores()
+        self._drop_symbol_address_materializations()
         self._condensed_chain: set[int] = set()
         for block in self.ssa.blocks:
             for operation in block.operations:
@@ -3976,9 +3979,37 @@ class ArmArtifactsBuilder:
                         self._call_group_of_byte[vid] = group
                     op_groups.append(group)
                 if op_groups:
-                    self._call_primary_by_op[operation.index] = min(
-                        op_groups, key=lambda g: g["offset"]
-                    )
+                    _primary = min(op_groups, key=lambda g: g["offset"])
+                    self._call_primary_by_op[operation.index] = _primary
+                    for group in op_groups:
+                        # Grupo de llamada no primario cuyo valor llega
+                        # al retorno solo por COPYs: Ghidra lo nombra
+                        # `extraout_<reg>` (`extraout_r1` en sremf, el
+                        # resto de __aeabi_idivmod devuelto en r1).
+                        if group is _primary or not group.get("used"):
+                            continue
+                        _seen_x: set[int] = set()
+                        _stack_x = list(group["bytes"])
+                        _reaches = False
+                        while _stack_x and not _reaches:
+                            _vid = _stack_x.pop()
+                            if _vid in _seen_x:
+                                continue
+                            _seen_x.add(_vid)
+                            if _vid in self._return_uses:
+                                _reaches = True
+                                break
+                            for _user in self._uses.get(_vid, ()):
+                                if (
+                                    getattr(_user, "opcode", None) == "COPY"
+                                    and _user.output_value is not None
+                                ):
+                                    _stack_x.append(_user.output_value)
+                                    _stack_x.extend(_user.output_parts or ())
+                        if _reaches:
+                            _mapping = byte_register.get(group["offset"])
+                            if _mapping:
+                                group["extraout_reg"] = _mapping[0]
 
     def _phi_param_coalescible(
         self, group, pos_a: int, guard_block_id: int, param_name: str
@@ -5112,6 +5143,14 @@ class ArmArtifactsBuilder:
         groups = self._phi_groups + self._call_groups
         for group in groups:
             group["internal_name"] = group["name"]
+        for group in groups:
+            _reg = group.get("extraout_reg")
+            if _reg:
+                # `extraout_r1` (sremf): nombre directo, sin consumir
+                # numeracion de locales.
+                _disp = f"extraout_{_reg}"
+                self._local_display[group["internal_name"]] = _disp
+                self._local_display_reverse[_disp] = group["internal_name"]
         suppressed_ids = set(getattr(self, "_suppressed_phi_groups", None) or {})
         param_of: dict[int, str] = {}
         for group in groups:
@@ -6884,6 +6923,12 @@ class ArmArtifactsBuilder:
                         # variable global (`ext_counter`, glob_get PE).
                         return _Expr("var", _sym_name, (), bits)
                     return _Expr("var", f"DAT_{_addr_value:08x}", (), bits)
+            if address.kind == "var":
+                _sym_name = self._symbol_name_for_address_operand(
+                    inputs[-1], bits
+                )
+                if _sym_name is not None:
+                    return _Expr("var", _sym_name, (), bits)
             signed_marker = self._load_result_sign(operation)
             _ptradd = self._load_subscript_ptradd(address, bits)
             if _ptradd is not None:
@@ -7141,6 +7186,23 @@ class ArmArtifactsBuilder:
         target_expr = None
         if indirect and inputs:
             target_expr = self._operand_expr(inputs[0], self.bits)
+            # `blx rN`: el destino llega enmascarado (& 0xfffffffe para
+            # el bit de modo); Ghidra imprime el puntero pelado
+            # (`(*param_1)(...)` en call_fp, no `param_1 & 0xfffffffe`).
+            if (
+                target_expr.kind == "op"
+                and str(target_expr.value) == "and"
+                and len(target_expr.args) == 2
+            ):
+                for _x, _y in (
+                    (target_expr.args[0], target_expr.args[1]),
+                    (target_expr.args[1], target_expr.args[0]),
+                ):
+                    if _y.kind in ("const", "const_unsigned") and int(
+                        _y.value or 0
+                    ) == (1 << self.bits) - 2:
+                        target_expr = _x
+                        break
             target_text = self._render_expr(target_expr)
         elif inputs:
             operand = inputs[0]
@@ -7160,9 +7222,33 @@ class ArmArtifactsBuilder:
                 indirect = True
             else:
                 target_text = f"sub_{int(operand.constant or 0):X}"
+        # El snapshot de argumentos incluye el registro destino del
+        # CALLIND (r2 en `blx r2`): no es un argumento (`(*param_1)
+        # (param_2)` en call_fp, sin el param_1 extra).
+        _target_roots: set[int] = set()
+        if indirect and inputs and inputs[0].values:
+            _stack = [self._tree_root2(_v) for _v in inputs[0].values]
+            _seen_t: set[int] = set()
+            while _stack:
+                _r = _stack.pop()
+                if _r in _seen_t:
+                    continue
+                _seen_t.add(_r)
+                _target_roots.add(_r)
+                _def = self._defs.get(_r)
+                if _def is not None and _def.opcode in {"INT_AND", "COPY"}:
+                    for _opnd in _def.inputs or ():
+                        for _v in _opnd.values or ():
+                            _stack.append(self._tree_root2(_v))
         arguments: list[_Expr] = []
         for _name, value_ids in getattr(operation, "call_argument_values", ()) or ():
-            if value_ids and self._call_slot_defined(value_ids):
+            if (
+                value_ids
+                and self._call_slot_defined(value_ids)
+                and not all(
+                    self._tree_root2(_v) in _target_roots for _v in value_ids
+                )
+            ):
                 arguments.append(self._pieces_expr(value_ids, self.bits))
         result = None
         result_name = None
@@ -10634,6 +10720,13 @@ class ArmArtifactsBuilder:
                 # *(undefined8 *)(param_2 + 0x18) = *param_1; *(undefined4
                 # *)((long)param_1 + 4) = *(undefined4 *)(param_2 + 0x20);
                 # return; }`).
+                _sym_name = None
+                if pointer.kind == "var":
+                    _sym_name = self._symbol_name_for_address_operand(
+                        inputs[1], inputs[2].size_bits
+                    )
+                    if _sym_name is not None:
+                        pointer = _Expr("var", _sym_name, (), self.bits)
                 store_bits = value.bits or 8
                 if store_bits <= 8:
                     store_type = "undefined1"
@@ -10687,6 +10780,8 @@ class ArmArtifactsBuilder:
                     address_value = int(literal.group(1), 16)
                     value_text = self._render_expr(value)
                     text = f"_DAT_{address_value:08X} = {value_text};"
+                elif _sym_name is not None:
+                    text = f"{_sym_name} = {self._render_expr(value)};"
                 elif (
                     pointer.kind == "var"
                     and self._pointer_parameters().get(str(pointer.value))
@@ -11490,6 +11585,288 @@ class ArmArtifactsBuilder:
         finally:
             self._condition_refs = previous_refs
 
+    def _drop_push_frame_stores(self) -> None:
+        """Stores de `push` a slots de pila que solo lee el `pop` epilogue:
+        Ghidra no los imprime como sentencias (son frame plumbing). Un slot
+        solo se descarta si ningun LOAD no-pop lee ese offset desde entry
+        sp (las locales fp/sp-relativas quedan protegidas)."""
+        def _base(mnemonic: str) -> str:
+            return str(mnemonic or "").lower().split(".")[0]
+
+        push_family = {"push", "stmdb", "stmfd"}
+        pop_family = {"pop", "ldmia", "ldmfd", "ldmib", "ldmdb"}
+        # Semillas: valores SSA de `sp` de entrada (display pcode).
+        seed_roots: set[int] = set()
+        for blk in self.ssa.blocks:
+            for op in blk.operations:
+                pc = getattr(op, "pcode", None)
+                if pc is None:
+                    continue
+                for operand, vn in zip(op.inputs or (), pc.inputs or ()):
+                    if vn is not None and vn.space == "register" and vn.display == "sp":
+                        for vid in operand.values or ():
+                            seed_roots.add(self._tree_root2(vid))
+        if not seed_roots:
+            return
+        offsets: dict[int, int] = {r: 0 for r in seed_roots}
+
+        def _op_const(operand) -> int | None:
+            vals = operand.values or ()
+            if vals:
+                return None
+            return getattr(operand, "constant", None)
+
+        def _operand_root(operand):
+            roots = {self._tree_root2(v) for v in (operand.values or ())}
+            return roots
+
+        changed = True
+        guard = 0
+        while changed and guard < 64:
+            changed = False
+            guard += 1
+            for blk in self.ssa.blocks:
+                for op in blk.operations:
+                    if op.opcode not in ("INT_ADD", "INT_SUB", "COPY"):
+                        continue
+                    if op.output_value is None:
+                        continue
+                    out_root = self._tree_root2(op.output_value)
+                    if out_root in offsets:
+                        continue
+                    inputs = list(op.inputs or ())
+                    if op.opcode == "COPY" and len(inputs) == 1:
+                        roots = _operand_root(inputs[0])
+                        if len(roots) == 1 and roots <= offsets.keys():
+                            offsets[out_root] = offsets[next(iter(roots))]
+                            changed = True
+                        continue
+                    if len(inputs) != 2:
+                        continue
+                    left, right = inputs
+                    lc, rc = _op_const(left), _op_const(right)
+                    lroots, rroots = _operand_root(left), _operand_root(right)
+                    if op.opcode == "INT_ADD":
+                        if rc is not None and lroots and lroots <= offsets.keys():
+                            offsets[out_root] = offsets[next(iter(lroots))] + rc
+                            changed = True
+                        elif lc is not None and rroots and rroots <= offsets.keys():
+                            offsets[out_root] = offsets[next(iter(rroots))] + lc
+                            changed = True
+                    else:  # INT_SUB
+                        if rc is not None and lroots and lroots <= offsets.keys():
+                            offsets[out_root] = offsets[next(iter(lroots))] - rc
+                            changed = True
+        if not offsets:
+            return
+        # Offsets leidos por LOADs que no son del epilogo pop.
+        blocked: set[int] = set()
+        for blk in self.ssa.blocks:
+            for op in blk.operations:
+                if op.opcode != "LOAD" or len(op.inputs or ()) < 2:
+                    continue
+                if _base(op.instruction_mnemonic) in pop_family:
+                    continue
+                roots = _operand_root(op.inputs[1])
+                if roots and roots <= offsets.keys():
+                    blocked.add(offsets[next(iter(roots))])
+        for blk in self.ssa.blocks:
+            for op in blk.operations:
+                if op.opcode != "STORE" or len(op.inputs or ()) < 3:
+                    continue
+                if _base(op.instruction_mnemonic) not in push_family:
+                    continue
+                roots = _operand_root(op.inputs[1])
+                if roots and roots <= offsets.keys():
+                    off = offsets[next(iter(roots))]
+                    if off not in blocked:
+                        self._dropped_statements.add(op.index)
+
+    def _symbol_name_for_address_operand(self, operand, bits) -> str | None:
+        """Nombre del simbolo en la direccion constante que pliega el
+        operando (LOAD/STORE via temporal: `movw/movt r1` + `ldr [r1]`
+        en glob_inc ARM32), o None.  Exige coincidencia de ancho con el
+        tamano del simbolo."""
+        values = getattr(operand, "values", ()) or ()
+        if not values:
+            return None
+        const = self._const_value_of_value(self._tree_root2(values[0]))
+        if const is None:
+            return None
+        if const in getattr(self, "_string_by_address", {}):
+            return None
+        name = self.analyzer.name_at(const)
+        if name is None:
+            return None
+        for sym in getattr(self.analyzer.image, "symbols", ()) or ():
+            if sym.address == const:
+                if sym.size and bits and sym.size != (bits + 7) // 8:
+                    return None
+                break
+        return _c_identifier(name)
+
+    def _drop_symbol_address_materializations(self) -> None:
+        """Descarta la cadena de constantes que materializa la direccion
+        de un global con simbolo cuando el LOAD/STORE ya imprime el
+        nombre (`uVar1 = 0x30db0` no sale en glob_inc ARM32)."""
+        chain_roots: set[int] = set()
+        addr_ops: set[int] = set()
+        for blk in self.ssa.blocks:
+            for op in blk.operations:
+                operand = None
+                if op.opcode == "LOAD" and len(op.inputs or ()) >= 2:
+                    operand = op.inputs[-1]
+                elif op.opcode == "STORE" and len(op.inputs or ()) >= 3:
+                    operand = op.inputs[1]
+                if operand is None:
+                    continue
+                vals = operand.values or ()
+                if not vals:
+                    continue
+                root = self._tree_root2(vals[0])
+                const = self._const_value_of_value(root)
+                if const is None:
+                    continue
+                if self.analyzer.name_at(const) is None:
+                    continue
+                chain_roots.add(root)
+                addr_ops.add(op.index)
+        if not chain_roots:
+            return
+        changed = True
+        while changed:
+            changed = False
+            for root in list(chain_roots):
+                defining = self._defs.get(root)
+                if defining is None:
+                    continue
+                for operand in defining.inputs or ():
+                    for vid in operand.values or ():
+                        r2 = self._tree_root2(vid)
+                        if r2 not in chain_roots and (
+                            self._const_value_of_value(r2) is not None
+                        ):
+                            chain_roots.add(r2)
+                            changed = True
+        _pure = {
+            "COPY", "INT_ADD", "INT_SUB", "INT_AND", "INT_OR", "INT_XOR",
+            "INT_LEFT", "INT_RIGHT", "INT_SRIGHT", "INT_ZEXT", "INT_SEXT",
+            "INT_NOT",
+        }
+        for root in chain_roots:
+            defining = self._defs.get(root)
+            if defining is None or defining.opcode not in _pure:
+                continue
+            out_values = set(defining.output_parts or ())
+            if defining.output_value is not None:
+                out_values.add(defining.output_value)
+            out_values.update(
+                v.identifier for v in self._value_tree.get(root, ())
+            )
+            ok = True
+            for vid in out_values:
+                for user in self._uses.get(vid, ()):
+                    if getattr(user, "index", None) in addr_ops:
+                        continue
+                    uroot = (
+                        self._tree_root2(user.output_value)
+                        if getattr(user, "output_value", None) is not None
+                        else None
+                    )
+                    if uroot is not None and uroot in chain_roots:
+                        continue
+                    ok = False
+                    break
+                if not ok:
+                    break
+            if ok:
+                self._dropped_statements.add(defining.index)
+
+    def _callee_is_void_void(self, target_function) -> bool:
+        cache = getattr(self, "_callee_sig_cache", None)
+        if cache is None:
+            cache = self._callee_sig_cache = {}
+        addr = target_function.address
+        if addr not in cache:
+            ok = False
+            try:
+                from .arm_infer import infer_arm_signature
+
+                sig = target_function.signature
+                if sig is None or not sig.locked:
+                    sig = infer_arm_signature(self.analyzer, target_function, ssa=None)
+                ok = sig.return_type == "void" and len(sig.parameters) == 0
+            except Exception:
+                ok = False
+            cache[addr] = ok
+        return cache[addr]
+
+    def _drop_degenerate_frame_loop(self) -> None:
+        """Stubs de recursion infinita (`__aeabi_idiv`: push/mov/pop/b self):
+        si TODAS las ops son de frame (aritmetica sobre sp/fp/lr, stores y
+        loads por esas direcciones) y hay un BRANCH a si misma, Ghidra
+        imprime el bucle vacio (`do { } while( true );`): se descartan
+        todas las sentencias. Sin RETURN ni CALL: no hay salida posible."""
+        frame_seed_names = {"sp", "lr", "fp", "r11", "r13", "r14"}
+        seed_locs = set()
+        has_self_branch = False
+        ops = []
+        for blk in self.ssa.blocks:
+            for op in blk.operations:
+                ops.append(op)
+                pc = getattr(op, "pcode", None)
+                if pc is not None:
+                    for vn in list(pc.inputs or ()) + ([pc.output] if pc.output else []):
+                        if vn is not None and vn.space == "register" and vn.display in frame_seed_names:
+                            seed_locs.add((vn.space, vn.offset, vn.size))
+                if op.opcode == "BRANCH" and op.inputs:
+                    tgt = op.inputs[0].address
+                    if tgt == self.function.address:
+                        has_self_branch = True
+        if not has_self_branch or not ops:
+            return
+        frame = set()
+        for value in self.ssa.values:
+            storage = getattr(value, "storage", None)
+            if storage is not None and any(
+                storage.space == _sp and _off <= storage.offset < _off + _sz
+                for (_sp, _off, _sz) in seed_locs
+            ):
+                frame.add(self._tree_root2(value.identifier))
+        if not frame:
+            return
+
+        def roots_of(op):
+            out = set()
+            for operand in op.inputs or ():
+                for vid in operand.values or ():
+                    out.add(self._tree_root2(vid))
+            return out
+
+        changed = True
+        while changed:
+            changed = False
+            for op in ops:
+                if op.opcode == "IMARK" or op.opcode == "BRANCH":
+                    continue
+                if op.opcode in ("INT_ADD", "INT_SUB", "COPY", "LOAD"):
+                    if op.output_value is None:
+                        return
+                    if roots_of(op) <= frame:
+                        r = self._tree_root2(op.output_value)
+                        if r not in frame:
+                            frame.add(r)
+                            changed = True
+                    else:
+                        return
+                elif op.opcode == "STORE":
+                    if not roots_of(op) <= frame:
+                        return
+                else:
+                    return
+        for op in ops:
+            self._dropped_statements.add(op.index)
+
     def _block_terminator(
         self,
         ssa_blocks: list,
@@ -11605,7 +11982,18 @@ class ArmArtifactsBuilder:
                 target_function = self.analyzer.functions[target]
                 if target_function.address != self.function.address:
                     name = _c_identifier(target_function.name)
-                    if target_function.no_return:
+                    if (self.signature.return_type or "") == "void" and not target_function.no_return:
+                        lines = [f"{name}();", "return;"]
+                        body.extend(lines)
+                        self.engine._record_terminator(
+                            start,
+                            "tail_call",
+                            tail_call=name,
+                            tail_call_address=target_function.address,
+                            tail_call_statement=True,
+                            text=tuple(lines),
+                        )
+                    elif target_function.no_return:
                         lines = [f"{name}(); /* tail jump; no retorna */"]
                         body.extend(lines)
                         self.engine._record_terminator(
@@ -14857,6 +15245,59 @@ class ArmArtifactsBuilder:
                     } or type_name.startswith("uint")
         return False
 
+    def _input_parameter_signed(self, value_id: int) -> bool:
+        """True si el valor input pertenece a un parametro con signo
+        (espejo de `_input_parameter_unsigned`)."""
+        value = self.ssa.value(value_id)
+        if (
+            value is None
+            or value.storage is None
+            or value.storage.space != "register"
+        ):
+            return False
+        mapping = getattr(self.renderer, "byte_register", {}).get(
+            value.storage.offset
+        )
+        if not mapping:
+            return False
+        register = mapping[0]
+        for parameter in self.signature.parameters:
+            for location in parameter.locations:
+                if location.register == register:
+                    type_name = parameter.type_name or ""
+                    return "*" not in type_name and (
+                        type_name in {"char", "short", "int", "long"}
+                        or type_name.startswith("int")
+                    )
+        return False
+
+    def _value_is_signed_param(self, value_id: int, _seen=None) -> bool:
+        """True si el valor (o su fuente via COPY/slice) es un input de
+        un parametro con signo de la firma."""
+        if _seen is None:
+            _seen = set()
+        if value_id in _seen or len(_seen) > 16:
+            return False
+        _seen.add(value_id)
+        value = self.ssa.value(value_id)
+        if value is None:
+            return False
+        if value.kind in ("slice", "snapshot") and value.source is not None:
+            return self._value_is_signed_param(value.source, _seen)
+        if self._input_parameter_signed(value_id):
+            return True
+        defining = self._defs.get(self._tree_root2(value_id))
+        if (
+            defining is not None
+            and defining.opcode == "COPY"
+            and defining.inputs
+        ):
+            return any(
+                self._value_is_signed_param(v, _seen)
+                for v in (defining.inputs[0].values or ())
+            )
+        return False
+
     def _producer_signedness(self, value_id, seen=None):
         """Signo del productor de un valor SSA (True/False/None).
 
@@ -15207,6 +15648,38 @@ class ArmArtifactsBuilder:
                     if _v0 is not None and _v0.kind == "input" and _reaches_and(_in1[0]):
                         signed = True
                         break
+            if signed is None and any(
+                group is _cg for _cg in getattr(self, "_call_groups", ())
+            ):
+                # Resultado de llamada sin evidencia de signo: hereda el
+                # de un parametro con signo que comparte aritmetica
+                # (`param_1 - iVar1 * param_2` -> `int iVar1` en
+                # __aeabi_idivmod/__aeabi_uidivmod).
+                _group_values = list(group.get("bytes") or ())
+                for _run in group.get("incoming") or ():
+                    _group_values.extend(_run or ())
+                _group_roots = {
+                    self._tree_root2(_v) for _v in _group_values
+                }
+                _user_ops = []
+                for _vid in _group_values:
+                    _user_ops.extend(self._uses.get(_vid, ()))
+                for _user in _user_ops:
+                    if signed is not None:
+                        break
+                    if getattr(_user, "opcode", None) not in (
+                        "INT_MULT", "INT_SUB", "INT_ADD",
+                    ):
+                        continue
+                    for _operand in _user.inputs or ():
+                        for _vid in _operand.values or ():
+                            if self._tree_root2(_vid) in _group_roots:
+                                continue
+                            if self._value_is_signed_param(_vid):
+                                signed = True
+                                break
+                        if signed is not None:
+                            break
         elif internal.startswith("v") and internal[1:].isdigit():
             vid = int(internal[1:])
             operation = self._defs.get(vid)

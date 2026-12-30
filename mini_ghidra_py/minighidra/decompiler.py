@@ -239,6 +239,7 @@ class TerminatorRecord:
     tail_call: str | None = None
     tail_call_address: int | None = None
     tail_call_no_return: bool = False
+    tail_call_statement: bool = False
     text: tuple[str, ...] = ()
 
 
