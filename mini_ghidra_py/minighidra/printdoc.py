@@ -494,7 +494,7 @@ class TypeResolver:
             if arch.startswith(("arm", "aarch64")):
                 _name64 = (
                     ("longlong" if signed else "ulonglong")
-                    if self.bits == 32
+                    if self.bits == 32 or self.database.format == "PE"
                     else ("long" if signed else "ulong")
                 )
                 builtin = (
@@ -1139,7 +1139,13 @@ class ExpressionConverter:
             op=ptr_op,
             args=(base,),
             ctype=self.resolver.from_spec(
-                "int" if self.bits == 32 else "long"
+                "int"
+                if self.bits == 32
+                else (
+                    "longlong"
+                    if getattr(self.resolver.database, "format", "") == "PE"
+                    else "long"
+                )
             ),
             bits=self.bits,
         )
@@ -1546,9 +1552,12 @@ class ExpressionConverter:
                 # Ghidra (`(long)`, `(int)`, `(ulong)`), no int64_t
                 # (verdad Ghidra 12.2: `return (long)*param_1;` para
                 # `ldrsb x0,[x0]; ret`; `(int)param_1` para `sxth`).
+                _pe_llp64 = (
+                    getattr(self.resolver.database, "format", "") == "PE"
+                )
                 _name64 = (
                     ("longlong" if signed else "ulonglong")
-                    if self.bits == 32
+                    if self.bits == 32 or _pe_llp64
                     else ("long" if signed else "ulong")
                 )
                 arm_name = {
