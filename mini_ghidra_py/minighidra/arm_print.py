@@ -3075,6 +3075,19 @@ class ArmArtifactsBuilder:
                 for operand in operation.inputs:
                     for value_id in operand.values:
                         note(value_id, operation)
+        # Solo CALLIND: en los CALL directos a helpers el conteo extra
+        # vuelve implicitos valores que Ghidra mantiene explicitos
+        # (`__aeabi_idivmod`); el caso que lo necesita es el arg de la
+        # llamada indirecta (zext de call_fp PE alimentando solo el
+        # slot x0, invisible para los inputs de la op).
+        for block in self.ssa.blocks:
+            for operation in block.operations:
+                if operation.opcode == "CALLIND":
+                    for _slot_name, _slot_vids in (
+                        getattr(operation, "call_argument_values", ()) or ()
+                    ):
+                        for _vid in _slot_vids:
+                            note(_vid, None)
         for phi in self._phis:
             for block_id, value_id in phi.incoming:
                 note(value_id, None)
@@ -8289,7 +8302,7 @@ class ArmArtifactsBuilder:
             # `ext_fn(param_1)`; el snapshot de entrada no escrito
             # sigue fuera, ARM32/LE `ext_fn()`; en CALLIND el slot
             # x1=param_2 de call_fp no cuenta).
-            if direct:
+            if direct and self.bits == 64:
                 _root_name = self.renderer.name_of(root_id)
                 if _root_name.startswith("param_") and _root_name == slot_name:
                     return True
@@ -8323,6 +8336,22 @@ class ArmArtifactsBuilder:
                     ) == (1 << self.bits) - 2:
                         target_expr = _x
                         break
+            _param_types = {
+                _p.name: (_p.type_name or "")
+                for _p in getattr(self.signature, "parameters", ()) or ()
+            }
+            if (
+                target_expr.kind == "var"
+                and _param_types.get(str(target_expr.value), "").endswith(" *")
+                and _param_types.get(str(target_expr.value)) != "code *"
+            ):
+                # `(*(code *)param_1)(...)`: el parametro tipa
+                # `undefined *` en PE (arm64_win) y Ghidra castea el
+                # objetivo al tipo codigo en el uso (printlanguage
+                # pushPartialSymbol, tipo read-facing del slot).
+                target_expr = _Expr(
+                    "cast", "code *", (target_expr,), target_expr.bits
+                )
             target_text = self._render_expr(target_expr)
         elif inputs:
             operand = inputs[0]
@@ -8373,7 +8402,15 @@ class ArmArtifactsBuilder:
                     self._tree_root2(_v) in _target_roots for _v in value_ids
                 )
             ):
-                arguments.append(self._pieces_expr(value_ids, self.bits))
+                _arg_expr = self._pieces_expr(value_ids, self.bits)
+                while _arg_expr.kind in ("zext", "sext") and _arg_expr.args:
+                    _inner = _arg_expr.args[0]
+                    while _inner.kind == "trunc" and _inner.args:
+                        _inner = _inner.args[0]
+                    if _inner.kind != "var":
+                        break
+                    _arg_expr = _inner
+                arguments.append(_arg_expr)
         result = None
         result_name = None
         if operation.output_value is not None:

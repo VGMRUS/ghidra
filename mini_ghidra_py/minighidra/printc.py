@@ -130,6 +130,15 @@ class CastStrategyC:
             return reqtype
         if curtype == reqtype:
             return None
+        # cast.cc (rama TYPE_CODE): castear a `code *` desde un tipo que
+        # no es codigo siempre lleva cast (`(*(code *)param_1)(...)` en
+        # PE, donde el parametro tipa `undefined *`).  El metatipo de
+        # `code` en mini resuelve como entero, asi que se decide por
+        # nombre.
+        if getattr(reqtype, "name", "") == "code *" and getattr(
+            curtype, "name", ""
+        ) != "code *":
+            return reqtype
         if curtype.metatype == METATYPE_VOID:
             return reqtype
         reqbase = reqtype
