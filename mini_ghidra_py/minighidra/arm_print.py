@@ -12689,9 +12689,14 @@ class ArmArtifactsBuilder:
                     inputs = list(op.inputs or ())
                     if op.opcode == "COPY" and len(inputs) == 1:
                         roots = _operand_root(inputs[0])
-                        if len(roots) == 1 and roots <= offsets.keys():
-                            offsets[out_root] = offsets[next(iter(roots))]
-                            changed = True
+                        if roots and roots <= offsets.keys():
+                            # `COPY sp` de 4 bytes (push Thumb): las
+                            # raices por byte comparten offset; la
+                            # copia conserva ese offset comun.
+                            _common = {offsets[r] for r in roots}
+                            if len(_common) == 1:
+                                offsets[out_root] = _common.pop()
+                                changed = True
                         continue
                     if len(inputs) != 2:
                         continue
