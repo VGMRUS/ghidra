@@ -15910,6 +15910,25 @@ class ArmArtifactsBuilder:
                     for _o in _blk.operations
                 )
 
+            def _ba_is_phantom(_nm2, _rd2):
+                # Entrada fantasma: su RHS se auto-referencia bajo una
+                # anulacion constante (`0 && cVar2`), senal de una
+                # expansion degenerada de un flag muerto que el barrido
+                # posterior elimina. No debe forzar dependencias a las
+                # demas asignaciones del latch (popcnt Thumb: el flag
+                # cVar2 empujaba el shift de param_1 tras el ADD).
+                if _rd2 is None:
+                    return False
+                _e = re.escape(_nm2)
+                return (
+                    re.search(rf"\b0\s*&&\s*(?:\(\s*)?{_e}\b", _rd2)
+                    is not None
+                    or re.search(rf"\b{_e}\s*&&\s*0\b", _rd2) is not None
+                    or re.search(rf"\b1\s*\|\|\s*(?:\(\s*)?{_e}\b", _rd2)
+                    is not None
+                    or re.search(rf"\b{_e}\s*\|\|\s*1\b", _rd2) is not None
+                )
+
             _ba_annotated = []
             for _pos, (_entry, _nm, _rd) in enumerate(back_assignments):
                 if _entry is _rotation_entry_b or _entry is _rotation_entry_a:
@@ -15917,6 +15936,7 @@ class ArmArtifactsBuilder:
                 _def_op = self._loop_back_op(_entry["back_run"])
                 _independent = all(
                     _other_name == _nm
+                    or _ba_is_phantom(_other_name, _other_rd)
                     or (
                         not re.search(rf"\b{re.escape(_nm)}\b", _other_rd)
                         and not re.search(
@@ -16066,6 +16086,7 @@ class ArmArtifactsBuilder:
                 # snapshot (fib) conservan el orden agrupado.
                 independent = all(
                     other_name == name
+                    or _ba_is_phantom(other_name, other_rendered)
                     or (
                         not re.search(rf"\b{re.escape(name)}\b", other_rendered)
                         and not re.search(
