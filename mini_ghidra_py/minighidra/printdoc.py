@@ -2093,6 +2093,30 @@ class ExpressionConverter:
                         op,
                         bits=48,
                     )
+                # PIECE general de dos piezas: TypeOpPiece imprime
+                # CONCAT{hi}{lo} (`CONCAT44(param_1 + 1,param_1)` en
+                # mkpair PE, fold OR->PIECE de la capa ARM), no el
+                # or-tree de shifts.
+                _lo_bits_c = int(getattr(expr, "value", 0) or 0)
+                _hi_bits_c = getattr(_hi48, "bits", 0) or 0
+                _tot_bits_c = getattr(expr, "bits", 0) or 0
+                if (
+                    _lo_bits_c
+                    and _hi_bits_c
+                    and _tot_bits_c == _lo_bits_c + _hi_bits_c
+                    and _lo_bits_c % 8 == 0
+                    and _hi_bits_c % 8 == 0
+                ):
+                    return self._func(
+                        f"CONCAT{_hi_bits_c // 8}{_lo_bits_c // 8}",
+                        (
+                            self.convert(_hi48, op),
+                            self.convert(_lo48, op),
+                        ),
+                        self.resolver.integer(_tot_bits_c, False),
+                        op,
+                        bits=_tot_bits_c,
+                    )
             # CPUI_PIECE: the backend widens the high part and ors the low part
             # in; both operands become real tokens instead of one opaque blob.
             converted = tuple(self.convert(arg, op) for arg in args)

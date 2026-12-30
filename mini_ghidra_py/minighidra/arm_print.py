@@ -7890,6 +7890,30 @@ class ArmArtifactsBuilder:
                             left = left.args[0]
             # si el op resultante conserva la forma con la constante.
             result = _binary(_BINARY_OPS[opcode], left, right, bits)
+            if opcode == "INT_OR" and bits and bits % 2 == 0:
+                # OR(zext(lo), zext(hi) << half) -> CONCAT(hi, lo): el
+                # PIECE que Ghidra forma al fusionar las piezas tras el
+                # OR (mkpair PE: `CONCAT44(param_1 + 1,param_1)`; en LE
+                # la torre ya llega como concat de snapshots).
+                _half = bits // 2
+                for _low_c, _high_c in ((left, right), (right, left)):
+                    if (
+                        _low_c.kind == "zext"
+                        and _low_c.args
+                        and (_low_c.args[0].bits or 0) == _half
+                        and _high_c.kind == "op"
+                        and _high_c.value == _BINARY_OPS["INT_LEFT"]
+                        and len(_high_c.args or ()) == 2
+                        and _high_c.args[1].kind
+                        in {"const", "const_unsigned"}
+                        and int(_high_c.args[1].value or 0) == _half
+                        and _high_c.args[0].kind == "zext"
+                        and _high_c.args[0].args
+                        and (_high_c.args[0].args[0].bits or 0) == _half
+                    ):
+                        return _concat(
+                            _high_c.args[0].args[0], _low_c.args[0], _half
+                        )
             if result.kind == "op" and result.value == _BINARY_OPS[opcode] and len(result.args) == 2:
                 rl, rr = result.args
                 lm = self._mark_explicit_unsigned(operation, 0, rl, rr, bits)
