@@ -751,15 +751,19 @@ _IMPLIED_EXTENSION_OPS = frozenset(
 )
 
 
-def _extension_implied_by_other(extension: "PrintExpr", other: "PrintExpr") -> bool:
+def _extension_implied_by_other(
+    extension: "PrintExpr", other: "PrintExpr", promote_bits: int = 64
+) -> bool:
     """Espejo de la condicion del otro operando en
     ``CastStrategyC::isExtensionCastImplied``: constante de tamano menor o
-    igual que el de promocion (8 bytes en LP64) o variable explicita con el
-    mismo metatipo que la extension."""
+    igual que el de promocion (`promoteSize` = tamano de puntero: 8 en
+    LP64, 4 en 32 bits) o variable explicita con el mismo metatipo que
+    la extension.  Una constante de 8 bytes en ARM32 NO es implicada
+    (`(longlong)(int)param_1 * -0x6db6db6d`, divconst)."""
     if other.kind == "const":
         size = other.ctype.size if other.ctype is not None else 0
         bits = size * 8 if size else other.bits
-        return 0 < bits <= 64
+        return 0 < bits <= promote_bits
     if other.kind != "var":
         return False
     ext_meta = getattr(extension.ctype, "metatype", None)
@@ -1231,8 +1235,11 @@ class ExpressionConverter:
         }
 
         if kind == "const":
-            signed = False
             int_value = int(value or 0)
+            # Una constante negativa ya trae signo (plegado de SEXT):
+            # push_integer la imprime con magnitud y base natural
+            # sobre la magnitud (`-0x6db6db6d` en divconst).
+            signed = int_value < 0
             return PrintExpr(
                 kind="const",
                 int_value=int_value,
@@ -1433,7 +1440,9 @@ class ExpressionConverter:
                         and arg.ctype is not None
                         and base.ctype is not None
                         and arg.ctype.size > base.ctype.size
-                        and _extension_implied_by_other(arg, other)
+                        and _extension_implied_by_other(
+                            arg, other, self.bits or 64
+                        )
                     ):
                         unwrapped.append(base)
                     else:

@@ -1610,8 +1610,23 @@ class PrintC(PrintLanguage):
         # interno: Ghidra imprime un solo cast (`(ulong)(0 < param_1)`,
         # verdad Ghidra 12.2 en signum), no `(ulong)(uint8_t)(...)`.
         bool_operand = (operand.bits or 0) <= 1
+        # El atajo de un solo cast solo vale si el signo del operando
+        # coincide con el de la extension: un sext sobre una variable
+        # unsigned imprime el cast interno firmado
+        # (`(longlong)(int)param_1`, divconst ARM32; TypeOpIntSext::
+        # getInputCast pide int).
+        _sign_mismatch = (
+            operand_ct is not None
+            and operand_ct.metatype
+            in {METATYPE_INT, METATYPE_UINT}
+            and (
+                (signed and operand_ct.metatype == METATYPE_UINT)
+                or (not signed and operand_ct.metatype == METATYPE_INT)
+            )
+        )
         if (
-            _arch.startswith(("arm", "aarch64"))
+            not (_sign_mismatch and not bool_operand)
+            and _arch.startswith(("arm", "aarch64"))
             and (
                 bool_operand
                 or getattr(operand, "kind", None) in {"var", "load"}

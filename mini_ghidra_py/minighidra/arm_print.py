@@ -6258,6 +6258,20 @@ class ArmArtifactsBuilder:
         self._phi_root_vids_cache = roots
         return roots
 
+    def _output_user_opcodes(self, operation) -> set[str]:
+        """Opcodes de ops que consumen directamente la salida (valor
+        entero + partes): los operandos SSA referencian las partes,
+        no el valor entero."""
+        targets = {operation.output_value}
+        targets.update(operation.output_parts or ())
+        codes: set[str] = set()
+        for _t in targets:
+            for _u in self._uses.get(_t, ()):
+                _oc = getattr(_u, "opcode", None)
+                if _oc:
+                    codes.add(_oc)
+        return codes
+
     def _direct_user_count(self, value_id: int) -> int:
         """Ops distintas que consumen directamente los bytes del valor
         (sin expandir cadenas COPY/slice).  El sub de absdiff tiene 2
@@ -7057,6 +7071,26 @@ class ArmArtifactsBuilder:
                         left = _Expr(
                             "cast", signed_name, (left,), left.bits or bits
                         )
+            if (
+                opcode == "INT_RIGHT"
+                and right.kind == "const"
+                and left.bits
+                and int(right.value or 0) == left.bits - 1
+                and operation.output_value is not None
+                and bool(
+                    self._output_user_opcodes(operation)
+                    & {"INT_ADD", "INT_MULT", "INT_EQUAL", "INT_NOTEQUAL"}
+                )
+            ):
+                # RuleSignShift (ruleaction.cc:3475): `V >> 0x1f` en
+                # aritmetica se normaliza a `(V s>> 0x1f) * -1`; el
+                # ADD que lo consume imprime resta (divconst).
+                return _binary(
+                    "mul",
+                    _binary("ashr", left, right, bits),
+                    _const(-1, bits),
+                    bits,
+                )
             if opcode == "INT_ADD":
                 dividend = self._magic_div7_operand(left, right)
                 if dividend is not None:
@@ -7067,6 +7101,27 @@ class ArmArtifactsBuilder:
                     return _binary(
                         "sdiv", dividend, _Expr("const", 7, (), bits), bits
                     )
+            if opcode == "INT_ADD":
+                for _cand, _other in ((right, left), (left, right)):
+                    _neg_arg = None
+                    if (
+                        _cand.kind == "op"
+                        and _cand.value == "mul"
+                        and len(_cand.args or ()) == 2
+                    ):
+                        _ca, _cb = _cand.args
+                        if _ca.kind == "const" and int(_ca.value or 0) == -1:
+                            _neg_arg = _cb
+                        elif _cb.kind == "const" and int(_cb.value or 0) == -1:
+                            _neg_arg = _ca
+                    elif (
+                        _cand.kind == "unary"
+                        and _cand.value == "neg"
+                        and _cand.args
+                    ):
+                        _neg_arg = _cand.args[0]
+                    if _neg_arg is not None:
+                        return _binary("sub", _other, _neg_arg, bits)
             if (
                 opcode == "INT_ADD"
                 and right.kind == "const"
@@ -7231,8 +7286,31 @@ class ArmArtifactsBuilder:
         if opcode == "SUBPIECE" and len(inputs) >= 2:
             source = self._operand_expr(inputs[0], 0)
             offset = self._operand_expr(inputs[1], 32)
-            offset_bits = int(offset.value) if offset.kind == "const" else 0
-            return _extract(source, offset_bits, bits)
+            # El segundo operando de SUBPIECE es un desplazamiento en
+            # BYTES; _extract espera bits.
+            _off_bytes = int(offset.value) if offset.kind == "const" else 0
+            _in_bits = source.bits or 0
+            if _off_bytes > 0 and _in_bits and bits + _off_bytes * 8 == _in_bits:
+                # RuleSubRight (ruleaction.cc): la extraccion de la
+                # parte alta se imprime como cast de un shift
+                # (`(int)(x >> 0x20)` en divconst), no como mascara.
+                _signed = "INT_SRIGHT" in self._output_user_opcodes(operation)
+                _cast_name = {
+                    (8, True): "char",
+                    (8, False): "byte",
+                    (16, True): "short",
+                    (16, False): "ushort",
+                    (32, True): "int",
+                    (32, False): "uint",
+                    (64, True): _i64_type_name(self.bits, True),
+                    (64, False): _i64_type_name(self.bits, False),
+                }.get((bits, _signed))
+                if _cast_name:
+                    _shifted = _binary(
+                        "lshr", source, _const(_off_bytes * 8, 32), _in_bits
+                    )
+                    return _Expr("cast", _cast_name, (_shifted,), bits)
+            return _extract(source, _off_bytes * 8, bits)
         if opcode == "PIECE" and len(inputs) >= 2:
             high = self._operand_expr(inputs[0], 0)
             low = self._operand_expr(inputs[1], 0)
