@@ -51,7 +51,7 @@ from .decompiler import (
     _zero_extend,
     _Expr,
 )
-from .model import Function, FunctionSignature
+from .model import BasicBlock, Function, FunctionSignature
 
 # P-code opcode -> _Expr "op" operator (SemanticDecompiler._BINARY_OPERATORS).
 _BINARY_OPS = {
@@ -3883,15 +3883,6 @@ class ArmArtifactsBuilder:
             # la asignacion de retroceso, no en una lectura posterior;
             # materializar rompe la rotacion (`iVar1 = iVar1 + uVar7`).
             if any(hasattr(u, "incoming") for u in user_ops):
-                continue
-            if follow(vid) in cond_only and all(
-                getattr(u, "opcode", None) == "CBRANCH"
-                or (
-                    getattr(u, "output_value", None) is not None
-                    and follow(u.output_value) in cond_only
-                )
-                for u in user_ops
-            ):
                 continue
             hit = False
             for user in user_ops:
@@ -12769,7 +12760,12 @@ class ArmArtifactsBuilder:
     ) -> None:
         if not ssa_blocks:
             return
-        start = ssa_blocks[0].machine_block_start
+        # Bloque destino predicado separado: su clave de grupo es la
+        # sintetica, no el machine_block_start compartido (si no, su
+        # terminador RETURN sobrescribe el del bloque de rama).
+        start = (getattr(self, "_pred_return_keys", {}) or {}).get(
+            ssa_blocks[0].identifier, ssa_blocks[0].machine_block_start
+        )
         internal = {item.identifier for item in ssa_blocks}
         span_by_start = {block.start: block.end for block in self.function.blocks}
         group_end = span_by_start.get(start)
@@ -12846,6 +12842,53 @@ class ArmArtifactsBuilder:
         if opcode == "CBRANCH":
             condition = self._cbranch_condition(last)
             target = int(last.inputs[0].address or 0)
+            _pred = (getattr(self, "_pred_return_targets", {}) or {}).get(
+                chosen.identifier
+            )
+            if _pred is not None and _pred[1] in block_starts:
+                # Destino predicado separado: el bloque sintetico es
+                # el lado FALSO del CBRANCH (su target pcode es el
+                # fallthrough).  Condicion negada, verdadero =
+                # sintetico, falso = fallthrough real.
+                def _neg(_n):
+                    if _n is None:
+                        return _n
+                    _flips = {
+                        "eq": "ne", "ne": "eq",
+                        "lt": "ge", "ge": "lt",
+                        "le": "gt", "gt": "le",
+                        "slt": "sge", "sge": "slt",
+                        "sle": "sgt", "sgt": "sle",
+                    }
+                    if _n.kind == "op" and _n.value in _flips and len(_n.args or ()) == 2:
+                        return _Expr("op", _flips[_n.value], _n.args, _n.bits)
+                    if _n.kind == "op" and _n.value in ("land", "lor") and len(_n.args or ()) == 2:
+                        return _Expr(
+                            "op",
+                            "lor" if _n.value == "land" else "land",
+                            tuple(_neg(_a) for _a in _n.args),
+                            _n.bits,
+                        )
+                    if _n.kind == "unary" and _n.value == "not" and _n.args:
+                        return _n.args[0]
+                    return _Expr("unary", "not", (_n,), 1)
+
+                _fall = (
+                    target
+                    if target in block_starts
+                    else external_fallthrough(chosen)
+                )
+                self.engine._record_terminator(
+                    start,
+                    "cbranch",
+                    condition=_neg(condition),
+                    true_target=_pred[1],
+                    fallthrough=_fall,
+                    targets=(_pred[1],)
+                    + ((_fall,) if _fall is not None else ()),
+                    text=(),
+                )
+                return
             text = (
                 f"if ({self._render_expr(condition)}) "
                 f"goto {self._branch_label(target, block_starts)};"
@@ -13110,6 +13153,16 @@ class ArmArtifactsBuilder:
                 expression = _elide_return_casts(
                     expression, ret_type, self._variable_type_map()
                 )
+            if ret_type.endswith("*"):
+                _inner = expression
+                if _inner is not None and getattr(_inner, "kind", None) == "cast" and _inner.args:
+                    _inner = _inner.args[0]
+                if (
+                    _inner is not None
+                    and getattr(_inner, "kind", None) == "const"
+                    and getattr(_inner, "value", None) == 0
+                ):
+                    return f"return ({ret_type})0x0;"
             return f"return {self._render_expr(expression)};"
         return "return;"
 
@@ -14886,6 +14939,85 @@ class ArmArtifactsBuilder:
             if start is None:
                 continue
             grouped.setdefault(start, []).append(ssa_block)
+        # Bloques destino de predicados (`bxeq lr`): el SSA abre un
+        # bloque sintetico (snapshot+RETURN) con la misma direccion
+        # maquina que el CBRANCH; fusionarlo en el grupo pierde la
+        # guarda (`return 0;` incondicional primero en strchr2).  Se
+        # separa a su propia clave (direccion de la instruccion de
+        # rama) y `_block_terminator` apunta el lado falso del
+        # CBRANCH ahi.
+        self._pred_return_targets: dict[int, tuple[int, int]] = {}
+        self._pred_return_keys: dict[int, int] = {}
+        for _gstart in list(grouped):
+            _gblocks = grouped[_gstart]
+            for _gi in range(len(_gblocks) - 1):
+                _bb = _gblocks[_gi]
+                _tb = _gblocks[_gi + 1]
+                if _tb.identifier not in (_bb.successors or ()):
+                    continue
+                if set(_tb.predecessors or ()) != {_bb.identifier}:
+                    continue
+                if not _bb.operations or _bb.operations[-1].opcode != "CBRANCH":
+                    continue
+                if self._is_internal_branch(_bb.operations[-1]):
+                    continue
+                if not _tb.operations or _tb.operations[-1].opcode != "RETURN":
+                    continue
+                _tkey = next(
+                    (
+                        _o.instruction_address
+                        for _o in _tb.operations
+                        if _o.instruction_address is not None
+                    ),
+                    None,
+                )
+                if _tkey is None or _tkey in grouped:
+                    continue
+                grouped[_gstart] = [
+                    _b for _b in _gblocks if _b.identifier != _tb.identifier
+                ]
+                grouped[_tkey] = [_tb]
+                self._pred_return_targets[_bb.identifier] = (
+                    _tb.identifier,
+                    _tkey,
+                    _gstart,
+                )
+                self._pred_return_keys[_tb.identifier] = _tkey
+                break
+        # El grafo del estructurador sale de los BasicBlock de la
+        # funcion: sin nodo ni arista para la clave sintetica, el
+        # bloque predicado se descarta.  Se da de alta el nodo y la
+        # arista desde el bloque maquina de la rama.
+        if self._pred_return_targets:
+            from dataclasses import replace as _bb_replace
+
+            for _tb_id, _tkey, _gstart in self._pred_return_targets.values():
+                _synth = BasicBlock(_tkey, (), ())
+                _fblocks = list(self.function.blocks or ())
+                if _tkey not in (_b.start for _b in _fblocks):
+                    _fblocks.append(_synth)
+                self.function.blocks = tuple(
+                    _bb_replace(_b, successors=_b.successors + (_tkey,))
+                    if _b.start == _gstart and _tkey not in _b.successors
+                    else _b
+                    for _b in _fblocks
+                )
+                _eblocks = list(getattr(self.engine, "_blocks", ()) or ())
+                if _tkey not in (_b.start for _b in _eblocks):
+                    _eblocks.append(_synth)
+                self.engine._blocks = sorted(
+                    (
+                        _bb_replace(_b, successors=_b.successors + (_tkey,))
+                        if _b.start == _gstart and _tkey not in _b.successors
+                        else _b
+                        for _b in _eblocks
+                    ),
+                    key=lambda _b: _b.start,
+                )
+                self.engine._block_by_start[_tkey] = _synth
+                _preds = getattr(self.engine, "_predecessors", None)
+                if _preds is not None and _gstart not in _preds.get(_tkey, ()):
+                    _preds[_tkey].append(_gstart)
         ordered_starts = sorted(grouped)
         # Phis de cabecera de bucle: Ghidra los pliega en variables de
         # ataque (la salida del phi ES la variable del bucle): el
@@ -14895,6 +15027,43 @@ class ArmArtifactsBuilder:
         # del phi se coalesce con el parametro (popcnt:
         # `for (; param_1 != 0; param_1 = param_1 >> 1)`).
         loop_plan = self._loop_phi_plan()
+        # Roots de entrada phi definidos en otro grupo maquina que el
+        # bloque pred: el original los imprime una vez, en su bloque
+        # def, con el nombre del grupo (el ZEXT de strchr2 es uVar1 y
+        # la guarda lee uVar1).  Explícito + alias al nombre del
+        # grupo: el init del pred se auto-suprime (entry_text ==
+        # nombre) y los usos leen la variable del grupo.
+        for _entry_plan in loop_plan.get("groups", {}).values():
+            _entry_blk = self.ssa.block_by_id.get(_entry_plan.get("entry"))
+            if _entry_blk is None:
+                continue
+            _entry_start = self._ssa_block_start(_entry_blk)
+            for _vid in _entry_plan.get("entry_run") or ():
+                _whole = _vid
+                _seen_w = set()
+                while _whole not in _seen_w:
+                    _seen_w.add(_whole)
+                    _val = self.ssa.value(_whole)
+                    if (
+                        _val is None
+                        or _val.kind != "slice"
+                        or _val.source is None
+                    ):
+                        break
+                    _whole = _val.source
+                _def = self._defs.get(_whole)
+                if _def is None:
+                    continue
+                _def_blk = self.ssa.block_by_id.get(_def.block_id)
+                if _def_blk is None:
+                    continue
+                if self._ssa_block_start(_def_blk) == _entry_start:
+                    continue
+                if _whole in self._implied:
+                    self._implied.discard(_whole)
+                    self._alias[self.renderer.name_of(_whole)] = (
+                        _entry_plan["name"]()
+                    )
         for position, start in enumerate(ordered_starts):
             ssa_blocks = sorted(
                 grouped[start],
@@ -17209,7 +17378,15 @@ class ArmArtifactsBuilder:
                     continue
                 _m0 = _assign_re.match(_t)
                 _body = _m0.group(2) if _m0 is not None else _t
+                _lhs = _m0.group(1) if _m0 is not None else None
                 for _tok in _token_re.findall(_body):
+                    # Autorreferencia (`cVar3 = f(cVar3)`): no es
+                    # lectura externa; sin lecturas fuera de sus
+                    # propias asignaciones la cadena de flags muere
+                    # (Thumb popcnt/__ctzsi2).  Los contadores de
+                    # bucle leen su nombre en condiciones/return.
+                    if _tok == _lhs:
+                        continue
                     _reads[_tok] = _reads.get(_tok, 0) + 1
             for _records in (authoritative or {}).values():
                 for _rec in _records or ():
