@@ -209,7 +209,7 @@ _CONDENSABLE_OPS = (
 # Cap on the expanded node count of one implied expression (the flat model
 # mirrors Ghidra's expression trees; unbounded DAG expansion must not feed
 # the RPN emitter a monstrous tree).
-_IMPLIED_MAX_NODES = 16
+_IMPLIED_MAX_NODES = 24
 
 # ActionMarkExplicit thresholds, defaults of the architecture
 # (architecture.cc:1421: "max_implied_ref = 2", "max_term_duplication = 2").
@@ -3510,6 +3510,7 @@ class ArmArtifactsBuilder:
         self._implied_candidates = candidates
         self._coalesce_dead_bool(candidates)
         self._materialize_multiuse_compares(candidates)
+        self._materialize_multiuse_mults(candidates)
 
     def _apply_implied_size_cap(self) -> None:
         """Size-capped propagation for pure expressions.
@@ -4362,6 +4363,47 @@ class ArmArtifactsBuilder:
                     op_groups.append(group)
                 if op_groups:
                     _primary = min(op_groups, key=lambda g: g["offset"])
+                    # Par r0:r1 de __aeabi_ldivmod/__aeabi_uldivmod: el
+                    # prototipo del helper devuelve un ulonglong en
+                    # r0:r1; Ghidra materializa UN varnode de 8 bytes
+                    # (`ulonglong uVar3`), no dos grupos de 4 bytes.
+                    if (
+                        len(op_groups) >= 2
+                        and operation.inputs
+                        and operation.inputs[0].kind == "address"
+                    ):
+                        _callee = self.analyzer.functions.get(
+                            operation.inputs[0].address or 0
+                        )
+                        _cname = (
+                            (_callee.name if _callee is not None else "")
+                            .strip()
+                            .lower()
+                            .lstrip("_")
+                        )
+                        if _cname in {"aeabi_ldivmod", "aeabi_uldivmod"}:
+                            _ordered = sorted(
+                                op_groups, key=lambda g: g["offset"]
+                            )
+                            _lo, _hi = _ordered[0], _ordered[1]
+                            if (
+                                _primary is _lo
+                                and _hi["offset"]
+                                == _lo["offset"] + len(_lo["bytes"])
+                                and len(_lo["bytes"]) + len(_hi["bytes"]) == 8
+                            ):
+                                _lo["bytes"] = tuple(_lo["bytes"]) + tuple(
+                                    _hi["bytes"]
+                                )
+                                _lo["size_bits"] = 64
+                                _lo["unsigned64"] = True
+                                _lo["used"] = bool(
+                                    _lo.get("used") or _hi.get("used")
+                                )
+                                for _vid in _hi["bytes"]:
+                                    self._call_group_of_byte[_vid] = _lo
+                                self._call_groups.remove(_hi)
+                                op_groups.remove(_hi)
                     self._call_primary_by_op[operation.index] = _primary
                     for group in op_groups:
                         # Grupo de llamada no primario cuyo valor llega
@@ -6816,6 +6858,21 @@ class ArmArtifactsBuilder:
             call_group = self._call_group_of_byte.get(ids[0])
             if call_group is not None and tuple(ids) == call_group["bytes"]:
                 return _var(call_group["name"], call_group["size_bits"])
+            if call_group is not None:
+                # Sub-corrida contigua de un grupo de llamada mayor
+                # (mitades del par r0:r1 de __aeabi_ldivmod): extrae
+                # de la variable del grupo, no torre de bytes.
+                _gb = call_group["bytes"]
+                try:
+                    _k = _gb.index(ids[0])
+                except ValueError:
+                    _k = -1
+                if _k >= 0 and tuple(_gb[_k : _k + len(ids)]) == tuple(ids):
+                    return _extract(
+                        _var(call_group["name"], call_group["size_bits"]),
+                        8 * _k,
+                        8 * len(ids),
+                    )
         first = self.ssa.value(ids[0])
         if first.kind == "slice":
             source = self.ssa.value(first.source)
@@ -16868,6 +16925,11 @@ class ArmArtifactsBuilder:
                     if _v0 is not None and _v0.kind == "input" and _reaches_and(_in1[0]):
                         signed = True
                         break
+            if group.get("unsigned64"):
+                # Par devuelto por __aeabi_ldivmod/__aeabi_uldivmod:
+                # el prototipo del helper es ulonglong, sin herencia
+                # de signo de los parametros de la aritmetica.
+                signed = False
             if signed is None and any(
                 group is _cg for _cg in getattr(self, "_call_groups", ())
             ):
@@ -17292,6 +17354,33 @@ class ArmArtifactsBuilder:
                 (_o, _p)
                 for (_o, _p) in getattr(self, "_implied_candidates", [])
                 if _o not in self._materialized_conds
+            ]
+
+    def _materialize_multiuse_mults(self, candidates) -> None:
+        """INT_MULT implicito con >=2 usuarios semanticos: explicito.
+
+        El mul de 64 bits de __aeabi_ldivmod alimenta dos SUBPIECE
+        (mitad baja para `uVar2 = (uint)lVar1`, alta para la suma del
+        resto); Ghidra lo materializa (`longlong lVar1 = ...`) en vez
+        de expandir la expresion en ambos sitios.  Los snapshots NZCV
+        del mul no cuentan (no llegan a uso semantico)."""
+        dropped: set[int] = set()
+        for out, op in candidates:
+            if op.opcode != "INT_MULT" or out not in self._implied:
+                continue
+            user_ops = {
+                user.index
+                for _opc, user in self._semantic_user_ops(out)
+                if user is not None
+            }
+            if len(user_ops) >= 2:
+                self._implied.discard(out)
+                dropped.add(out)
+        if dropped:
+            self._implied_candidates = [
+                (_o, _p)
+                for (_o, _p) in getattr(self, "_implied_candidates", [])
+                if _o not in dropped
             ]
 
     def _coalesce_dead_bool(self, candidates) -> None:
