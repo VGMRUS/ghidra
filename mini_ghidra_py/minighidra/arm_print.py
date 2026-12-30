@@ -15366,6 +15366,25 @@ class ArmArtifactsBuilder:
         # la guarda lee uVar1).  Explícito + alias al nombre del
         # grupo: el init del pred se auto-suprime (entry_text ==
         # nombre) y los usos leen la variable del grupo.
+        def _is_flag_def(_vid, _depth=0):
+            if _depth > 6:
+                return False
+            _d = self._defs.get(_vid)
+            if _d is None:
+                return False
+            if _d.opcode in {
+                "BOOL_AND", "BOOL_OR", "BOOL_NEGATE", "BOOL_XOR",
+                "INT_LESS", "INT_SLESS", "INT_GREAT", "INT_SGREAT",
+                "INT_LESSEQUAL", "INT_SLESSEQUAL", "INT_GREATER",
+                "INT_SGREATER", "INT_EQUAL", "INT_NOTEQUAL",
+                "INT_CARRY", "INT_SCARRY", "INT_SBORROW",
+            }:
+                return True
+            if _d.opcode in ("COPY", "SUBPIECE") and len(_d.inputs or ()) == 1:
+                _srcs = _d.inputs[0].values or ()
+                return len(_srcs) == 1 and _is_flag_def(_srcs[0], _depth + 1)
+            return False
+
         for _entry_plan in loop_plan.get("groups", {}).values():
             _entry_blk = self.ssa.block_by_id.get(_entry_plan.get("entry"))
             if _entry_blk is None:
@@ -15391,6 +15410,12 @@ class ArmArtifactsBuilder:
                 if _def_blk is None:
                     continue
                 if self._ssa_block_start(_def_blk) == _entry_start:
+                    continue
+                # Bytes de flags (NZCV) que entran al bucle: no son la
+                # variable del grupo; hacerlos explicitos deja la
+                # condicion del guard leyendo una var sin asignar
+                # (`if (!!cVar7)` en arrmax) en vez de expandirse.
+                if _is_flag_def(_whole):
                     continue
                 if _whole in self._implied:
                     self._implied.discard(_whole)
