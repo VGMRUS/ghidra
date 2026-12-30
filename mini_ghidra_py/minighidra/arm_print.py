@@ -7623,6 +7623,44 @@ class ArmArtifactsBuilder:
         if opcode in _BINARY_OPS and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
+            if opcode in {
+                "INT_EQUAL",
+                "INT_NOTEQUAL",
+                "INT_SLESS",
+                "INT_SGREAT",
+                "INT_SLESSEQUAL",
+                "INT_SGREATER",
+            }:
+                # Lectura parcial (trunc de una variable ancha) en un
+                # compare con signo o igualdad: Ghidra castea firmado
+                # (`(int)param_1 != 0` en early_ret PE, cbz w0 sobre un
+                # ulonglong).  El trunc en aritmetica sigue unsigned
+                # (`(uint)param_1 & 0xff` en bitmask).
+                _signed_cast = {
+                    8: "char",
+                    16: "short",
+                    32: "int",
+                    64: _i64_type_name(self.bits, True, self._cc_name()),
+                }
+
+                def _signed_wrap(_node):
+                    if (
+                        _node.kind == "trunc"
+                        and _node.args
+                        and _node.args[0].kind == "var"
+                        and (_node.args[0].bits or 0) > (_node.bits or 0)
+                        and _node.bits in _signed_cast
+                    ):
+                        return _Expr(
+                            "cast",
+                            _signed_cast[_node.bits],
+                            (_node.args[0],),
+                            _node.bits,
+                        )
+                    return _node
+
+                left = _signed_wrap(left)
+                right = _signed_wrap(right)
             if (
                 opcode == "INT_LEFT"
                 and right.kind in ("const", "const_unsigned")
