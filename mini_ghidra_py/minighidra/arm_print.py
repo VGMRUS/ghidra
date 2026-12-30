@@ -2434,6 +2434,7 @@ class ArmArtifactsBuilder:
             return None
         slice_children = self._slice_children_map()
         terminals: set[str] = set()
+        terminal_ops = []
         seen: set[int] = set()
         zext_path = False
         stack = [operation.output_value, *(operation.output_parts or ())]
@@ -2462,6 +2463,7 @@ class ArmArtifactsBuilder:
                             stack.append(part)
                 elif opcode is not None:
                     terminals.add(opcode)
+                    terminal_ops.append(user)
         # Los ops de flags del modelado (CARRY/SCARRY/SBORROW y las
         # comparaciones de igualdad) no tipan: se ignoran. Las
         # comparaciones con signo (SLESS/SLESSEQUAL) son evidencia
@@ -2494,13 +2496,46 @@ class ArmArtifactsBuilder:
         # `ldrb` + `cbnz` (strlen2): la carga de 1 byte solo alimenta
         # (via ZEXT) una igualdad contra constante; Ghidra tipa el
         # varnode del load como `char` (`*(char *)(...) != '\0'`).
-        if not bad and terminals and terminals <= {"INT_EQUAL", "INT_NOTEQUAL"}:
-            out_value = (
-                self.ssa.value(operation.output_value)
-                if operation.output_value is not None
-                else None
-            )
-            if out_value is not None and (out_value.size_bits or 0) == 8:
+        # En ARM32 el `cmp` de la guarda se modela con ops de flags
+        # (INT_SUB/INT_SBORROW/INT_LESSEQUAL contra la constante de la
+        # misma instruccion) en lugar de una igualdad directa.
+        if _out_bits == 8 and terminal_ops:
+            _cmp_flag_ops = {
+                "INT_SUB",
+                "INT_LESSEQUAL",
+                "INT_SLESSEQUAL",
+                "INT_SBORROW",
+                "INT_SCARRY",
+                "INT_CARRY",
+            }
+            _eq_ops = [
+                _op
+                for _op in terminal_ops
+                if _op.opcode in {"INT_EQUAL", "INT_NOTEQUAL"}
+            ]
+            _flag_ops = [
+                _op for _op in terminal_ops if _op.opcode in _cmp_flag_ops
+            ]
+            if (
+                len(_eq_ops) + len(_flag_ops) == len(terminal_ops)
+                and all(
+                    any(
+                        getattr(_inp, "constant", None) is not None
+                        for _inp in (_op.inputs or ())
+                    )
+                    for _op in _flag_ops
+                )
+                and (
+                    not _flag_ops
+                    or len(
+                        {
+                            getattr(_op, "instruction_address", None)
+                            for _op in _flag_ops
+                        }
+                    )
+                    == 1
+                )
+            ):
                 return "signed"
         return None
 
@@ -13885,15 +13920,30 @@ class ArmArtifactsBuilder:
                 _width = _out_val.size_bits if _out_val is not None else self.bits
             _back_root = _slice_root(entry["back_run"][0])
             _copy_op = self._defs.get(_back_root)
-            if _copy_op is None or _copy_op.opcode != "COPY":
-                continue
-            _arith_roots = {_slice_root(v) for v in _copy_input_roots(_back_root)}
-            if len(_arith_roots) != 1:
-                continue
-            _arith_root = next(iter(_arith_roots))
-            _arith_op = self._defs.get(_arith_root)
-            if _arith_op is None or _arith_op.opcode not in {"INT_ADD", "INT_SUB"}:
-                continue
+            if _copy_op is not None and _copy_op.opcode in {
+                "INT_ADD",
+                "INT_SUB",
+            }:
+                # Retroceso directo sin COPY en el latch (strlen2
+                # ARM32: el ADD alimenta el phi sin copia): la
+                # aritmetica es el propio retroceso.
+                _arith_root = _back_root
+                _arith_op = _copy_op
+            else:
+                if _copy_op is None or _copy_op.opcode != "COPY":
+                    continue
+                _arith_roots = {
+                    _slice_root(v) for v in _copy_input_roots(_back_root)
+                }
+                if len(_arith_roots) != 1:
+                    continue
+                _arith_root = next(iter(_arith_roots))
+                _arith_op = self._defs.get(_arith_root)
+                if _arith_op is None or _arith_op.opcode not in {
+                    "INT_ADD",
+                    "INT_SUB",
+                }:
+                    continue
             _arith_inputs = {
                 _slice_root(v)
                 for _inp in (_arith_op.inputs or ())
