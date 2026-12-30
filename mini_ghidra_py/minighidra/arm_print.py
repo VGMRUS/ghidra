@@ -13682,15 +13682,27 @@ class ArmArtifactsBuilder:
             _bytes_b = set(_group_b["bytes"])
             _back_root_b = _slice_root(_entry_b["back_run"][0])
             _def_b = self._defs.get(_back_root_b)
-            if _def_b is None or _def_b.opcode != "COPY":
-                continue
-            _arith_roots = {_slice_root(v) for v in _copy_input_roots(_back_root_b)}
-            if len(_arith_roots) != 1:
-                continue
-            _arith_root = next(iter(_arith_roots))
-            _def_arith = self._defs.get(_arith_root)
-            if _def_arith is None or _def_arith.opcode not in {"INT_ADD", "INT_SUB"}:
-                continue
+            if _def_b is not None and _def_b.opcode in {"INT_ADD", "INT_SUB"}:
+                # Retroceso directo sin COPY envolvente (fib ARM32:
+                # el ADD alimenta el phi sin copia intermedia): la
+                # aritmetica es el propio retroceso de B.
+                _arith_root = _back_root_b
+                _def_arith = _def_b
+            else:
+                if _def_b is None or _def_b.opcode != "COPY":
+                    continue
+                _arith_roots = {
+                    _slice_root(v) for v in _copy_input_roots(_back_root_b)
+                }
+                if len(_arith_roots) != 1:
+                    continue
+                _arith_root = next(iter(_arith_roots))
+                _def_arith = self._defs.get(_arith_root)
+                if _def_arith is None or _def_arith.opcode not in {
+                    "INT_ADD",
+                    "INT_SUB",
+                }:
+                    continue
             _arith_values = [
                 _vid
                 for _inp in (_def_arith.inputs or ())
