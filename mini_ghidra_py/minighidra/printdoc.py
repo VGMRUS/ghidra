@@ -1335,8 +1335,21 @@ class ExpressionConverter:
             # `(uint)`).  Solo aplica a tipos `undefinedN`: un parametro
             # tipado (`ulong`) ya llega con el trunc del builder.
             if len(converted) == 2 and bits:
-                _cover_unsigned = {1: "uchar", 2: "ushort", 4: "uint", 8: "ulong"}
-                _cover_signed = {1: "char", 2: "short", 4: "int", 8: "long"}
+                _pe64 = (
+                    getattr(self.resolver.database, "format", "") == "PE"
+                )
+                _cover_unsigned = {
+                    1: "uchar",
+                    2: "ushort",
+                    4: "uint",
+                    8: "ulonglong" if _pe64 else "ulong",
+                }
+                _cover_signed = {
+                    1: "char",
+                    2: "short",
+                    4: "int",
+                    8: "longlong" if _pe64 else "long",
+                }
 
                 def _cover_cast(arg, target_bits, signed_cast):
                     cast_name = (
@@ -1379,7 +1392,14 @@ class ExpressionConverter:
                         _arg.kind == "op"
                         and _arg.name in {"lshr", "ashr", ">>"}
                         and str(getattr(_arg_type, "name", ""))
-                        in {"uint64_t", "int64_t", "ulong", "long"}
+                        in {
+                            "uint64_t",
+                            "int64_t",
+                            "ulong",
+                            "long",
+                            "ulonglong",
+                            "longlong",
+                        }
                     ):
                         _adjusted[_pos] = _cover_cast(_arg, bits, signed)
                 converted = tuple(_adjusted)
