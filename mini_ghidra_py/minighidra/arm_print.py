@@ -635,6 +635,85 @@ def _untyped_load_cast(rendered: str, bits: int) -> str:
     return rendered
 
 
+def _fully_parenthesized(text: str) -> bool:
+    """True si todo el texto esta envuelto en un unico par de parentesis
+    balanceado (`((int)param_1 + 10)`, `((long)param_1 + 4)`): el cast de
+    puntero del STORE/LOAD no necesita un segundo par (el token
+    presurround de cast de printlanguage.cc no parentiza dentro del
+    surround; el par del operando ya es el del cast)."""
+    t = text.strip()
+    if len(t) < 2 or t[0] != "(" or t[-1] != ")":
+        return False
+    depth = 0
+    i = 0
+    while i < len(t):
+        ch = t[i]
+        if ch in "\"'":
+            quote = ch
+            i += 1
+            while i < len(t) and t[i] != quote:
+                if t[i] == "\\":
+                    i += 1
+                i += 1
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and i != len(t) - 1:
+                return False
+            if depth < 0:
+                return False
+        i += 1
+    return depth == 0
+
+
+def _nzmask_of(expr) -> int:
+    """Espejo de `Varnode::getNZMask`/`PcodeOp::getNZMaskLocal`
+    (funcdata_varnode.cc:884) sobre el arbol _Expr: mascara de bits que
+    PUEDEN ser no-cero.  Conservador (fullmask) en lo no modelado."""
+    bits = expr.bits or 0
+    full = (1 << bits) - 1 if bits else (1 << 64) - 1
+    kind = expr.kind
+    if kind in {"const", "const_unsigned"}:
+        return int(expr.value or 0) & full
+    args = expr.args or ()
+    if kind == "zext" and args:
+        return _nzmask_of(args[0])
+    if kind == "sext" and args:
+        m = _nzmask_of(args[0])
+        ab = args[0].bits or 0
+        if ab and bits > ab and (m >> (ab - 1)) & 1:
+            m |= full ^ ((1 << ab) - 1)
+        return m & full
+    if kind in {"trunc", "extract"} and args:
+        return _nzmask_of(args[0]) & full
+    if kind == "op" and len(args) == 2:
+        a, b = args
+        v = expr.value
+        if v == "and":
+            return _nzmask_of(a) & _nzmask_of(b)
+        if v in {"or", "xor"}:
+            return _nzmask_of(a) | _nzmask_of(b)
+        if b.kind in {"const", "const_unsigned"}:
+            sa = int(b.value or 0)
+            if 0 <= sa <= 1024:
+                if v in {"shl", "<<", "lshift"}:
+                    return (_nzmask_of(a) << sa) & full
+                if v in {"lshr", ">>"}:
+                    return _nzmask_of(a) >> sa
+                if v in {"ashr", "sra"}:
+                    m = _nzmask_of(a)
+                    if a.bits and (m >> (a.bits - 1)) & 1:
+                        return (m >> sa) | (full ^ (full >> sa))
+                    return m >> sa
+        if v in {
+            "eq", "ne", "ult", "ule", "ugt", "uge",
+            "slt", "sle", "sgt", "sge",
+        }:
+            return 1
+    return full
+
+
 def _fold_empty_if_phi_return(body: list[str]) -> tuple[list[str], str | None, tuple[str, str] | None]:
     """Pliega el patron ``if (X != 0) { } v0 = phi(X, 1); return v0;`` a
     ``return X != 0;`` con tipo de retorno ``bool``.
@@ -784,9 +863,10 @@ def _fold_float_single_use_return(
         (("+", "-"), 9), (("*", "/", "%"), 10),
     ]
 
-    def _top_precedence(expr_text: str) -> int:
+    def _top_precedence(expr_text: str) -> tuple[int, str | None]:
         depth = 0
         best = 11
+        best_token = None
         i = 0
         while i < len(expr_text):
             ch = expr_text[i]
@@ -798,19 +878,24 @@ def _fold_float_single_use_return(
                 two = expr_text[i:i + 2]
                 if two in ("||", "&&", "==", "!=", "<=", ">=", "<<", ">>"):
                     hit = next(p for ops, p in prec_table if two in ops)
+                    if hit <= best:
+                        best_token = two
                     best = min(best, hit)
                     i += 2
                     continue
                 if ch in "|^&<>+-*/%":
                     hit = next(p for ops, p in prec_table if ch in ops)
+                    if hit <= best:
+                        best_token = ch
                     best = min(best, hit)
             i += 1
-        return best
+        return best, best_token
 
-    def _context_precedence(expr_text: str, pos: int) -> int:
+    def _context_precedence(expr_text: str, pos: int) -> tuple[str | None, int]:
         # Precedencia del operador que rodea al uso en pos (mismo nivel).
         depth = 0
         left = 0
+        left_token = None
         i = pos - 1
         while i >= 0:
             ch = expr_text[i]
@@ -824,12 +909,15 @@ def _fold_float_single_use_return(
                 two = expr_text[max(0, i - 1):i + 1]
                 if two in ("||", "&&", "==", "!=", "<=", ">=", "<<", ">>"):
                     left = next(p for ops, p in prec_table if two in ops)
+                    left_token = two
                 else:
                     left = next(p for ops, p in prec_table if ch in ops)
+                    left_token = ch
                 break
             i -= 1
         depth = 0
         right = 0
+        right_token = None
         i = pos
         while i < len(expr_text) and not (
             expr_text[i].isalnum() or expr_text[i] == "_"
@@ -847,11 +935,20 @@ def _fold_float_single_use_return(
                 two = expr_text[i:i + 2]
                 if two in ("||", "&&", "==", "!=", "<=", ">=", "<<", ">>"):
                     right = next(p for ops, p in prec_table if two in ops)
+                    right_token = two
                 else:
                     right = next(p for ops, p in prec_table if ch in ops)
+                    right_token = ch
                 break
             i += 1
-        return max(left, right)
+        # El padre en el parse es el operador adyacente que liga mas
+        # (a igual precedencia, el de la izquierda por asociatividad
+        # izquierda); su precedencia es max(left, right).
+        if right > left:
+            return right_token, right
+        if left_token is not None:
+            return left_token, left
+        return right_token, right
 
     lines = list(body)
     index = 0
@@ -902,9 +999,21 @@ def _fold_float_single_use_return(
                 and re.search(rf"\b{re.escape(name)}\b", ret_expr)
             ):
                 use = re.search(rf"\b{re.escape(name)}\b", ret_expr)
-                ctx = _context_precedence(ret_expr, use.start())
+                ctx_token, ctx = _context_precedence(ret_expr, use.start())
                 replacement = expr
-                if _top_precedence(expr) <= ctx:
+                _top_prec, _top_token = _top_precedence(expr)
+                # PrintLanguage::parentheses (printlanguage.cc:279): con
+                # precedencias iguales solo se parentiza si el token no
+                # es el mismo asociativo (`|`,`^`,`&`,`+`,`*`): la
+                # cadena `|` de bswap32 va plana en Ghidra.
+                if _top_prec < ctx or (
+                    _top_prec == ctx
+                    and not (
+                        ctx_token is not None
+                        and ctx_token == _top_token
+                        and ctx_token in {"*", "+", "&", "^", "|"}
+                    )
+                ):
                     replacement = f"({expr})"
                 new_ret = (
                     ret_expr[:use.start()] + replacement + ret_expr[use.end():]
@@ -7247,6 +7356,41 @@ class ArmArtifactsBuilder:
             # Los smart constructors pliegan identidades (x + 0 -> x) ANTES
             # de cualquier marca, como en Ghidra (RuleAdd0 corre antes de
             # ActionSetCasts/markExplicitUnsigned).  La marca se aplica solo
+            if opcode in {"INT_LEFT", "INT_RIGHT", "INT_MULT"}:
+                # RuleShiftAnd (ruleaction.cc:4843): un INT_AND cuyo
+                # mascaco constante solo limpia bits que el shift
+                # descarta (o que ya son cero segun NZMask) se elimina
+                # (`(x & 0xff) << 0x18` -> `x << 0x18` en bswap32; la
+                # mascara de `(x >> 8 & 0xff) << 0x10` SI se conserva
+                # porque el NZMask de `x >> 8` sobrevive al shift).
+                if (
+                    left.kind == "op"
+                    and left.value == _BINARY_OPS["INT_AND"]
+                    and len(left.args or ()) == 2
+                    and left.args[1].kind in {"const", "const_unsigned"}
+                    and right.kind in {"const", "const_unsigned"}
+                ):
+                    _sa = None
+                    if opcode in {"INT_LEFT", "INT_RIGHT"}:
+                        _sa = int(right.value or 0)
+                    else:
+                        _mult = int(right.value or 0)
+                        if _mult > 1 and _mult & (_mult - 1) == 0:
+                            _sa = _mult.bit_length() - 1
+                    _width = left.args[0].bits or 0
+                    if _sa is not None and 0 <= _sa <= 1024 and _width:
+                        _nzm = _nzmask_of(left.args[0])
+                        _mask = int(left.args[1].value or 0)
+                        if opcode == "INT_RIGHT":
+                            _fire = ((_nzm >> _sa) & ~(_mask >> _sa)) == 0
+                        else:
+                            _full = (1 << _width) - 1
+                            _fire = (
+                                ((_nzm << _sa) & _full)
+                                & ~((_mask << _sa) & _full)
+                            ) == 0
+                        if _fire:
+                            left = left.args[0]
             # si el op resultante conserva la forma con la constante.
             result = _binary(_BINARY_OPS[opcode], left, right, bits)
             if result.kind == "op" and result.value == _BINARY_OPS[opcode] and len(result.args) == 2:
@@ -11105,7 +11249,7 @@ class ArmArtifactsBuilder:
                             _pt = self._cast_pointer_arithmetic(
                                 self._render_expr(_ptr)
                             )
-                        if _pt.startswith("((long)"):
+                        if _fully_parenthesized(_pt):
                             _text = (
                                 f"*(undefined8 *){_pt}"
                                 f" = {self._render_expr(_val)};"
@@ -11147,7 +11291,7 @@ class ArmArtifactsBuilder:
                             _pt = self._cast_pointer_arithmetic(
                                 self._render_expr(_ptr)
                             )
-                        if _pt.startswith("((long)"):
+                        if _fully_parenthesized(_pt):
                             _text = (
                                 f"*(undefined8 *){_pt}"
                                 f" = {self._render_expr(_val)};"
@@ -11237,7 +11381,7 @@ class ArmArtifactsBuilder:
                     # 12.2: `ldrb w8,[x0]; strb w8,[x1]` ->
                     # `*param_2 = *param_1;`).
                     text = f"*{pointer_text} = {self._render_expr(value)};"
-                elif pointer_text.startswith("((long)"):
+                elif _fully_parenthesized(pointer_text):
                     # Ghidra imprime `*(undefined4 *)((long)param_1 + 4)`:
                     # el cast de aritmetica de puntero ya aporta los
                     # parentesis del deref.
