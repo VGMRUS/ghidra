@@ -7569,6 +7569,36 @@ class ArmArtifactsBuilder:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
             if (
+                opcode == "INT_LEFT"
+                and right.kind in ("const", "const_unsigned")
+                and 0 <= int(right.value or 0) < 32
+                and operation.output_value is not None
+            ):
+                # RuleShift2Mult (ruleaction.cc:3654): `V << c => V * 2^c`
+                # si el resultado (o la definicion de su entrada) participa
+                # en aritmetica (`param_1 * 2` en __clzsi2, donde el
+                # cmp.w consume el shift con un SUB).
+                _s2m_arith = bool(
+                    self._output_user_opcodes(operation)
+                    & {"INT_ADD", "INT_SUB", "INT_MULT"}
+                )
+                if not _s2m_arith and inputs[0].values:
+                    _s2m_def = self._defs.get(
+                        self._tree_root2(inputs[0].values[0])
+                    )
+                    _s2m_arith = _s2m_def is not None and _s2m_def.opcode in {
+                        "INT_ADD",
+                        "INT_SUB",
+                        "INT_MULT",
+                    }
+                if _s2m_arith:
+                    return _binary(
+                        "mul",
+                        left,
+                        _const(1 << int(right.value or 0), bits),
+                        bits,
+                    )
+            if (
                 opcode == "INT_SUB"
                 and left.kind == "const"
                 and int(left.value or 0) == 0
