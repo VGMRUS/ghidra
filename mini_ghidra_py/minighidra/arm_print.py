@@ -312,7 +312,7 @@ def _respell_signed_literal(text: str, type_name: str) -> str:
     (`0xffffffffffffffff` en signum). Solo actua sobre literales
     hex pelados y tipos enteros con signo; el resto pasa intacto.
     """
-    sizes = {"char": 1, "short": 2, "int": 4, "long": 8}
+    sizes = {"char": 1, "short": 2, "int": 4, "long": 8, "longlong": 8, "ulonglong": 8}
     size = sizes.get(type_name)
     if size is None:
         return text
@@ -361,6 +361,15 @@ def _elide_return_casts(
     return _strip_redundant_casts(node, var_types, ret_type=ret_type)
 
 
+def _i64_type_name(bits: int, signed: bool) -> str:
+    """Nombre BuiltIn del entero de 64 bits segun el tamano de puntero
+    de la arquitectura: `long`/`ulong` en 64 bits, `longlong`/
+    `ulonglong` en 32 bits (verdad Ghidra 12.2 ARM32)."""
+    if bits == 32:
+        return "longlong" if signed else "ulonglong"
+    return "long" if signed else "ulong"
+
+
 def _cast_sign_class(type_name: str) -> str | None:
     """Clase de signo de un nombre de tipo entero (``s``/``u``/None)."""
     if type_name in {
@@ -368,6 +377,7 @@ def _cast_sign_class(type_name: str) -> str | None:
         "short",
         "int",
         "long",
+        "longlong",
         "int8_t",
         "int16_t",
         "int32_t",
@@ -380,6 +390,7 @@ def _cast_sign_class(type_name: str) -> str | None:
         "ushort",
         "uint",
         "ulong",
+        "ulonglong",
         "uint8_t",
         "uint16_t",
         "uint32_t",
@@ -1372,8 +1383,8 @@ class ArmArtifactsBuilder:
         (cadena de spills con SIGNO: el local de retorno de nested_if
         recibe `param_3 + 3`; Ghidra lo declara `long`, MINI
         `undefined8`).  Solo slots cuyo tipo quedo `undefinedN`."""
-        signed_names = {1: "char", 2: "short", 4: "int", 8: "long"}
-        unsigned_names = {1: "byte", 2: "ushort", 4: "uint", 8: "ulong"}
+        signed_names = {1: "char", 2: "short", 4: "int", 8: _i64_type_name(self.bits, True)}
+        unsigned_names = {1: "byte", 2: "ushort", 4: "uint", 8: _i64_type_name(self.bits, False)}
         arith = {
             "INT_ADD", "INT_SUB", "INT_MULT", "INT_NEGATE", "INT_2COMP",
             "INT_AND", "INT_OR", "INT_XOR", "INT_LEFT", "INT_RIGHT",
@@ -1538,7 +1549,7 @@ class ArmArtifactsBuilder:
 
         ret_bytes = {
             "char": 1, "byte": 1, "short": 2, "ushort": 2,
-            "int": 4, "uint": 4, "long": 8, "ulong": 8,
+            "int": 4, "uint": 4, "long": 8, "ulong": 8, "longlong": 8, "ulonglong": 8,
         }
         scalar_bytes = {}
         for _b, _n in signed_names.items():
@@ -1633,8 +1644,8 @@ class ArmArtifactsBuilder:
         store_value_ids=(),
     ) -> str | None:
         """Tipo C del slot segun el uso de sus cargas (ver _collect_stack_slots)."""
-        signed_names = {1: "char", 2: "short", 4: "int", 8: "long"}
-        unsigned_names = {1: "byte", 2: "ushort", 4: "uint", 8: "ulong"}
+        signed_names = {1: "char", 2: "short", 4: "int", 8: _i64_type_name(self.bits, True)}
+        unsigned_names = {1: "byte", 2: "ushort", 4: "uint", 8: _i64_type_name(self.bits, False)}
         if var_bytes not in signed_names or not load_outputs:
             return None
         comparisons = {
@@ -5407,8 +5418,8 @@ class ArmArtifactsBuilder:
             if _decl:
                 return _decl
             if _rootvid is not None and _mt_cat_of_root(_rootvid) == "S":
-                return "long"
-            return "ulong"
+                return _i64_type_name(self.bits, True)
+            return _i64_type_name(self.bits, False)
 
         _mt_byte_group = {}
         for _g in live:
@@ -5422,7 +5433,7 @@ class ArmArtifactsBuilder:
             if _key in _mt_cat_memo:
                 return _mt_cat_memo[_key]
             if _key in _mt_cat_active:
-                return "ulong"
+                return _i64_type_name(self.bits, False)
             _mt_cat_active.add(_key)
             try:
                 _res = _mt_group_cat(_g)
@@ -6317,7 +6328,7 @@ class ArmArtifactsBuilder:
         type_name = self._variable_type_map().get(name)
         if type_name is None:
             return None
-        if type_name in ("char", "short", "int", "long", "int8_t", "int16_t",
+        if type_name in ("char", "short", "int", "long", "longlong", "int8_t", "int16_t",
                          "int32_t", "int64_t"):
             return type_name
         return None
@@ -6588,7 +6599,7 @@ class ArmArtifactsBuilder:
                                     (
                                         _Expr(
                                             "cast",
-                                            "long",
+                                            _i64_type_name(self.bits, True),
                                             (_node.args[0],),
                                             64,
                                         ),
@@ -6637,7 +6648,7 @@ class ArmArtifactsBuilder:
                 mnemonic = getattr(operation, "instruction_mnemonic", "") or ""
                 unsigned = "zu" in mnemonic
                 if out_bits >= 64:
-                    target = "ulong" if unsigned else "long"
+                    target = _i64_type_name(self.bits, not unsigned)
                 else:
                     target = "uint" if unsigned else "int"
             else:
@@ -6692,7 +6703,7 @@ class ArmArtifactsBuilder:
                         8: "char",
                         16: "short",
                         32: "int",
-                        64: "long",
+                        64: _i64_type_name(self.bits, True),
                     }.get(left.bits or bits)
                     if signed_name:
                         left = _Expr(
@@ -6983,6 +6994,8 @@ class ArmArtifactsBuilder:
             "float": 4,
             "long": 8,
             "ulong": 8,
+            "longlong": 8,
+            "ulonglong": 8,
             "double": 8,
         }
         try:
@@ -7020,6 +7033,12 @@ class ArmArtifactsBuilder:
             return f"*{variable}"
         return rendered
 
+    def _ptr_signed_name(self) -> str:
+        """Cast de aritmetica de puntero: `(long)` en 64 bits, `(int)`
+        en 32 bits (verdad Ghidra 12.2: `(int)param_1 + 10` en
+        loadfields ARM32)."""
+        return "int" if self.bits == 32 else "long"
+
     def _cast_pointer_arithmetic(self, rendered: str) -> str:
         """Ghidra imprime ``((long)param_1 + 4)`` cuando se hace aritmetica
         con un parametro puntero (verdad Ghidra 12.2 capturada sobre
@@ -7035,7 +7054,7 @@ class ArmArtifactsBuilder:
             return rendered
         variable, rest = match.group(1), match.group(2)
         if variable in pointers:
-            return f"((long){variable} + {rest})"
+            return f"(({self._ptr_signed_name()}){variable} + {rest})"
         return rendered
 
     def _render_concat_tower(self, expression) -> str | None:
@@ -10747,7 +10766,7 @@ class ArmArtifactsBuilder:
                         8: "char",
                         16: "short",
                         32: "int",
-                        64: "long",
+                        64: _i64_type_name(self.bits, True),
                     }.get(store_bits, store_type)
                     value = self._store_signed_cast(value, store_bits)
                 pointer_text = self._scale_store_pointer(pointer)
@@ -10999,6 +11018,7 @@ class ArmArtifactsBuilder:
                 return type_map.get(str(expr.value)) in {
                     "int",
                     "long",
+                    "longlong",
                     "short",
                     "char",
                 }
@@ -11149,7 +11169,7 @@ class ArmArtifactsBuilder:
         "char": 1, "byte": 1, "uchar": 1, "undefined1": 1, "bool": 1,
         "short": 2, "ushort": 2, "undefined2": 2,
         "int": 4, "uint": 4, "undefined4": 4, "float": 4,
-        "long": 8, "ulong": 8, "undefined8": 8, "double": 8,
+        "long": 8, "ulong": 8, "longlong": 8, "ulonglong": 8, "undefined8": 8, "double": 8,
     }
 
     def _symbolize_globals(self, text: str) -> str:
@@ -15476,6 +15496,8 @@ class ArmArtifactsBuilder:
             "float": 4,
             "long": 8,
             "ulong": 8,
+            "longlong": 8,
+            "ulonglong": 8,
             "double": 8,
         }
         ultimates: set[int] = set()
@@ -15756,7 +15778,7 @@ class ArmArtifactsBuilder:
             8: ("char", "byte"),
             16: ("short", "ushort"),
             32: ("int", "uint"),
-            64: ("long", "ulong"),
+            64: (_i64_type_name(self.bits, True), _i64_type_name(self.bits, False)),
         }.get(width)
         if pair is not None:
             return pair[0] if signed else pair[1]
@@ -15777,7 +15799,9 @@ class ArmArtifactsBuilder:
             "int": "iVar",
             "uint": "uVar",
             "long": "lVar",
+            "longlong": "lVar",
             "ulong": "uVar",
+            "ulonglong": "uVar",
             "short": "sVar",
             "ushort": "uVar",
             "char": "cVar",
@@ -16167,7 +16191,7 @@ class ArmArtifactsBuilder:
         # salida, asi que la evidencia es el texto del return.
         _ret_bytes_map = {
             "char": 1, "byte": 1, "short": 2, "ushort": 2,
-            "int": 4, "uint": 4, "long": 8, "ulong": 8,
+            "int": 4, "uint": 4, "long": 8, "ulong": 8, "longlong": 8, "ulonglong": 8,
         }
         _ret_type = self.signature.return_type or ""
         if _ret_type in _ret_bytes_map:

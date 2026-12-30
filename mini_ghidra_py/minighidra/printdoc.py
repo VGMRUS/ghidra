@@ -492,10 +492,15 @@ class TypeResolver:
             # resuelve (`ushort` puede no existir en la DB: fallback).
             arch = str(getattr(self.database, "architecture", "") or "")
             if arch.startswith(("arm", "aarch64")):
+                _name64 = (
+                    ("longlong" if signed else "ulonglong")
+                    if self.bits == 32
+                    else ("long" if signed else "ulong")
+                )
                 builtin = (
-                    {8: "char", 16: "short", 32: "int", 64: "long"}
+                    {8: "char", 16: "short", 32: "int", 64: _name64}
                     if signed
-                    else {8: "byte", 16: "ushort", 32: "uint", 64: "ulong"}
+                    else {8: "byte", 16: "ushort", 32: "uint", 64: _name64}
                 ).get(width)
                 if builtin:
                     try:
@@ -1129,8 +1134,10 @@ class ExpressionConverter:
             "trunc",
             op=ptr_op,
             args=(base,),
-            ctype=self.resolver.from_spec("long"),
-            bits=64,
+            ctype=self.resolver.from_spec(
+                "int" if self.bits == 32 else "long"
+            ),
+            bits=self.bits,
         )
         return rebuild(long_base, offset), False
 
@@ -1530,9 +1537,14 @@ class ExpressionConverter:
                 # Ghidra (`(long)`, `(int)`, `(ulong)`), no int64_t
                 # (verdad Ghidra 12.2: `return (long)*param_1;` para
                 # `ldrsb x0,[x0]; ret`; `(int)param_1` para `sxth`).
+                _name64 = (
+                    ("longlong" if signed else "ulonglong")
+                    if self.bits == 32
+                    else ("long" if signed else "ulong")
+                )
                 arm_name = {
                     (32, True): "int", (32, False): "uint",
-                    (64, True): "long", (64, False): "ulong",
+                    (64, True): _name64, (64, False): _name64,
                 }.get((ext_bits, signed))
                 if arm_name is not None:
                     ext_ctype = self.resolver.from_spec(arm_name)
@@ -1579,10 +1591,18 @@ class ExpressionConverter:
             # el tipo destino viaja en `value`.  Sin esta rama el nodo
             # caia a opaco como `unknown_expr_cast`.
             operand = self.convert(args[0], op) if args else None
+            _cast_name = str(value)
+            if bits == 64 and self.bits == 32:
+                # El backend ARM nombra el cast de 64 bits `long`/`ulong`
+                # (nomenclatura 64-bit); en 32 bits Ghidra deletrea
+                # `longlong`/`ulonglong` (divconst ARM32).
+                _cast_name = {"long": "longlong", "ulong": "ulonglong"}.get(
+                    _cast_name, _cast_name
+                )
             node = PrintExpr(
                 kind="cast",
                 args=(operand,) if operand is not None else (),
-                ctype=self.resolver.from_spec(str(value)),
+                ctype=self.resolver.from_spec(_cast_name),
                 **common,
             )
             if args and (getattr(args[0], "bits", 0) or 0) not in (
