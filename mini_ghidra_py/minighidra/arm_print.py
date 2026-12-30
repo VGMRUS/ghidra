@@ -3871,21 +3871,31 @@ class ArmArtifactsBuilder:
             "INT_SBORROW", "SUBPIECE", "CAST", "INT_ZEXT", "INT_SEXT",
         }
         cond_only: set[int] = set()
-        _cstack: list[int] = []
+        # Terminal de cada cadena de condicion: el CBRANCH que la
+        # consume. El uso textual de un valor de la cadena es el
+        # `if`/`while` del CBRANCH, no el op de flags intermedio
+        # (en __ctzsi2 el COPY del shift se interpone entre el AND
+        # del tst y el CBRANCH beq, aunque siga a su EQUAL/SLESS).
+        cond_terminal: dict[int, tuple[int, int]] = {}
+        _cstack: list[tuple[int, int, int]] = []
         for _op in ops:
             if _op.opcode != "CBRANCH" or not _op.inputs or len(_op.inputs) < 2:
                 continue
-            _cstack.extend(_op.inputs[1].values or ())
+            for _cv in _op.inputs[1].values or ():
+                _cstack.append((_cv, _op.index, _op.block_id))
         while _cstack:
-            _w = follow(_cstack.pop())
+            _cv, _tidx, _tblk = _cstack.pop()
+            _w = follow(_cv)
             if _w in cond_only:
                 continue
             cond_only.add(_w)
+            cond_terminal[_w] = (_tidx, _tblk)
             _d = self._defs.get(_w)
             if _d is None or _d.opcode not in _chain_ops:
                 continue
             for _operand in _d.inputs or ():
-                _cstack.extend(_operand.values or ())
+                for _iv in _operand.values or ():
+                    _cstack.append((_iv, _tidx, _tblk))
         discard: set[int] = set()
         for vid in list(self._implied):
             defining = self._defs.get(vid)
@@ -3925,6 +3935,14 @@ class ArmArtifactsBuilder:
                 if hit:
                     break
                 user_index = getattr(user, "index", None)
+                user_block = getattr(user, "block_id", None)
+                _u_out = getattr(user, "output_value", None)
+                _via_term = False
+                if _u_out is not None:
+                    _term = cond_terminal.get(follow(_u_out))
+                    if _term is not None:
+                        user_index, user_block = _term
+                        _via_term = True
                 for writer in ops:
                     if writer is defining or writer is user:
                         continue
@@ -3951,16 +3969,27 @@ class ArmArtifactsBuilder:
                         & input_keys
                     ):
                         continue
+                    # El uso terminal de una cadena de condicion solo
+                    # cuenta para el patron `tst` (INT_AND con escritor
+                    # del latch en otro bloque); extenderlo a comparaciones
+                    # materializa valores de condicion de bucle y rompe
+                    # el colapso del `while` (arrsum/arrmax LE).
+                    if _via_term and not (
+                        defining.opcode == "INT_AND"
+                        and writer.block_id != defining.block_id
+                    ):
+                        continue
                     if writer.block_id == defining.block_id and writer.index <= defining.index:
                         continue
                     if (
-                        writer.block_id == getattr(user, "block_id", None)
-                        and writer.index >= getattr(user, "index", -1)
+                        writer.block_id == user_block
+                        and user_index is not None
+                        and writer.index >= user_index
                     ):
                         continue
                     if not reaches(defining.block_id, writer.block_id):
                         continue
-                    if not reaches(writer.block_id, user.block_id):
+                    if not reaches(writer.block_id, user_block):
                         continue
                     hit = True
                     break
@@ -17486,7 +17515,12 @@ class ArmArtifactsBuilder:
             rep = min(insts, key=_pref)
             if rep[0] != "unique" and any(it[0] == "unique" for it in insts):
                 return {}
-            keys[disp] = (rep[1], rep[2], rep[3][0], cur)
+            # linkSymbols itera por espacio: los representantes en el
+            # espacio unique se numeran antes que los de registro
+            # (`uVar1 = param_1 & 2` antes que el contador iVar2 en
+            # __ctzsi2; en popcnt ambos representantes son de registro
+            # y manda el offset, como hasta ahora).
+            keys[disp] = (0 if rep[0] == "unique" else 1, rep[1], rep[2], rep[3][0], cur)
         if not keys or len(keys) != len(seen):
             return {}
         order = sorted(keys.keys(), key=lambda d: keys[d])
