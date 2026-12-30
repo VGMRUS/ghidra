@@ -1166,6 +1166,7 @@ class ArmArtifactsBuilder:
         self._collect_vec128()
         self._rename_phi_groups()
         self._collect_cover_explicit_values()
+        self._cover_redefine_explicit()
         self._collect_tower_temps()
         self._assign_load_split_temps()
         self._assign_lane_temps()
@@ -3746,6 +3747,199 @@ class ArmArtifactsBuilder:
                 for user in users.get(out, ())
             ):
                 self._implied.add(out)
+
+    def _cover_redefine_explicit(self) -> None:
+        """Explícito si un input se redefine entre def y uso.
+
+        Espejo de `checkImpliedCover` para el caso plano: si entre la
+        definición de `vn` y un uso hay una op que escribe la misma
+        variable que un input de `vn` (mismo grupo phi, alimentador de
+        un phi, o mismo storage), inlinear el texto de `vn` en el uso
+        leería el valor ya reescrito.  `popcnt`: `uVar2 = param_1 & 1`
+        materializado porque `param_1 = param_1 >> 1` se interpone
+        entre el AND y el ADD que lo consume.
+        """
+        if not self._implied:
+            return
+        ssa = self.ssa
+
+        def follow(vid: int) -> int:
+            seen: set[int] = set()
+            while vid not in seen:
+                seen.add(vid)
+                value = ssa.value(vid)
+                if (
+                    value is None
+                    or value.kind != "slice"
+                    or value.source is None
+                ):
+                    break
+                vid = value.source
+            return vid
+
+        feeder: dict[int, int] = {}
+        for group in getattr(self, "_phi_groups", ()) or ():
+            gid = id(group)
+            for run in group.get("incoming") or ():
+                for vid in run:
+                    feeder[follow(vid)] = gid
+                    feeder[vid] = gid
+
+        def key_of(vid: int):
+            # Identidad de variable = grupo phi (o alimentador de un
+            # phi).  El storage solo NO identifica la variable: un
+            # registro se reutiliza para HighVariables distintas
+            # (`mov rbx, rdi` en loadfields: el COPY snapshot sigue
+            # implied en el original aunque rdi se reescriba despues).
+            whole = follow(vid)
+            group = self._phi_group_of_byte.get(vid) or self._phi_group_of_byte.get(whole)
+            if group is not None:
+                return ("g", id(group))
+            gid = feeder.get(whole)
+            if gid is not None:
+                return ("g", gid)
+            return None
+
+        succ: dict[int, list] = {}
+        for block in ssa.blocks:
+            succ[block.identifier] = list(getattr(block, "successors", ()) or ())
+        reach_cache: dict[int, set[int]] = {}
+
+        def reaches(src: int, dst: int) -> bool:
+            if src == dst:
+                return True
+            cached = reach_cache.get(src)
+            if cached is None:
+                cached = set()
+                stack = [src]
+                while stack:
+                    cur = stack.pop()
+                    for nxt in succ.get(cur, ()):
+                        if nxt not in cached:
+                            cached.add(nxt)
+                            stack.append(nxt)
+                reach_cache[src] = cached
+            return dst in cached
+
+        ops = list(ssa.operations)
+        condensed = set(getattr(self, "_condensed_chain", ()) or ())
+        # Valores que solo alimentan condiciones de CBRANCH (a traves
+        # de ops de cadena booleana/comparacion): materializarlos
+        # rompe el colapso de la condicion (`while (!cVar9)` en vez de
+        # `while (param_1 != 0)`); el procesador de condiciones los
+        # consume por el arbol, no por statements.
+        _chain_ops = {
+            "COPY", "BOOL_AND", "BOOL_OR", "BOOL_XOR", "BOOL_NEGATE",
+            "INT_EQUAL", "INT_NOTEQUAL", "INT_LESS", "INT_LESSEQUAL",
+            "INT_SLESS", "INT_SLESSEQUAL", "INT_CARRY", "INT_SCARRY",
+            "INT_SBORROW", "SUBPIECE", "CAST", "INT_ZEXT", "INT_SEXT",
+        }
+        cond_only: set[int] = set()
+        _cstack: list[int] = []
+        for _op in ops:
+            if _op.opcode != "CBRANCH" or not _op.inputs or len(_op.inputs) < 2:
+                continue
+            _cstack.extend(_op.inputs[1].values or ())
+        while _cstack:
+            _w = follow(_cstack.pop())
+            if _w in cond_only:
+                continue
+            cond_only.add(_w)
+            _d = self._defs.get(_w)
+            if _d is None or _d.opcode not in _chain_ops:
+                continue
+            for _operand in _d.inputs or ():
+                _cstack.extend(_operand.values or ())
+        discard: set[int] = set()
+        for vid in list(self._implied):
+            defining = self._defs.get(vid)
+            if defining is None or not defining.inputs:
+                continue
+            if defining.index in condensed:
+                continue
+            # COPYs de recombinacion/movimiento (lanes vectoriales,
+            # snapshots): el original los inlinea siempre; exitirlos
+            # rompe `*puVar5 = *puVar7` (memcpy_fwd).  El caso que
+            # motiva el pase es aritmetico (INT_AND en popcnt).
+            if defining.opcode in {"COPY", "SUBPIECE", "PIECE"}:
+                continue
+            input_keys = {
+                k
+                for k in (
+                    key_of(child)
+                    for operand in defining.inputs
+                    for child in (operand.values or ())
+                )
+                if k is not None
+            }
+            if not input_keys:
+                continue
+            user_ops = []
+            for src_vid in (vid, *self._slice_children_map().get(vid, ())):
+                user_ops.extend(self._uses.get(src_vid, ()))
+            if not user_ops:
+                continue
+            # Usuarios phi (retroceso de bucle): el texto inline va en
+            # la asignacion de retroceso, no en una lectura posterior;
+            # materializar rompe la rotacion (`iVar1 = iVar1 + uVar7`).
+            if any(hasattr(u, "incoming") for u in user_ops):
+                continue
+            if follow(vid) in cond_only and all(
+                getattr(u, "opcode", None) == "CBRANCH"
+                or (
+                    getattr(u, "output_value", None) is not None
+                    and follow(u.output_value) in cond_only
+                )
+                for u in user_ops
+            ):
+                continue
+            hit = False
+            for user in user_ops:
+                if hit:
+                    break
+                user_index = getattr(user, "index", None)
+                for writer in ops:
+                    if writer is defining or writer is user:
+                        continue
+                    # Orden global de construccion SSA como proxy del
+                    # orden de ejecucion: en ciclos, reachability sola
+                    # admite escritores de la iteracion siguiente.
+                    if writer.index <= defining.index:
+                        continue
+                    if user_index is not None and writer.index >= user_index:
+                        continue
+                    outputs = writer.output_parts or (
+                        (writer.output_value,)
+                        if writer.output_value is not None
+                        else ()
+                    )
+                    if not outputs:
+                        continue
+                    if not (
+                        {
+                            k
+                            for k in (key_of(o) for o in outputs)
+                            if k is not None
+                        }
+                        & input_keys
+                    ):
+                        continue
+                    if writer.block_id == defining.block_id and writer.index <= defining.index:
+                        continue
+                    if (
+                        writer.block_id == getattr(user, "block_id", None)
+                        and writer.index >= getattr(user, "index", -1)
+                    ):
+                        continue
+                    if not reaches(defining.block_id, writer.block_id):
+                        continue
+                    if not reaches(writer.block_id, user.block_id):
+                        continue
+                    hit = True
+                    break
+            if hit:
+                discard.add(vid)
+        self._implied.difference_update(discard)
 
     def _collect_cover_explicit_values(self) -> None:
         """Puerto adaptado del test de interseccion de covers de
@@ -16753,7 +16947,7 @@ class ArmArtifactsBuilder:
                 return (1 if space == _u else 0, 0 if written else 1, dt, off, size)
 
             rep = min(insts, key=_pref)
-            if rep[0] != "unique":
+            if rep[0] != "unique" and any(it[0] == "unique" for it in insts):
                 return {}
             keys[disp] = (rep[1], rep[2], rep[3][0], cur)
         if not keys or len(keys) != len(seen):
