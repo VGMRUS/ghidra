@@ -1175,6 +1175,29 @@ class ArmArtifactsBuilder:
     def _trace_stack_value(
         self, value_id: int, depth: int = 0
     ) -> tuple[int, bool] | None:
+        """Memoized `_trace_stack_value_inner`: la SSA trabaja por bytes
+        y una torre `entry_sp - 4 - 4 ...` re-traza el mismo valor
+        completo por cada byte y nivel (4^profundidad sin cache; la
+        torre de 6 restas de ldivmod necesita ~15 saltos, mas que el
+        antiguo limite de 8).  Un valor en curso devuelve None (ciclo
+        via COPY: nunca deriva de entry_sp por ese camino)."""
+        cache = self.__dict__.setdefault("_trace_stack_cache", {})
+        if value_id in cache:
+            return cache[value_id]
+        active = self.__dict__.setdefault("_trace_stack_active", set())
+        if value_id in active:
+            return None
+        active.add(value_id)
+        try:
+            result = self._trace_stack_value_inner(value_id, depth)
+        finally:
+            active.discard(value_id)
+        cache[value_id] = result
+        return result
+
+    def _trace_stack_value_inner(
+        self, value_id: int, depth: int = 0
+    ) -> tuple[int, bool] | None:
         """(Offset neto desde el SP de entrada, ajustado) si el valor lo
         deriva, o None. ``ajustado`` = la cadena pasa por un INT_SUB de
         constante positiva o un INT_ADD de constante negativa (un `sub
@@ -1186,8 +1209,6 @@ class ArmArtifactsBuilder:
         valor completo comparten el offset base, y un ``slice`` traza a
         su ``source`` de ancho completo.
         """
-        if depth > 8:
-            return None
         if self.renderer.name_of(value_id) == "entry_sp":
             return (0, False)
         value = self.ssa.value(value_id)
@@ -1286,7 +1307,16 @@ class ArmArtifactsBuilder:
                     opcode = getattr(user, "opcode", None)
                     if opcode == "RETURN":
                         continue
-                    if opcode in {"COPY", "SUBPIECE"} and (
+                    if opcode in {
+                        "COPY", "SUBPIECE", "PIECE", "CAST",
+                        "INT_AND", "INT_OR", "INT_XOR",
+                        "INT_ZEXT", "INT_SEXT",
+                        "INT_EQUAL", "INT_NOTEQUAL",
+                        "INT_LESS", "INT_LESSEQUAL",
+                        "INT_SLESS", "INT_SLESSEQUAL",
+                        "INT_CARRY", "INT_SCARRY", "INT_SBORROW",
+                        "BOOL_NEGATE", "BOOL_AND", "BOOL_OR", "BOOL_XOR",
+                    } and (
                         user.output_value is not None
                     ):
                         if user.output_value not in seen_ids:
@@ -1364,6 +1394,25 @@ class ArmArtifactsBuilder:
                 # (verdad Ghidra 12.2: `sub sp,sp,#32; ldr x0,[sp,#8]` ->
                 # `local_18`).
                 var_name = f"local_{-slot:x}"
+            # Un slot de entrada que es la casa de un parametro de la
+            # firma (stack_offset == slot) se nombra `param_N` con el
+            # tipo de la firma (`int *param_5` en __aeabi_ldivmod), no
+            # `in_stack_*`: es la HighVariable del parametro.
+            _stack_param = None
+            if slot >= 0:
+                for _parameter in getattr(self.signature, "parameters", ()) or ():
+                    for _loc in getattr(_parameter, "locations", ()) or ():
+                        if (
+                            getattr(_loc, "kind", None) == "stack"
+                            and getattr(_loc, "stack_offset", None) == slot
+                            and (getattr(_loc, "size", 0) or 0) == var_bytes
+                        ):
+                            _stack_param = _parameter
+                            break
+                    if _stack_param is not None:
+                        break
+                if _stack_param is not None:
+                    var_name = _stack_param.name
             is_frame = slot < 0
             # Un STORE ajustado cuyo valor es un registro de entrada que
             # NO es parametro nombra el slot `unaff_<reg>` y el propio
@@ -1371,13 +1420,15 @@ class ArmArtifactsBuilder:
             # tras `sub sp` -> `unaff_x30` declarado, sin asignacion;
             # `str w19,...` 4 bytes -> `unaff_w19`).
             for _off, _w, _out, store_info in slot_accesses:
-                if store_info is not None:
+                if store_info is not None and _stack_param is None:
                     reg, op_index = store_info
                     var_name = f"unaff_{reg}"
                     is_frame = True
                     self._unaff_store_indexes.add(op_index)
                     break
             self._stack_var_types[var_name] = f"undefined{var_bytes}"
+            if _stack_param is not None and var_name == _stack_param.name:
+                self._stack_var_types[var_name] = _stack_param.type_name
             self._slot_store_values[var_name] = [
                 (w, vids)
                 for off, w, vids in store_value_accesses
@@ -1396,7 +1447,7 @@ class ArmArtifactsBuilder:
             # -> `byte in_stack_00000000`; `ldrsb x0,[sp]; ret` ->
             # `char in_stack_00000000`; en frame la aritmetica pelada a
             # 64 bits tambien resuelve (`long unaff_x30`).
-            if all(
+            if _stack_param is None and all(
                 off == slot and width == var_bytes
                 for off, width, _o, _s in slot_accesses
             ):
@@ -2191,8 +2242,20 @@ class ArmArtifactsBuilder:
         self._dead_slot_store_indexes: set[int] = set()
         loads_by_key: dict[tuple[int, int], list] = {}
         stores: list[tuple] = []
+        # Los LOAD `pop` del epilogo restauran registros salvados por el
+        # `push` del prologo: no son lecturas del slot a efectos de
+        # vivacidad (Thumb call_fp: sin excluirlos el STORE del push
+        # dejaba de ser muerto en cuanto la traza de offsets llegaba a
+        # el y se imprimia `local_4 = lr_in;`).  Espejo de
+        # `_drop_push_frame_stores`.
+        _pop_family = {"pop", "ldmia", "ldmfd", "ldmib", "ldmdb"}
         for operation in self.ssa.operations:
             if operation.opcode == "LOAD":
+                _mnem = str(
+                    getattr(operation, "instruction_mnemonic", "") or ""
+                ).lower().split(".")[0]
+                if _mnem in _pop_family:
+                    continue
                 key = self._load_slot_key(operation)
                 if key is not None:
                     loads_by_key.setdefault(key, []).append(operation)
@@ -11381,6 +11444,30 @@ class ArmArtifactsBuilder:
                     # 12.2: `ldrb w8,[x0]; strb w8,[x1]` ->
                     # `*param_2 = *param_1;`).
                     text = f"*{pointer_text} = {self._render_expr(value)};"
+                elif (
+                    pointer_text in self._pointer_parameters()
+                    and self._pointer_parameters()[pointer_text]
+                    == store_bits // 8
+                ):
+                    # Puntero cargado de un slot de parametro tipado al
+                    # ancho del store: `*param_5 = ...` sin cast
+                    # (__aeabi_ldivmod).
+                    text = f"*{pointer_text} = {self._render_expr(value)};"
+                elif (
+                    (_m_sub := _re.fullmatch(
+                        r"([A-Za-z_][A-Za-z0-9_]*) \+ (\d+|0x[0-9a-fA-F]+)",
+                        pointer_text,
+                    ))
+                    and self._pointer_parameters().get(_m_sub.group(1))
+                    == store_bits // 8
+                ):
+                    # Offset escalado sobre parametro puntero tipado al
+                    # ancho del store: `param_5[1] = ...`
+                    # (__aeabi_ldivmod).
+                    text = (
+                        f"{_m_sub.group(1)}[{_m_sub.group(2)}]"
+                        f" = {self._render_expr(value)};"
+                    )
                 elif _fully_parenthesized(pointer_text):
                     # Ghidra imprime `*(undefined4 *)((long)param_1 + 4)`:
                     # el cast de aritmetica de puntero ya aporta los
@@ -11701,11 +11788,23 @@ class ArmArtifactsBuilder:
             and base.args
         ):
             base = base.args[0]
-        if base is None or base.kind != "var":
+        _base_name = None
+        if base is not None and base.kind == "load" and base.args:
+            # Puntero cargado de un slot de parametro (`param_5` en
+            # __aeabi_ldivmod: el LOAD de [sp,#0] alimenta el STORE):
+            # la base es el nombre del slot si es parametro puntero.
+            _slot = self._stack_use_for_expr(
+                base.args[0], (base.bits or 32) // 8
+            )
+            if _slot is not None and _slot in self._pointer_parameters():
+                _base_name = _slot
+        if base is None or (base.kind != "var" and _base_name is None):
             return None
         if offset.kind not in {"const", "const_unsigned"}:
             return None
-        pointee = self._pointer_parameters().get(str(base.value))
+        pointee = self._pointer_parameters().get(
+            _base_name if _base_name is not None else str(base.value)
+        )
         off = int(offset.value or 0)
         if not pointee:
             return None
@@ -11717,7 +11816,10 @@ class ArmArtifactsBuilder:
             return None
         index = off // pointee
         index_text = str(index) if index < 10 else hex(index)
-        return f"{self._render_expr(base)} + {index_text}"
+        _base_text = (
+            _base_name if _base_name is not None else self._render_expr(base)
+        )
+        return f"{_base_text} + {index_text}"
 
     # -- terminators -----------------------------------------------------
 
