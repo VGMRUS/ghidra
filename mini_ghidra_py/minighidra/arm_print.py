@@ -2893,10 +2893,23 @@ class ArmArtifactsBuilder:
 
         candidates: list[tuple[int, object]] = []
         load_candidates: list = []
+        # COPYs de plumbing hacia un phi (movlt de clampi): su op puede
+        # estar dropped como rama interna, pero el entrante del phi debe
+        # inlinear la fuente (`param_1`, no un temporal sin asignar).
+        _phi_incoming_roots = {
+            root(value_id)
+            for _phi in self._phis
+            for _block_id, value_id in _phi.incoming
+        }
         for block in self.ssa.blocks:
             for operation in block.operations:
                 out = operation.output_value
-                if out is None or operation.index in self._dropped_statements:
+                if out is None:
+                    continue
+                if operation.index in self._dropped_statements and not (
+                    operation.opcode == "COPY"
+                    and root(out) in _phi_incoming_roots
+                ):
                     continue
                 if operation.opcode not in _IMPLIED_DEF_OPS:
                     continue
@@ -4363,6 +4376,44 @@ class ArmArtifactsBuilder:
                         ]
                 except Exception:
                     pass
+            if group["name"] == default_text:
+                # Entrante por defecto ya es la propia variable
+                # (grupo coalescido con el parametro): sin auto-asignacion
+                # salvo que el entrante sea una computacion plegada por
+                # la guarda de _value_ref (`param_1 = param_1 - param_2;`
+                # en absdiff, con la condicion leyendo `param_1`).
+                _expanded = None
+                _saved_counter = self._local_counter
+                _saved_display = dict(self._local_display)
+                _saved_reverse = dict(self._local_display_reverse)
+                try:
+                    self._expand_value_refs = True
+                    _expanded = _respell_signed_literal(
+                        self._render_expr(
+                            self._pieces_expr(
+                                list(group["incoming"][pos_a]),
+                                group["size_bits"],
+                            )
+                        ),
+                        _decl,
+                    )
+                except Exception:
+                    _expanded = None
+                finally:
+                    self._expand_value_refs = False
+                if _expanded is not None and _expanded != group["name"]:
+                    return [
+                        f"{group['name']} = {_expanded};",
+                        f"if ({cond_text}) {{ {group['name']} = {branch_text}; }}",
+                    ]
+                # Texto descartado: restaurar displays/contador para
+                # no desplazar la numeracion (fib -O0).
+                self._local_counter = _saved_counter
+                self._local_display = _saved_display
+                self._local_display_reverse = _saved_reverse
+                return [
+                    f"if ({cond_text}) {{ {group['name']} = {branch_text}; }}"
+                ]
             return [
                 f"{group['name']} = {default_text};",
                 f"if ({cond_text}) {{ {group['name']} = {branch_text}; }}",
@@ -5075,7 +5126,66 @@ class ArmArtifactsBuilder:
         self._local_display_reverse[display] = internal
         return display
 
-    def _phi_group_param_coalesce(self, group: dict) -> str | None:
+    def _flow_param_name(self, vid: int, already: dict, _depth: int = 0) -> str | None:
+        """Parametro cuyo HighVariable continua en el valor `vid`
+        siguiendo slices/snapshots, COPYs, phis ya coalescidos y
+        writebacks de registro (salida en el registro del parametro
+        alimentada por su valor previo: `subs r0,r0,#0` en signum,
+        `sub r0,r0,r1` en absdiff). None si no hay parametro unico."""
+        if _depth > 32:
+            return None
+        param_names = {p.name for p in self.signature.parameters}
+        seen: set[int] = set()
+        cur = vid
+        while cur not in seen:
+            seen.add(cur)
+            val = self.ssa.value(cur)
+            if val is None:
+                return None
+            if val.kind in ("slice", "snapshot") and val.source is not None:
+                cur = val.source
+                continue
+            if val.kind == "input":
+                nm = self.renderer.name_of(cur)
+                return nm if nm in param_names else None
+            _grp = self._phi_group_of_byte.get(cur)
+            if _grp is not None and id(_grp) in already:
+                return already[id(_grp)]
+            _def = self._defs.get(cur)
+            if _def is None or not _def.inputs:
+                return None
+            if _def.opcode == "COPY":
+                if _def.inputs[0].values:
+                    cur = _def.inputs[0].values[0]
+                    continue
+                return None
+            _first = _def.inputs[0].values[0] if _def.inputs[0].values else None
+            if _first is None:
+                return None
+            _sub = self._flow_param_name(_first, already, _depth + 1)
+            if _sub is None:
+                return None
+            _param = next(
+                (p for p in self.signature.parameters if p.name == _sub), None
+            )
+            if _param is None or not _param.locations:
+                return None
+            _obytes = _def.output_parts or (
+                (_def.output_value,) if _def.output_value is not None else ()
+            )
+            if not _obytes:
+                return None
+            _oval = self.ssa.value(_obytes[0])
+            _ost = getattr(_oval, "storage", None) if _oval is not None else None
+            if _ost is None or _ost.space != "register":
+                return None
+            _omap = getattr(self.renderer, "byte_register", {}).get(_ost.offset)
+            if not _omap or _omap[0] != _param.locations[0].register:
+                return None
+            return _sub
+        return None
+
+    def _phi_group_param_coalesce(self, group: dict, already: dict | None = None) -> str | None:
         """Parametro con el que coalesce un grupo phi de bucle, o None.
 
         Misma prueba que `_loop_phi_plan`: grupo de dos entrantes cuyo
@@ -5109,25 +5219,128 @@ class ArmArtifactsBuilder:
                     stack.append(nxt)
             return False
 
+        param_names = {p.name for p in self.signature.parameters}
         back = [b for b in blocks if reaches(header, b)]
         entry = [b for b in blocks if b not in back]
-        if len(back) != 1 or len(entry) != 1:
+        if len(back) == 1 and len(entry) == 1:
+            entry_idx = blocks.index(entry[0])
+            if entry_idx < len(incoming):
+                names = set()
+                _ok = True
+                for vid in incoming[entry_idx]:
+                    value = self.ssa.value(vid)
+                    if value is None or value.kind != "input":
+                        _ok = False
+                        break
+                    names.add(self.renderer.name_of(vid))
+                if _ok and len(names) == 1:
+                    only = next(iter(names))
+                    if only in param_names:
+                        return only
+        # Diamantes movcc/csel: un entrante desciende del input del
+        # parametro (COPYs/slices/phi ya coalescido) y el storage del
+        # phi es el registro del parametro: mismo HighVariable
+        # (`param_3` mutado en clampi, cadena phi->phi en signum).
+        already = already or {}
+
+        _by_id = {id(g): g for g in getattr(self, "_phi_groups", ())}
+
+        def _run_param(run, pos) -> str | None:
+            # Encadenar solo desde grupos aciclicos ya coalescidos
+            # (clampi/signum): desde un phi de bucle los covers se
+            # solapan y el grupo destino es variable separada
+            # (strchr2: el phi de salida (3,6) no coalesce con el
+            # parametro pese a recibir los bytes del phi de bucle).
+            _allowed = {}
+            for _gid, _nm in already.items():
+                _src = _by_id.get(_gid)
+                if _src is None:
+                    _allowed[_gid] = _nm
+                    continue
+                if not any(
+                    reaches(_src.get("block_id"), b)
+                    for b in (_src.get("incoming_blocks") or ())
+                ):
+                    _allowed[_gid] = _nm
+            names: set[str] = set()
+            for vid in run:
+                nm = self._flow_param_name(vid, _allowed)
+                if nm is None:
+                    return None
+                names.add(nm)
+            return next(iter(names)) if len(names) == 1 else None
+
+        if len(incoming) != 2:
             return None
-        entry_idx = blocks.index(entry[0])
-        if entry_idx >= len(incoming):
+        if any(reaches(header, b) for b in blocks):
+            # Phi de bucle: la cabecera alcanza un entrante
+            # (back-edge).  Manda la rama de bucle de arriba; el
+            # diamante exige un join aciclico que no alcanza a sus
+            # entrantes (strchr2: el latch 5 cuelga de la cabecera 2
+            # aunque el entrante de entrada fluya del parametro).
             return None
-        param_names = {p.name for p in self.signature.parameters}
-        names = set()
-        for vid in incoming[entry_idx]:
-            value = self.ssa.value(vid)
-            if value is None or value.kind != "input":
-                return None
-            names.add(self.renderer.name_of(vid))
-        if len(names) == 1:
-            only = next(iter(names))
-            if only in param_names:
-                return only
-        return None
+
+        def _edge_fixes_const(block_id, param_name) -> bool:
+            # early_ret: el CBRANCH del bloque entrante compara el
+            # parametro con una constante (`cbz x0`): en esa arista
+            # el valor entrante ES la constante (la herencia de
+            # Ghidra lo sustituye), no el parametro -> no coalescer.
+            blk = self.ssa.block_by_id.get(block_id)
+            if blk is None or not blk.operations:
+                return False
+            last = blk.operations[-1]
+            if last.opcode != "CBRANCH" or len(last.inputs or ()) < 2:
+                return False
+            cond_vals = last.inputs[1].values
+            if not cond_vals:
+                return False
+            cdef = self._defs.get(cond_vals[0])
+            _depth = 0
+            while (
+                cdef is not None
+                and cdef.opcode == "BOOL_NEGATE"
+                and _depth < 4
+            ):
+                _depth += 1
+                _nv = cdef.inputs[0].values if cdef.inputs else ()
+                cdef = self._defs.get(_nv[0]) if _nv else None
+            if cdef is None or cdef.opcode not in (
+                "INT_EQUAL",
+                "INT_NOTEQUAL",
+            ):
+                return False
+            has_const = any(i.kind == "constant" for i in cdef.inputs)
+            has_param = any(
+                i.values and self._flow_param_name(i.values[0], {}) == param_name
+                for i in cdef.inputs
+            )
+            return has_const and has_param
+
+        _mapping = getattr(self.renderer, "byte_register", {}).get(
+            group.get("offset")
+        )
+        if not _mapping:
+            return None
+        _greg = _mapping[0]
+        _candidates = set()
+        for _pos, _run in enumerate(incoming):
+            _rp = _run_param(_run, _pos)
+            if _rp is None:
+                continue
+            if _edge_fixes_const(blocks[_pos], _rp):
+                continue
+            _parameter = next(
+                (p for p in self.signature.parameters if p.name == _rp), None
+            )
+            if (
+                _parameter is not None
+                and _parameter.locations
+                and _parameter.locations[0].register == _greg
+            ):
+                _candidates.add(_rp)
+        if len(_candidates) != 1:
+            return None
+        return next(iter(_candidates))
 
     def _rename_phi_groups(self) -> None:
         """Merge de heritage + numeración por localización estilo upstream.
@@ -5164,13 +5377,38 @@ class ArmArtifactsBuilder:
                 self._local_display_reverse[_disp] = group["internal_name"]
         suppressed_ids = set(getattr(self, "_suppressed_phi_groups", None) or {})
         param_of: dict[int, str] = {}
-        for group in groups:
-            param_name = self._phi_group_param_coalesce(group)
-            if param_name is not None:
-                param_of[id(group)] = param_name
-                group["name"] = param_name
-                self._local_display[group["internal_name"]] = param_name
-                self._local_display_reverse[param_name] = group["internal_name"]
+        _changed = True
+        while _changed:
+            _changed = False
+            for group in groups:
+                if id(group) in param_of:
+                    continue
+                param_name = self._phi_group_param_coalesce(group, param_of)
+                if param_name is not None:
+                    param_of[id(group)] = param_name
+                    group["name"] = param_name
+                    self._local_display[group["internal_name"]] = param_name
+                    self._local_display_reverse[param_name] = group["internal_name"]
+                    _changed = True
+
+        # Writebacks de registro sobre parametros del flujo ya
+        # coalescido: su display es el parametro (`param_1 =
+        # param_1 - param_2` en absdiff, no un temporal iVar).
+        for _blk in self.ssa.blocks:
+            for _op in _blk.operations:
+                if _op.output_value is None or _op.opcode == "COPY":
+                    continue
+                if (
+                    _op.output_value in self._phi_group_of_byte
+                    or _op.output_value in self._call_group_of_byte
+                ):
+                    continue
+                _pname = self._flow_param_name(_op.output_value, param_of)
+                if _pname is None:
+                    continue
+                _internal = self.renderer.name_of(_op.output_value)
+                if _internal not in self._local_display:
+                    self._local_display[_internal] = _pname
 
         def _value_of(vid):
             try:
@@ -5971,6 +6209,62 @@ class ArmArtifactsBuilder:
             operand.size_bits or self.bits,
         )
 
+    def _phi_incoming_whole_vids(self) -> set[int]:
+        cached = getattr(self, "_phi_root_vids_cache", None)
+        if cached is not None:
+            return cached
+        roots: set[int] = set()
+        for group in getattr(self, "_phi_groups", ()):
+            for run in group.get("incoming", ()):
+                for vid in run:
+                    try:
+                        val = self.ssa.value(vid)
+                    except Exception:
+                        continue
+                    root = vid
+                    seen = set()
+                    while (
+                        val is not None
+                        and val.kind in ("slice", "snapshot")
+                        and val.source is not None
+                        and val.source not in seen
+                    ):
+                        seen.add(root)
+                        root = val.source
+                        try:
+                            val = self.ssa.value(root)
+                        except Exception:
+                            break
+                    roots.add(root)
+        self._phi_root_vids_cache = roots
+        return roots
+
+    def _direct_user_count(self, value_id: int) -> int:
+        """Ops distintas que consumen directamente los bytes del valor
+        (sin expandir cadenas COPY/slice).  El sub de absdiff tiene 2
+        usos directos (la condicion LESS y el rsb) y Ghidra lo marca
+        explicito (`param_1 = param_1 - param_2;` como sentencia); el
+        mult de submix tiene 1 (el ADD del return) y se inlinea."""
+        from .arm_infer import _value_users
+        from .ssa import SSAOperation
+
+        users_map = getattr(self, "_value_users_cache", None)
+        if users_map is None:
+            users_map = self._value_users_cache = _value_users(self.ssa)
+        def_op = self._defs.get(value_id)
+        parts = set(def_op.output_parts or ()) if def_op is not None else set()
+        parts.add(value_id)
+        targets = set(parts)
+        for value in self.ssa.values:
+            if value.source in parts:
+                targets.add(value.identifier)
+        ops: set[int] = set()
+        for target in targets:
+            for user in users_map.get(target, ()):
+                if isinstance(user, SSAOperation):
+                    ops.add(user.index)
+        return len(ops)
+
     def _value_ref(self, value_id: int) -> _Expr:
         """Reference an SSA value the way Ghidra references a varnode.
 
@@ -6014,6 +6308,21 @@ class ArmArtifactsBuilder:
                 self._resolve_alias(self._and_alias_names[value_id]), bits
             )
         if value_id in self._implied:
+            _raw_name = self.renderer.name_of(value_id)
+            # assign=False: solo displays ya asignados (el pase
+            # locrenum ya corrio); mintear aqui desplaza la
+            # numeracion de locales impresos despues (fib -O0).
+            _resolved = self._resolve_alias(_raw_name, assign=False)
+            if (
+                _resolved != _raw_name
+                and _resolved in {p.name for p in self.signature.parameters}
+                and not getattr(self, "_expand_value_refs", False)
+                and value_id in self._phi_incoming_whole_vids()
+            ):
+                # Writeback aliasado al parametro (absdiff: el sub
+                # `param_1 = param_1 - param_2` se lee como param_1,
+                # no se re-inlina `param_1 - param_2` en la condicion).
+                return _var(_resolved, bits)
             defining = self._defs.get(value_id)
             if defining is not None:
                 return self._operation_expr(defining, bits)
@@ -6693,6 +7002,15 @@ class ArmArtifactsBuilder:
         if opcode in _BINARY_OPS and len(inputs) >= 2:
             left = self._operand_expr(inputs[0], bits)
             right = self._operand_expr(inputs[1], bits)
+            if (
+                opcode == "INT_SUB"
+                and left.kind == "const"
+                and int(left.value or 0) == 0
+            ):
+                # `rsb r0, r0, #0`: Ghidra imprime la negacion
+                # (`-param_1` en absdiff), no `0 - param_1`
+                # (RuleSubInv / INT_2COMP).
+                return _unary("neg", right, bits)
             if opcode == "INT_SRIGHT" and inputs[0].values:
                 # TypeOpIntSright::getInputCast (typeop.cc): el slot 0
                 # del shift aritmetico quiere signo; un operando sin
@@ -14534,9 +14852,24 @@ class ArmArtifactsBuilder:
                         else:
                             block_lines.append(_pline)
                         continue
-                rendered = entry["entry_text"]()
+                _saved_disp = (
+                    self._local_counter,
+                    dict(self._local_display),
+                    dict(self._local_display_reverse),
+                )
+                self._expand_value_refs = True
+                try:
+                    rendered = entry["entry_text"]()
+                finally:
+                    self._expand_value_refs = False
                 if rendered != entry["name"]():
                     block_lines.append(f"{entry['name']()} = {rendered};")
+                else:
+                    (
+                        self._local_counter,
+                        self._local_display,
+                        self._local_display_reverse,
+                    ) = _saved_disp
             _vplans_inj = getattr(self, "_vec128_plans", None) or []
             _xor_moved = getattr(self, "_vec128_xor_moved", None)
             if _xor_moved is None:
@@ -14617,7 +14950,22 @@ class ArmArtifactsBuilder:
             back_assignments = []
             for entry in loop_plan["order"]:
                 if entry["back"] in block_ids_here:
-                    rendered = entry["back_text"]()
+                    _saved_disp = (
+                        self._local_counter,
+                        dict(self._local_display),
+                        dict(self._local_display_reverse),
+                    )
+                    self._expand_value_refs = True
+                    try:
+                        rendered = entry["back_text"]()
+                    finally:
+                        self._expand_value_refs = False
+                    if rendered == entry["name"]():
+                        (
+                            self._local_counter,
+                            self._local_display,
+                            self._local_display_reverse,
+                        ) = _saved_disp
                     if rendered != entry["name"]():
                         back_assignments.append(
                             (entry, entry["name"](), rendered)
