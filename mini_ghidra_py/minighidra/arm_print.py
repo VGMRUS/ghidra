@@ -12845,7 +12845,7 @@ class ArmArtifactsBuilder:
             _pred = (getattr(self, "_pred_return_targets", {}) or {}).get(
                 chosen.identifier
             )
-            if _pred is not None and _pred[1] in block_starts:
+            if _pred is not None and _pred[1] in self.engine._block_by_start:
                 # Destino predicado separado: el bloque sintetico es
                 # el lado FALSO del CBRANCH (su target pcode es el
                 # fallthrough).  Condicion negada, verdadero =
@@ -14977,10 +14977,26 @@ class ArmArtifactsBuilder:
                     _b for _b in _gblocks if _b.identifier != _tb.identifier
                 ]
                 grouped[_tkey] = [_tb]
+                _fall_starts = tuple(
+                    dict.fromkeys(
+                        _fs
+                        for _fs in (
+                            self._ssa_block_start(
+                                self.ssa.block_by_id.get(_sid)
+                            )
+                            if self.ssa.block_by_id.get(_sid) is not None
+                            else None
+                            for _sid in (_bb.successors or ())
+                            if _sid != _tb.identifier
+                        )
+                        if _fs is not None
+                    )
+                )
                 self._pred_return_targets[_bb.identifier] = (
                     _tb.identifier,
                     _tkey,
                     _gstart,
+                    _fall_starts,
                 )
                 self._pred_return_keys[_tb.identifier] = _tkey
                 break
@@ -14991,15 +15007,26 @@ class ArmArtifactsBuilder:
         if self._pred_return_targets:
             from dataclasses import replace as _bb_replace
 
-            for _tb_id, _tkey, _gstart in self._pred_return_targets.values():
+            for _tb_id, _tkey, _gstart, _fall_starts in (
+                self._pred_return_targets.values()
+            ):
                 _synth = BasicBlock(_tkey, (), ())
+
+                def _patched_succ(_b):
+                    _succ = tuple(
+                        dict.fromkeys(
+                            tuple(_b.successors)
+                            + tuple(_fall_starts)
+                            + (_tkey,)
+                        )
+                    )
+                    return _bb_replace(_b, successors=_succ)
+
                 _fblocks = list(self.function.blocks or ())
                 if _tkey not in (_b.start for _b in _fblocks):
                     _fblocks.append(_synth)
                 self.function.blocks = tuple(
-                    _bb_replace(_b, successors=_b.successors + (_tkey,))
-                    if _b.start == _gstart and _tkey not in _b.successors
-                    else _b
+                    _patched_succ(_b) if _b.start == _gstart else _b
                     for _b in _fblocks
                 )
                 _eblocks = list(getattr(self.engine, "_blocks", ()) or ())
@@ -15007,17 +15034,17 @@ class ArmArtifactsBuilder:
                     _eblocks.append(_synth)
                 self.engine._blocks = sorted(
                     (
-                        _bb_replace(_b, successors=_b.successors + (_tkey,))
-                        if _b.start == _gstart and _tkey not in _b.successors
-                        else _b
+                        _patched_succ(_b) if _b.start == _gstart else _b
                         for _b in _eblocks
                     ),
                     key=lambda _b: _b.start,
                 )
                 self.engine._block_by_start[_tkey] = _synth
                 _preds = getattr(self.engine, "_predecessors", None)
-                if _preds is not None and _gstart not in _preds.get(_tkey, ()):
-                    _preds[_tkey].append(_gstart)
+                if _preds is not None:
+                    for _tgt_key in (_tkey, *_fall_starts):
+                        if _gstart not in _preds.get(_tgt_key, ()):
+                            _preds[_tgt_key].append(_gstart)
         ordered_starts = sorted(grouped)
         # Phis de cabecera de bucle: Ghidra los pliega en variables de
         # ataque (la salida del phi ES la variable del bucle): el
