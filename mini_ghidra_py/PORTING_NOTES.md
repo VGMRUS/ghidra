@@ -3396,3 +3396,23 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   Nota: en artifacts.text aun se ve `(uint)(uchar)cVar3 != 0` en el
   while de los atomicos; la ruta documento (print_function, la del
   censo) imprime `cVar3 != '\0'` como LIVE.
+- inc.154: puerto fiel de RuleShift2Mult (ruleaction.cc:3654) en
+  `_operation_expr`: INT_LEFT por constante que alimenta/mediante
+  INT_ADD/INT_SUB/INT_MULT imprime como multiplicacion por 1<<shift.
+  Neutro en censo (Thumb __clzsi2 ya imprime `param_1 * 2`; sig y la
+  torre de flags siguen abiertos).
+- inc.155: bytes de flags (NZCV) que entran a un bucle ya no se hacen
+  explicitos en el pase de loop-entry (`_is_flag_def`: compares/BOOL/
+  COPY recursivo/phi de flags): el descarte de `_implied` dejaba el
+  guard leyendo una var sin asignar (`if (!!cVar7)` en
+  arrmax/arrsum/dotp/u16sum, `!!bVar5` en memset_fwd); ahora expande
+  (`4 < param_2`, `0xf < param_3`) como LIVE.
+- inc.156: los grupos phi NZCV no emiten linea init, asignacion de
+  retroceso ni linea por defecto de diamante (`_run_is_flag` en los
+  tres emisores): sin esto aparecia `cVar7 = 5 <= param_2;` espuria.
+  Censo intacto: ARM32 46/68, Thumb 43/68, LE 47/47, BE 40/47,
+  PE 27/47, -O0 47/47; tests 680 passed / 23 fallos preexistentes.
+  Nota: una generalizacion de la condensacion de condiciones
+  (atravesar COPY/NEGATE multi-uso) se probo y revirtio: rompia
+  signum (el compare alimenta el AND del setgt -> ZEXT -> RETURN, y
+  `_uses` no registra los flujos de return-sites) y atomic_add.
