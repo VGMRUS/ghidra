@@ -3336,6 +3336,7 @@ class ArmArtifactsBuilder:
         # de 16 sin el).
         self._implied_candidates = candidates
         self._coalesce_dead_bool(candidates)
+        self._materialize_multiuse_compares(candidates)
 
     def _apply_implied_size_cap(self) -> None:
         """Size-capped propagation for pure expressions.
@@ -4304,6 +4305,24 @@ class ArmArtifactsBuilder:
             cond_text = re.sub(
                 r"\((?:ulong|long|uint|int)\)0(?![\d(])", "0", cond_text
             )
+            # Si el arbol de la condicion ES una comparacion
+            # materializada multi-CBRANCH, se imprime su variable
+            # (`if (bVar1)` en signum, no `if (param_1 < 0)`); las
+            # condiciones volteadas derivan otro texto y no casan.
+            for _mvid in list(getattr(self, "_materialized_conds", ())):
+                _prev_expand = getattr(self, "_cond_expand", False)
+                self._cond_expand = True
+                try:
+                    _cmp_text = self._render_expr(self._value_ref(_mvid))
+                except Exception:
+                    _cmp_text = None
+                finally:
+                    self._cond_expand = _prev_expand
+                if _cmp_text is not None and cond_text == _cmp_text:
+                    cond_text = self._resolve_alias(
+                        self.renderer.name_of(_mvid)
+                    )
+                    break
             default_text = rendered[pos_a]
             branch_text = rendered[1 - pos_a]
             # En el borde por defecto la condicion es falsa: si es
@@ -6306,6 +6325,17 @@ class ArmArtifactsBuilder:
         if value_id in getattr(self, "_and_alias_vids", ()):
             return _var(
                 self._resolve_alias(self._and_alias_names[value_id]), bits
+            )
+        if value_id in getattr(self, "_materialized_conds", ()):
+            if getattr(self, "_cond_expand", False):
+                defining = self._defs.get(value_id)
+                if defining is not None:
+                    return self._operation_expr(defining, bits)
+            return _Expr(
+                "var",
+                self._resolve_alias(self.renderer.name_of(value_id)),
+                (),
+                bits,
             )
         if value_id in self._implied:
             _raw_name = self.renderer.name_of(value_id)
@@ -11905,6 +11935,8 @@ class ArmArtifactsBuilder:
     def _cbranch_condition(self, operation) -> _Expr:
         previous_refs = self._condition_refs
         self._condition_refs = self._loop_backedge_names or None
+        _prev_expand = getattr(self, "_cond_expand", False)
+        self._cond_expand = True
         try:
             condensed = self._condition_by_cbranch.get(
                 (operation.block_id, operation.sequence)
@@ -11922,6 +11954,7 @@ class ArmArtifactsBuilder:
             return self._collapse_bool(self._operand_expr(operation.inputs[1], 1))
         finally:
             self._condition_refs = previous_refs
+            self._cond_expand = _prev_expand
 
     def _drop_push_frame_stores(self) -> None:
         """Stores de `push` a slots de pila que solo lee el `pop` epilogue:
@@ -16053,6 +16086,12 @@ class ArmArtifactsBuilder:
         elif internal.startswith("v") and internal[1:].isdigit():
             vid = int(internal[1:])
             operation = self._defs.get(vid)
+            if operation is not None and operation.output_value in getattr(
+                self, "_materialized_conds", ()
+            ):
+                # Comparacion materializada multi-CBRANCH: el
+                # varnode de salida es bool (`bool bVar1` en signum).
+                return "bool"
             if (
                 operation is not None
                 and operation.opcode == "CALLOTHER"
@@ -16387,6 +16426,56 @@ class ArmArtifactsBuilder:
             if new != disp:
                 mapping[disp] = new
         return mapping
+
+    def _materialize_multiuse_compares(self, candidates) -> None:
+        """Comparaciones cuyo valor alcanza >=2 CBRANCH distintos a
+        traves de COPY/snapshot/NEGATE/EQUAL: Ghidra las marca
+        explicitas (`bVar1 = param_1 < 0;` en signum, donde el
+        SLESS alimenta las dos condiciones movcc) y la condicion
+        cuyo arbol ES la comparacion imprime el nombre de la
+        variable; las condiciones derivadas (volteadas/negadas) la
+        siguen expandiendo.  Registro en `_materialized_conds` para
+        `_value_ref`/`_diamond_phi_lines`."""
+        _CMP_OPS = {
+            "INT_LESS", "INT_SLESS", "INT_GREAT", "INT_SGREAT",
+            "INT_LESSEQUAL", "INT_SLESSEQUAL", "INT_GREATER",
+            "INT_SGREATER", "INT_EQUAL", "INT_NOTEQUAL",
+        }
+        _THROUGH = {
+            "COPY", "BOOL_NEGATE", "BOOL_AND", "BOOL_OR", "BOOL_XOR",
+            "INT_EQUAL", "INT_NOTEQUAL", "INT_ZEXT", "INT_SEXT",
+        }
+        self._materialized_conds: dict[int, bool] = {}
+        for out, op in candidates:
+            if op.opcode not in _CMP_OPS or out not in self._implied:
+                continue
+            cbranches: set[int] = set()
+            seen: set[int] = set()
+            stack = [out]
+            while stack:
+                vid = stack.pop()
+                if vid in seen:
+                    continue
+                seen.add(vid)
+                for user in self._uses.get(vid, ()):
+                    if not hasattr(user, "opcode"):
+                        _uid = getattr(user, "identifier", None)
+                        if _uid is not None:
+                            stack.append(_uid)
+                        continue
+                    if user.opcode == "CBRANCH":
+                        cbranches.add(user.index)
+                    elif user.opcode in _THROUGH and user.output_value is not None:
+                        stack.append(user.output_value)
+            if len(cbranches) >= 2:
+                self._implied.discard(out)
+                self._materialized_conds[out] = True
+        if self._materialized_conds:
+            self._implied_candidates = [
+                (_o, _p)
+                for (_o, _p) in getattr(self, "_implied_candidates", [])
+                if _o not in self._materialized_conds
+            ]
 
     def _coalesce_dead_bool(self, candidates) -> None:
         """Emula `Merge::mergeByDatatype` (merge.cc:359) para el patron
