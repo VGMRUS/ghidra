@@ -3416,3 +3416,31 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   (atravesar COPY/NEGATE multi-uso) se probo y revirtio: rompia
   signum (el compare alimenta el AND del setgt -> ZEXT -> RETURN, y
   `_uses` no registra los flujos de return-sites) y atomic_add.
+
+- inc.157: tipos LLP64 para arm64_win (I64 longlong/ulonglong en
+  arm_print/printdoc/arm_infer); PE storefields exacto. PE 28/47.
+- inc.158: call args directos solo si def-por-variable del slot y
+  64 bits; ancho declarado del grupo de resultado de call por usos
+  de bytes; PE call_ext exacto. PE 29/47.
+- inc.159: conteo de usos solo CALLIND (directos rompen
+  __aeabi_idivmod); cast  en printc para call_fp. PE 30/47.
+- inc.160: concat de dos piezas en printdoc como CONCAT{hi}{lo}
+  (solo ruta ARM, undefined_loads); PE mkpair exacto. PE 31/47.
+- inc.161: INT_SUB multiuso con usuario de datos no-compare se
+  materializa en PE (writeback impl.), PE absdiff exacto. PE 32/47.
+- inc.162: cast con signo para lecturas parciales (trunc de var
+  ancha) en compares con signo de _BINARY_OPS: ((int)param_1 != 0).
+- inc.163: nombres de los casts de cobertura en printdoc segun
+  datamodel PE (ulonglong); set de tipos del shift incluye
+  ulonglong/longlong: PE bitmask exacto. PE 33/47.
+- inc.164: veto de coalescencia por ancho de compare (solo
+  arm64_win: el cbz de 32 bits sobre phi de 64 no fija el entrante;
+  LE conserva el veto uVar1=0); cast de extension win64 en el
+  entrante del diamante (ulonglong, sin tocar or-trees de concat);
+  BlockIf sobre cuerpo sin statements no se emite si el join ya
+  trae el pliegue textual : PE early_ret exacto.
+  PE 34/47; resto intacto; tests 680/23.
+  Pendiente loadfields PE: subscript con paréntesis corrupto
+  () y casts  en
+  vez de  / : ruta ptradd de
+  printdoc/printc en win64 (el arbol SSA es sano, probe76).
