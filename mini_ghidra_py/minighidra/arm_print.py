@@ -5841,11 +5841,31 @@ class ArmArtifactsBuilder:
             ):
                 return False
             has_const = any(i.kind == "constant" for i in cdef.inputs)
-            has_param = any(
-                i.values and self._flow_param_name(i.values[0], {}) == param_name
-                for i in cdef.inputs
+            _param_width = None
+            _matched = False
+            has_param = False
+            for i in cdef.inputs:
+                if i.values and self._flow_param_name(i.values[0], {}) == param_name:
+                    _matched = True
+                    _param_width = i.size_bits
+                    break
+            has_param = _matched
+            # El veto solo aplica si el compare fija el valor entero
+            # del entrante: en early_ret PE el cbz es de 32 bits
+            # (`cbz w0`) sobre un phi de 64 -> el entrante conserva el
+            # parametro completo y Ghidra si coalesce
+            # (`param_1 = (ulonglong)*param_2;`).  Los compares de
+            # flags de 8 bits (ARM32) y los de ancho completo vetan.
+            # Solo win64 aqui (LE cbz de 32 bits sobre phi de 64 si
+            # veta: `uVar1 = 0;` en LIVE LE).
+            _is_win = str(getattr(self.signature, "calling_convention", "") or "") == "arm64_win"
+            _full_fix = (
+                _param_width is None
+                or _param_width <= 8
+                or _param_width >= (group.get("size_bits") or 0)
+                or not _is_win
             )
-            return has_const and has_param
+            return has_const and has_param and _full_fix
 
         _mapping = getattr(self.renderer, "byte_register", {}).get(
             group.get("offset")
@@ -8330,10 +8350,49 @@ class ArmArtifactsBuilder:
             rendered = _untyped_load_cast(rendered, expression.bits)
             rendered = _nested_pointer_cast(rendered)
             rendered = self._strip_typed_pointer_load(rendered, expression.bits)
+        if str(getattr(self.signature, "calling_convention", "") or "") == "arm64_win":
+            # El motor compartido deletrea el entero de 8 bytes
+            # `long`/`ulong` (LP64); en el datamodel win64 es
+            # `longlong`/`ulonglong`.  Solo casts (seguidos de
+            # identificador, `(` o `*`).
+            # El motor deletrea el entero de 8 bytes `long`/`ulong`
+            # (LP64); en el datamodel win64 es `longlong`/`ulonglong`.
+            # Solo renombrar casts simples: si el texto contiene
+            # shifts/or es un or-tree de concat aun sin plegar
+            # (mkpair) y tocarlo rompe el pliegue posterior.
+            if "<<" not in rendered and "|" not in rendered:
+                rendered = re.sub(
+                    r"\((ulong|long)\)(?=[A-Za-z_(*])", r"(\1long)", rendered
+                )
+            rendered = self._strip_typed_pointer_load_anywhere(rendered)
         return rendered
 
     def _append_statement(self, block_lines: list, address: int, text: str) -> None:
         block_lines.append(f"/* {address:#x} */ {text}")
+
+    def _strip_typed_pointer_load_anywhere(self, rendered: str) -> str:
+        """Como `_strip_typed_pointer_load` pero en cualquier posicion
+        del texto (p. ej. bajo un cast de extension: el entrante del
+        diamante de early_ret, `(ulong)(undefined4 *)param_2` ->
+        `(ulonglong)*param_2` en PE)."""
+        import re as _re
+
+        pointers = self._pointer_parameters()
+        if not pointers:
+            return rendered
+
+        def _repl(match) -> str:
+            digits = match.group(1)[len("undefined"):]
+            variable = match.group(2)
+            if digits.isdigit() and pointers.get(variable) == int(digits):
+                return f"*{variable}"
+            return match.group(0)
+
+        return _re.sub(
+            r"\*\((undefined[0-9]+) \*\)\(?([A-Za-z_][A-Za-z0-9_]*)\)?",
+            _repl,
+            rendered,
+        )
 
     def _call_slot_defined(self, value_ids, direct: bool = False, slot_name: str = "") -> bool:
         """True si el varnode actual del slot esta escrito en el caller.
@@ -15825,6 +15884,7 @@ class ArmArtifactsBuilder:
                     ]
                     diamond = self._diamond_phi_lines(group, rendered_list)
                     if diamond is not None:
+                        group["_diamond_handled"] = True
                         block_lines.extend(diamond)
                     else:
                         rendered = ", ".join(rendered_list)
@@ -15884,7 +15944,12 @@ class ArmArtifactsBuilder:
                     )
                     if "!(" not in _cond_text:
                         _diamond_pending[_body_blk_id] = _cond_text
-                if ssa_block.identifier in _diamond_pending:
+                _join_handled = any(
+                    group.get("block_id") == ssa_block.identifier
+                    and group.get("_diamond_handled")
+                    for group in self._phi_groups
+                )
+                if ssa_block.identifier in _diamond_pending and not _join_handled:
                     _cond_text = _diamond_pending.pop(ssa_block.identifier)
                     _start = _diamond_body_start
                     if _start is not None and len(block_lines) > _start:

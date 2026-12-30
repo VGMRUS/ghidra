@@ -3000,6 +3000,56 @@ class PrintC(PrintLanguage):
         )
 
         cond_block = _condition_block(bl)
+        # Nodo `if` sobre un cuerpo sin statements (todas las ops del
+        # cuerpo implied: el estructurador crea el BlockIf del CBRANCH
+        # aunque el cuerpo no pinte nada, p. ej. early_ret PE donde el
+        # COPY/LOAD/ZEXT del cuerpo ya viven en el pliegue del phi en
+        # el join).  Ghidra no emite un `if { }` vacio: se emite solo el
+        # bloque de condicion.  Solo BlockIf plano, solo si el bloque
+        # de salida ya contiene el pliegue textual del diamante
+        # (statement que empieza con `if (`), y nunca si la salida es
+        # destino de goto.
+        _tb = getattr(bl, "true_block", None)
+        _fb = getattr(bl, "false_block", None)
+        _doc0 = self.doc
+        if (
+            getattr(bl, "block_type", "if") == "if"
+            and _tb is not None
+            and _fb is None
+            and _doc0 is not None
+        ):
+            from .block import BlockBasic as _BB
+
+            if isinstance(_tb, _BB):
+                _tstart = getattr(_tb, "start_addr", None)
+                _targets = getattr(self, "_label_targets", None) or ()
+                _exit_leaf = None
+                try:
+                    _exit_leaf = bl.get_exit_leaf()
+                except Exception:
+                    _exit_leaf = None
+                _exit_start = getattr(_exit_leaf, "start_addr", None)
+                # El pliegue textual del diamante vive como statement
+                # en el bloque join (hermano siguiente en la lista del
+                # padre, no alcanzable via get_exit_leaf): basta que
+                # el documento contenga un statement `if (...) { ... }`
+                # ya emitido por la capa ARM.
+                _join_has_fold = any(
+                    s.text.strip().startswith("if (")
+                    for _recs in _doc0.statements_by_block.values()
+                    for s in _recs
+                )
+                if (
+                    _tstart is not None
+                    and not _doc0.statements_by_block.get(_tstart, ())
+                    and _exit_start not in _targets
+                    and _join_has_fold
+                ):
+                    self.push_mod()
+                    self.set_mod(Modifier.no_branch.value)
+                    self.emit_block(cond_block, boolean_flip=boolean_flip)
+                    self.pop_mod()
+                    return
         self.push_mod()
         self.set_mod(Modifier.no_branch.value)
         self.emit_block(cond_block)
