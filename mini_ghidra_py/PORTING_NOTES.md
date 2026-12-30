@@ -1836,3 +1836,1563 @@ Huecos restantes (para la siguiente pasada): indexado de símbolo parcial
 vía `getInputCast`), phi de registro en bucles con runs entrantes mixtos
 (solo se agrupan runs completos), y fusionar el cast del LOAD+extend en uno
 solo.
+
+# Sesión 21 (s34, 2026-12-27): copia dedicada al registro de retorno, xadd y signo CAS
+
+Ventana verificada con `date` de bash: inicio 17:54:23 UTC, reproducción de
+línea base en este entorno (venv nuevo, capstone 5.0.9, pypcode 3.3.3,
+Ghidra 12.2 extraído de los `.7z` del repo a `/home/user/ghidra_dist`):
+suite 24F/626P y censo s33 394/543, idénticos a las sesiones previas.
+
+## El mecanismo: `_drop_entry_return_used_elsewhere` confundía uso con consumo
+
+La caída a `void` de una función normal (no `processEntry`) se disparaba
+cuando el texto del valor devuelto reaparecía en el RHS de otra sentencia.
+Experimento A (desactivarla fuera de processEntry): 394→392 neto
+(+13 en atómicos gcc, −15 en corpus/holdout/pool/fresh/v78/v80): el uso
+no es el criterio. Probes vivos (oráculo agrupado, layout stub/fn) fijan
+el criterio temporal real de Ghidra:
+
+- `mov rax,rdx; ret` → devuelve (`undefined8`); `mov rax,rdx; add rax,1; ret`
+  → devuelve (`long`).
+- `mov rax,rdx; mov [rdi],rax; ret` → `void`; `mov rax,[rdi]; add rax,1;
+  mov [rdi],rax; ret` → `void`. Lo que anula el retorno es **leer** el
+  registro de retorno tras la copia final, no que el valor se use antes.
+
+## Cambios (`decompiler.py`)
+
+1. `_return_register_dedicated_final_copy()`: el último write a la familia
+   de retorno antes de un `ret` es `mov/movabs/movzx/movsx` desde un
+   registro (subregistro de la misma familia admitido para movzx/movsx:
+   `sete al; movzx eax,al` de libgomp) y ninguna instrucción posterior
+   hasta el `ret` lee la familia como fuente (store, push, test/cmp,
+   salto por registro, llamada), admitiendo writes aritméticos a la
+   familia (`add rax,1` transforma, no consume). Variante `lock xadd
+   [mem], fam` (write implícito del valor viejo) con solo writes
+   aritméticos posteriores: vivos `xadd32→int`, `xadd32+add→int`,
+   `xadd64→long`.
+2. Tipado del retorno-load en bucle CAS dedicado:
+   `_atomic_cmpxchg_signedness()` (mnemónico exacto `cmpxchg`, no
+   `cmpxchg16b`): operación and/or/xor/not/shr → `ulong/uint`;
+   add/sub/lea/neg/sar → `long/int`. Vivos: fetch-add por cmpxchg
+   (`lea rcx,[rdx+rsi]`) → `long`; CAS con `or` → `ulong`.
+3. `bitnot` suelto → unsigned en ambos anchos (vivos: `not eax; ret` →
+   `uint`, `not rax; ret` → `ulong`, `~(a&b)` → `uint`).
+4. Guarda de la señal rdx de 128 bits: un `lock cmpxchg` escalar dejaba
+   `mov rdx,rax` como último write a rdx y la señal de `[16]` pisaba el
+   tipado CAS; corregido a mnemónico exacto para no romper el CAS de
+   128 bits (`lock cmpxchg16b`, par rdx:rax, sigue `[16]`).
+
+## Medidas
+
+- Censo s33 (12 muestras, 543): retorno **394→417** (+23; v81 27→31,
+  v82 34→42, v83 25→32, v84 28→32; ninguna muestra regresa).
+- Suite: 24F/626P → 24F/632P (6 tests nuevos `DedicatedReturnCopyTests`
+  en `test_sleigh.py`, mismo conjunto de fallos baseline).
+- Specs s30–s33: IDENTICOS sin cambios en ninguna muestra salvo
+  `s32_holdout2` (4→3), preexistente en este entorno: la copia baseline
+  (HEAD sin s34) también da 3/6 aquí (deriva capstone/pypcode).
+- Blind v86 (40, libstdc++/supc++/ubsan/asan/gomp/itm/lsan/tsan/gcov/
+  BrokenLocale, semilla 86, sin solape): retorno 23/40 y nº params 11/40
+  **idénticos** en HEAD y s34; sin ningún caso cmpxchg/xadd/not en la
+  población (0/40 por grep de mnemónicos): ni daño ni evidencia de
+  transferencia.
+- Blind v87 (20, libc.a ≤300B semilla 87, lo que quedaba del pool tras
+  excluir 579 hex usados): 13/20 en ambos motores, salidas idénticas.
+- Blind atómica v88 (7, muestreo sesgado a cmpxchg/xadd sin solape):
+  HEAD 0/7 → s34 2/7 (`omp_test_lock` x2: `bool` con `movzx`); el resto
+  son anchos de 8 bits (`byte`/`undefined4`/`[16]`) ya conocidos.
+- Soak AAPCS (`tools/arm_abi_soak.py`, 900 s, semilla 674404, en
+  background durante la sesión): **374.864 layouts comprobados, exit 0**,
+  sin fallos.
+- Re-verificado en vivo: diferencial de FunctionStartPatterns 10/10
+  fixtures (tabla de DIFFERENTIAL.md); impresión ARM `a64_load_store`
+  cuerpo mini ≡ cuerpo Ghidra. Oráculo ARM establecido en este entorno
+  (`AARCH64:LE:64:v8A`, cspec `default`): los probes `ldrb` difieren en
+  nomenclatura (`entry_sp` vs `in_stack_00000000`), no tocado.
+
+5. Retorno por `movzx` desde 8/16 bits → `undefined1/2` (vivos:
+   `movzx eax/rax,dil; ret`, `movzx eax,di; ret`; `movsx` no entra).
+   Neutro en el censo (417) y en la suite; se mantiene por verdad viva
+   directa (8/8 probes) en la misma familia de tipado por valor.
+
+Descartado con datos (sin cambio): retorno phi de bucle → void
+(14 nonvoid selfref vs 1 void; 75 vs 12 en plain-phi: no separa).
+Los 19 probes sintéticos x86 quedan 18 OK (solo difiere el tipo de la
+copia pelada `mov rax,rdx; ret`: mini `long`, Ghidra `undefined8`).
+
+## Sesión 21 (continuación s34): par rdx:rax vivo-a-la-salida, copia pelada y cociente unsigned
+
+Segunda ronda de la misma sesión, con sondas vivas nuevas (Keystone para
+ensamblar; la primera tanda con hex a mano salió con varios encodings
+erróneos y se rehizo):
+
+- **Par 128 bits**: la señal estrecha de s33 («último write a rdx es
+  `mov rdx,<reg>`») se sustituye por `_function_rdx_pair_liveout`: último
+  write explícito a la familia rdx (cualquier mnemónico: `movabs imm`,
+  `mov edx,5`, loads, `or/adc/btr/lea`) o `mul/imul` de un operando, sin
+  lectura de la familia después ni `call` intermedio; `div/idiv` mata el
+  par. Vivos: `mov rax,rdi; movabs rdx,imm; ret` → `[16]`,
+  `mov rax,rdi; mul rsi; ret` → `[16]` (incluso con `mov rax,rcx`
+  posterior), `mov rdx,rsi; add rax,rdx; ret` → `long`,
+  `xor edx,edx; div rcx; ret` → `ulong`.
+- **Copia pelada**: `mov rax,<reg>; ret` con la fuente sin reescribir
+  antes en el cuerpo → `undefined8` (32 bits: `undefined4`), incluidos
+  `add rsi,1` o `cmp rax,0` posteriores (no consumen). Sin la condición
+  «fuente intacta» la rama restaba 2 netos en el censo (v78 −3): se
+  midió, se refinó, y quedó +3. De paso cierra el caso sonda histórico
+  `a_movret` (`4889d0c3`: mini `long` → `undefined8` ≡ vivo).
+- **Cociente**: op `div/udiv` → `ulong/uint` (si el dividendo no es el
+  `in_RAX` inicial); `idiv/sdiv` sigue signed.
+- **Incidente de proceso**: dos ediciones en paralelo sobre
+  `decompiler.py` entrelazaron el fichero (corrupción en 4 zonas ajenas
+  a los anchors). Detectado por `py_compile` antes de ejecutar nada;
+  restaurado desde HEAD y reaplicado en secuencial. Lección: nunca dos
+  escrituras simultáneas al mismo fichero.
+- Medidas: censo retorno **417 → 425/543** (sobre round-1; +31 neto
+  desde el baseline 394 de la sesión). Suite 24F/635P (+2 tests
+  `DedicatedReturnCopyTests`; la expectativa de
+  `test_..._edx_eax_wide_return` pasa a `undefined1 [16]` acorde a la
+  verdad viva). Sondas sintéticas x86 vivas: 60/63 tipos OK (restos:
+  `div` con rax sin inicializar y dos encodings enrevesados de la
+  primera tanda). Blind v89 nueva (20, libstdc++/sanitizers semilla 89,
+  603 hex excluidos): 12/20 idéntico en pre-s34 y en s34 — la población
+  no contiene los patrones; ni daño ni transferencia medida ahí.
+- Descartado con datos (sin cambio): x87 con valor derivado de rax →
+  void (m34/c129 de s33): la sonda `mov rax,[rdi]; fld [rdi]; ret` →
+  `undefined8` vivo muestra que el `fld` final por sí solo no anula; el
+  mecanismo de m34 (valor rax→stack→fild) queda sin regla por estrecho.
+
+### Sesión 21 (tercera ronda s34): `push` consume, `div` 32 bits es par
+
+- `_final_copy_consumed`: un `push` de la familia de retorno tras la
+  copia final fuerza `void` aunque el texto no reaparezca (vivo:
+  `mov rax,rsi; push rax; add rsp,8; ret` → `void`; `test rax,rax` tras
+  la copia conserva `undefined8`). Forzar también store/call/salto en
+  el escaneo lineal restaba 2 en v83 (copia dentro de bucle CAS con
+  store posterior lineal): medido, revertido a solo `push`.
+- `div/idiv` de 32 bits → `undefined1 [16]` (par edx:eax, vivo x3);
+  a 64 bits cociente `ulong`/`long` como en la ronda 2.
+- Censo neutro (425/543) en ambas: las muestras no contienen los
+  patrones; se conservan por verdad viva directa a coste cero medido.
+  Suite 24F/637P (+2 tests). Sondas sintéticas: 68/72 tipos OK; restos
+  documentados: `cdq; ret` (`void` vivo, patológico), `div` constante
+  plegada y dos encodings enrevesados de la primera tanda.
+
+### Sesión 21 (hora ARM, PrintC AArch64): loads `undefinedN`, slots
+### `in_stack_*`, resolución de pointee y extensión implícita
+
+- Causa raíz: `print_function` ARM re-renderiza desde `render_catalog`
+  (`DocumentBuilder`), ignorando las reescrituras de texto de
+  `arm_print`. Fix en el conversor (`printdoc.ExpressionConverter`):
+  flag `undefined_loads` (solo arcos ARM): LOAD pelado con cast
+  `undefinedN`, subíndice `param_1[1]` para puntero tipado (ptradd) y
+  tipo del pointee declarado cuando la dirección ya es `var` puntero
+  de ese ancho (`*param_1` sin cast, espejo en `printc.op_load` y en
+  el texto de STORE de `arm_print`).
+- Slots de stack de entrada: tabla `(offset,ancho) -> in_stack_*` en
+  el builder (tracer multi-byte que sigue `slice.source` y COPY/
+  INT_ADD/INT_SUB con constante; la SSA ARM es por bytes `composite`),
+  campo `stack_slots` en `DecompileArtifacts`, declaraciones locales
+  nuevas, espejo `opaque` en el conversor y en AAPCS64
+  `stack_specs=[]` (en AAPCS64 leer `[sp,#off]` a la entrada es local,
+  no parámetro; elimina 9 parámetros fantasma en `stack_store_load`).
+- Firma (`arm_infer`): parámetro usado solo por STOREs se recorta al
+  ancho del store (`strb` → `undefined1 param_2`); resolución del
+  pointee por uso del load (comparación → signo del ancho `char`/
+  `short`; aritmética con sext → signo; con zext → `byte`/`ushort`;
+  64 bits → `long`; solo retorno/store → `undefinedN`; destino de
+  STORE directo → `undefinedN *`); builtins `byte`/`uchar` en typesys.
+- Extensión implícita (`cast.cc::isExtensionCastImplied`): el
+  conversor desenvuelve cadenas zext/sext/trunc sobre LOAD alimentando
+  ops binarios con constante o variable explícita del mismo metatipo
+  (sin cast); constante comparada con load `char` se tipa `char` y
+  printc la imprime `'\0'`/`'\x05'`.
+- Medidas (verdad viva Ghidra 12.2, 38 sondas Keystone en
+  `armbatch`/`armbatch2`/`armbatch3`): batch1 4/6 exactos, batch2
+  17/20 exactos (sig 19/20), batch3 11/12 exactos (sig 11/12).
+  Suite mini: conjunto de fallos idéntico al HEAD padre (23F/643P;
+  el 24F/637P previo cambió por conteo de subtests, no por esta hora).
+- Segunda pasada (misma hora): `op_comparison` sin suelo de 32 bits
+  para operandos tipados y equivalencia tamaño/signo (batch3 11/12:
+  solo queda `ldrb_lt0`, que el vivo pliega a constante); tipo
+  declarado del slot `in_stack_*` resuelto por uso de sus cargas
+  (comparación/sext → `char`, zext+aritmética → `byte`; paseo con
+  expansión de slices, porque los consumidores referencian los slices
+  por bytes del valor intermedio) y declaración del slot desde la
+  tabla de accesos (la ruta de texto solo nombra el slot en LOAD
+  directo; el conversor lo renderiza en todo acceso).
+- Restos abiertos documentados (sin regla por estrecho): `loop_sum`
+  (estructuración `for`), `fp_local` (offsets negativos tras ajustar
+  `sp` → `unaff_x30`), `stack_store_load`/`strb_ret` (plegado
+  store→load y eliminación de store muerto: el vivo devuelve el
+  parámetro y hasta elimina el parámetro si su único uso es el store
+  muerto), `ldrsb_ret` de stack (inferencia de retorno: el sext a
+  64 bits es `long` vivo, el mini lo trata como filler zext y devuelve
+  `undefined1` sin el cast `(long)`).
+
+### Sesión 21 (hora ARM 2, s34): retorno sext, slots de frame, plegado
+### store→load y parámetro muerto
+
+- Retorno sext (`arm_infer._infer_return_type`): un `INT_SEXT` en la
+  cadena de retorno ya no es filler de ensanchado: el ancho de salida
+  del sext fija el tipo firmado del retorno con evidencia
+  `return-value-sext` (`ldrsb x0,[x0]; ret` → `long fn(char
+  *param_1) { return (long)*param_1; }`; `sxth` → `int`). Si todo
+  byte leído alimenta un único sext, el parámetro se estrecha al
+  ancho de entrada (`sxtb x0,w0` → `char param_1`). `_strip_redundant_
+  casts` del builder solo desnuda zext; `printdoc` deletrea
+  `(long)`/`(int)`/`(ulong)`/`(uint)` en arcos ARM y `printc._extension_
+  cast` emite un único cast externo (acotado a `arm*`/`aarch64*`).
+  `load_only` ya no pisa a un valor tipado de otro registro.
+- Slots de frame (`arm_print`): identidad por offset neto desde el SP
+  de entrada (tracer que sigue `sub sp,sp,#k`/`add` y devuelve signo
+  y flag «ajustado»). Neto < 0 → `local_<hex |neto|>`; neto ≥ 0 →
+  `in_stack_<hex8>`; si el STORE ajustado guarda un registro de
+  entrada no-parámetro (rastreado con letra por ancho: `x30`/`w19`),
+  el slot se nombra `unaff_<reg>` y el store no se imprime. El slot
+  de frame agrupa por offset exacto (sin campo `._4_4_` ni ensanche
+  a 8). Tipo por uso también en frame y a 64 bits en entrada
+  (aritmética directa → firmado). Solo se declara el slot con carga
+  viva (viveza que sigue COPYs/slices y excluye el snapshot RETURN:
+  el restore `ldp x29,x30` no declara `unaff_x29`). Espejos con
+  constantes firmadas en builder, conversor y `printdoc`.
+- Plegado store→load: un LOAD de slot cuyo STORE alcanzante (orden
+  plano hacia atrás, sin llamadas/saltos ni stores solapantes) llegó
+  al mismo (offset, ancho) vale el operando del store; el store
+  plegado no se imprime y el slot totalmente plegado no se declara
+  (los `unaff_*` no se pliegan: se leen como la variable salvada).
+  En `arm_infer` (espejo SSA) los usos a través del slot tipan el
+  parámetro (consumo numérico directo → firmado del ancho leído,
+  recortado por el ancho del store) y un parámetro cuyo único uso
+  es un store a un slot sin cargas vivas no se declara
+  (`str x0,[sp,#8]; ret` → `void fn(void)`; la viveza de la carga
+  cuenta el snapshot RETURN solo para el registro de retorno x0).
+- Medidas (verdad viva Ghidra 12.2, 63 sondas en `armbatch/2/3/4/5`):
+  batch1 6/6, batch2 19/20 (solo `loop_sum`, estructuración de
+  bucles con phis), batch3 11/12 (solo `ldrb_lt0`, que el vivo pliega
+  a constante), batch4 15/15, batch5 10/10. Suite mini: fallos
+  idénticos a la base válida (23F/645P/288 subtests).
+- Plegado entre anchos (batch6, 6/6): mismo offset con store más
+  ancho que la carga pliega truncando (`str x0; ldr w0` →
+  `undefined4 param_1` passthrough, con el `INT_ZEXT` w→x como
+  transparente); store más estrecho único pliega ensanchando y el
+  retorno se estrecha al ancho del store (`str w0; ldr x0` →
+  `undefined4 fn(undefined4 param_1) { return param_1; }`, evidencia
+  `return-value-stored-load`). El plegado no atraviesa punteros de
+  parámetro (`str x0,[x1,#-8]; ldr x0,[x1,#-8]` imprime ambos accesos).
+  Total acumulado: 69/73 sondas exactas (quedan `loop_sum` y
+  `ldrb_lt0`).
+-batch7 (direccionamiento por registro y pares): 5/5. `ldp` con
+  offset encadena direcciones `(x+c1)+c2` que el builder reasocia a
+  `x+(c1+c2)`; la regla 8 del loneDescend desciende a través de
+  ADD/SUB de un solo uso (sin sufijo `U` en offsets de `ldp`, con `U`
+  intacto en `a64_compare_hi`); el cast de un LOAD cuyo valor alimenta
+  solo aritmética genérica/comparación con signo (vía COPY/ZEXT) se
+  tipa con signo (`*(int *)(param_1 + 0x10)`), propagación del
+  consumidor como en `DataTypeAnalysis`. Total: 74/78 exactas.
+-batch8 (división, csel, float): `madd` exacto ya. Restos
+  documentados: (1) `csel`/división con guarda — la semántica SLEIGH
+  expande a CBRANCH+phi de merge y el builder imprime el phi con los
+  entrantes mal resueltos (`phi(param_1,param_1)`, `phi(param_1,0)`)
+  sin estructurar el `if` que Ghidra imprime (`if (p2 != 0) { p1 =
+  p3; }`, división guardada con `iVar1 = 0; if (...) {...}`).
+  Diagnóstico: el SSA ya trae mal el entrante — en `csel_eq` el phi
+  del bloque de merge toma del predecessor destino los bytes
+  snapshot de x0 previos a la rama (42..49) en vez del resultado del
+  COPY local de la rama (77..84), y simétrico en el otro predecessor;
+  el builder solo refleja el SSA. Causa probable: semántica SLEIGH
+  de csel con temporales o la construcción de phis de
+  `ssa.py` para ramas internas a la semántica (infraestructura
+  compartida con x86: no tocar sin regresión del censo 425/543);
+  (2)
+  cuerpo float: firma exacta (`float param_1/param_2` secuencial,
+  ops `FLOAT_*` en `_BINARY_OPS`) pero el cuerpo nombra `z0_in` y el
+  snapshot de retorno no colapsa a la expresión float
+  (`v8 = ...; return x0_in;` vs `return param_1 + param_2;`).
+  `cbz_early` de la sonda era un artefacto (salto a relleno) y se
+  descarta. Total acumulado: 73/79 sondas útiles exactas (fallan
+  `loop_sum`, `ldrb_lt0`, `csel_eq`, `sdiv_w`, `udiv_w` y el cuerpo
+  de `fadd_s`).
+-hora ARM 3 (censo real + fix CFG + phis de diamante): corpus de 47
+  funciones C compiladas freestanding a AArch64 (`evidence/arm/`,
+  zig cc, build reproducible en `build_corpus.py`, verdad viva
+  Ghidra 12.2 en `corpus_live.json`, comparador `arm_census.py`).
+  Baseline honesto: exactas 3/47, firma 20/47, cuerpo 4/47. La causa
+  raíz del (1) de batch8 quedó pinpointada: el pcode SLEIGH crudo de
+  `csel` es correcto; el bug estaba en `ssa.py._add_continuations`:
+  el fallthrough de un micro-bloque que no es el último segmento de
+  su instrucción saltaba a la siguiente instrucción en vez de al
+  segmento siguiente, perdiendo el join `x0 = temp` y el phi del
+  temporal `unique` compartido (mismo patrón en guardas de
+  división). Fix mínimo en el fallthrough intra-instrucción +
+  grupos phi también para el espacio `unique` en `arm_print`.
+  Suite completa idéntica a base tras tocar `ssa.py`.
+  Sobre el diamante ya correcto, `_diamond_phi_lines` estructura
+  los phis de 2 entrantes como `v = default; if (cond) { v =
+  rama; }` (csel, guardas de sdiv/udiv, clamp/nested_if), con la
+  polaridad por fallthrough y negación RuleBoolNegate; las
+  condiciones de CBRANCH internos ahora se condensan.
+  Retorno float: exige producción FP real alcanzable sin cruzar
+  phis de bucle (`memcpy_fwd`/`memset_fwd` ya `void`), con
+  evidencia por entrantes-input y por cadena FLOAT_* en phis.
+  Tipado a través de phis: `_output_has_semantic_use` sigue
+  aristas inversas de phi y `_value_is_unsigned` busca el
+  productor más cercano tras slices/phis con COPY/ZEXT/SEXT
+  transparentes (`sdivf` dividendo `int`, `udivf` retorno `uint`,
+  `signum` retorno `ulong`, `popcnt` retorno `int`).
+  Globales con símbolo ELF se imprimen por nombre
+  (`ext_counter`, `_symbolize_globals`); `glob_get` exacto.
+  Cierre de la hora: exactas 4/47, firma 27/47, cuerpo 5/47;
+  batches 1–8 sin regresiones (73/79); suite idéntica a base.
+  Pendiente documentado: bucles (phis de bucle crudos, sin
+  nombrado de acumuladores ni `for`), cuerpo float NEON
+  (snapshots `z0_in`/`x0_in`), llamadas (parámetros fantasma en
+  `call_ext`/`call_fp`/`tail_wrap`), tipado de atómicas
+  (`atomic_add`/`atomic_cas`/`memset_fwd` ancho del valor),
+  `divconst`/`bitmask`/`clz2` (ancho de parámetro por uso),
+  retorno de `early_ret` (`undefined8` desde LOAD) y el `;` tras
+  `}` de los if diamante (viene de `c_ast`, compartido).
+### Sesión 21 (hora ARM 4, s34): familia float completa y censo 10/47
+Cinco incrementos sobre la hora 3:
+(1) Retorno float/double desde el snapshot `arm_vec0` truncado a
+4/8 bytes (antes `return x0_in`); `param_by_byte` resuelve los
+alias `vN`->`qN/dN/sN/zN` del registro SLEIGH acotando por
+`location.size` (los inputs vectoriales se llaman `param_N` sin
+casts) y fold de un solo uso `vN = EXPR; return vN;` ->
+`return EXPR;` en `block_lines`. `fadd_s` exacto.
+(2) Fold float de segundo orden consciente de precedencias
+(sustituye `vN` de un solo uso dentro del `return`, reiniciando
+el escaneo tras cada pliegue) y remapeo del par `fmadd`: pypcode
+expande el FMA como MULT+ADD con los operandos desplazados
+respecto a la SLEIGH de Ghidra (cuyo FLOAT_FMA imprime
+`Ra + Rm * Rn`); `_fmadd_sibling` reconoce el par exigiendo uso
+exclusivo del MULT y suprime su statement. `fmuladdf` exacto.
+(3) Conversiones FP como casts explícitos: `FLOAT_FLOAT2FLOAT`/
+`FLOAT_INT2FLOAT`/`FLOAT_TRUNC` -> `_Expr("cast", destino, ...)`
+(`return (float)param_1;`, `return (int)param_1;`); el engine
+compartido gana el caso `cast` en `_expression_ast` (CCast con el
+tipo destino; antes `unknown_expr_cast`); `_strip_redundant_casts`
+no elide conversiones entre familias int/float (ni por tipo de
+retorno, ancho ni el unwrap final); las conversiones entran en
+`_PURE_OPS` (implied) y `_folded_pieces` pliega un run completo
+de slices seguido de bytes cero (`fcvtzs` de 32 bits en el x0 de
+64 del snapshot). `d2f`/`i2f`/`f2i` exactos.
+(4) Distribución `x - c*x` -> `x*(1-c)` (y simétrica) en
+`_operation_expr`, aceptando `INT_MULT` por constante e
+`INT_LEFT` por constante (llega como `shl`). `submix` exacto.
+(5) Supresión de auto-asignaciones `vN = vN;` de los COPY de
+snapshot (Ghidra nunca las imprime).
+Descartado tras diagnóstico: llamadas (`call_ext`/`call_fp`/
+`tail_wrap`) difieren por quirks de prototipos de Ghidra
+(`ext_fn()` sin args en el vivo estando definido con 1; `tail_wrap`
+inlina el cuerpo del callee), no por contenido; joins de pointee
+para `strchr2`/`atomic_add` demasiado frágiles. Cierre: exactas
+10/47, firma 27/47, cuerpo 11/47; batches 1-8 sin regresiones
+(73/79 utiles, batch8 2/6); suite completa identica a base.
+### Sesión 21 (hora ARM 4, continuación): locales Ghidra, `if_block` y censo 17/47
+Segunda mitad de la hora, sobre el cierre anterior (10/47):
+- Tipo de declaración Ghidra para locales: `_local_decl_type`
+  infiere el signo del productor del valor (`INT_SDIV`->`int`,
+  `INT_DIV`->`uint`, `INT_SEXT/ZEXT`, la aritmética sigue al primer
+  operando, los phis a sus entrantes; respaldo: tipo de retorno) y
+  declara `int`/`uint`/`long`/`ulong`/`float`/`double` en vez de
+  `uint32_t`.  Las ops `FLOAT_*` declaran float/double.
+- Nombres de locales estilo Ghidra: prefijo por tipo declarado
+  (`iVar`/`uVar`/`lVar`/`fVar`/`bVar`/`cVar`/`sVar`) y contador
+  global en orden de creación (grupos phi en el orden del heritage
+  al construirse; el resto al primer uso impreso vía
+  `_resolve_alias`).  Declaraciones ordenadas por contador.
+- `if_block`: los `if (...) { x = ...; }` de una línea del
+  default+if ya no reciben `;` terminador en PrintC (printdoc los
+  clasifica como compuesto; antes salía `}`).  Con nombre+tipo+
+  sin-`;`, `sdivf`/`sremf`/`udivf`/`umodf` exactos y `sdiv_w`/
+  `udiv_w` de la sonda batch8 exactos (4/6).
+- Distribución también en `INT_ADD` (`x + 2*x` -> `x * 3`, con el
+  helper de factor parametrizado por varnode objetivo) y fold de
+  retorno único generalizado a todo retorno no-void (`ext_fn` y
+  `nested_if` exactos).
+- Extensión de booleano con un solo cast: el engine AST no emite
+  cast interno de fuente si el operando es de 1 bit y
+  `PrintC._extension_cast` tampoco en la rama ARM
+  (`(ulong)(0 < param_1)`).  `signum` exacto.
+- `fsel` diagnosticado y aparcado: el SSA linealiza los brazos del
+  `fcsel` (cadena de bloques sin phis), así que el builder no puede
+  estructurar el `if (param_2 <= param_1)`; arreglarlo exige tocar
+  la construcción de bloques en `ssa.py` (compartido con x86).
+Cierre: exactas 17/47, firma 27/47, cuerpo 18/47; batches 1-8 sin
+regresiones (batch8 4/6); suite completa idéntica a base (el
+conjunto de fallos no se ha movido en toda la hora).
+### Sesión 21 (hora ARM 4, cierre de firmas): unsigned por phi de bucle y retorno `undefined8`
+- `_value_is_unsigned` cruza los phis con arista de retroceso al
+  buscar consumidores uint: la entrada del bucle y la salida del phi
+  son el mismo varnode (popcnt firma `uint param_1`).  Los phis de
+  diamante no cruzan (clampi conserva `int`).
+- El phi de retorno solo tipa si alguna entrada (tras slices/COPYs)
+  produce con op tipado o es otro phi; mezcla de constante+LOAD es
+  `undefined8` (early_ret), y el local sin signo adopta el
+  `undefinedN` del retorno en su declaración.
+- El `INT_ZEXT` como consumidor directo tampoco tipa uint (el
+  ensanchado w->x que alimenta un cmp con signo es neutro: fib
+  firma `int param_1`); el productor mas cercano sigue
+  atravesandolo como transparente.
+- `fsel` queda diagnosticado: el SSA linealiza los brazos del
+  `fcsel` sin phis (infraestructura compartida con x86).
+Cierre hora 4: exactas 17/47, firma 31/47, cuerpo 18/47; batch8
+4/6; suite idéntica a base en todos los incrementos.
+- `LZCOUNT`/`POPCOUNT` (clz2) ya no se descartan en el builder ARM:
+  puros + `pcode_builtin` (baja a `__builtin_clzll`); Ghidra imprime
+  el builtin crudo `LZCOUNT(param_1)` (divergencia del renderizador
+  compartido, no del builder).
+- Descartados con diagnostico al cierre de la hora 4: retorno uint
+  de `switchv` (el override por phi "unsigned solo si todos los
+  productores son uint" es neto negativo: rompe `popcnt` sin ganar
+  `switchv`) y retorno fantasma de `glob_inc` (x0 vivo en el `ret`
+  pero la verdad viva declara `void`; familia del artefacto de
+  versionado SSA ya documentada).
+- Descartado al cierre: parametro <=4B sin evidencia de signo ->
+  `undefinedN` (probarlo rompe storefields al reves: exactas
+  17->15; el `int` por defecto manda en el resto del corpus).
+### Cierre hora ARM 4 — evidencia final (2026-12-27 21:19 UTC, HEAD al cierre de la hora (ver git log); firma 31/47 tras el ajuste ZEXT de f7d0a788)
+- Censo ARM: 17/47 exactas, 31/47 firmas, 18/47 cuerpos
+  (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
+  i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
+  signum; cuerpo OK adicional: mkpair).
+- Sondas vivas: batch1 6/6, batch2 19/20, batch3 11/12, batch4
+  15/15, batch5 10/10, batch6 6/6, batch7 5/5, batch8 4/6.
+- Suite completa identica a la baseline preexistente (23F) en
+  cada incremento; ARM: 143 passed.
+- Firmas restantes (16): arrmax (pointee ulong por union),
+  atomic_add/cas (prototipos), bitmask/divconst/clz2 (anchos y
+  division por constante magica), call_ext/call_fp/tail_wrap
+  (quirks de prototipos del vivo), fsum/memset_fwd (bucles NEON),
+  glob_inc (retorno
+  fantasma), mkpair (firma min `void mkpair(long)` vs vivo
+  `void mkpair(void)`), storefields (param undefined4 + casts
+  cortos), strchr2, switchv (retorno int del vivo).
+- `switchv` (retorno: mini `uint`, vivo `int`) queda diagnosticado
+  sin arreglo acotado viable: el productor mas cercano del retorno
+  cruza el phi hasta un INT_NEGATE de constante (evidencia uint que
+  en `signum` si es correcta, via el ZEXT booleano del otro brazo).
+  Toda regla simple probada (retirar INT_NEGATE de los uint,
+  exigir todos-los-productores-uint) rompe signum o popcnt sin
+  ganar switchv: la regla de Ghidra es de union de varnodes en el
+  phi, no alcanzable con evidencia por opcodes.
+- `mkpair` (cuerpo OK, firma no): el SSA ni contiene los STOREs del
+  struct devuelto via x8; x0 solo alimenta el ADD muerto, Ghidra no
+  declara parametro y mini si (`void mkpair(long param_1)`).
+- Barrido QA de cierre sobre las 47 del corpus: ningun retorno de
+  local sin asignar ni cuerpo vacio inesperado (la clase de fallo
+  que tenia clz2 antes del arreglo LZCOUNT).
+
+### Sesión 21 (hora ARM 5, s34): bucles plegados, stores con signo y puerto de ActionMarkExplicit
+
+- Inc. 1: builtins crudos `LZCOUNT(...)`/`POPCOUNT(...)` en la ruta ARM
+  (intercepto `pcode_builtin` en `_render_expr`; el renderizador
+  compartido sigue emitiendo `__builtin_clzll` en x86) y parametro de
+  ancho >= 8 consumido solo por `LZCOUNT`/`POPCOUNT` -> `undefinedN`.
+  Exacta: `clz2`. Censo 17->18 exactas.
+- Inc. 2: `_loop_phi_plan()` pliega los phis de cabecera de bucle en
+  el builder ARM (init en la entrada, retroceso al final del latch,
+  coalescencia con el parametro si el entrante es el propio
+  parametro): desaparece el `phi(...)` crudo y la cascada de
+  temporales en bucles simples.
+- Inc. 3: division con signo por 7 plegada a `param_1 / 7`
+  (`_magic_div7_operand`; mascara magica 0x92492493 y shifts 2/31/32).
+  Cuerpo OK `divconst`.
+- Inc. 4: stores con pointee tipado con signo: si el valor viene de
+  una var tipada con signo (sin descender a argumentos de `load`),
+  cast empujado al operando en `ADD` con constante
+  (`(short)param_2 + 1`) y offsets divisibles por el pointee escalados
+  (`param_1 + 4`). Cuerpo OK `storefields`.
+- Inc. 5: sin fuga de nombres `vN` crudos en statements `COPY`
+  (`_resolve_alias` sobre el LHS; barrido del corpus en 0).
+- Inc. 6: pase de tope productor-primero en `_collect_implied_values`
+  (un descarte por pasada: el oversized con mas dependientes
+  oversized), regla `(a - b < 0) != SBORROW(a, b)` -> `a < b` en
+  `_collapse_bool` y coalescencia del phi de salida con el contador
+  del bucle (`exit_counter`/`peel_root` en `_loop_phi_plan`):
+  `loop_sum` y `popcnt` sin `SBORROW8`/`cVar9`/`cVar11` crudos.
+- Inc. 7: default cero en diamantes (`VAR != 0` con entrante la propia
+  VAR -> `VAR = 0;` en el borde falso) y fold diamante->bool aceptando
+  el default ya materializado como constante 0.
+- Inc. 8 (puerto desde el original, a peticion expresa): tramo de
+  `ActionMarkExplicit` (coreaction.cc:3381 `apply`, 3286
+  `processMultiplier`; defaults architecture.cc:1421
+  `max_implied_ref=2`, `max_term_duplication=2`) dentro de
+  `_collect_implied_values`. Adaptaciones al SSA byte a byte de mini:
+  descendientes por valor entero con usos COPY contando solo si la
+  cadena llega a RETURN y aristas de phi deduplicadas por
+  (bloque, predecesor, valor); terminos contados por operando (los
+  bytes no escritos de un operando colapsan a un termino, como un
+  varnode del original; un operando constante de mini cuenta un
+  termino); los candidatos COPY de snapshot quedan exentos.
+  Desviaciones deliberadas: la remocion dura de `baseExplicit`
+  (coreaction.cc:3148) NO se aplica. Se probo dos veces en la hora
+  (con el conteo de descendientes sin deduplicar, y despues ya
+  deduplicado por valor entero e incluso excluyendo BOOL_NEGATE del
+  conteo): ambas regresan 14 tests ARM rompiendo
+  signum/sdivf/udivf/umodf/early_ret/clampi, porque el SSA de mini
+  materializa mas ops intermedias por semantica que el pcode de
+  Ghidra y la condensacion textual de condiciones consume esos
+  valores como implicitos. `multipleInteraction` (3236) SI se
+  porto en el inc. 10 sin regresiones. Tambien queda sin portar el
+  test de interseccion de covers de `checkImpliedCover`
+  (ActionMarkImplied, coreaction.cc:3518).
+  Efecto medible: `bswap32` materializa el intermedio de doble uso.
+- Inc. 10: fase `multipleInteraction` de ActionMarkExplicit portada
+  (sin regresiones con el conteo deduplicado). Inc. 11:
+  coalescencia del diamante con el parametro entrante (union de
+  varnodes del original): si el entrante por defecto es un
+  parametro, el otro entrante no es otro parametro y toda la
+  familia COPY del parametro muere en el bloque del guard, el
+  grupo adopta el nombre del parametro (`clampi` exacta).
+- Inc. 12: puerto adaptado del test de interseccion de covers de
+  `ActionMarkImplied::checkImpliedCover` (coreaction.cc:3518) con
+  `Merge::inflateTest` (merge.cc:1649) en `_collect_cover_explicit_values`:
+  un valor implied que consume un parametro no escrito cuya familia
+  COPY muere en su definicion y vive a traves de un guard de diamante
+  (condicion y ambos entrantes del phi derivados de el) pasa a
+  explicito con el nombre del parametro (`absdiff` exacta). Segunda
+  desviacion cerrada del puerto de ActionMarkImplied. Mas
+  `RuleIntLessEqual` (ruleaction.cc:604, `replaceLessequal`
+  funcdata_op.cc:997) en `_collapse_bool`: `c <= x` -> `c-1 < x`,
+  `x <= c` -> `x < c+1` con los checks de overflow del original
+  (caso constante a la izquierda que `minighidra.rule` no cubre).
+- Inc. 13: redistribucion del diamante cond/cuerpo/join en la ruta
+  documento (`_redistribute_empty_diamond_ifs`): si el `BlockIf` del
+  guard tiene cond y cuerpo vacios y el join ya lleva el diamante, el
+  default va al bloque de la condicion y la asignacion de rama al
+  cuerpo, como en el original (donde el MULTIEQUAL del join no se
+  imprime, printc.hh:334). `early_ret` exacta; barrido previo: solo
+  ella casa el patron en el corpus.
+- Inc. 14: estrechamiento del parametro a su primera lectura
+  semantica en `arm_infer` (DataTypeAnalysis: el ancho que sobrevive;
+  `smull x8,w0,w8` tipa `int param_1` aunque el `add x8,x0,...`
+  posterior lea el registro completo y su resultado solo se consuma
+  truncado). `divconst` exacta (firma).
+- Censo ARM al inc. 14: 23/47 exactas, 33/47 firmas, 25/47 cuerpos
+  (exactas: _start, add3, shifts, glob_get, faddf, fmuladdf, d2f,
+  i2f, f2i, submix, sdivf, sremf, udivf, umodf, ext_fn, nested_if,
+  signum, clz2, bswap32, clampi, absdiff, early_ret, divconst;
+  cuerpo OK ademas: mkpair, storefields). Suite completa identica a
+  la baseline (23F, 656 passed) en cada incremento; ARM: 144 passed.
+  El censo x86 (425/543) no se rehizo: la evidencia de no-regresion
+  es la suite identica por incremento.
+- Backlog con referencia al original: (a) la remocion dura de
+  `baseExplicit` (descartada con evidencia en el inc. 8) y la fusion
+  de varnodes (union) que en Ghidra coalesce el phi de `clampi` con
+  `param_2` (hecha en el inc. 11 vista desde el phi) y da el retorno
+  `int` de `switchv`; (b) bucles `for` de `popcnt`/
+  `loop_sum`: el original llega a BlockWhileDo con iterateOp via
+  `BlockWhileDo::findLoopVariable/testTerminal/testIterateForm`
+  (block.cc:3279-3560) y `emitForLoop` (printc.cc:3115), capa
+  PcodeOp de la que mini carece en su grafo textual (hoy DoWhile).
+  Verificado en la hora 5: ni `ruleBlockWhileDo` (blockaction.cc:
+  1526, puerto identico en mini) ni ninguna otra regla crea el
+  WhileDo desde los bloques [guard][autobucle][exit] de popcnt, y
+  no hay accion de rotacion de bucles en coreaction: el origen
+  tiene que estar en el marcado de inicios de bloque de la capa
+  pcode (flow.cc `splitBasic`/translate), que en mini sustituye el
+  agrupado por bloques maquina del builder. Pendiente de evidencia
+  (con Ghidra en vivo) antes de tocar el agrupado.
+
+## Hora ARM 6 (incs. 1-14)
+
+Objetivo fijado tras la pregunta de brecha: portar las capas que
+separan ARM de x86 (desacople signo-store/firma, tabla de punteros de
+printc.cc, firmas por evidencia viva) con commits por incremento y
+validacion completa en cada uno (censo del corpus adversarial, tests
+ARM y suite completa contra la baseline 656P/23F).
+
+- Inc. 1: desacople del signo del STORE respecto del tipo de la
+  firma.  `_store_only_width` (arm_infer) traza ahora a traves de
+  aritmetica simple y de compares de flags snapshot-dead (el output
+  solo muere en el snapshot NZCV de pypcode) hasta el STORE, y el
+  builder tipa el valor almacenado desde el varnode (truncacion de un
+  `undefinedN` mas ancho que el store -> tipo con signo, espejo de
+  `TypeOpSubpiece::propagateType`, typeop.cc:2291) en vez de desde la
+  firma (`_store_value_signed`).  `storefields` exacta
+  (`undefined4 param_2` con stores `short`/`char`).
+- Inc. 2: tabla `opPtradd`/`opPtrsub` (printc.cc:899/948) en el
+  CONVERSOR (printdoc), que es quien re-renderiza desde el arbol en
+  la ruta impresa.  Un pase textual equivalente en el builder se
+  probo y se retiro: contaminaba los textos intermedios reutilizados
+  (casts `undefinedN` en vez de `long`/`short`).  En
+  `_subscript_address`: load == elemento -> PTRADD absorbido sin
+  cast (previo); load < elemento -> subindice con cast de valor
+  (`(short)param_1[4]`, wrapper trunc + excepcion en
+  `_extension_cast` para operandos trunc(var/load)); load > elemento
+  -> direccion escalada como suma (`*(long *)(param_1 + 2)`);
+  desplazamiento no multiplo -> bytes con base a `(long)`
+  (`*(byte *)((long)param_1 + 0x12)`).  Y `ldrb` con consumidor ZEXT
+  tipa `byte`, no `char`.  Solo sobre pointee con nombre real (los
+  `undefinedN *` ya los escala la ruta del builder).  `loadfields`
+  exacta.
+- Inc. 3: slots de registro sin ningun uso en ops reales fuera de
+  la firma (los snapshots de argumentos de llamada del banco
+  completo no son usuarios formales en ssa_users): `call_ext`
+  exacta, y call_fp pierde los slots 2..7 residuales.  Un predicado
+  fino de vivacidad observable (BFS def-use hasta raices) se probo y
+  se revertio: el grafo `ssa_users` de infer esta incompleto entre
+  bloques (el LOAD de early_ret queda sin usuarios; la conectividad
+  real con phis vive en el builder) y descartaba parametros reales
+  (early_ret param_2, bancos flotantes).  El DCE fino de lecturas
+  muertas (`mkpair`: `add x1,x0,#1; ret`) queda de backlog con esa
+  causa.
+- Inc. 4: el slot que alimenta el blanco de una CALLIND se tipa
+  `code *` en infer (call_fp: firma ya exacta; el cuerpo con
+  argumentos fantasma queda de backlog).  Alta del builtin `code`
+  en typesys como entero nombrado (un FUNCTION se imprime como
+  declarador de prototipo).
+- Inc. 5: `_store_only_width` propaga el ancho aportado por camino
+  (SUBPIECE recorta a su salida, ZEXT/SEXT al ancho de entrada):
+  memset_fwd pasa de undefined16 a undefined8; el `undefined1`
+  exacto exige la semantica del `dup` (su modelo pcode no extrae el
+  byte), de backlog.  Neutro en el censo.
+- Inc. 6: igualdad contra INT_ZEXT tipa unsigned.  En
+  `_pointer_pointee_type`, los compares de solo igualdad tras un
+  ZEXT (sin SEXT) devuelven el pointee sin signo (`byte *` en
+  strchr2, antes `char *`).  En `_value_is_unsigned`, un
+  INT_EQUAL/NOTEQUAL directo o un compare por resta (SUB + flags,
+  el patron pypcode de `cmp`) contra un valor derivado de INT_ZEXT
+  --siguiendo COPYs, slices y phis de bucle-- marca sin signo
+  (`uint param_2`).
+- Inc. 7: retorno puntero.  `_infer_return_type` recibe los tipos
+  de los specs de parametro y, si todo valor devuelto deriva
+  (COPY/phi/slices/aritmetica con constante) de un unico parametro
+  puntero o es constante cero, devuelve ese puntero (union de
+  varnodes): firma exacta de strchr2 (`byte *` retorno), inc. 6 le
+  habia dado pointee y param.
+- Inc. 8: sin prefijo `global::` con namespaces minimos.  La raiz
+  global nunca se cualifica en Ghidra (el prefijo solo nace de
+  namespaces intermedios, que el modelo de scopes de mini no crea):
+  `push_symbol_scope`/`emit_symbol_scope` dejan de cualificar el
+  scope global en la estrategia MINIMAL.
+- Inc. 9: retorno solo almacenado -> `void`.  Si los ids del
+  snapshot de retorno que consume un STORE no tienen ningun otro
+  uso real, el registro de retorno era un temporal del store
+  (`glob_inc`: el x0 que llega al RETURN es el ADD guardado en la
+  global; Ghidra declara `void`).  Contrastado en todo el corpus:
+  solo `glob_inc` cumple la guarda.  `glob_inc` exacta.
+- Inc. 10: tail-branch puro.  Una funcion de un unico BRANCH sin
+  return sites adopta la firma inferida del destino (los argumentos
+  y el retorno atraviesan el salto): `long tail_wrap(long param_1)`
+  (el cuerpo sigue siendo `return ext_fn( )` frente al desplegado
+  del vivo; inlining de backlog).
+- Inc. 11: ancho float desde los entrantes del phi.  Si la caminata
+  desde el snapshot FP de retorno solo alcanza phis de bucle
+  (`fsum`: 32 valores phi, ningun FLOAT directo), el ancho escalar
+  sale del primer FLOAT aritmetico de las cadenas slice/COPY de
+  los entrantes (FLOAT_ADD de 32 bits -> `float`) en vez del span
+  de familia (que daba `double`).  Sin cadenas float, fallback
+  intacto (`fsel`, `memcpy_fwd` sin cambio).
+- Inc. 12: la condicion del latch lee la variable del phi.
+  `_loop_phi_plan` registra backedge->nombre visible del phi y
+  `_value_ref` lo consulta solo dentro de `_cbranch_condition`: el
+  varnode fusionado de Ghidra manda sobre la expresion inline del
+  entrante de retroceso (`while (param_1 != 0)` en popcnt, no
+  `param_1 >> 1 != 0`; `1 < uVar2` en fib; `uVar2 != 0` en strchr2).
+  Neutro en el censo; test nuevo en test_arm_print.
+  Experimentos revertidos con diagnostico (no reintentar tal cual):
+  (1) fold textual if+do-while->for sobre `artifacts.text` tras
+  estructurar: la ruta impresa real (`print_function` -> documento
+  printable -> PrintC) no consume ese texto, asi que el `for` debe
+  nacer en `printc._for_loop_form` (ya portado para WhileDo en la
+  ruta catalogo) generalizado al patron If(BlockDoWhile), o en la
+  rotacion de `collapse.rule_block_while_do` (blockaction.cc:1526,
+  que en mini no forma WhileDo para popcnt: clause.size_in()==2);
+  (2) recoger `_phi_groups` antes de `_collect_implied_values` para
+  que el cap de tamano pliegue operandos phi: inlinea bien los
+  temporales de bucle pero rompe la evaluacion simultanea del latch
+  (fib/popcnt leen el valor nuevo de otro phi; strlen2 mete la
+  carga tras el incremento en la condicion; collatz devuelve
+  contador+1 ya incrementado; a64_loop pierde su inline).  Hace
+  falta ordenacion topologica de asignaciones de retroceso con
+  captura temporal en ciclos (el `orderTails` del original), no un
+  reorden de fases.
+- Inc. 13: las llamadas imprimen como en Ghidra 12.2 (call_ext y
+  call_fp exactas).  Cuatro piezas: (1) los bytes `call_return` del
+  CALL/CALLIND se agrupan como los grupos phi (`_collect_call_groups`,
+  tras `_collect_implied_values` para no tocar el cap del latch): la
+  reensambladura completa pliega al local del resultado en vez de una
+  torre de bytes; (2) solo es argumento el slot cuyo varnode actual
+  esta escrito en el caller (`_call_slot_defined`: `ext_fn()` sin
+  argumentos pese al prototipo; el `mov x0, x1` de call_fp si), y los
+  `call_argument_values` cuentan como usos en `_collect_dead_code`
+  (sin eso el COPY que prepara el argumento se eliminaba);
+  (3) `art.calls` se clavea por direccion de instruccion, no de
+  bloque (printdoc nunca casaba el CallRecord y caia al texto crudo);
+  (4) los resultados de llamada no se pliegan al return
+  (`_fold_float_single_use_return` protegido) y `emit_call_statement`
+  sigue la secuencia de encolado de `opCallind` (printc.cc), que
+  resolvia el intercambio objetivo/argumento en indirectas.
+- Inc. 14: el `for` de popcnt exacto (y a64_loop en la ruta
+  documento).  Pieza principal: `_fold_guarded_do_while_to_while`
+  en arm_print (post-estructura; en el original es
+  `ConditionalJoin` pre-colapso, blockaction.cc:1906-2112,2341, mas
+  `ruleBlockWhileDo` y `finalTransform`): un `BlockIf` de guarda +
+  `BlockDoWhile` cuyo latch repite el mismo par de exits con
+  condicion equivalente/complementaria se reescribe a `BlockWhileDo`
+  (cond=guarda), plegando el temporal del acumulador
+  (`tmp = var + expr; var = tmp;` -> `var = var + expr;`).  En
+  printc, `_for_loop_form` gana la forma por asignaciones (el
+  builder coalesce los merges del header a asignaciones, no a
+  `phi`): el iterate es la asignacion del tail a la variable de la
+  condicion que se lee a si misma, y los statements del bloque de
+  guarda son pre-statements (init de otros phis) impresos antes
+  del `for` y suprimidos en cuerpo/encabezado.  Tres ajustes de
+  nombre/tipo que el cuerpo exacto exigia: (1) un `INT_ZEXT` de
+  constante o de la aritmetica de retroceso de un phi no aporta
+  signo (sin evidencia manda el retorno: `iVar1` en popcnt y
+  a64_loop); (2) un grupo phi coalescido con un parametro no
+  consume contador de locales (`_phi_group_param_coalesce`); (3)
+  los grupos `exit_only` coalescidos con el contador no ganan la
+  anchura de declaracion (el snapshot x0 de 64 bits no convierte
+  `iVar1` en `long`).  Tests de popcnt/a64_loop actualizados a la
+  forma `for` viva.
+- Censo ARM al inc. 14: 29/47 exactas, 40/47 firmas, 30/47 cuerpos
+  (exactas: _start, absdiff, add3, bswap32, call_ext, call_fp,
+  clampi, clz2, d2f, divconst, early_ret, ext_fn, f2i, faddf,
+  fmuladdf, glob_get, glob_inc, i2f, loadfields, nested_if, popcnt,
+  sdivf, shifts, signum, sremf, storefields, submix, udivf, umodf;
+  cuerpo OK ademas: mkpair; firma OK ademas: arrsum, collatz_steps,
+  dotp, fib, fsel, fsum, memcpy_fwd, strchr2, strlen2, tail_wrap,
+  u16sum).
+  Suite identica a la baseline en cada incremento; ARM: 146 passed.
+  Los batches b1-b8 no se re-ejecutaron en esta instancia (sus
+  comparadores y binarios vivian en /tmp): la red es censo + tests.
+- Inc. 15: el tope de tamano de la propagacion implied
+  (`_apply_implied_size_cap`) se aplica tras recoger los grupos
+  phi/call, no dentro de `_collect_implied_values`.  Sin grupos, un
+  operando phi de bucle llega como ocho bytes phi distintos y su
+  torre `concat` inflaba el recuento sobre el tope (16): los
+  temporales del latch de collatz_steps/strlen2/fib
+  (`x << 1`, `x + x<<1`, `x & 1`, `x + 1`) se materializaban como
+  locales aunque su arbol impreso tiene 3 nodos.  Ademas, el mapa
+  de nombres de retroceso (`_loop_backedge_names`) ya no mapea los
+  retrocesos que son copia de un grupo phi diamante (la condicion
+  del latch lee la variable del diamante: `while (lVar2 != 1)`),
+  pela las cadenas COPY para alcanzar el valor calculado, y el
+  retorno lo consume como la condicion (`return lVar1`, no
+  `return lVar1 + 1`).  collatz_steps queda a solo el signo del
+  grupo diamante y el cast `(long)` del shift en vivo
+  (`ulong uVar2; uVar2 = (long)param_1 >> 1;`).  Censo y suite
+  identicos (29/47, 40/47, 30/47; 658P/23F/288; arm_print 33).
+- Inc. 16 (arm_infer): tres ajustes del rastreo *store-only* y del
+  pointee.  (1) El `aportado` tras un ZEXT/SEXT usa el ancho del
+  operando completo, no el del slice por el que se llega (un ADD de
+  4 bytes via su ZEXT a x8 aporta 4).  (2) Un valor derivado por
+  aritmetica que llega al snapshot del registro de retorno primario
+  aborta el patron store-only (`add w8,w1,#1; stlxr; mov x0,w8; ret`
+  -> `int param_2`, no `undefined1`); el byte del parametro tal cual
+  en su propio snapshot no aborta (storefields).  (3) Seguir una
+  COPY fija el aportado al ancho de su operando: las copias de
+  snapshot por byte recortan (el store vectorial del `dup` de
+  memset_fwd consume copias por byte del x1 -> `undefined1
+  param_2`) y el snapshot w/x completo lo restaura (store directo
+  de storefields -> `undefined4`).  Y en `_pointer_pointee_type` un
+  ZEXT de palabra completa (>=32 bits de entrada) es el ensanchado
+  w->x del modelo, no evidencia unsigned: el `ldaxr`+ADD de
+  atomic_add tipa `int *` (los zext de byte/half siguen contando:
+  strchr2 `byte *` intacto).  Firmas 42/47 (atomic_add y
+  memset_fwd nuevas); exactas/cuerpos y suite sin cambios
+  (29/47, 30/47; 658P/23F/288).
+- Inc. 17: seguimiento de thunks ARM en `print_function` (modo
+  texto): una funcion cuya unica instruccion es una rama
+  incondicional a otra funcion (`b ext_fn`) imprime el cuerpo del
+  destino con la firma propia (con renombre posicional de
+  parametros si difieren), con tope de profundidad 8 para cadenas
+  y ciclos; markup/packed y x86 conservan la ruta normal.
+  tail_wrap pasa a exacta (30/47 exactas, 31/47 cuerpos; suite
+  identica 658P/23F/288).
+- Inc. 18 (arm_infer): `_store_only_width` devuelve `(ancho,
+  truncado)`; el recorte a `undefinedN` solo se impone con
+  truncacion real bajo la clase de cobertura (store o SUBPIECE mas
+  estrechos que la cobertura), y sin ella el parametro conserva el
+  tipo por cobertura (`stlxr` de atomic_cas -> `int param_3`).  El
+  ancho sigue disponible para los bloques forwarded/passthrough
+  (`str w0,[sp]; ldr x0,[sp]` -> `undefined4` intacto).  Suite y
+  censo sin cambios (30/47, 42/47, 31/47; 658P/23F/288).
+- Inc. 19 (arm_infer): parametros solo por lecturas vivas —
+  `_live_read_value_ids` porta la cascada ActionDeadCode ->
+  ActionActiveParam/UnjustifiedParams de coreaction.cc/fspec.cc
+  (raices: ops con efectos + valores del registro de retorno
+  primario con definicion real; punto fijo por ops/phis/slices;
+  proyeccion final a operandos directos de ops vivas para no
+  contar inputs que solo entran por el borde de un phi — q0 bajo
+  el acumulador NEON de arrsum).  mkpair pasa a exacta
+  (`void mkpair(void)`): el ADD a x1 muere y el x0 del retorno es
+  passthrough.  La precondicion de sp de `_stack_parameters`
+  conserva lecturas totales (el SSA del mini no encadena el LOAD
+  de stack a su uso en ARM32).  Censo 31/47 exactas, 43/47
+  firmas, 31/47 cuerpos; suite identica 658P/23F/288 (un test de
+  test_arm actualizado: `add x2,x2,x0; ret` ya no retiene
+  parametros, misma evidencia que mkpair).
+- Inc. 20 (decompiler._binary): folds NZMask portados de
+  ruleaction.cc/op.cc — `_nzmask` (getNZMaskLocal) mas
+  RuleAndMask, RuleOrMask, RuleShiftBitops, RuleDoubleShift,
+  RuleShiftAnd/RuleRightShiftAnd, RuleAndDistribute y
+  RuleAndCommute (`(V<<c)&d => (V&(d>>c))<<c`).  El cuerpo BFI de
+  bitmask pasa de la torre cruda de mascaras a
+  `param_1 & 0xff | (param_1 >> 8 & 0xff) << 0x10`: solo difiere
+  de vivo en los casts del parametro `undefined8` (vivo) frente
+  a `uint` (mini) — la unificacion de tamano de Cover upstream
+  (varnode x0 de 8 bytes leido por RETURN fusionado con los
+  usos w0 de 4) no esta portada.  Guarda necesaria: la identidad
+  de RuleAndMask no pliega `x & 1` (el ejecutor SLEIGH reconoce
+  `(shift & 1) == 0` en _sleigh_branch_fact para podar paths de
+  BSF/BSR; sin el AND explotan y la instruccion cae a
+  "unsupported").  Suite y censo sin cambios numericos
+  (31/47, 43/47, 31/47; 658P/23F/288).
+- Inc. 21 (arm_infer._value_is_unsigned + arm_print): modelo de
+  merge de tipos del phi — NEGATE sobre constante se salta al
+  segundo entrante, ZEXT de un BOOL producido es uint (puerta
+  `_output_has_semantic_use`), y el cast sobre literal se retira
+  (`-1` sin cast) con regrafia con signo en el diamante.  switchv
+  pasa a exacta (`int`, `iVar1 = -1`); signum conserva `ulong`.
+  Censo 32/47 exactas, 44/47 firmas, 32/47 cuerpos; suite identica
+  658P/23F/288.  (d) de abajo queda cerrado por este inc.
+- Inc. 22 (arm_print): `ActionReturnSplit` acotado
+  (`_split_return_gotos`) + pliegue del LOAD de retroceso.
+  El split parte el bloque RETURN de un phi por la arista de un
+  BlockIfGoto dentro de un bucle: ``if (C) goto`` pasa a
+  ``if (C) { return V; }`` y la salida devuelve el otro entrante
+  (cast `(byte *)0x0` si el retorno es puntero).  El LOAD cuya
+  direccion raiza en el valor de retroceso de un phi de bucle se
+  imprime sobre la variable del bucle (`*param_1`, no
+  `*(param_1 + 1)` / `param_1[1]`).  strchr2 pasa a exacta.
+  Censo 33/47 exactas, 44/47 firmas, 33/47 cuerpos; suite
+  identica 658P/23F/288.
+- Inc. 30 (arm_print + printdoc): exclusivas atómicas AARCH64
+  (`ldaxr`/`stlxr`, patrones de `AARCH64base.sinc`): (1) la decisión
+  de implied de un LOAD se difiere a la cadena transitiva de
+  consumidores ya implícitos y queda explícito si un STORE alias o
+  un CALL/CALLOTHER cae estrictamente dentro del rango
+  def..último-uso (adaptación posicional de
+  `ActionMarkImplied::checkImpliedCover`, coreaction.cc:3518; el
+  STORE final no cuenta: `glob_inc`), así `iVar1 = *param_1` se
+  materializa; (2) userops tipados 63/64/26 →
+  `ExclusiveMonitorPass`/`ExclusiveMonitorsStatus`/
+  `ClearExclusiveLocal` con cast `(bool)` y tipo `bool` del
+  resultado (varnode de salida de 1 byte); (3) diamantes single
+  intra-instrucción: los phis de un mechero guard/cuerpo/join se
+  aliasan al nombre del phi sin resolverlo (la numeración sigue el
+  orden de emisión), se suprimen los phis del espacio `__memory__`,
+  el entrante COPY de init se emite como statement y el cuerpo se
+  envuelve en `if (cond) { ...; }` en una línea (con doble
+  negación eliminada en `_collapse_bool`); (4) `printdoc`: la
+  extensión implícita (`isExtensionCastImplied`, cast.cc:249)
+  también desenvuelve una var (no solo un load) y la constante
+  frente a una var `char` toma tipo char (`cVar2 != '\0'`); (5)
+  literal char en la asignación de init (`cVar2 = '\x01'`, respell
+  en arm_print según el tipo declarado construible, espejo de
+  `pushCharConstant`) y punteros tipados en `_pointer_parameters`
+  para el `*param_1` del STORE. atomic_add pasa a exacta.
+  Censo 37/47 exactas, 47/47 firmas, 37/47 cuerpos; suite
+  idéntica 658P/23F/288 (lista de fallos byte a byte).
+- Inc. 31 (arm_print + decompiler): cover por bloques para el LOAD
+  (`Cover::rebuild`/`addRefPoint`, cover.cc:477/503): el cover
+  sigue consumidores implícitos, cada bloque de referencia nuevo
+  rellena hacia atrás por predecesores hasta cover existente (el
+  bloque de la definición ya existe y corta), y el LOAD queda
+  explícito si un STORE posiblemente alias (`isPossibleAlias`: misma
+  raíz tras COPYs o dos punteros de entrada) o un CALL cae en el
+  interior estricto (`contain(op,2)`).  Sustituye a la regla lineal
+  de inc. 30 sin perder `atomic_add`.  Infra de ramas constantes:
+  `_const_value_of_value/_operand` (plegado acotado de cadenas
+  COPY/ZEXT/aritmética) y `_dead_branch_successors` (SSA) y poda de
+  aristas constantes en el grafo del motor
+  (`_prune_constant_branch_blocks`, espejo de `ActionDeadCode`/
+  `ActionUnreachable`: el bloque `0x1010cdc` de `atomic_cas`
+  desaparece del grafo).  Además: phis de memoria fuera del plan de
+  bucle (sin `mem_in_*`) y tipo `char`/`bool` del status/pass de las
+  exclusivas también para phis single.  `atomic_cas` mejora (sin
+  basura `mem_in`, `if (1) goto` casi resuelto) pero el cuerpo sigue
+  pendiente: el `BlockGoto` al retorno compartido, los grupos phi
+  x0 de las rutas muertas y la numeración asociada.  Censo sin
+  cambios 37/47 exactas, 47/47 firmas; suite idéntica.
+- Inc. 31b (arm_print + decompiler): cuerpo de `atomic_cas` exacto.
+  Tipo pointee del LOAD (`_load_pointee_type`): si la def es LOAD y
+  la cadena de direccionamiento (slices/COPY) raíz en parámetro
+  `T *` de tamaño coincidente con el ancho del LOAD, la declaración
+  adopta `T` (`int iVar1` vía `int *param_2`).  Supresión de grupos
+  phi sin diamante (`_compute_suppressed_phi_groups`): entrantes
+  vivos ≤1 (el resto por aristas muertas) o constantes evidentes →
+  el grupo no se emite y las referencias se aliasan a la raíz del
+  entrante vivo (chase de slices); desaparecen `uVar1 = phi(1,0)` y
+  el `if (1) goto` (el `TerminatorRecord` podado se degrada a
+  `kind="none"`).  Inlining del bloque de retorno
+  (`_inline_return_goto_blocks`, espejo del `finalTransform` de
+  `BlockIf`): un `BlockIf` con cuerpo `BlockGoto` a un `BlockBasic`
+  de único `return` incrusta el destino en el cuerpo y el bloque de
+  salida compartido sale del grafo y de `_blocks` (que alimenta
+  `emit_uncovered_blocks`); sin `return;` duplicado ni `goto`
+  final.  Numeración: los grupos suprimidos no consumen contador
+  (`_rename_phi_groups`) y la pasada cover resuelve alias sin
+  asignar (`assign=False` en `_resolve_alias`), de modo que los
+  nombres siguen el orden de primera emisión (`iVar1` LOAD →
+  `cVar2` phi → `bVar3` CALLOTHER), como en Ghidra el orden de
+  creación del varnode representante (`compareName` prefiere el
+  varnode escrito más temprano del high).  Censo 38/47 exactas,
+  47/47 firmas; suite idéntica al baseline (conjunto de fallos
+  vacío por diff).
+- Inc. 32 (printc + block/collapse/decompiler + arm_print): cuerpo de
+  `fib` exacto. Tres defectos acotados:
+  (1) Complemento preferido de la guardia: puerto de
+  `ActionPreferComplement::apply` (blockaction.cc:2148) en mini como
+  `BlockGraph.prefer_complements` (BFS sobre el arbol, espejo de
+  `BlockIfNoExit::preferComplement` block.cc:3200: comparacion depth
+  -> basicCount -> haltType -> `flipInPlaceTest`, con los bits de
+  halt de op.hh:96-100 sellados en `decompiler._stamp_halt_types`
+  desde los terminadores `return`/`noreturn_call`).
+  Gancho unico en `CollapseStructure.collapse_all` (lo cubren los
+  dos caminos de `blockaction.py` y el de `decompiler.py`).
+  `BlockIfElse::preferComplement` (block.cc:3169, siempre invierte si
+  el test pasa) queda sin portar en base.
+  (2) Rotacion de latch con snapshot: dos phis de grupo A/B de la
+  misma cabecera con B.back = COPY(ARITH(...B..., ~A~)) y
+  A.back = COPY(~B~) en bloque propio del cuerpo, con uso de salida
+  leyendo A.back: el cover de B solapa en rango el de la aritmetica,
+  heritage no fusiona el retroceso en el high de B y emite snapshot
+  del valor previo, aritmetica sobre un local nuevo y copias de
+  fusion al final del latch (`lVar3 = lVar5; lVar1 = lVar5 + lVar2;
+  lVar2 = lVar5; lVar5 = lVar1;`).  La numeracion sigue el orden de
+  `ActionNameVars::linkSymbols` (coreaction.cc:3085: por espacio --
+  el resultado de la aritmetica vive en unique, antes que register
+  en la iteracion --, offset y definicion), y el orden de los inits
+  de entrada sigue la localidad del varnode de entrada (el ADD en
+  unique va primero: `uVar4 = param_1 + 1; lVar2 = 0; lVar5 = 1;`).
+  La salida lee el snapshot via `_loop_backedge_names` sobre la raiz
+  de A.back.  Deteccion acotada a un unico par y a que solo los
+  grupos de la cabecera tengan nombre asignado (si no, sin cambio).
+  (3) La conversion `sub(x,c)` -> `add(x,-c)` de `RuleSub2Add` se
+  revierte en impresion salvo constante uint con el cuarto superior
+  a unos (`RuleAddUnsigned`): `uVar4 = uVar4 - 1`, espejado en
+  `PrintC.op_arithmetic`.
+  Censo 39/47 exactas, 47/47 firmas, 39/47 cuerpos; suite identica
+  al baseline (conjunto de fallos vacio por diff).
+- Inc. 33: `ActionReturnSplit` (blockaction.cc:2209) +
+  `Funcdata::nodeSplit` (funcdata_block.cc:864) portados a
+  `decompiler.py` (`_return_split`): tras la primera estructura, los
+  `BlockGoto`/`BlockIfGoto` que saltan a un RETURN compartido marcan
+  sus aristas y el bloque RETURN se duplica en el grafo plano (salvo
+  una arista); al re-estructurar (equivalente a `structureReset`)
+  las guardias cierran como `BlockIfNoExit` con su `return;`.
+  `isSplittable` acotado a líneas de texto: solo `return...;` sin
+  `phi(` y asignaciones `x = phi(...);` (los COPY de Ghidra no se
+  distinguen en texto). El `return phi(...)` de strchr2 no se parte:
+  su resolución por arista vive en arm_print y la hoja duplicada con
+  el mismo `start` la perdía (regresión detectada por el censo y
+  acotada). Censo sin cambio neto: 39/47 exactas, 47/47 firmas;
+  memcpy_fwd y memset_fwd mejoran de estructura (guardias con
+  retorno propio) pero siguen pendientes por recuperación de
+  punteros e indexado, coalescencia de phis y CONCAT; suite
+  idéntica al baseline.
+- Backlog actualizado: (a) bucles NEON con phi folding (arrsum,
+  dotp, u16sum, memcpy_fwd, memset_fwd, fsum: versiones vectorial y
+  escalar con tipos __int128 en mini; memset_fwd ya tiene firma
+  exacta); (b) ~~DCE fino de mkpair~~ hecho en inc. 19 (lecturas
+  vivas con proyeccion a operandos directos; la vivacidad inversa
+  global de inc. 3 sigue descartada); (d) switchv: retorno `int` por union de varnodes
+  (entrantes ~(x+10) via ADD y -1 via NEGATE(0); signum devuelve
+  `ulong` con el mismo NEGATE(0): la union inconsistente de tipos
+  compartidos hace el caso contradictorio para el productor simple)
+  y `0xffffffff` vs `-1` en el cuerpo; (e) collatz_steps: cuerpo a
+  dos diffs — el signo del grupo diamante (`ulong uVar2`: un intento
+  de signo-por-input en `_producer_signedness` rompia early_ret y un
+  fixture de suite, revertido) y el cast `(long)` del shift (tipos
+  por instancia de Ghidra, sin modelo en mini); (f) arrmax: pointee
+  `ulong *` siguiendo evidencia a traves del trabajo NEON (los
+  compares de indice no deben contar); (g) ~~atomic_cas~~ hecho en inc. 31b (firma desde inc. 23;
+  cuerpo: supresión de grupos phi muertos, inlining del retorno
+  compartido y numeración por primera emisión); (h) bitmask: cuerpo ya en forma viva tras inc. 20 salvo los
+  casts del parametro; falta la unificacion de tamano de Cover de
+  merge.cc (el varnode x0 de 8 bytes leido por RETURN se fusiona con
+  los usos w0 de 4: parametro `undefined8` y shift impreso a 64 bits
+  `(ulong)param_1 >> 8`); (i) ~~snapshots de
+  latch de strlen2/fib~~: strlen2 hecho en inc. 27 y fib en inc. 32
+  (rotacion con snapshot); variable copia de la instancia de entrada
+  del phi para lecturas en condicion/retorno tras la asignacion de
+  retroceso (strlen2 ademas cast `char *` y `'\0'`); (j) ~~strchr2 cuerpo~~ hecho en inc. 22 (return-split acotado +
+  pliegue del LOAD de retroceso).
+- Inc. 34 `fsel` exacta (40/47): (1) arista SSA a `inst_next` con ops
+  restantes via `_instruction_entry` (diamante FCSEL real);
+  (2) ancho FP: `_is_filler_byte` antes del bucle `family_widths`
+  (bytes altos del snapshot eran phis de COPY #0 contados como ancho
+  16 -> `double`); (3) condensacion NaN equivalente a `RuleIgnoreNan`
+  (phi de condicion `(0, FLOAT_LESS)` en `_collect_condensed_conditions`)
+  + compares float en `_CONDENSABLE_OPS`/`_PURE_OPS` y flip
+  `fp_compare` en `_negate_condition` espejo `get_booleanflip`
+  (`lt<->le` con reordenacion); (4) negacion del diamante en
+  `_diamond_phi_lines` via flip float (el `!(...)` bloqueaba la
+  emision) y desenrollado de `boolnot` en la emision por bloque
+  (atomic_* sin doble negacion); (5) render escalar del grupo
+  snapshot: re-render de las primeras 4/8 piezas cuando el entrante
+  vestido de casts es un parametro, prefijo de grupo phi =
+  truncacion en `_pieces_expr`, y `_phi_param_coalescible`
+  reescrito (fuentes por cierre hacia atras COPY/slice, raices
+  filler cero ignoradas, usos permitidos en ancestros del guard +
+  guard + cuerpo, `RETURN` excluido como snapshot). Suite identica
+  al baseline (23/658/288).
+- Inc. 35 (parcial, sin ganancia de censo): supresion por punto fijo
+  de grupos phi muertos en funciones `void` (bytes sin uso fuera del
+  snapshot de RETURN; memset_fwd: 7382 -> 1901 chars). Pendiente en
+  memset/memcpy: punteros locales con indice escalado (RulePtrArith),
+  render CONCATn del dup, polaridad de estructura if/else y
+  `(long)` vs `(int64_t)` en compares con signo.
+- Inc. 36: deletreo BuiltIn de enteros en el resolver de printdoc
+  para bases ARM (`long`/`ulong`/`int`/`uint`/`char`/`byte`/`short`,
+  con fallback si el nombre no resuelve, p. ej. `ushort`); el cast
+  por signedness de `(long)param_3 < 1` en memset ya coincide.
+  Suite identica al baseline (23/658/288).
+- Inc. 37 (parcial, sin ganancia de censo): punteros locales estilo
+  `RulePtrArith` en arm_print — deteccion SSA de grupos phi usados
+  solo como direcciones (accesos uniformes, offsets divisibles,
+  init desde parametro), declaracion `undefinedN *puVar`/`int *piVar`,
+  reescritura de lineas a indice escalado (`puVar4[-1]`), cast de
+  inicializacion y escala de incrementos. memset_fwd ya muestra los
+  tres tiers con punteros; pendientes: split de accesos de 128 bits,
+  torres CONCATn, estructura if/else por rama y numeracion/reuso de
+  variables por localizacion. Suite identica (23/658/288).
+- Inc. 38 (parcial): etiquetas `LAB_xxxxxxxx` en PrintC para bases
+  ARM (goto y definicion), como en el corpus vivo; el resto conserva
+  `code_r0x...`. Censo intacto (40/47).
+- Inc. 39 (parcial, sin ganancia de censo; frente 1 de
+  memset/memcpy): polaridad if/else y asignaciones por rama.
+  (a) `BlockIfElse::preferComplement` (block.cc:3169) portado en
+  block.py: `flipInPlaceTest` real (`opFlipInPlaceTest`,
+  funcdata_op.cc:1192) sobre la condición de terminador sellada en
+  cada `BlockBasic` (`_stamp_halt_types` también sella
+  `branch_condition`); voltea e intercambia ramas solo con test 0,
+  condición sellada y forma no firmada (`ult(7, param)` ->
+  `param_3 < 8`; la forma firmada `slt(10, edi)` del `jg` x86
+  verificado no voltea, y sin sello tampoco). (b) Redistribución de
+  joins en arm_print (`_redistribute_join_phi_assignments`): las
+  líneas crudas `VAR = phi(...)` de grupos cuyo join no es cabecera
+  de bucle se convierten en asignaciones en el bloque definidor de
+  cada entrante (MULTIEQUAL no impreso, como en vivo). memset_fwd y
+  memcpy_fwd quedan con 0 `phi(`, estructura `if (param_3 < 8) {
+  contador = 0; } else { if (param_3 < 0x20) {...} else {...} ... }`
+  idéntica a la viva salvo nombres (frente 3), torres del `dup`
+  (frente 2) y `param_3 == (param_3 & mask)` vs `param_3 == uVar1`.
+  Censo intacto (40/47); suite idéntica al baseline (23/658/288).
+- Inc. 40 (parcial, sin ganancia de censo; frente 2 de
+  memset/memcpy): (a) torres CONCATn en arm_print: una cadena
+  `concat` de piezas de 1 byte se imprime como
+  `CONCAT17(param_2,CONCAT16(...))` (TypeOpPiece::getOperatorName),
+  no como shifts; el store del tier de 8B de memset ya es la torre
+  viva exacta. (b) Split de STORE de 128 bits a traves de puntero
+  local de 8 bytes en mitades de 8B (alta primero, como el
+  splitpointer vivo): memset imprime `puVar1[-1]`, `[-2]`, `[1]`,
+  `*puVar1` con torres. Pendiente: la mitad alta nombrada (`uVar6`)
+  y el split de loads de memcpy (temporales) van con el frente 3
+  (materializacion/reuso por localizacion). Censo intacto (40/47);
+  suite identica al baseline (23/658/288).
+- Frente 3 (analisis, sin codigo todavia): pendientes tras inc.40.
+  (a) Reuso de variables por localizacion: en vivo el mismo registro
+  x10 es un solo `puVar4` en los tiers de 32B y 8B de memset (y el
+  x8 es `uVar1` en el join LAB con `uVar5` como copia local en el
+  tier de 8B); el mini nombra por grupo phi (puVar1/puVar5,
+  uVar6/uVar3) y la numeracion viva sigue el orden de creacion de
+  HighVariable en las acciones de merge, no el de primera
+  asignacion impresa. Igualarlo exige emular el merge por storage
+  con rangos disjuntos y ese orden de numeracion.
+  (b) Materializacion de comparaciones: `param_3 == (param_3 &
+  mask)` (mini) vs `param_3 == uVar1` (vivo): el operando es el
+  resultado del AND cuyo valor ya tiene asignacion por rama desde
+  inc.39; hay que renderizar la variable del grupo en los usos
+  dominados por la asignacion.
+  (c) Mitad alta del dup nombrada: `uVar6 = CONCAT17(...)` antes del
+  bucle y `puVar4[-1] = uVar6` / `puVar4[1] = uVar6` en vivo; el
+  mini repite la torre en las 4 mitades (inc.40). Y el split de
+  loads de 128b de memcpy (temporales `uVar9/uVar10/uVar11` y el
+  temporal de puntero `puVar1 = puVar7 + -1`): hacen falta
+  temporales declarados, infraestructura de materializacion.
+  (d) Lanes NEON de arrsum/dotp/fsum/u16sum/arrmax: en vivo los
+  loads de 128b se parten en mitades de 8b con temporales de
+  puntero (`puVar1 = puVar6 + -2`...) y cada mitad en lanes por
+  shifts (`(float)*puVar1 + (float)((ulong)*puVar1 >> 0x20)`,
+  `CONCAT24` en u16sum); el mini rinde torres de bytes extraidos
+  sobre `unsigned __int128`. Cortar esto por (b)/(c) sin (a) no
+  mueve el censo y arriesga regresiones: se ataca tras la
+  infraestructura de temporales/merge de (a).
+- Inc. 42 (parcial, sin ganancia de censo; infraestructura de merge
+  por storage previa a los frentes 2/3): `_rename_phi_groups`
+  reescrito siguiendo merge.cc/linkSymbols de upstream. (Fase 1,
+  `mergeOpcode(MULTIEQUAL)`): dos grupos cuyos phis comparten un
+  mismo varnode entrante son un solo HighVariable — en memset une
+  el x8 de los tiers (G2+G5, entrante compartido del AND e0), en
+  memcpy el x8 analogo. (Fase 2, `mergeLinear` especulativo):
+  super-grupos con igual (espacio, offset, tamano) y covers
+  disjuntos-sin-tocar se fusionan por storage — en memset x10
+  (puVar4 tiers 32B+8B), x9 (lVar3 8B+bytes); en memcpy x9/x10/x11.
+  El puntero de bytes x8 NO se fusiona con el contador x8: sus
+  covers se tocan en el bloque LAB (33|34). (Absorcion): un grupo
+  numerado en el mismo componente UF (aristas phi+COPY) y con el
+  mismo storage que un grupo coalescido con un parametro ES el
+  parametro (strchr2: el phi interno de x0); no consume numeracion
+  en el orden de localizacion y su display se asigna tras los
+  super-grupos (el plan de bucle fija el nombre del parametro).
+  Numeracion por orden de localizacion `VarnodeCompareLocDef`
+  ((espacio, offset, tamano, primer vid), register antes que
+  unique; el contador se comparte con los temporales perezosos de
+  `_resolve_alias` como upstream con assignDefaultNames). En
+  memset las declaraciones ya coinciden con vivo salvo el prefijo
+  de signo de lVar3 y el temporal uVar6 de la torre (frente 3).
+  Ajustes colaterales: `_redistribute_join_phi_assignments`
+  resuelve el grupo por (nombre, bloque de join) — dos grupos
+  fusionados comparten nombre — y deduplica lineas identicas al
+  insertar (la misma asignacion redistribuida desde dos phis del
+  mismo HighVariable). El componente UF generico NO fusiona por
+  si solo: fib (COPY de rotacion con covers solapados) y
+  nested_if (entrante por cadena COPY, covers solapados en el
+  bloque de retorno) quedan separados como en vivo; collatz
+  (param_1/uVar2 por COPY) tambien. Censo intacto (40/47 exactas,
+  47/47 firmas); suite identica al baseline (23/658/288).
+  Pendiente sobre esta infraestructura: (b) materializar el AND
+  en comparaciones (`param_3 == uVar1`, y la copia `uVar5 = uVar1`
+  del tier de 8B, y el `uVar5 = 0` del tier <0x20 que en vivo va
+  al contador x11 y no al x8), (c) temporal de la torre del dup
+  (`uVar6 = CONCAT17(...)` pre-bucle, reutilizado en [-1]/[1]) y
+  split de loads 128b de memcpy con temporales, (d) lanes NEON.
+
+## Inc.43 — merge por tipo (ActionMergeType) + signo SUB/ADD con AND
+
+- Fase 1.5 en `_rename_phi_groups`: emulación de `mergeByDatatype`+
+  `mergeLinear` upstream sobre grupos numerados y varnodes de salida
+  INT_AND virtuales (entrantes phi). Pila ordenada por bloque de def
+  más temprano; gates: mismo tamaño, misma categoría de tipo
+  declarado (con cubo `long-sub` para entrantes SUB/ADD con operando
+  AND o de grupo alimentado por AND), ancho completo de entrantes,
+  rechazo por intersección de spans (raíces vía slice/snapshot/COPY,
+  incluidos operandos un nivel de SUB/ADD) y por contacto
+  entrante↔bytes. Pre-fusión adyacente del AND en el grupo alimentado
+  elegible más tardío. Resultado en `_merge_type_virtuals` →
+  `_and_alias_vids` (lecturas del AND se resuelven al nombre del
+  grupo fusionado) y re-render por expresión en redistribute.
+- Gate fase 1: el entrante compartido debe tener raíz no-implied
+  (el AND 249 compartido no fusiona blk22 con blk32 en memset).
+- Signo: INT_SUB/INT_ADD con operando directo INT_AND → firmado
+  (`lVar3`/`lVar4` en memset/memcpy).
+- Redistribute: inserción por addr de la op definidora (mapa
+  display→addr vía `_local_display_reverse`) y dedupe conservando el
+  plan de mayor addr; casts `(byte)` eliminados renderizando desde
+  la raíz completa del AND.
+- Censo: 40/47 exactas, 47/47 firmas (sin cambio); suite 23/658/288.
+  Partición de memset ya LIVE (uVar5=blk15+blk22, uVar1=blk32+ANDs,
+  lVar3=blk27+blk34). Pendiente: uVar6 (torre materializada), orden
+  de latch 8B/1B y LAB, sentencia mov `uVar5 = uVar1`, posición de la
+  línea de entrada de bucle uVar5, y espaciado de torres (saltos del
+  pretty-printer a 80 col aplanados en el corpus).
+
+## Inc.44 — orden STORE-primero, orden de entradas por addr, gate de tipo declarado en fase 2
+
+Tres parches sin cambio neto de censo (40/47, firmas 47/47, suite 23/658/288
+idéntica al baseline de inc.43):
+
+- **STORE primero por instrucción** (`arm_print.py`, al imprimir
+  `ssa_block.operations`): las ops de una misma `instruction_address` se
+  reagrupan poniendo `STORE` primero. En `str d0,[x10],#8` el pcode emite
+  el STORE antes que el ADD/COPY del incremento post-indexado; el orden SSA
+  local lo invertía y el latch del bucle salía con el incremento antes que
+  el store. Ahora `*puVar4 = <torre>; puVar4 = puVar4 + 1;` como en vivo.
+- **F2**: en `_entry_lines_here`, sin `rotation_entry_key` las líneas de
+  entrada de bucle se ordenan por la addr de la op definidora de su
+  `entry_run` (`_loop_back_op(...).instruction_address`).
+- **Gate de tipo declarado en fase 2** (`_rename_phi_groups`): el apilado
+  por storage exige el mismo `_local_decl_type` del representante; un
+  puntero `undefined1*` y uno `undefined8*` ya no comparten local (partición
+  de `memcpy_fwd`).
+
+Pendiente (medido con diff por tokens estilo censo en `memset_fwd`):
+materializar la torre repetida como `undefined8 uVar6` (solo las mitades
+altas de los stores de 128b reutilizan el temporal; las bajas van inline),
+la copia `uVar5 = uVar1;` tras el bucle de 32B, el orden del preludio
+(`uVar1 AND`, `puVar4`, `uVar5 AND` por addr definidora: las líneas
+insertadas llevan hoy addr gruesa 0xf0) y el espaciado de los wraps.
+En `memcpy_fwd`: split de loads de 128b (`uVar9/uVar10/uVar11`), la copia
+`uVar8 = uVar2;` y la numeración desplazada.
+
+## Inc.45 — copias cross-high, entry_text con alias AND, temporales de torre
+
+Censo sin cambio (40/47, firmas 47/47) y suite idéntica (23/658/288), pero
+`memset_fwd` queda a solo 3 puntos de espaciado de wrap de ser exacta:
+
+- **Copias cross-high en redistribute** (`calcMultiequals` upstream): si la
+  raíz de un entrante pertenece a otro HighVariable nombrado (grupo phi o
+  virtual de mergeType), la asignación se imprime como copia al final del
+  bloque predecesor (`uVar5 = uVar1;` tras el bucle de 32B de `memset_fwd`)
+  en vez de la expresión en el bloque definidor. Esto además deja de
+  colisionar por dedupe con la línea de entrada homónima.
+- **`_group_entry_text`**: si la raíz del entrante de entrada es un AND
+  aliasado a ESTE grupo, la línea lleva la expresión
+  (`uVar5 = param_3 & ...e0;`) y no el nombre del grupo (el truco de
+  descarte de `_and_alias_vids` de redistribute, aplicado también a las
+  líneas de entrada de bucle; antes el render==nombre hacía saltar la
+  línea en la asamblea).
+- **Temporales de torre** (`_collect_tower_temps`, tras el renombrado): el
+  mismo valor de 16 bytes almacenado ≥2 veces vía puntero de elemento 8
+  materializa su mitad alta como local (`undefined8 uVar6` en `memset_fwd`),
+  con la definición insertada en el bloque de las hojas por addr al final
+  de redistribute; las mitades bajas van inline (la cadena CONCAT de
+  Ghidra: la mitad alta es un intermedio real, la baja no). La declaración
+  sale por `_stack_var_types` (`undefined8`).
+
+Experimento revertido: gate must-link por entrante compartido en fases
+1.5/2 — la partición de `memset_fwd` (blk22 ∈ uVar5, blk32 ∈ uVar1) ya era
+la de Ghidra; blk22/blk32 comparten el AND 249 pero son HighVariables
+distintos (el entrante de blk22 desde blk21 es la copia cross-high).
+
+Pendiente: puntos de corte del pretty-printer a ancho 100 (Ghidra corta
+tras `CONCAT13(`, tras `CONCAT13(param_2` y antes de los paréntesis de
+cierre según el caso; mini corta menos). `memcpy_fwd`: split de loads de
+128b, copia `uVar8 = uVar2;` y numeración.
+
+## Inc.46 — torres CONCAT como llamadas reales en la ruta PrintC (41/47)
+
+`memset_fwd` pasa a exacta (censo **41/47**, firmas 47/47; suite idéntica
+23/658/288). Los 3 cortes de wrap restantes se resolvieron imprimiendo la
+torre como lo que es en upstream — una cadena de llamadas
+`TypeOpPiece`/`CONCAT{hi}{lo}` (typeop.cc) — en vez de texto opaque:
+
+- `arm_print._render_expr` registra la torre en `render_catalog` (antes el
+  texto no tenía entrada y `_expr_from_text` caía a opaque).
+- El conversor de `printdoc` convierte una torre pura de bytes
+  (`_byte_tower_shape`, espejo de `_render_concat_tower`) en nodo
+  `func` `CONCAT{hi}{lo}` recursivo; el resto de CONCAT sigue el camino
+  or-tree de siempre. Los breaks pasan a ser los de postsurround de
+  upstream (tras `CONCAT13(`, tras `CONCAT13(param_2`, antes de
+  `,CONCAT12` y de los paréntesis de cierre).
+- `_statement` reclasifica `*ptr = CONCAT...;` como `assign` (antes `raw`,
+  ininterrumpible) cuando el RHS resuelve a un func CONCAT.
+
+Pendientes: `memcpy_fwd` (split de loads de 128b en temporales
+`undefined8`, copia `uVar8 = uVar2;`, numeración desplazada) y las NEON
+(`arrsum`, `dotp`, `fsum`, `arrmax`, `u16sum`).
+
+## Inc.47 — split de LOAD128/STORE128 por `<prefersplit>` + escalado addrtemp (42/47)
+
+`memcpy_fwd` pasa a exacta (censo **42/47**, firmas 47/47; suite idéntica
+23/658/288). El mecanismo es el `prefersplit inhalf` de AARCH64.cspec
+(q0–q30): Ghidra parte los varnodes q en mitades de 8B tras sleigh, que
+emite el LOAD128 entero (`AARCH64neon.sinc` ldp FPR128 =
+LOAD128×2+zext). El split upstream (`splitLoad` en prefersplit.cc)
+inserta ADD(ptr+8), LOAD-hi, LOAD-lo; el writeback post-index de sleigh
+va antes del LOAD.
+
+- Detección emparejada (`_collect_load_split_addr`, antes de
+  `_rename_phi_groups`): LOAD128→STORE128 en el mismo bloque, misma
+  base raíz tras INT_ADD/SUB, offsets a 16B, bases con `_pointer_info==8`.
+  La dirección de la mitad alta se reserva como local puntero
+  (`_assign_local_display` antes de numerar grupos: consume el nº1,
+  `puVar1` en memcpy) y se suprimen los grupos phi 128b colgantes.
+  `_assign_load_split_temps` (tras `_collect_tower_temps`) nombra
+  `lo0,lo1,hi1`. Render: `addrtemp = hi_addr; lo0 = *lo_addr; ...`;
+  store alto vía `*addrtemp` primero, luego bajo.
+- Reorden de retrocesos de bucle: los back-assignments independientes se
+  particionan en standalones (orden por `op_line_index` de la def) y
+  writebacks de patrón (def en bloque con LOAD/STORE a la misma
+  `instruction_address`; al final por storage del grupo:
+  register<unique, espacio, offset`); dependientes al final.
+- Escalado en `_pointer_rewrite_line`: `puVar1 = puVar7 + -8` ->
+  `puVar7 + -1` (aritmética de punteros tipados, opPtradd). El regex de
+  asignación ahora tolera y preserva el prefijo `/* addr */` (las líneas
+  de `_operation_lines` lo llevan; las de backedge no).
+- Entradas COPY de bucle en bloques join con goto (LAB de memcpy_fwd):
+  se reordenan entre sus posiciones por storage del HighVariable
+  (`puVar3` en x8 antes que `puVar6` en x10), sin tocar el resto.
+
+Pendientes: las NEON (`arrsum`, `dotp`, `fsum`, `arrmax`, `u16sum`).
+
+## Inc. 48–50 — fsum exacta (43/47)
+
+Objetivo del tramo: 43/47 manteniendo 42/47 y la suite en baseline
+(23/658/288). Cambios en `arm_print.py`:
+
+- Signo residual en `_local_decl_type`: un local cuyo productor es
+  `input − X` con `X` alcanzando un `INT_AND` directo o vía phis de
+  unión se declara `long` (`lVar5` en fsum) sin tocar los contadores
+  de memcpy/memset. La expansión por phis en `_producer_signedness`
+  se probó antes y se revirtió: rompía ambos contadores (42→40).
+- Punteros a float: `_float_pointer_internals` en
+  `_detect_pointer_locals` + `float *`/`pfVar` en `_local_decl_type`,
+  `_local_kind` y `_pointer_rewrite_line` (cola escalar de fsum:
+  `pfVar7 = (float *)(param_1 + uVar4 * 4)`).
+- Lane-split de cargas vectoriales (`_collect_lane_split`,
+  `_assign_lane_temps`, `_lane_root_offset`, `_lane_pieces_expr`):
+  par de LOAD128 en el mismo bloque e instrucción, misma base raíz
+  con `_pointer_info==8` y offsets a 16B, cuyos usos son solo
+  COPYs de lane y `FLOAT_ADD` en el slot 1 (las 8 lanes). Es el
+  `ldp q1,q2,[x9,#-0x10]` de fsum leído como 4 cargas de 8B:
+  addrtemps de puntero antes de `_rename_phi_groups` (display vía
+  `_assign_local_display`, tipo `undefined8 *`), temporal
+  `undefined8` de la mitad baja de la 2ª carga tras la numeración
+  (`uVar10`), cadena `FLOAT_ADD` + COPYs de lane marcados
+  `_implied`, grupos 128b/64b/lane-copy suprimidos y acumuladores
+  32b de mismo storage fusionados por la fuerza. Intercept en
+  `_operation_lines` (rol 1: `addr_lo=*lo; addr_hi=*hi;`; rol 2:
+  `addr_hi2=*hi; temp=*lo;`). Overrides de numeración (`first_byte`
+  = vid definidor, emula el seqnum de `VarnodeCompareLocDef`) y de
+  bloque de entrada al bloque de la op definidora (el `movi d0,0`
+  va en su propio bloque: `fVar9 = 0.0`, con la constante renderizada
+  `0.0` para grupos declarados float vía `_group_entry_text`).
+  `_lane_pieces_expr` imprime los lanes como `(float)*p` /
+  `(float)((ulong)*p >> 0x20)`.
+- Entradas de bucle: una entrada cuyo op definidor es COPY en un
+  bloque join distinto del bloque de entrada se imprime tras las
+  definiciones aritméticas (el `SUB` de `lVar5` antes que el CAST de
+  `pfVar7` en el preheader de la cola; el orden por dirección solo
+  conservaba 42/47). Retrocesos dependientes del latch: quien lee
+  `*P` va antes que el bump `P = P + c` solo si el LOAD usa el
+  puntero viejo (la raíz de su dirección es un byte del phi); si la
+  dirección es la salida del bump, manda el orden natural
+  (strchr2: `param_1 = param_1 + 1; uVar1 = (uint)*param_1;`).
+- Elisión de casts: el cast a `ulong` bajo un shift se conserva
+  sobre LOADs y sobre variables declaradas `undefinedN` (el mapa de
+  `_variable_type_map` se extiende con los locales `undefined*` y
+  con `_stack_var_types`, cacheado por tamaño de `_local_display`).
+  Un grupo alimentado por ops `FLOAT_*` se declara `float`
+  (`fVar9`, no `uint`).
+
+Resultado: **43/47 exactas** (`fsum` cierra el bucle NEON de
+suma de floats). Pendientes: `arrsum`, `dotp`, `arrmax`, `u16sum`
+(mismo patrón de lanes con saddw/blend y reducciones horizontales).
+
+## Inc. 51 — lane-split entero saddw (arrsum): 44/47
+
+- `_collect_lane_split` admite `kind == "int"`: los usos de las
+  8 lanes son `INT_SEXT` (slot 0) en vez de `FLOAT_ADD`; los
+  `COPY` de mitad (8B) cuentan como uso válido. Los SEXT y COPYs
+  de lane se marcan `_implied`; cada `INT_ADD` acumulador
+  (`acc + sext(lane)`) se suprime y su salida se aliasa al grupo
+  sintético de 64b de esa lane (mitades de los grupos phi 128b de
+  cabecera, creados antes de renombrar; los 128b se suprimen con
+  representante en la mitad baja). Intercept en
+  `_lane_pieces_expr` (solo cuando los ids son un entrante del
+  grupo sintético y no vienen de `_operand_expr`): el retroceso
+  del lane imprime `(int)*p` / `(int)((ulong)*p >> 0x20)` vía
+  nodo cast `int` de 64 bits (un cast de 32b se promueve con
+  `(ulong)(uint)` en el ADD; un sext duplica el cast interno).
+- Fusión de la cadena x8 (grupos 64b del storage de la base fuera
+  de la cabecera) con el lane bajo v0 por fuerza, con override de
+  primer byte en el grupo de bucle de cola; snapshots de salida
+  de acumuladores y de las cargas suprimidos. Los joins de salida
+  blk32/blk38 se suprimen con representante en el grupo de cola y
+  sus statements (COPY constante de la ruta corta y ADD final de
+  la reducción) se aliasan a ese grupo y salen de `_implied`/
+  `_dropped_statements`: `lVar4 = 0;` en la ruta corta y la
+  reducción horizontal tras el bucle, sin `phi(...)`. El contador
+  de cola (mismo bloque que el grupo x8 de bucle, escalar 64b no
+  puntero) se fuerza con el lane alto de v0 (`lVar7` en vivo).
+- Guarda fase 1.5 para lanes enteros: los storages de los lanes,
+  de la cadena x8 y de los grupos 64b de la cabecera sintética
+  forman un conjunto bloqueado; dos entradas con grupos de ese
+  conjunto (o grupos lane por id) solo se fusionan si ya comparten
+  raíz UF. Sin ella, contadores y lanes —todos `long` con covers
+  disjuntos por bloques— se fundían en un solo super-grupo.
+  Categorías `long`/`long-sub` fusionables si un lado es grupo
+  lane. El plan de bucle ya no emite líneas de grupos suprimidos
+  (en fsum el `split` fallaba y no se notaba). Las entradas lane
+  se excluyen de la permutación por storage de entradas COPY
+  (orden por seqnum de la definición).
+- `_producer_signedness`: `INT_AND` hereda el signo de un
+  operando parámetro sin signo (`uVar8 = param_2 & ~7`, antes
+  `long` por el fallback del tipo de retorno). El temporal lane
+  pre-registra `undefined8` en `_stack_var_types` antes de
+  numerar (`uVar16`, no `lVar17`) y `_local_decl_type` consulta
+  ese mapa por nombre interno.
+
+Resultado: **44/47 exactas** (`arrsum`). Pendientes: `dotp`
+(productos `(long)(int)*p * (long)(int)*p` por lane), `u16sum`
+(lanes de 16b con `& 0xffff`), `arrmax` (blend NEON y
+`NEON_ext`, fuera del patrón de lanes 32b). Suite en baseline:
+23 failed / 658 passed / 288 subtests.
+
+## Inc. 52 — lane-split con productos (dotp): 45/47
+
+- `_collect_lane_split` admite varios planes (dos pares de
+  `LOAD128` en bloques distintos, uno por array): se quita el
+  corte tras el primer plan. Los `INT_ADD` acumuladores con
+  `MULT(sext, sext)` cuentan como acumuladores lane (el MULT
+  queda implied); los grupos sintéticos se crean una sola vez y
+  se comparten entre planes vía caché por storage, pero la
+  cadena x8 solo se ancla en el primer plan (el segundo tiene
+  otra base). Displays de addrtemp diferidos tras la detección:
+  con dos planes enteros el orden es entrelazado
+  (`lo1,lo2,hi1,hi2,hi2_2,hi2_1`, el orden de offsets `unique`
+  de upstream). Temporales lane en orden inverso de plan
+  (`uVar21` es el del segundo par).
+- Intercept de producto: `acc + (long)(int)lane1 * (long)(int)lane2`
+  con cast interno de 32b real (con 64b el externo se elide).
+  Los grupos sintéticos se registran al crearlos: el bucle de
+  supresión de snapshots del segundo plan no debe suprimirlos.
+- `_operation_expr` colapsa `sext(trunc(sext(x)))` al ancho de x
+  (identidad del `ldrsw` escalar): la cola imprime
+  `(long)*piVar12 * (long)*piVar14`, no
+  `(long)(int)(uint)(long)*p`. Las semillas del walk implied de
+  la cadena x8 ya no exigen storage de acumulador lane (el ADD
+  de cola con MULT quedaba sin implied y su statement salía con
+  temporal huérfano).
+
+Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
+(lanes de 16b, tres fases, CONCAT24 de upstream) y `arrmax`
+(variables 128b como arrays `undefined1 [16]`, blend y
+`NEON_ext`). Suite en baseline: 23/658/288.
+
+## Inc.55 — informes de progreso porcentual para procesos largos
+
+- Nuevo `minighidra/progress.py`: `ProgressTracker` (fases ponderadas,
+  porcentaje monótono 0..100 con emisión por cambio de entero e
+  intervalo mínimo), `StderrProgress` (barra `\r` en tty, líneas por
+  hito fuera de tty) e `iter_progress` para bucles propios largos.
+- `Analyzer(..., progress=None|callback|tracker)`: en x86 se declaran
+  índices/desensamblado (sub-progreso por bytes)/resincronización/
+  cadenas/semillas/funciones/patrones/tablas/punto fijo; en ARM,
+  desensamblado (bytes)/tablas de salto/semillas/prólogos/funciones.
+  Sin callback el coste es nulo y el comportamiento, idéntico.
+- CLI: `--progress` muestra la barra en stderr durante el análisis.
+- Tests: `tests/test_progress.py` (9). Suite: 23 failed (baseline),
+  667 passed. Censo ARM intacto: 47/47.
+
+## Inc.56 — modo CMP integrado (comparación diferencial vs Ghidra)
+
+- Nuevo `minighidra/compare.py`: `load_reference` (JSON `{nombre: texto}`,
+  `{nombre: {ghidra, arch, hex, symbol, stub}}` o lista), `run_cmp`
+  (modo binario por símbolo con `print_function`, modo fixtures con ELF
+  mínimo vendorizado de `tools/make_elf.py` + `pseudocode`, como el
+  runner s33), `compare_texts` (exacto/sig/body sin espacios; la verdad
+  puede repetir el prototipo `proto; proto {…}` como en el corpus ARM),
+  `format_report` (formato `.cmp.txt`) y `format_summary` (estilo censo).
+  Veredictos: IDENTICO / DIFIERE / EXCEPCION / NO-FUNC. Acepta
+  `progress` (inc.55) sobre el bucle de casos.
+- CLI: comando de consola `cmp <ref.json> [--show] [--output archivo]`
+  y flag `--cmp <ref>` en `main()` (sale 0 si todo es IDENTICO, 1 si no).
+- Verificado: corpus ARM por el nuevo modo = 47/47; fixture histórico
+  s32 `h_add_edx_slot2` = IDENTICO; ELF de fixture byte-idéntico al de
+  `tools/make_elf.py`.
+- Tests: `tests/test_cmp.py` (13 nuevos).
+
+## Inc.57 — censo de variantes (BE / ARM32 / Thumb / -O0/-O3/-Os / PE) y binario real
+
+- Corpus de variantes compilados con zig cc desde `corpus.c`
+  (`evidence/arm/build_variants.py`, `stubs32.c`): `-O0`, `-O3`, `-Os`,
+  `aarch64_be`, ARM32, Thumb, PE ARM64; verdad viva de Ghidra 12.2 con
+  `evidence/arm/live_dump.py` (`*_live.json`). Ojo: `-mthumb` con
+  target `arm-linux-gnueabihf` es ignorado por zig 0.17 (resultado
+  byte-idéntico a ARM32); hace falta el target `thumb-linux-gnueabihf`.
+- **Loader ELF BE**: verificado en vivo que Ghidra 12.2 lee las
+  palabras de código de un ELF `aarch64_be` como little-endian en
+  fichero (zig emite así pese a `EI_DATA=2`; un fichero con palabras
+  ya en orden BE da `halt_baddata`, y el ELF mínimo BE con palabras
+  LE decodifica `return 1`). El mini normaliza igual solo para ELF
+  (`arm_backend.py`: invierte cada palabra de 4B antes de decodificar
+  si `format == "ELF"`; los raw BE no se tocan).
+- **Offsets de registro BE en SLEIGH** (`sleigh.py`): en
+  `AARCH64:BE` los offsets cuentan desde el byte más significativo
+  (`w0` en `x0+4`, `s0` en +28); el heritage usa la numeración LE.
+  Mapa LE↔BE por nombre de registro + espejado aritmético por grupos
+  (registros maximales) para piezas sin nombre (COPY de cerado de
+  lanes). Sin esto, floats y torres de bytes salen invertidos.
+- **Cadenas de sp** (`arm_print.py::_force_sp_chain_implied`): los
+  `INT_SUB` intermedios de un prólogo (`push {fp,lr}` en ARM32) salían
+  de `_implied` por el tope de tamaño y materializaban líneas
+  fantasma (`iVar1 = (entry_sp - 4) - 4;`). Se fuerzan implied tras
+  el tope si el árbol es add/sub de constantes sobre `entry_sp` y
+  todos sus usos son aritmética de direcciones o LOAD/STORE/COPY.
+- **Retorno ancho ARM32** (`arm_infer.py`): el cspec declara solo `r0`
+  como salida (maxsize 4); que `r1` esté definido en algún sitio no
+  prueba un par `r0:r1` de 64 bits (fib/bitmask/loadfields: Ghidra
+  imprime `int`). Sin firma externa, retorno escalar de `r0`.
+- Censos (EXACTO=sig=body salvo indicación): `corpus.elf` (-O2 LE)
+  47/47; `-O3` 47/47; `-O0` 8/47 (sig 11/47); `-Os` 1/3 (anomalía:
+  Ghidra solo reporta 3 funciones); BE 39/47 (sig 47/47; quedan 8
+  cuerpos donde la verdad BE difiere de la LE); PE ARM64 24/47
+  (sig 33/47); ARM32 4/68 (sig 14/68); Thumb 4/68 (sig 15/68).
+- **Binario real**: censo sobre `/lib/x86_64-linux-gnu/libz.so.1`
+  (verdad viva: 146 funciones): EXACT 1/146, sig 20/146, body 2/146,
+  0 excepciones. El cuello x86 es el formateador (cabecera
+  experimental, `goto **`, `phi("95d5498d",…)`), no el análisis.
+- Tests: `test_arm.py` actualizado a la evidencia viva (par r0:r1 ya
+  no se infiere; muestra BE del ELF mínimo con palabras LE como las
+  emite zig). Suite: 23 failed (baseline), 680 passed.
+
+## Inc.58-66 (cierre de la sesion de 1 h)
+
+- inc.58: punteros +0 en ARM32 (`_is_zero_offset_add` -> `loadfields` `int *`)
+  y firmas vec/float ARM32 (consumo no-RETURN + pares anchos); `call_ext`,
+  `faddf` exactos.
+- inc.59: signo de parametros ARM32 solo-32b (`_value_is_unsigned` con
+  precedencia de comparacion firmada, `_sign_compare_precedence`).
+- inc.60: guarda de par ancho sin cortocircuito (fallthrough escalar);
+  `glob_inc` ARM32 -> `void`.
+- inc.61: retorno float manda sobre entero parcial (`_prefer_float`).
+- inc.62: accesos offset-0 acumulan offset neto (solo 0 tipa puntero),
+  pointee float/double, puerta de puntero fuera de `observed`; `fsum` exacta.
+- inc.63: `fsel` ARM32 exacto: ancho float sin ops productoras =
+  `default_width` (s0=4, no la hermana s1 del snapshot) y phi de seleccion
+  raiz-en-inputs aporta sus offsets (`param_3`); el acumulador NEON de
+  `arrsum` no cuenta (entrante interno).
+- inc.64: regla LZCOUNT/POPCOUNT a cualquier ancho -> `clz2` `undefined4`.
+- inc.65: load de 1 byte comparado solo con igualdad y sin sext tipa
+  `byte` unsigned (strchr2 LE). La variante ARM32 (`cmp` con flags
+  LESSEQUAL/SBORROW) queda `char`: su discriminador frente al fixture
+  `char *` de s34 (mismos terminales {INT_SUB, INT_LESSEQUAL, INT_SBORROW},
+  zext sin sext) no se cerro en esta sesion; el intento con "partner no
+  constante" salio invertido en ambos casos y se revirtio.
+- Censos verificados (frente a verdad viva Ghidra 12.2, modo CMP):
+  LE -O2 47/47; LE -O3 47/47; BE 39/47 (sig 47/47, cuerpos DIFIERE:
+  arrmax, arrsum, dotp, fsum, loadfields, memcpy_fwd, memset_fwd, u16sum);
+  PE 24/47 (sig 34/47); -O0 8/47 (sig 12/47); ARM32 9/68 (sig 27/68 con el
+  parche byte LE; body 13/68); Thumb 8/68 (sig 27/68, body 11/68);
+  libz.so.1 x86: EXACT 1/146, sig 20/146, body 2/146, NOFUNC 9, EXC 0.
+- Anomalia -Os CERRADA como artefacto de build, no del mini: zig cc -Os
+  descarta las 47 funciones no referenciadas (ELF sin .symtab, .text de
+  3 funciones); ni `--no-gc-sections` ni `-Wl,-u,<func>` retienen el
+  codigo con el linker ELF propio de zig 0.17. El censo -Os (1/3) mide
+  ese binario recortado; regenerarlo exige retencion forzada en el
+  enlazado (p. ej. tabla root en corpus.c) o ld externo.
+- Abiertos al cierre: retorno `atomic_cas` ARM32 (walk de hojas: el DFS
+  por ancestros acierta ARM32 pero rompe LE `void`->`long`; falta el
+  discriminador ZEXT-de-widening), signo de retorno `fib`, arrays
+  `arrsum`/`dotp`, PE (retorno ancho fantasma `call_ext`, tipos puntero),
+  cuerpos -O0, formateador x86 (cuello en binarios reales).
+- Censo final re-ejecutado al cierre (HEAD `cc2dc8c9`, 26 s, corpus sin
+  libz): LE -O2 47/47, -O3 47/47, -Os 1/3, -O0 8/47 (sig 12/47),
+  BE 39/47 (sig 47/47), PE 24/47 (sig 34/47), ARM32 9/68 (sig 26/68,
+  body 13/68), Thumb 8/68 (sig 27/68, body 11/68).
+- Hallazgo de cierre: `run_cmp` sobre libz.so.1 x86 no termina en
+  900 s (el `Analyzer` del corpus es rapido en las 8 variantes, <1 s
+  cada una); el cuello esta en el analisis/formateo x86 de alguna
+  funcion real. Pendiente: timeout por funcion en el censo x86.
+- Precision inc.67: el `Analyzer` sobre libz.so.1 termina en ~1 s
+  (232 funciones); el cuelgue >900 s esta en el decompilado/impresion
+  por caso de `run_cmp` sobre alguna funcion x86 concreta.
+- inc.133 (cierra -O0 47/47): atomicos -O0 exactos (`atomic_cas`,
+  `atomic_add`). Piezas: (1) fix gototype en printc.emit_block_if (usa
+  `bl.get_goto_type()` en vez de F_GOTO_GOTO fijo: `break` correcto);
+  (2) en `_collect_implied_values`, LOAD de slot implicado directo sin
+  cover check (equivale a RuleLoadVarnode->COPY: fuera el fantasma
+  `uVar3 = param_3`); (3) `_peel_boolean_expression` suma rama `and`
+  con constante 1 -> peel del otro lado (`return iVar1 == iVar2`);
+  (4) `_load_pointee_type.collect` sigue LOADs de slot hasta el store
+  alcanzante (declara `int`, no `uint`); (5) renumeracion hibrida de
+  temporales (`_renumber_loc_temps` al final de build): solo si TODOS
+  los representantes son `unique`, ordena por (offset, size, deftime)
+  de la instancia representativa (clausura por COPYs/slices/grupos:
+  `_locrenum_instances`) y reasigna 1..N sin huecos — mata el
+  desfase por el LOAD fantasma muerto que consumia el contador 1;
+  el resto de corpus queda intacto por el gate; (6) coalescencia
+  bool `_coalesce_dead_bool` (emula Merge::mergeByDatatype,
+  merge.cc:359): un INT_EQUAL(SUB,0) que solo alimenta una cadena
+  bit-test -> CBRANCH se fusiona con un CALLOTHER bool muerto
+  (atomic_add: `bVar3 = iVar1 == local_18;` materializado);
+  (7) printc: fallback de `_if_condition_flipped` cuando
+  `fallthrough is None` (borde interno) y regla en
+  `_canonicalize_condition_node`: `ne(boolvar,0)` -> var pelada.
+  Censo: LE -O2/-O3 47/47, -O0 47/47, -Os 1/3, BE 39/47, PE 25/47,
+  ARM32 16/68, Thumb 14/68. Tests: 680 passed, 23 fallos
+  preexistentes identicos al baseline (verificado con git stash).
+  Nota: en artifacts.text aun se ve `(uint)(uchar)cVar3 != 0` en el
+  while de los atomicos; la ruta documento (print_function, la del
+  censo) imprime `cVar3 != '\0'` como LIVE.

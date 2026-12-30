@@ -305,6 +305,7 @@ class TypeDatabase:
         add("short signed int", TypeKind.INTEGER, 2, signed=True)
         add("unsigned short", TypeKind.INTEGER, 2, signed=False)
         add("unsigned short int", TypeKind.INTEGER, 2, signed=False)
+        add("ushort", TypeKind.INTEGER, 2, signed=False)
         int_size = 2 if self.bits == 16 else 4
         add("int", TypeKind.INTEGER, int_size, signed=True)
         add("signed", TypeKind.INTEGER, int_size, signed=True)
@@ -320,11 +321,13 @@ class TypeDatabase:
         add("long unsigned int", TypeKind.INTEGER, long_size, signed=False)
         add("long signed int", TypeKind.INTEGER, long_size, signed=True)
         add("long long", TypeKind.INTEGER, 8, signed=True)
+        add("longlong", TypeKind.INTEGER, 8, signed=True)
         add("long long int", TypeKind.INTEGER, 8, signed=True)
         add("signed long long", TypeKind.INTEGER, 8, signed=True)
         add("signed long long int", TypeKind.INTEGER, 8, signed=True)
         add("long long signed int", TypeKind.INTEGER, 8, signed=True)
         add("unsigned long long", TypeKind.INTEGER, 8, signed=False)
+        add("ulonglong", TypeKind.INTEGER, 8, signed=False)
         add("unsigned long long int", TypeKind.INTEGER, 8, signed=False)
         add("long long unsigned int", TypeKind.INTEGER, 8, signed=False)
         add("__int64", TypeKind.INTEGER, 8, signed=True)
@@ -373,14 +376,30 @@ class TypeDatabase:
         # enteros recien inferidos).
         add("uint", TypeKind.INTEGER, 4, signed=False)
         add("ulong", TypeKind.INTEGER, long_size, signed=False)
-        for width in range(1, 9):
+        # Alias de un byte de Ghidra: el puntero resuelto por uso imprime
+        # `byte *` (`ldrb w0,[x0]; add w0,w0,#1` -> `int fn(byte
+        # *param_1)`, verdad Ghidra 12.2) y el store a byte imprime el
+        # cast `(uchar)` en el printer de texto.
+        add("byte", TypeKind.INTEGER, 1, signed=False)
+        add("uchar", TypeKind.INTEGER, 1, signed=False)
+        for width in (*range(1, 9), 16):
             add(f"undefined{width}", TypeKind.UNKNOWN, width, signed=False)
+        # Pointee sin ancho conocido (`undefined *param_1` en PE para el
+        # puntero de llamada indirecta de call_fp): en Ghidra el datatype
+        # `undefined` desnudo existe como tipo builtin.
+        add("undefined", TypeKind.UNKNOWN, self.pointer_size, signed=False)
         # 128-bit integers are known unconditionally: helper signatures
         # (e.g. __aeabi_ldivmod's r0-r3 pair) reference them on 32-bit too.
         add("__int128", TypeKind.INTEGER, 16, signed=True, alignment=16)
         add("__int128_t", TypeKind.INTEGER, 16, signed=True, alignment=16)
         add("unsigned __int128", TypeKind.INTEGER, 16, signed=False, alignment=16)
         add("__uint128_t", TypeKind.INTEGER, 16, signed=False, alignment=16)
+        # Puntero a codigo (TYPE_CODE de Ghidra): tipo de un blanco de
+        # llamada indirecta (`code *param_1` en call_fp).  Se registra
+        # como entero nombrado de 8 bytes: un TypeKind.FUNCTION se
+        # imprime como declarador de prototipo (`void (*p)()`), no
+        # como `code *`.
+        add("code", TypeKind.INTEGER, 8, signed=False)
         wchar_size = 2 if self.format == "PE" else 4
         add("wchar_t", TypeKind.INTEGER, wchar_size, signed=False)
         for name in ("__m128", "__m128d", "__m128i"):
@@ -402,6 +421,18 @@ class TypeDatabase:
         declaration = " ".join(declaration.split())
         if declaration in self._types:
             return self._types[declaration]
+        ptr_array_match = re.fullmatch(
+            r"(.+?)\s*\(\s*(\*+)\s*\)\s*\[\s*(\d*)\s*\]", declaration
+        )
+        if ptr_array_match:
+            element = self.resolve(ptr_array_match.group(1))
+            ctype = self.array(
+                element,
+                int(ptr_array_match.group(3)) if ptr_array_match.group(3) else None,
+            )
+            for _ in range(len(ptr_array_match.group(2))):
+                ctype = self.pointer(ctype)
+            return ctype
         array_match = re.fullmatch(r"(.+?)\s*\[\s*(\d*)\s*\]", declaration)
         if array_match:
             element = self.resolve(array_match.group(1))

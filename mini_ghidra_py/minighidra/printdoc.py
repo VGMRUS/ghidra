@@ -271,6 +271,7 @@ class PrintStatement:
     decl_type: Optional[PrintType] = None
     decl_name: str = ""
     label: str = ""
+    body_text: str = ""
 
 
 @dataclass
@@ -481,6 +482,26 @@ class TypeResolver:
             name = "__int128_t" if signed else "__uint128_t"
         else:
             name = f"{'int' if signed else 'uint'}{width}_t"
+            # En ARM/AArch64 Ghidra deletrea los enteros con los nombres
+            # BuiltIn (`long`/`ulong`, nunca `int64_t`: el corpus vivo
+            # no contiene ningun `int64_t`/`uint64_t`/`int32_t`).  El
+            # cast materializado por signedness en un compare imprime
+            # el nombre del resolver, asi que aqui se elige el deletreo
+            # BuiltIn cuando la base de datos es ARM y el nombre
+            # resuelve (`ushort` puede no existir en la DB: fallback).
+            arch = str(getattr(self.database, "architecture", "") or "")
+            if arch.startswith(("arm", "aarch64")):
+                builtin = (
+                    {8: "char", 16: "short", 32: "int", 64: "long"}
+                    if signed
+                    else {8: "byte", 16: "ushort", 32: "uint", 64: "ulong"}
+                ).get(width)
+                if builtin:
+                    try:
+                        self.database.resolve(builtin)
+                        name = builtin
+                    except (KeyError, ValueError, TypeError):
+                        pass
         try:
             return self.from_spec(name)
         except (KeyError, ValueError):  # pragma: no cover - defensive
@@ -718,6 +739,32 @@ _BINARY_OPS = {
     "lor": "lor",
 }
 
+_IMPLIED_EXTENSION_OPS = frozenset(
+    {"add", "sub", "mul", "udiv", "and", "or", "xor", "eq", "ne",
+     "ult", "ule", "slt", "sle"}
+)
+
+
+def _extension_implied_by_other(extension: "PrintExpr", other: "PrintExpr") -> bool:
+    """Espejo de la condicion del otro operando en
+    ``CastStrategyC::isExtensionCastImplied``: constante de tamano menor o
+    igual que el de promocion (8 bytes en LP64) o variable explicita con el
+    mismo metatipo que la extension."""
+    if other.kind == "const":
+        size = other.ctype.size if other.ctype is not None else 0
+        bits = size * 8 if size else other.bits
+        return 0 < bits <= 64
+    if other.kind != "var":
+        return False
+    ext_meta = getattr(extension.ctype, "metatype", None)
+    other_meta = getattr(getattr(other, "ctype", None), "metatype", None)
+    return ext_meta is not None and ext_meta == other_meta
+
+
+_COMPARISON_OP_NAMES = frozenset(
+    {"eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"}
+)
+
 _SIGNED_COMPARISONS = frozenset({"slt", "sle", "sgt", "sge"})
 _UNSIGNED_COMPARISONS = frozenset({"ult", "ule", "ugt", "uge"})
 
@@ -783,6 +830,29 @@ _FP_CONDITION_FORMS = {
 }
 
 
+def _byte_tower_shape(node):
+    """(hi, lo, total_bits, lo_bits) si `node` es un concat en torre
+    pura de bytes (hi de 8 bits, lo recursivamente torre u hoja de
+    8 bits), espejo de `_render_concat_tower` de la capa ARM."""
+    if getattr(node, "kind", None) != "concat":
+        return None
+    _args = getattr(node, "args", ()) or ()
+    if len(_args) != 2:
+        return None
+    hi, lo = _args
+    if (getattr(hi, "bits", 0) or 0) != 8:
+        return None
+    lo_bits = int(getattr(node, "value", 0) or 0)
+    if (getattr(lo, "bits", 0) or 0) != lo_bits:
+        return None
+    total = 8 + lo_bits
+    if getattr(node, "bits", None) and int(node.bits) != total:
+        return None
+    if lo_bits != 8 and _byte_tower_shape(lo) is None:
+        return None
+    return (hi, lo, total, lo_bits)
+
+
 class ExpressionConverter:
     """Convert backend ``_Expr`` nodes into normalized :class:`PrintExpr`."""
 
@@ -792,11 +862,19 @@ class ExpressionConverter:
         symbols: SymbolTable,
         bits: int,
         catalog: dict[str, Any],
+        undefined_loads: bool = False,
+        stack_slots: Any = None,
     ) -> None:
         self.resolver = resolver
         self.symbols = symbols
         self.bits = bits
         self.catalog = catalog
+        self.stack_slots = stack_slots
+        # ARM (PrintC): un LOAD sin tipo de dato conocido se imprime con
+        # cast ``undefinedN`` (Ghidra: ``*(undefined8 *)(param_1 + 8)``),
+        # no ``uint64_t``; y ``base_puntero + off`` multiplo del elemento
+        # pasa a PTRADD (``param_1[1]``, opPtradd de printc.cc).
+        self.undefined_loads = undefined_loads
         self._reverse: dict[int, str] = {}
         self._by_value: dict[Any, str] = {}
         for rendered, expr in catalog.items():
@@ -917,18 +995,214 @@ class ExpressionConverter:
             return text
         return f"unknown_expr_{getattr(expr, 'kind', 'node')}"
 
-    def convert(self, expr: Any, op: Optional[PrintOp] = None) -> Optional[PrintExpr]:
+    def _subscript_address(
+        self, pointer: Optional[PrintExpr], bits: int, op: Optional[PrintOp]
+    ) -> tuple[Optional[PrintExpr], bool]:
+        """``base + off`` sobre un parametro puntero tipado -> PTRADD.
+
+        Espejo de ``PrintC::opPtradd``/``checkArrayDeref`` en printc.cc:
+        con el valor del load en juego, Ghidra imprime el subindice
+        ``base[off/elem]`` en vez del deref con cast. Solo cuando el
+        ancho del load es el tamano del elemento y el desplazamiento es
+        multiplo suyo (verdad Ghidra 12.2 ARM: `long *param_1` con
+        `ldp` -> `*param_1 + param_1[1]`; con el parametro tipado `long`
+        sin puntero -> `*(undefined8 *)(param_1 + 8)`).
+
+        Tabla completa sobre el pointee (opPtradd/opPtrsub, printc.cc
+        :899/:948; verdad 12.2 `int *param_1` en loadfields):
+
+        * load == elemento y offset multiplo: PTRADD absorbido como
+          subindice sin cast (`param_1[2]`);
+        * load < elemento y offset multiplo: PTRADD absorbido con cast
+          de valor sobre el subindice (`(short)param_1[4]`; devuelve
+          ``narrow=True`` para envolver el load en un trunc);
+        * load > elemento y offset multiplo: direccion escalada como
+          suma (`*(long *)(param_1 + 2)`);
+        * offset no multiplo: direccion en bytes con la base casteada
+          a long (`*(byte *)((long)param_1 + 0x12)`).
+
+        Las tres formas nuevas solo aplican a pointee con nombre real
+        (no `undefinedN *`, cuyo escalado ya cubre la ruta del builder).
+        """
+        if (
+            pointer is None
+            or pointer.kind != "op"
+            or pointer.name != "add"
+            or len(pointer.args) != 2
+        ):
+            return pointer, False
+        first, second = pointer.args
+        base = const_node = None
+        base_first = True
+        if first.kind == "var" and second.kind == "const":
+            base, const_node = first, second
+        elif second.kind == "var" and first.kind == "const":
+            base, const_node = second, first
+            base_first = False
+        else:
+            return pointer, False
+        base_ct = getattr(base, "ctype", None)
+        if base_ct is None or base_ct.metatype != METATYPE_PTR:
+            return pointer, False
+        target = base_ct.pointer_to
+        elem = int(getattr(target, "size", 0) or 0) if target is not None else 0
+        offset = int(getattr(const_node, "int_value", 0) or 0)
+        if elem <= 0 or offset <= 0:
+            return pointer, False
+        named = not str(getattr(target, "name", "") or "").startswith("undefined")
+        ptr_op = pointer.op if pointer.op is not None else op
+
+        def rebuild(base_node: PrintExpr, const_value: int) -> PrintExpr:
+            index = self._synth(
+                "const",
+                op=op,
+                ctype=getattr(const_node, "ctype", None),
+                bits=getattr(const_node, "bits", 0),
+                int_value=const_value,
+            )
+            args = (base_node, index) if base_first else (index, base_node)
+            return self._synth(
+                "op",
+                op=ptr_op,
+                name="add",
+                args=args,
+                ctype=pointer.ctype,
+                bits=pointer.bits,
+            )
+
+        if offset % elem == 0:
+            index_value = offset // elem
+            if bits == elem * 8:
+                index = self._synth(
+                    "const",
+                    op=op,
+                    ctype=getattr(const_node, "ctype", None),
+                    bits=getattr(const_node, "bits", 0),
+                    int_value=index_value,
+                )
+                return (
+                    self._synth(
+                        "ptradd",
+                        op=ptr_op,
+                        args=(base, index),
+                        ctype=base_ct,
+                        bits=pointer.bits,
+                    ),
+                    False,
+                )
+            if not named:
+                return pointer, False
+            if bits > elem * 8:
+                return rebuild(base, index_value), False
+            # Load mas estrecho que el elemento: subindice con cast de
+            # valor (el caller envuelve el load en un trunc).
+            index = self._synth(
+                "const",
+                op=op,
+                ctype=getattr(const_node, "ctype", None),
+                bits=getattr(const_node, "bits", 0),
+                int_value=index_value,
+            )
+            return (
+                self._synth(
+                    "ptradd",
+                    op=ptr_op,
+                    args=(base, index),
+                    ctype=base_ct,
+                    bits=pointer.bits,
+                ),
+                True,
+            )
+        if not named:
+            return pointer, False
+        # Desplazamiento no multiplo del elemento: la direccion va en
+        # bytes con la base casteada a long (opPtrsub sin forma util).
+        long_base = self._synth(
+            "trunc",
+            op=ptr_op,
+            args=(base,),
+            ctype=self.resolver.from_spec("long"),
+            bits=64,
+        )
+        return rebuild(long_base, offset), False
+
+    def _stack_slot_use(
+        self, pointer: Optional[PrintExpr], bits: int
+    ) -> Optional[str]:
+        """Texto ``in_stack_*``/``local_*``/``unaff_*`` si la direccion
+        deriva de ``entry_sp`` por una cadena add/sub de constantes.
+
+        Espejo conversor de ``ArmArtifactsBuilder._stack_use_for_expr``
+        (el builder ya reescribe su texto, pero el camino PrintC
+        re-renderiza desde el arbol y perderia la regla). La clave es
+        el offset neto desde la entrada (negativo = frame local).
+        """
+        if not self.stack_slots or pointer is None:
+            return None
+        offset = self._expr_stack_net(pointer)
+        if offset is None:
+            return None
+        return self.stack_slots.get((offset, (bits or 0) // 8))
+
+    @staticmethod
+    def _expr_stack_net(expression: Optional[PrintExpr]) -> Optional[int]:
+        if expression is None:
+            return None
+        if expression.kind == "var" and expression.name == "entry_sp":
+            return 0
+        if (
+            expression.kind == "op"
+            and expression.name in {"add", "sub"}
+            and len(expression.args) == 2
+        ):
+            first, second = expression.args
+
+            def signed_const(node: PrintExpr) -> int:
+                value = int(node.int_value or 0)
+                # Las constantes del catalogo pueden venir sin signar.
+                return value - (1 << 64) if value >= (1 << 63) else value
+
+            if second.kind == "const":
+                base = ExpressionConverter._expr_stack_net(first)
+                if base is None:
+                    return None
+                const = signed_const(second)
+                return base + const if expression.name == "add" else base - const
+            if expression.name == "add" and first.kind == "const":
+                base = ExpressionConverter._expr_stack_net(second)
+                if base is None:
+                    return None
+                return base + signed_const(first)
+        return None
+
+    def _mark_nested_load_pointer(self, pointer: Optional[PrintExpr]) -> None:
+        """Un LOAD cuyo resultado es la direccion de otro LOAD se imprime
+        con cast ``long`` (verdad Ghidra 12.2 ARM, a64_deref_chain:
+        ``*(undefined8 *)(*(long *)(param_1 + 8) + 0x10)``)."""
+        if pointer is None:
+            return
+        long_type = self.resolver.from_spec("long")
+        if pointer.kind == "load":
+            pointer.ctype = long_type
+        elif pointer.kind == "op":
+            for arg in pointer.args:
+                if arg.kind == "load":
+                    arg.ctype = long_type
+
+    def convert(
+        self, expr: Any, op: Optional[PrintOp] = None, _parent: Any = None
+    ) -> Optional[PrintExpr]:
         if expr is None:
             return None
         key = id(expr)
         cached = self._memo.get(key)
         if cached is not None:
             return cached
-        result = self._convert(expr, op)
+        result = self._convert(expr, op, _parent)
         self._memo[key] = result
         return result
 
-    def _convert(self, expr: Any, op: Optional[PrintOp]) -> PrintExpr:
+    def _convert(self, expr: Any, op: Optional[PrintOp], _parent: Any = None) -> PrintExpr:
         kind = str(getattr(expr, "kind", ""))
         value = getattr(expr, "value", None)
         args = tuple(getattr(expr, "args", ()) or ())
@@ -972,6 +1246,17 @@ class ExpressionConverter:
                 ctype=self.resolver.floating(bits or 80),
                 **common,
             )
+        if kind == "raw":
+            return PrintExpr(
+                kind="opaque",
+                text=str(value),
+                ctype=(
+                    self.resolver.from_spec("undefined8")
+                    if bits == 64
+                    else self.resolver.integer(bits or self.bits, False)
+                ),
+                **common,
+            )
         if kind == "var":
             name = _c_identifier(str(value))
             symbol = self.symbols.lookup(name, bits) or self.symbols.anonymous(
@@ -986,7 +1271,9 @@ class ExpressionConverter:
             )
         if kind == "op":
             operator = str(value)
-            converted = tuple(self.convert(arg, op) for arg in args)
+            converted = tuple(
+                self.convert(arg, op, _parent=operator) for arg in args
+            )
             signed = operator in _SIGNED_COMPARISONS or operator in {"sdiv", "srem", "ashr"}
             # arithmeticOutputStandard de Ghidra: el tipo del resultado sigue
             # al de los operandos (con las constantes promovidas), sin que el
@@ -1011,6 +1298,63 @@ class ExpressionConverter:
             if operand_unsigned_print:
                 operand_signed = False
             signed = signed or operand_signed
+            # Lectura de un parametro con cover `undefinedN` mas ancha que
+            # el op (ActionInputPrototype, coreaction.cc:5073): el slot
+            # estrecho castea al ancho del op (`(uint)param_1 & 0xff` en
+            # bitmask, castStandard) y el shift derecho sale a ancho de
+            # cover porque TypeOpIntRight::getOutputToken hereda el tipo
+            # de in0 (`((ulong)param_1 >> 8)`; el consumidor estrecha con
+            # `(uint)`).  Solo aplica a tipos `undefinedN`: un parametro
+            # tipado (`ulong`) ya llega con el trunc del builder.
+            if len(converted) == 2 and bits:
+                _cover_unsigned = {1: "uchar", 2: "ushort", 4: "uint", 8: "ulong"}
+                _cover_signed = {1: "char", 2: "short", 4: "int", 8: "long"}
+
+                def _cover_cast(arg, target_bits, signed_cast):
+                    cast_name = (
+                        _cover_signed if signed_cast else _cover_unsigned
+                    ).get(target_bits // 8)
+                    if cast_name is None:
+                        return arg
+                    self._next_index += 1
+                    return PrintExpr(
+                        kind="cast",
+                        args=(arg,),
+                        bits=target_bits,
+                        ctype=self.resolver.from_spec(cast_name),
+                        op=op,
+                        create_index=self._next_index,
+                    )
+
+                _adjusted = list(converted)
+                if operator in {"lshr", "ashr", ">>"}:
+                    _in0_type = getattr(_adjusted[0], "ctype", None)
+                    if (
+                        _in0_type is not None
+                        and str(getattr(_in0_type, "name", "")).startswith(
+                            "undefined"
+                        )
+                        and _in0_type.size * 8 > bits
+                    ):
+                        _adjusted[0] = _cover_cast(
+                            _adjusted[0], _in0_type.size * 8, operator == "ashr"
+                        )
+                for _pos, _arg in enumerate(_adjusted):
+                    _arg_type = getattr(_arg, "ctype", None)
+                    if _arg_type is None or _arg_type.size * 8 <= bits:
+                        continue
+                    if _arg.kind == "var" and str(
+                        getattr(_arg_type, "name", "")
+                    ).startswith("undefined"):
+                        _adjusted[_pos] = _cover_cast(_arg, bits, signed)
+                    elif (
+                        _arg.kind == "op"
+                        and _arg.name in {"lshr", "ashr", ">>"}
+                        and str(getattr(_arg_type, "name", ""))
+                        in {"uint64_t", "int64_t", "ulong", "long"}
+                    ):
+                        _adjusted[_pos] = _cover_cast(_arg, bits, signed)
+                converted = tuple(_adjusted)
             widths = []
             for arg in converted:
                 arg_type = getattr(arg, "ctype", None)
@@ -1020,6 +1364,98 @@ class ExpressionConverter:
                     widths.append(arg.bits)
             width = max(widths + [bits, 8])
             ctype = self.resolver.integer(1 if _is_boolean_op(operator) else width, signed)
+            if operator in {"sdiv", "srem"} and len(converted) == 2:
+                # INT_SDIV/INT_SREM sobre operando sin signo del mismo
+                # ancho: el tipo de entrada del op es con signo y se
+                # imprime el cast (`local_8 = (long)local_8 / 2;` en
+                # collatz_steps -O0, con local_8 ulong).
+                _adjusted = []
+                for _arg in converted:
+                    _at = getattr(_arg, "ctype", None)
+                    if (
+                        _arg.kind not in ("const", "const_unsigned")
+                        and _at is not None
+                        and getattr(_at, "size", None)
+                        and _at.size * 8 == width
+                        and not getattr(_at, "signed", False)
+                        and getattr(_at, "metatype", None)
+                        in (METATYPE_UINT, METATYPE_INT, METATYPE_UNKNOWN)
+                    ):
+                        _adjusted.append(
+                            self._synth(
+                                "cast",
+                                op=op,
+                                args=(_arg,),
+                                ctype=ctype,
+                                bits=width,
+                            )
+                        )
+                    else:
+                        _adjusted.append(_arg)
+                converted = tuple(_adjusted)
+            # CastStrategyC::isExtensionCastImplied (cast.cc): una extension
+            # cuyo resultado alimenta un op binario aritmetico/de comparacion
+            # junto a una constante (<= promoteSize) o una variable explicita
+            # del mismo metatipo se imprime SIN cast (promocion entera C;
+            # verdad Ghidra 12.2: `ldrb w0,[x0]; add w0,w0,#1` ->
+            # `return *param_1 + 1;`, `ldrb`+cmp -> `*param_1 != '\0'`).
+            # Aqui el hijo de la extension debe ser un LOAD (el unico caso
+            # con verdad viva en esta ronda).
+            if operator in _IMPLIED_EXTENSION_OPS and len(converted) == 2:
+                unwrapped = []
+                for position, arg in enumerate(converted):
+                    other = converted[1 - position]
+                    # Cadena zext/sext/trunc sobre un LOAD (p.ej.
+                    # `ldrsb`: LOAD -> SEXT -> ZEXT): si el eslabon
+                    # exterior cumple isExtensionCastImplied, Ghidra
+                    # imprime el load pelado (promocion entera).
+                    base = arg
+                    while base.kind in {"zext", "sext", "trunc"} and base.args:
+                        base = base.args[0]
+                    if (
+                        base.kind in {"load", "var"}
+                        and base is not arg
+                        and arg.ctype is not None
+                        and base.ctype is not None
+                        and arg.ctype.size > base.ctype.size
+                        and _extension_implied_by_other(arg, other)
+                    ):
+                        unwrapped.append(base)
+                    else:
+                        unwrapped.append(arg)
+                converted = tuple(unwrapped)
+            # Constante comparada con un load `char`: Ghidra le da el tipo
+            # del otro operando y la imprime como literal de caracter
+            # (verdad Ghidra 12.2: `*param_1 == '\0'`, `*param_1 == '\x05'`
+            # para `char *param_1`; con `short *` queda `== 0`).
+            if operator in _COMPARISON_OP_NAMES and len(converted) == 2:
+                for position, arg in enumerate(converted):
+                    other = converted[1 - position]
+                    if (
+                        arg.kind in {"load", "var"}
+                        and arg.ctype is not None
+                        and arg.ctype.size == 1
+                        and arg.ctype.name in {"char", "signed char"}
+                        and other.kind == "const"
+                    ):
+                        other.ctype = self.resolver.from_spec("char")
+            # Orden canonico de operandos de Ghidra para las operaciones
+            # conmutativas (TypeOpBinary::orderInputs): la constante va
+            # tras el operando no constante (`local_8 * 3` en
+            # collatz_steps -O0, `param_2 * 2` en arrsum). Los compares
+            # no se reordenan (su orden es semantico).
+            if (
+                operator
+                in {
+                    "add", "mul", "and", "or", "xor", "eq", "ne",
+                    "band", "bor", "bxor", "mult",
+                }
+                and len(converted) == 2
+            ):
+                _c0 = converted[0].kind in {"const", "const_unsigned"}
+                _c1 = converted[1].kind in {"const", "const_unsigned"}
+                if _c0 and not _c1:
+                    converted = (converted[1], converted[0])
             return PrintExpr(
                 kind="op",
                 args=converted,
@@ -1040,6 +1476,22 @@ class ExpressionConverter:
             )
         if kind in {"zext", "sext", "trunc"}:
             operand = self.convert(args[0], op) if args else None
+            if (
+                kind == "zext"
+                and operand is not None
+                and operand.kind == "load"
+                and operand.bits == 8
+                and getattr(getattr(operand, "ctype", None), "name", "") == "char"
+                # Bajo una igualdad el zext es el ensanchado implicado de
+                # `cbnz` tras un `ldrb`: Ghidra conserva `char`
+                # (`*(char *)(...) != '\0'` en strlen2), no `byte`.
+                and _parent not in {"eq", "ne"}
+            ):
+                # `ldrb` con consumidor sin signo (ZEXT): el tipo
+                # propagado al load es `byte`, no `char` (verdad 12.2:
+                # `*(byte *)((long)param_1 + 0x12)` en loadfields; un
+                # SEXT conserva `char`).
+                operand.ctype = self.resolver.from_spec("byte")
             signed = kind == "sext"
             # Un trunc al propio ancho del operando es identidad y no se
             # imprime (castStandard, cast.cc; verdad Ghidra 12.2: `if
@@ -1052,23 +1504,189 @@ class ExpressionConverter:
                     if operand_type is not None and getattr(operand_type, "size", None)
                     else 0
                 )
-                if operand_bits and operand_bits == bits:
+                # Un load absorbido como subindice por puntero tipado
+                # conserva su cast de valor aunque el trunc sea de
+                # identidad (`(short)param_1[4]`; el load absorbido no
+                # imprime cast propio).
+                subscript_load = (
+                    operand.kind == "load"
+                    and bool(operand.args)
+                    and operand.args[0].kind == "ptradd"
+                )
+                if operand_bits and operand_bits == bits and not subscript_load:
                     return operand
+            ext_bits = bits or self.bits
+            ext_ctype = self.resolver.integer(ext_bits, signed)
+            if self.undefined_loads and kind in {"zext", "sext"}:
+                # ARM imprime los casts deextension con los nombres de
+                # Ghidra (`(long)`, `(int)`, `(ulong)`), no int64_t
+                # (verdad Ghidra 12.2: `return (long)*param_1;` para
+                # `ldrsb x0,[x0]; ret`; `(int)param_1` para `sxth`).
+                arm_name = {
+                    (32, True): "int", (32, False): "uint",
+                    (64, True): "long", (64, False): "ulong",
+                }.get((ext_bits, signed))
+                if arm_name is not None:
+                    ext_ctype = self.resolver.from_spec(arm_name)
+            if (
+                kind == "trunc"
+                and operand is not None
+                and operand.kind == "load"
+                and getattr(getattr(operand, "ctype", None), "name", "")
+                in {"char", "short", "int", "long"}
+            ):
+                # Trunc del builder sobre un load estrecho absorbido
+                # como subindice por puntero tipado: el cast de valor
+                # es el tipo firmado del load (`(short)param_1[4]`),
+                # no el entero generico (`(int16_t)`); el load
+                # absorbido ya no imprime cast propio (verdad 12.2
+                # sobre loadfields, opPtrsub con print_load_value).
+                ext_ctype = operand.ctype
+            if (
+                kind == "zext"
+                and operand is not None
+                and operand.kind == "zext"
+                and operand.args
+            ):
+                # castStandard: zext(zext(x)) colapsa al cast exterior
+                # (`(ulong)*(ushort *)...` en u16sum -O0, sin la torre
+                # `(ulong)(uint)(uint)` de los snapshots intermedios).
+                import copy as _copy
+
+                collapsed = _copy.copy(operand)
+                collapsed.bits = ext_bits
+                collapsed.ctype = ext_ctype
+                collapsed.op = op
+                return collapsed
             return PrintExpr(
                 kind=kind,
                 args=(operand,) if operand is not None else (),
-                ctype=self.resolver.integer(bits or self.bits, signed),
+                ctype=ext_ctype,
                 signed=signed,
                 **common,
             )
-        if kind == "load":
-            pointer = self.convert(args[0], op) if args else None
-            return PrintExpr(
-                kind="load",
-                args=(pointer,) if pointer is not None else (),
-                ctype=self.resolver.integer(bits or self.bits, False),
+        if kind == "cast":
+            # Nodo cast explicito del backend (p. ej. el cast de signo
+            # de TypeOpIntSright::getInputCast: `(long)param_1 >> 1`):
+            # el tipo destino viaja en `value`.  Sin esta rama el nodo
+            # caia a opaco como `unknown_expr_cast`.
+            operand = self.convert(args[0], op) if args else None
+            node = PrintExpr(
+                kind="cast",
+                args=(operand,) if operand is not None else (),
+                ctype=self.resolver.from_spec(str(value)),
                 **common,
             )
+            if args and (getattr(args[0], "bits", 0) or 0) not in (
+                8,
+                16,
+                32,
+                64,
+                128,
+            ):
+                # Cast explicito sobre un subarbol de ancho no
+                # estandar (p. ej. el AND de 48 bits de las formas
+                # CONCAT24 de u16sum): el backend lo materializa
+                # siempre, no pasa por castStandard.
+                node.force_cast = True
+            return node
+        if kind == "load":
+            pointer = self.convert(args[0], op) if args else None
+            load_bits = bits or self.bits
+            narrow_cast = False
+            ctype = self.resolver.integer(load_bits, False)
+            if self.undefined_loads:
+                # Memoria sin tipo conocido: cast ``undefinedN`` (verdad
+                # Ghidra 12.2 ARM; espejo de _untyped_load_cast en
+                # arm_print, que el camino PrintC no ve al re-renderizar
+                # desde el arbol).
+                if load_bits in (8, 16, 32, 64):
+                    ctype = self.resolver.from_spec(
+                        f"undefined{load_bits // 8}"
+                    )
+                if (
+                    pointer is not None
+                    and pointer.kind == "var"
+                    and pointer.ctype is not None
+                    and pointer.ctype.pointer_to is not None
+                    and pointer.ctype.pointer_to.size == load_bits // 8
+                ):
+                    # Puntero ya tipado por infer_arm_signature: el load
+                    # usa el tipo del pointee declarado (Ghidra 12.2:
+                    # `*param_1` sin cast para `char *param_1`), no el
+                    # genérico `undefinedN`.
+                    ctype = pointer.ctype.pointer_to
+                elif (
+                    pointer is not None
+                    and pointer.kind == "ptradd"
+                    and pointer.args
+                    and pointer.args[0].kind == "var"
+                    and pointer.args[0].ctype is not None
+                    and pointer.args[0].ctype.pointer_to is not None
+                    and pointer.args[0].ctype.pointer_to.size == load_bits // 8
+                ):
+                    # Subindice absorbido (`param_1[i]`): el valor del
+                    # load es el pointee declarado, sin cast de
+                    # unificacion en comparaciones (`local_18 <
+                    # param_1[i]`, no `(long)param_1[i]`; arrmax -O0).
+                    ctype = pointer.args[0].ctype.pointer_to
+                elif value == "float":
+                    # Carga que solo alimenta FLOAT_*: Ghidra tipa el
+                    # varnode del load como flotante (`*(float *)...`
+                    # en fsum -O0).
+                    ctype = self.resolver.floating(load_bits)
+                elif value == "signed":
+                    # El builder marco el load cuyo valor alimenta
+                    # aritmetica generica: Ghidra propaga el signo al
+                    # cast (`*(int *)(param_1 + 0x10)`, verdad 12.2).
+                    signed_name = {
+                        8: "char", 16: "short", 32: "int", 64: "long",
+                    }.get(load_bits)
+                    if signed_name is not None:
+                        ctype = self.resolver.from_spec(signed_name)
+                elif value == "unsigned":
+                    # Espejo del anterior: `ldrh` + zext alimenta un
+                    # ADD y Ghidra tipa el load sin signo
+                    # (`(ulong)*(ushort *)...`, u16sum -O0).
+                    unsigned_name = {
+                        8: "byte", 16: "ushort", 32: "uint", 64: "ulong",
+                    }.get(load_bits)
+                    if unsigned_name is not None:
+                        ctype = self.resolver.from_spec(unsigned_name)
+                stack_text = self._stack_slot_use(pointer, load_bits)
+                if stack_text is not None:
+                    return PrintExpr(
+                        kind="opaque",
+                        text=stack_text,
+                        ctype=ctype,
+                        **common,
+                    )
+                self._mark_nested_load_pointer(pointer)
+                pointer, narrow_cast = self._subscript_address(
+                    pointer, load_bits, op
+                )
+            load_node = PrintExpr(
+                kind="load",
+                args=(pointer,) if pointer is not None else (),
+                ctype=ctype,
+                **common,
+            )
+            if narrow_cast:
+                # Load mas estrecho que el elemento del puntero con
+                # offset multiplo: Ghidra absorbe el deref como
+                # subindice y aplica el tipo del load como cast de
+                # valor (`(short)param_1[4]`, opPtrsub con
+                # print_load_value; verdad 12.2 sobre loadfields).
+                wrapper = self._synth(
+                    "trunc",
+                    op=op,
+                    args=(load_node,),
+                    ctype=ctype,
+                    bits=load_bits,
+                )
+                wrapper.signed = bool(getattr(ctype, "signed", False))
+                return wrapper
+            return load_node
         if kind in {"ptradd", "ptrsub"}:
             # CPUI_PTRADD / CPUI_PTRSUB address expressions; the printer turns
             # them into ``base[index]`` / ``base + off`` (see PrintC::opPtradd).
@@ -1391,6 +2009,44 @@ class ExpressionConverter:
             if form is not None and len(converted) == 2:
                 return self._fp_condition(form, converted, op)
         if kind == "concat":
+            # Torre pura de bytes (dup NEON): TypeOpPiece se imprime como
+            # llamada anidada `CONCAT{hi}{lo}(...)` (typeop.cc), con los
+            # breaks de postsurround de upstream, no como or-tree.
+            _tower = _byte_tower_shape(expr)
+            if _tower is not None:
+                _hi_node, _lo_node, _total, _lo_bits = _tower
+                return self._func(
+                    f"CONCAT1{_lo_bits // 8}",
+                    (
+                        self.convert(_hi_node, op),
+                        self.convert(_lo_node, op),
+                    ),
+                    self.resolver.integer(_total, False),
+                    op,
+                    bits=_total,
+                )
+            if self.undefined_loads and len(args) == 2:
+                # Concat de 48 bits (mitad `ushort` sobre pieza de
+                # 4 bytes) de los acumuladores `ushll` de ARM:
+                # TypeOpPiece la imprime como llamada CONCAT24
+                # (verdad Ghidra 12.2 en u16sum), no como or-tree.
+                _hi48, _lo48 = args
+                if (
+                    (getattr(_hi48, "bits", 0) or 0) == 16
+                    and int(getattr(expr, "value", 0) or 0) == 32
+                    and (getattr(_lo48, "bits", 0) or 0) == 32
+                    and (getattr(expr, "bits", 0) or 0) == 48
+                ):
+                    return self._func(
+                        "CONCAT24",
+                        (
+                            self.convert(_hi48, op),
+                            self.convert(_lo48, op),
+                        ),
+                        self.resolver.from_spec("undefined6"),
+                        op,
+                        bits=48,
+                    )
             # CPUI_PIECE: the backend widens the high part and ors the low part
             # in; both operands become real tokens instead of one opaque blob.
             converted = tuple(self.convert(arg, op) for arg in args)
@@ -1470,6 +2126,10 @@ _IF_GOTO_RE = re.compile(
 )
 _GOTO_RE = re.compile(r"^goto (?P<label>.+);$")
 _PHI_RE = re.compile(r"^(?P<dst>[A-Za-z_][A-Za-z0-9_]*) = phi\((?P<args>.*)\);$")
+# Bloque `if` de una linea ya compuesto (`if (cond) { x = ...; }`, el
+# default+if de los phis de diamante del builder ARM): es un statement
+# compuesto y nunca lleva `;` terminador (Ghidra no imprime `};`).
+_IF_BLOCK_RE = re.compile(r"^if \(.*\) \{ .*; \}$")
 _DECL_RE = re.compile(
     r"^(?P<type>[A-Za-z_][A-Za-z0-9_]*(?:\s*\*)*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?)\s+"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*) = (?P<rhs>.+);$"
@@ -1478,6 +2138,7 @@ _ASSIGN_RE = re.compile(
     r"^(?P<dst>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*"
     r"|->[A-Za-z_][A-Za-z0-9_]*|\[[^\]]*\])*) = (?P<rhs>.+);$"
 )
+_DEREF_ASSIGN_RE = re.compile(r"^(?P<lhs>\*.+) = (?P<rhs>.+);$")
 
 
 def split_arguments(text: str) -> list[str]:
@@ -1515,8 +2176,24 @@ class DocumentBuilder:
         self.symbols = SymbolTable(
             self.analyzer, self.resolver, self.bits, artifacts.function
         )
+        _arch = getattr(
+            getattr(self.analyzer, "image", None), "architecture", ""
+        )
         self.converter = ExpressionConverter(
-            self.resolver, self.symbols, self.bits, artifacts.render_catalog
+            self.resolver,
+            self.symbols,
+            self.bits,
+            artifacts.render_catalog,
+            undefined_loads=_arch
+            in {
+                "arm",
+                "arm_be",
+                "arm_thumb",
+                "arm_thumb_be",
+                "aarch64",
+                "aarch64_be",
+            },
+            stack_slots=getattr(artifacts, "stack_slots", None),
         )
         self._op_time = 0
         self._statements: dict[int, list[PrintStatement]] = {}
@@ -1733,6 +2410,38 @@ class DocumentBuilder:
                 expression=self._expr_from_text(assignment.group("rhs"), op),
             )
 
+        deref_assign = _DEREF_ASSIGN_RE.match(text)
+        if deref_assign is not None:
+            # Store por deref con RHS torre CONCAT: misma ruta assign
+            # que `puVar4[-2] = ...` (la torre va como llamada real,
+            # no como texto raw ininterrumpible).
+            rhs_expr = self._expr_from_text(deref_assign.group("rhs"), op)
+            if rhs_expr.kind == "func" and str(rhs_expr.name or "").startswith(
+                "CONCAT"
+            ):
+                name = deref_assign.group("lhs")
+                symbol = self.symbols.lookup(name) or self.symbols.anonymous(name)
+                return PrintStatement(
+                    kind="assign",
+                    op=op,
+                    text=text,
+                    out_symbol=symbol,
+                    out_name=name,
+                    expression=rhs_expr,
+                )
+
+        if _IF_BLOCK_RE.match(text):
+            _ibm = re.match(r"^if \((.*)\) \{ (.*); \}$", text)
+            if _ibm is not None:
+                return PrintStatement(
+                    kind="if_block",
+                    op=op,
+                    text=text,
+                    expression=self._expr_from_text(_ibm.group(1), op),
+                    body_text=_ibm.group(2),
+                )
+            return PrintStatement(kind="if_block", op=op, text=text)
+
         return PrintStatement(kind="raw", op=op, text=text.rstrip().removesuffix(";"))
 
     def _match_call(self, text: str, address: Optional[int]) -> Optional[PrintStatement]:
@@ -1856,12 +2565,122 @@ class DocumentBuilder:
             ),
         )
 
+    def _synthesize_slot_loop_phis(self) -> None:
+        """Sintetiza el MULTIEQUAL de una variable de bucle derramada.
+
+        En -O0 la variable del bucle vive en un slot de stack: el
+        inicializador es un assign en el predecesor de entrada y el
+        iterate un assign al final del tail, sin statement phi en la
+        cabeza (`local_20 = 0; while (local_20 < param_3) { ...;
+        local_20 = local_20 + 1; }` en memcpy_fwd).  Ghidra recupera
+        el `for` desde el phi del bucle; aqui se mueve el par
+        init/iterate a un phi sintetico en la cabeza para que la ruta
+        phi de `_for_loop_form` imprima el inicializador en el header.
+        Solo si no hay phi previo para la variable, el iterate es el
+        ultimo statement del tail y el predecesor init esta fuera del
+        cuerpo (inalcanzable desde los destinos del branch sin pasar
+        por la cabeza: descarta do-while).
+        """
+
+        def var_names(node, acc):
+            if node is None:
+                return acc
+            if node.kind == "var" and node.name:
+                acc.add(node.name)
+            if node.kind == "opaque" and node.text:
+                acc.update(re.findall(r"[A-Za-z_]\w*", node.text))
+            for arg in node.args or ():
+                var_names(arg, acc)
+            return acc
+
+        blocks = list(self.artifacts.blocks or ())
+        succ: dict[int, tuple[int, ...]] = {
+            b.start: tuple(b.successors or ()) for b in blocks
+        }
+        preds: dict[int, list[int]] = {}
+        for start, targets in succ.items():
+            for target in targets:
+                preds.setdefault(target, []).append(start)
+        for head, term in list(self._terminators.items()):
+            if term.kind not in ("cbranch", "cbranch_indirect"):
+                continue
+            if term.condition is None:
+                continue
+            cond_vars = var_names(term.condition, set())
+            body_targets = {
+                t
+                for t in (
+                    (term.true_target, term.fallthrough, *(term.targets or ()))
+                )
+                if t is not None
+            }
+            # Alcanzable desde el cuerpo sin atravesar la cabeza.
+            reachable: set[int] = set()
+            stack = [t for t in body_targets if t != head]
+            while stack:
+                current = stack.pop()
+                if current in reachable or current == head:
+                    continue
+                reachable.add(current)
+                stack.extend(succ.get(current, ()))
+            for var in sorted(cond_vars):
+                head_stmts = self._statements.get(head, [])
+                if any(
+                    st.kind == "phi" and st.out_name == var for st in head_stmts
+                ):
+                    continue
+                iterates = []
+                inits = []
+                for pred in preds.get(head, []):
+                    if pred == head:
+                        continue
+                    stmts = self._statements.get(pred, [])
+                    for index, stmt in enumerate(stmts):
+                        if (
+                            stmt.kind != "assign"
+                            or stmt.out_name != var
+                            or stmt.expression is None
+                        ):
+                            continue
+                        if var in var_names(stmt.expression, set()):
+                            if index == len(stmts) - 1:
+                                iterates.append((pred, stmt))
+                        else:
+                            inits.append((pred, stmt))
+                if len(iterates) != 1 or len(inits) != 1:
+                    continue
+                tail_pred, iterate_stmt = iterates[0]
+                init_pred, init_stmt = inits[0]
+                if tail_pred == init_pred or init_pred in reachable:
+                    continue
+                if tail_pred not in reachable and body_targets != {head}:
+                    continue
+                self._statements[tail_pred] = [
+                    st
+                    for st in self._statements.get(tail_pred, [])
+                    if st is not iterate_stmt
+                ]
+                self._statements[init_pred] = [
+                    st
+                    for st in self._statements.get(init_pred, [])
+                    if st is not init_stmt
+                ]
+                phi = PrintStatement(
+                    kind="phi",
+                    op=init_stmt.op,
+                    out_symbol=iterate_stmt.out_symbol or init_stmt.out_symbol,
+                    out_name=var,
+                    values=(init_stmt.expression, iterate_stmt.expression),
+                )
+                self._statements[head] = [phi, *self._statements.get(head, [])]
+
     # -- document --------------------------------------------------------
     def build(self) -> PrintableFunction:
         prototype = self.build_prototype()
         locals_ = self.build_locals()
         self.build_statements()
         self.build_terminators()
+        self._synthesize_slot_loop_phis()
         comments, labels = self.build_comments()
         function = self.artifacts.function
         return PrintableFunction(
