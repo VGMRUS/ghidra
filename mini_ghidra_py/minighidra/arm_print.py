@@ -9388,6 +9388,26 @@ class ArmArtifactsBuilder:
             self._variable_type_map(),
             u64_name=_i64_type_name(self.bits, False, self._cc_name()),
         )
+        if self._cc_name() == "arm64_win":
+            # Datamodel LLP64: los casts de 64 bits que los
+            # constructores del decompiler nombran `long`/`ulong`
+            # (machine_bits>=64) son `longlong`/`ulonglong` en PE
+            # (`(ulonglong)*puVar1` en fsum).
+            from dataclasses import replace as _dc_replace_w
+
+            def _win_casts(_node):
+                _args = tuple(_win_casts(_a) for _a in (_node.args or ()))
+                if _node.kind == "cast" and _node.value in ("long", "ulong"):
+                    return _dc_replace_w(
+                        _node,
+                        value="longlong" if _node.value == "long" else "ulonglong",
+                        args=_args,
+                    )
+                if _args != tuple(_node.args or ()):
+                    return _dc_replace_w(_node, args=_args)
+                return _node
+
+            expression = _win_casts(expression)
         if expression.kind == "load" and expression.args:
             # Slot de stack de entrada: variable `in_stack_*`, no deref de
             # `entry_sp` (verdad Ghidra 12.2; ver _collect_stack_slots).
@@ -14777,6 +14797,8 @@ class ArmArtifactsBuilder:
                 ):
                     return f"return ({ret_type})0x0;"
             _ret_text = self._render_expr(expression)
+            if ret_type in {"float", "double"} and _ret_text == "0":
+                _ret_text = "0.0"
             if _sub84_wrap:
                 _ret_text = f"SUB84({_ret_text},0)"
             return f"return {_ret_text};"

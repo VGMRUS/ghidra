@@ -3794,3 +3794,13 @@ O0 47/47; pytest 680/23/288.
   `(uint)iVar2`). La version con hit solo-phi rompia fib (snapshot).
 Censo: ARM32 55/68, Thumb 53/68, PE 38/47, LE 47/47, BE 40/47,
 O0 47/47; pytest 680/23/288.
+
+## Inc.185: casts win64 ulonglong + return 0.0 flotante (sin cuerpo nuevo aun)
+
+- `_render_expr`: en `arm64_win` los casts generados como
+  `long`/`ulong` se reescriben a `longlong`/`ulonglong`
+  (datamodel LLP64; LIVE PE no tiene ningun `(ulong)`).
+- `_return_statement`: retorno float/double constante 0 se
+  imprime `0.0` (fsum PE). Sin cambio de censo (280):
+  fsum PE aun necesita materializar el ZEXT de param_2 y
+  aliasar el AND de entrada al grupo (sin linea copia).
