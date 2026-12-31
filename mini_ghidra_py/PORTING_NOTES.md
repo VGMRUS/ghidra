@@ -3549,9 +3549,14 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   de param_1 (prec=True) da _uint_ops=[] incluso con descenso a
   profundidad 3: la evidencia uint del latch no se alcanza (el
   descenso profundo no cruza el slot derramado como si hace el
-  cierre principal, y el INT_LESSEQUAL directo de la torre ni
-  siquiera entra en _direct_ops pese a estar en
-  _UINT_INPUT_OPCODES: lo filtra _user_opcodes); la precedencia
+  cierre principal, y el INT_LESSEQUAL directo de la torre
+  (@17, [const, param]) ni siquiera entra en _direct_ops pese a
+  estar en _UINT_INPUT_OPCODES: lo filtra el requisito de uso
+  semantico de _user_opcodes (arm_infer:3733; su salida solo
+  alimenta BOOL_AND de flags hacia CBRANCH). fib tiene la misma
+  torre @17 y LIVE lo tipa int: el discriminador real opera a
+  nivel de merge/writeback de varnodes, no de forma del compare.
+  La precedencia
   refinada si apaga signed_ev pero sin uint_evidence no decide
   nada. Proxima sesion: dar forwarding de slot al descenso
   profundo o trazar el filtro de _user_opcodes) y __ctzdi2
