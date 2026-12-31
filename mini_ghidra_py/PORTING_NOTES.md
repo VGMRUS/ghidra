@@ -3510,7 +3510,7 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   (censo 47/42, revertido). Caminos a CBRANCH (probe105): signum va
   por COPY/INT_EQUAL/BOOL_AND y COPY/INT_NOTEQUAL (movcc) y LIVE si
   materializa bVar1; early_ret va solo por COPY/BOOL_NEGATE (guard)
-  y LIVE inlinea. Gate fino pendiente: materializar solo si algun
+  y LIVE inlinea. Gate fino (inc.169): materializar solo si algun
   camino pasa por un combinador booleano (BOOL_AND/OR/XOR; el
   INT_EQUAL de la torre de flags Thumb queda fuera, probe106
   variante B: inc.169), no si todos son cadenas puras
