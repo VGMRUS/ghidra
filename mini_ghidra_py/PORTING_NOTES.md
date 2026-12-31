@@ -3979,3 +3979,4 @@ O0 47/47; pytest 680/23/288.
 - Inc.200 (ARM32 `memset_fwd` exacto, +1 -> 301): `_fold_memset_arm` captura nombres pre-renumber por patron (mascara `0x7ffffff0`, torre `<< 0x20`), reescribe stores anchos/cola con `puVar7`/`puVar3`/`iVar4`, swaps a nombres finales LIVE y fuerza `undefined8`/`undefined4` en patron/intermedio.
 - Inc.201 (Thumb `memset_fwd` exacto, +1 -> 302): ajustes Thumb en `_fold_memset_arm` (borra copia intermedia `* = masked;`, diamante `uVar6 = 0;` directo).
 - Inc.202 (ARM32 `memcpy_fwd` exacto, +1 -> 303): `_fold_memcpy_arm` (guarda `&&` reconstruida con `_binary`, lanes `uVar8/uVar9`, colas `puVar1/puVar2/iVar3`, casts `(int)` en diferencia; decl de lane forzada por interno `v0`/slices y sin entrada stack duplicada para `uVar8`).
+- Inc.203 (Thumb `memcpy_fwd` exacto, +1 -> 304): puerta de guarda acepta `bVarN != 0`; inserta `uVar6 = 0;` si el diamante no lo imprimio.

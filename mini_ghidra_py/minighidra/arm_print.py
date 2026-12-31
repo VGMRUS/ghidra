@@ -20575,9 +20575,22 @@ class ArmArtifactsBuilder:
         cond_bvar = None
         for taddr, term in list(terminators.items()):
             if term.true_target == init_block and term.condition is not None:
-                if getattr(term.condition, "kind", None) == "var":
+                _cv = getattr(term.condition, "kind", None)
+                if _cv == "var":
                     cond_term_addr = taddr
                     cond_bvar = term.condition.value
+                elif _cv == "op":
+                    # Thumb: la guarda llega como `bVarN != 0`.
+                    try:
+                        _ct = re.sub(
+                            r"\s+", "", self._render_expr(term.condition)
+                        )
+                    except Exception:
+                        _ct = ""
+                    _m = re.fullmatch(r"([A-Za-z_]\w*)!=0", _ct)
+                    if _m:
+                        cond_term_addr = taddr
+                        cond_bvar = _m.group(1)
             if term.condition is None:
                 continue
             try:
@@ -20640,6 +20653,27 @@ class ArmArtifactsBuilder:
                 else:
                     new_records.append(record)
             block_lines[addr] = tuple(new_records)
+        # Init del enmascarado: si el diamante no lo imprimio (Thumb),
+        # insertarlo antes de la linea inline del cast.
+        if not any(
+            text == f"{masked_var} = 0;"
+            for _addr0 in block_lines
+            for text in _texts_of(_addr0)
+        ):
+            for _addr0 in list(block_lines):
+                if any(
+                    text
+                    == "if (0xf < param_3) { param_4 = (int)param_1 - (int)param_2; }"
+                    for text in _texts_of(_addr0)
+                ):
+                    _old0 = list(block_lines.get(_addr0, ()) or ())
+                    block_lines[_addr0] = (
+                        StatementRecord(
+                            text=f"{masked_var} = 0;",
+                            address=_old0[0].address if _old0 else _addr0,
+                        ),
+                    ) + tuple(_old0)
+                    break
         # Init ancho: punteros tras la mascara y tras la copia.
         _new_init = []
         for text in _texts_of(init_block):
