@@ -3519,7 +3519,14 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   carga del entrante (`uVar1 = uVar2` vs `*param_2`; LOAD de blk4,
   partes 89-92) ni fusiona los dos diamantes anidados en el
   if/else de LIVE; strchr2 Thumb comparte familia (bVar4 mas
-  diamante `if (bVar4) { param_1 = 0; }`).  (b) torre de flags
+  diamante `if (bVar4) { param_1 = 0; }`). La carga del entrante ni siquiera es candidata a implied
+  (probe107: partes 89-92 fuera de _implied/_implied_candidates;
+  unico usuario el SSAPhi del join) y el caller del diamante
+  (16042) suprime los statements del bloque rama sin reemitir la
+  definicion dentro del if: `uVar2` queda declarado y sin asignar.
+  Arreglo esperado: inlinear en el if la expr del run cuando su op
+  definidor vive en la rama, o emitir los statements definidores
+  de la rama dentro del if.  (b) torre de flags
   NZCV sin colapsar a compare semantico: fib ARM32/Thumb
   (`cVar6 && (byte)(byte)(iVar3 != 1)` vs `1 < uVar2`),
   __clzsi2/__clzdi2 (condicion + sig uint) y __ctzdi2
