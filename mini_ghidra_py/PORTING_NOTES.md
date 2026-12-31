@@ -3545,8 +3545,16 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   sin cambiar; censo y tests identicos) y se revirtio: el bloqueo
   esta en otro punto de la decision de tipo del parametro (la
   evidencia uint del latch via phi de bucle no alcanza, o manda
-  _load_rooted_signed_compare). Trazar _value_is_unsigned sobre
-  param_1 de __clzsi2 la proxima sesion) y __ctzdi2
+  _load_rooted_signed_compare). DBG (probes 112-114): la llamada
+  de param_1 (prec=True) da _uint_ops=[] incluso con descenso a
+  profundidad 3: la evidencia uint del latch no se alcanza (el
+  descenso profundo no cruza el slot derramado como si hace el
+  cierre principal, y el INT_LESSEQUAL directo de la torre ni
+  siquiera entra en _direct_ops pese a estar en
+  _UINT_INPUT_OPCODES: lo filtra _user_opcodes); la precedencia
+  refinada si apaga signed_ev pero sin uint_evidence no decide
+  nada. Proxima sesion: dar forwarding de slot al descenso
+  profundo o trazar el filtro de _user_opcodes) y __ctzdi2
   (`(uint)(byte)(byte)(param_2 & 1) << 0x1f` + estructura
   if+do-while vs while).  (c) BE solo se mueve con NEON
   (arrmax/arrsum/dotp/fsum/u16sum/memcpy_fwd/memset_fwd).
