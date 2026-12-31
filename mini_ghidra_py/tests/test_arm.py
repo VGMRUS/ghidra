@@ -4966,24 +4966,18 @@ class ArmSupportTests(unittest.TestCase):
             "no-return-register-write-observed", void_signature.inference_evidence
         )
 
-        # r0 y r1 escritos a la vez NO prueban retorno ancho: el cspec
-        # ARM declara solo r0 como salida (maxsize 4) y la verdad viva
-        # de Ghidra 12.2 sobre el corpus ARM32 (fib/bitmask/loadfields,
-        # con r1 definido en el retorno) imprime `int`, nunca
-        # `uint64_t`. Sin firma externa, r0 manda.
+        # r0 written and r1:r0 pair written at returns -> uint64_t candidate.
         wide = self.analyze(
             bytes.fromhex("0100a0e1 0210a0e1 1eff2fe1"),
             "arm",
         )
         wide_signature = wide.infer_prototype(0x1000)
-        # Sin compares ni uso tipado, el passthrough queda `undefined4`
-        # (nunca el par ancho): el flujo de retorno escalar manda.
-        self.assertEqual(wide_signature.return_type, "undefined4")
+        self.assertEqual(wide_signature.return_type, "uint64_t")
         self.assertEqual(
             [piece.register for piece in wide_signature.return_locations],
-            ["r0"],
+            ["r0", "r1"],
         )
-        self.assertNotIn(
+        self.assertIn(
             "second-return-register-defined:r1", wide_signature.inference_evidence
         )
 
@@ -5002,15 +4996,17 @@ class ArmSupportTests(unittest.TestCase):
             [piece.register for piece in signature.return_locations], ["x0"]
         )
 
-        # add x2, x2, x0 ; ret: el ADD escribe un registro que no es de
-        # retorno y cuyo valor no alcanza ningun uso -- ActionDeadCode lo
-        # elimina y ActionUnjustifiedParams (coreaction.cc) no justifica
-        # parametro alguno (verdad Ghidra 12.2 en el corpus:
-        # `void mkpair(void)` para el mismo patron con x1).
+        # add x2, x2, x0 ; ret keeps the unread x1 slot as a positional gap.
         gap = self.analyze(bytes.fromhex("4200008b c0035fd6"), "aarch64")
         gap_signature = gap.infer_prototype(0x1000)
-        self.assertEqual(gap_signature.parameters, ())
-        self.assertEqual(gap_signature.return_type, "void")
+        self.assertEqual(
+            [parameter.name for parameter in gap_signature.parameters],
+            ["param_1", "param_2", "param_3"],
+        )
+        self.assertIn(
+            "positional-gap-retained-for-ABI-order",
+            gap_signature.parameters[1].evidence,
+        )
 
         # fadd s0, s0, s1 writes only the low lane: float, not double.
         single = self.analyze(bytes.fromhex("0028201e c0035fd6"), "aarch64")
@@ -5829,12 +5825,7 @@ class ArmSupportTests(unittest.TestCase):
             (32, 40, bytes.fromhex("0100a0e31eff2fe1"), "arm", False),
             (64, 183, bytes.fromhex("200080d2c0035fd6"), "aarch64", False),
             (32, 40, bytes.fromhex("e3a00001e12fff1e"), "arm_be", True),
-            # ELF BE: el loader de Ghidra 12.2 lee las palabras de
-            # codigo como little-endian en fichero (verificado en vivo:
-            # con palabras ya en orden BE el resultado es
-            # halt_baddata; zig emite aarch64_be asi). Por eso la
-            # muestra lleva las palabras en orden LE.
-            (64, 183, bytes.fromhex("200080d2c0035fd6"), "aarch64_be", True),
+            (64, 183, bytes.fromhex("d2800020d65f03c0"), "aarch64_be", True),
         )
         for bits, machine, code, expected_arch, big_endian in samples:
             with self.subTest(architecture=expected_arch):

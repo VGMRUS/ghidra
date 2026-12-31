@@ -3176,7 +3176,6 @@ class PrintC(PrintLanguage):
                 self.emit_deferred_statements(_phi_inits)
             self.emit.tag_line()
             self.emit.tag_op(self.KEYWORD_WHILE, SyntaxHighlight.keyword_color, None)
-            self.emit.spaces(1)
             id1 = self.emit.open_paren(self.OPEN_PAREN)
             self.emit.spaces(1)
             self.emit.print(self.KEYWORD_TRUE, SyntaxHighlight.const_color)

@@ -3447,6 +3447,52 @@ class ArmArtifactsBuilder:
                         continue
                     explicit = True
                     break
+                if not explicit and operation.inputs:
+                    _addr_in = operation.inputs[-1]
+                    _cross_block = False
+                    for _wid in [out, *(operation.output_parts or ())]:
+                        for _u in self._uses.get(_wid, ()):
+                            if (
+                                hasattr(_u, "opcode")
+                                and _u.block_id != operation.block_id
+                            ):
+                                _cross_block = True
+                                break
+                        if _cross_block:
+                            break
+                    def _addr_touches_phi() -> bool:
+                        frontier = list(_addr_in.values or ())
+                        seen = set()
+                        while frontier:
+                            _cur = frontier.pop()
+                            if _cur in seen:
+                                continue
+                            seen.add(_cur)
+                            _val = ssa.value(_cur)
+                            if _val is None:
+                                continue
+                            if _val.kind == "phi":
+                                return True
+                            if _val.kind == "slice" and _val.source is not None:
+                                frontier.append(_val.source)
+                                continue
+                            _def = self._defs.get(_cur)
+                            if (
+                                _def is not None
+                                and _def.opcode == "COPY"
+                                and _def.inputs
+                            ):
+                                frontier.extend(_def.inputs[0].values or ())
+                                continue
+                        return False
+
+                    _ld_width = (
+                        self.ssa.value(out).size_bits or self.bits
+                    ) if self.ssa.value(out) is not None else self.bits
+                    if _cross_block and (
+                        self._load_pointee_type(operation, _ld_width) is not None
+                    ):
+                        explicit = True
                 if not explicit:
                     self._implied.add(out)
 
@@ -5584,19 +5630,18 @@ class ArmArtifactsBuilder:
         `puVar4 = param_1 + 0x10` -> `puVar4 = (undefined8 *)(param_1 + 0x10)`;
         `puVar4 = puVar4 + 0x20` -> `puVar4 = puVar4 + 4`.  Idempotente.
         """
-        if (
-            not self._pointer_info
-            or "puVar" not in text
-            and "pauVar" not in text
-            and "piVar" not in text
-            and "pfVar" not in text
-        ):
-            if not self._pointer_info:
-                return text
+        _pp_params = self._pointer_parameters()
+        if not self._pointer_info and not _pp_params:
+            return text
 
         def pointee_of(display: str):
             internal = self._local_display_reverse.get(display, display)
-            return self._pointer_info.get(internal)
+            _p = self._pointer_info.get(internal)
+            if _p is None:
+                _p = self._pointer_info.get(display)
+            if _p is None:
+                _p = _pp_params.get(display)
+            return _p
 
         def index_text(index: int) -> str:
             if -10 < index < 10:
@@ -5626,8 +5671,15 @@ class ArmArtifactsBuilder:
             deref_repl,
             text,
         )
+        _lhs_alt = r"(?:pauVar|puVar|piVar|pfVar)\d+"
+        if _pp_params:
+            _lhs_alt = (
+                r"(?:"
+                + "|".join(re.escape(_n) for _n in _pp_params)
+                + r"|(?:pauVar|puVar|piVar|pfVar)\d+)"
+            )
         assign = re.match(
-            r"^((?:/\* [^*]* \*/ )?)((?:pauVar|puVar|piVar|pfVar)\d+) = (.+);$", text
+            r"^((?:/\* [^*]* \*/ )?)(" + _lhs_alt + r") = (.+);$", text
         )
         if assign is not None:
             _addr_prefix = assign.group(1)
@@ -5645,7 +5697,11 @@ class ArmArtifactsBuilder:
                         index = offset // pointee
                         sign_text = index_text(index) if index < 0 else str(index) if index < 10 else hex(index)
                         text = f"{_addr_prefix}{lhs} = {lhs} + {sign_text};"
-                elif not rhs.startswith("(") and not rhs.startswith("*"):
+                elif (
+                    not rhs.startswith("(")
+                    and not rhs.startswith("*")
+                    and re.fullmatch(r"(?:pauVar|puVar|piVar|pfVar)\d+", lhs)
+                ):
                     bare_var = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", rhs)
                     other_pointer = re.fullmatch(
                         r"(?:pauVar|puVar|piVar|pfVar)\d+ [+-] -?(?:0x[0-9a-fA-F]+|\d+)", rhs
@@ -8782,7 +8838,14 @@ class ArmArtifactsBuilder:
                 # del shift aritmetico quiere signo; un operando sin
                 # signo se castea (`(long)param_1 >> 1` con param_1
                 # ulong, verdad Ghidra 12.2 sobre collatz_steps).
-                if self._producer_signedness(inputs[0].values[0]) is False:
+                if (
+                    self._producer_signedness(inputs[0].values[0]) is False
+                    or (
+                        left.kind != "cast"
+                        and self._value_is_unsigned_param(inputs[0].values[0])
+                        and not self._value_is_signed_param(inputs[0].values[0])
+                    )
+                ):
                     signed_name = {
                         8: "char",
                         16: "short",
@@ -9489,6 +9552,14 @@ class ArmArtifactsBuilder:
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat is not None:
                 _cat.setdefault(rendered, expression)
+        # Casts sin espacio tras `)` (verdad Ghidra 12.2: cero casos
+        # `(tipo) var` en el corpus vivo; `__aeabi_ldivmod` salia con
+        # `(ulonglong) lVar1 >> 0x20`).
+        rendered = re.sub(
+            r"\((?:ulonglong|longlong|ulong|long|uint|int|byte|char|short|ushort|float|double|bool)\) (?=[A-Za-z_(])",
+            lambda _m: _m.group(0)[:-1],
+            rendered,
+        )
         return rendered
 
     def _append_statement(self, block_lines: list, address: int, text: str) -> None:
@@ -18234,6 +18305,85 @@ class ArmArtifactsBuilder:
             ]
             _ba_wbs.sort(key=lambda _a: (_ba_storage_key(_a[0]), _a[5]))
             _ba_dependents = [_a for _a in _ba_annotated if not _a[4]]
+            # Writeback post-indexado sin lectores del puntero viejo en
+            # el latch (`param_1 = param_1 + 1` en fsum ARM32: el ADD
+            # comparte direccion con el LOAD y va tras el, antes que
+            # el contador y el FLOAT_ADD, en orden de direccion): pasa
+            # a standalone y se inserta en la posicion de su op.  Si
+            # algun RHS referencia el nombre, se conserva el orden
+            # writeback-tras-lectores (dotp: `fVar9 + *pfVar7` antes
+            # que el bump).
+            _wb_promote = []
+            for _a in list(_ba_wbs):
+                _nm_wb = _a[1]
+                _referenced_wb = False
+                for _o_entry, _o_nm, _o_rd, _o_def, _o_ind, _o_pos in _ba_annotated:
+                    if _o_nm == _nm_wb or _ba_is_phantom(_o_nm, _o_rd):
+                        continue
+                    if _o_rd and re.search(
+                        rf"\b{re.escape(_nm_wb)}\b", _o_rd
+                    ):
+                        _referenced_wb = True
+                        break
+                if not _referenced_wb:
+                    # Solo si el LOAD/STORE patron del writeback tiene
+                    # un uso op en otro bloque (LOAD materializado de
+                    # fsum ARM32): sin ese patron (strlen2 PE) el orden
+                    # writeback se conserva.
+                    _def_wb = _a[3]
+                    _partner_cross = False
+                    if _def_wb is not None:
+                        _blk_wb = self.ssa.block_by_id.get(_def_wb.block_id)
+                        if _blk_wb is not None:
+                            for _po in _blk_wb.operations:
+                                if (
+                                    _po.opcode != "LOAD"
+                                    or _po.instruction_address
+                                    != _def_wb.instruction_address
+                                ):
+                                    continue
+                                _po_width = (
+                                    self.ssa.value(_po.output_value).size_bits
+                                    or self.bits
+                                ) if (
+                                    _po.output_value is not None
+                                    and self.ssa.value(_po.output_value) is not None
+                                ) else self.bits
+                                if self._load_pointee_type(_po, _po_width) is None:
+                                    continue
+                                for _wid in [
+                                    _po.output_value,
+                                    *(_po.output_parts or ()),
+                                ]:
+                                    for _u in self._uses.get(_wid, ()):
+                                        if (
+                                            hasattr(_u, "opcode")
+                                            and _u.block_id != _po.block_id
+                                        ):
+                                            _partner_cross = True
+                                            break
+                                    if _partner_cross:
+                                        break
+                                if _partner_cross:
+                                    break
+                    if _partner_cross:
+                        _wb_promote.append(_a)
+            for _a in _wb_promote:
+                _ba_wbs.remove(_a)
+                _ba_standalones.append(_a)
+            if _wb_promote:
+                _ba_standalones.sort(
+                    key=lambda _a: (
+                        op_line_index.get(_a[3].index, 1 << 62)
+                        if _a[3] is not None
+                        else 1 << 62,
+                        _a[3].instruction_address
+                        if _a[3] is not None
+                        and _a[3].instruction_address is not None
+                        else 1 << 62,
+                        _a[5],
+                    )
+                )
             if len(_ba_dependents) > 1:
                 # Lector antes que bump: si el RHS de una asignacion
                 # desreferencia `*P` y otra es el bump `P = P + const`
@@ -18960,6 +19110,41 @@ class ArmArtifactsBuilder:
             )
         return False
 
+    def _value_is_unsigned_param(self, value_id: int, _seen=None) -> bool:
+        """True si el valor (via slice/COPY/entrantes de phi) arraiga
+        en un input de parametro sin signo de la firma.  Espejo de
+        `_value_is_signed_param` con seguimiento de phis: el phi de
+        `param_1` en collatz_steps Thumb arraiga en el parametro
+        `uint` por su entrante de entrada."""
+        if _seen is None:
+            _seen = set()
+        if value_id in _seen or len(_seen) > 16:
+            return False
+        _seen.add(value_id)
+        value = self.ssa.value(value_id)
+        if value is None:
+            return False
+        if value.kind in ("slice", "snapshot") and value.source is not None:
+            return self._value_is_unsigned_param(value.source, _seen)
+        if value.kind == "phi":
+            return any(
+                self._value_is_unsigned_param(v, _seen)
+                for _b, v in (value.incoming or ())
+            )
+        if self._input_parameter_unsigned(value_id):
+            return True
+        defining = self._defs.get(self._tree_root2(value_id))
+        if (
+            defining is not None
+            and defining.opcode == "COPY"
+            and defining.inputs
+        ):
+            return any(
+                self._value_is_unsigned_param(v, _seen)
+                for v in (defining.inputs[0].values or ())
+            )
+        return False
+
     def _producer_signedness(self, value_id, seen=None):
         """Signo del productor de un valor SSA (True/False/None).
 
@@ -19179,6 +19364,18 @@ class ArmArtifactsBuilder:
                     for sub in _mwv.values:
                         collect(sub, seen)
                     return
+            if value is not None and value.kind == "phi":
+                # Direccion phi de bucle (`param_1` en fsum): seguir los
+                # entrantes hasta el input del parametro puntero (el
+                # retroceso vuelve al mismo phi; `seen` corta).
+                for _entry in value.incoming or ():
+                    _iv = _entry[1] if isinstance(_entry, (list, tuple)) else _entry
+                    _vals = getattr(_iv, "values", None)
+                    if not _vals:
+                        _vals = (_iv,) if isinstance(_iv, int) else ()
+                    for _sub in _vals:
+                        collect(_sub, seen)
+                return
             ultimates.add(vid)
 
         for vid in operation.inputs[-1].values or ():

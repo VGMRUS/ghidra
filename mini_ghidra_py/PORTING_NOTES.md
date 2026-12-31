@@ -3829,3 +3829,26 @@ O0 47/47; pytest 680/23/288.
   materializacion del INT_AND implicado) dejan fsum PE mas
   cerca sin cerrar (faltan renumeracion del ZEXT y forma
   `phi(...)` del grupo mascara).  pytest 680/23/288.
+- Inc.187: `while( true )` sin espacio tras `while` en printc
+  (PrintC::emitWhileDo de Ghidra imprime el bucle infinito como
+  `while( true )`): `__aeabi_idiv/__aeabi_uidiv` ARM32+Thumb y
+  O0 `strchr2` EXACTOS.  LOAD implicito -> explicito en
+  `_collect_implied_values` solo si la direccion arraiga (via
+  phi de bucle) en un parametro puntero tipado y hay uso op en
+  otro bloque (`fVar2 = *param_1` en fsum ARM32/Thumb, no en la
+  cola LE con puntero local pfVar7): espejo de
+  `_load_pointee_type` (que ahora sigue los entrantes del phi).
+  El writeback post-indexado del LOAD materializado se promueve
+  a standalone (orden por direccion: load, bump, contador, suma)
+  solo si ningun RHS del latch referencia el puntero y el LOAD
+  patron resuelve pointee de parametro puntero (fsum EXACTO
+  ARM32+Thumb).  Cast `(int)` en INT_SRIGHT cuando el operando
+  arraiga en parametro sin signo via phi
+  (`_value_is_unsigned_param`, espejo del firmado; collatz_steps
+  Thumb).  Escala de punteros-parametro en
+  `_pointer_rewrite_line` (`param_1 = param_1 + 1`).
+  Censo estricto 280->282 (LE 47/47, ARM32 55/68, Thumb 55/68,
+  PE 38/47, BE 40/47, O0 47/47); pytest 680/23/288.
+  Pendiente: espacio tras cast en `__aeabi_ldivmod` (corte de
+  linea del pretty-printer tras `(ulonglong)`), numeracion y
+  condicion de collatz_steps Thumb.

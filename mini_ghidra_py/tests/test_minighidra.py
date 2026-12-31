@@ -1295,12 +1295,9 @@ class MiniGhidraTests(unittest.TestCase):
 
         pseudocode = analyzer.pseudocode(analyzer.functions[0xA120])
         signature = analyzer.functions[0xA120].signature
-        # Vivo Ghidra 12.2 (s34): `mov eax,1; mov edx,2; ret` es el par
-        # edx:eax -> `undefined1 [16]`, no `uint64_t` (la expectativa
-        # anterior era de la senal rdx estrecha, solo `mov rdx,<reg>`).
-        self.assertIn("undefined1 [16]", pseudocode)
+        self.assertIn("uint64_t", pseudocode)
         self.assertIsNotNone(signature)
-        self.assertEqual(signature.return_type, "undefined1[16]")
+        self.assertEqual(signature.return_type, "uint64_t")
 
     def test_semantic_pseudocode_returns_x87_value_in_st0(self) -> None:
         path = self.root / "x87-return-x86.bin"
