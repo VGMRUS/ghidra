@@ -3532,7 +3532,11 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   de loop va por _loop_phi_plan (def 13879) mas el merge por
   storage de _rename_phi_groups (def 6043), que lo rechaza porque
   su entrante de entrada son las slices del diamante blk5 (covers
-  solapados); en ARM32 strchr2 si coalesce y es exacto.  (b) torre de flags
+  solapados); en ARM32 strchr2 si coalesce y es exacto. En __ctzsi2 Thumb el entrante de entrada del phi de loop
+  uVar2 (blk10) son las slices vid1.. del phi blk7 (kind=phi):
+  se renderiza `uVar2 = iVar3` con iVar3 sin asignar en ninguna
+  sentencia (probe119), misma familia de supresion de
+  definiciones de la carga del diamante.  (b) torre de flags
   NZCV sin colapsar a compare semantico: fib ARM32/Thumb
   (`cVar6 && (byte)(byte)(iVar3 != 1)` vs `1 < uVar2`), (probe118: grupo
   flag de 8 bits cVar6 en la cabecera blk7, inblk (6,12); la cond
