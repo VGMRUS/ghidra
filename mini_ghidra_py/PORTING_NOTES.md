@@ -3852,3 +3852,14 @@ O0 47/47; pytest 680/23/288.
   Pendiente: espacio tras cast en `__aeabi_ldivmod` (corte de
   linea del pretty-printer tras `(ulonglong)`), numeracion y
   condicion de collatz_steps Thumb.
+
+- Inc.188 (Thumb collatz_steps EXACT; censo 282 -> 283): renumeracion
+  diamante por nombre en `_renumber_loc_temps` (nombre de despliegue
+  fuera de `_renum_loop_names` del plan + grupo phi con >=2 entrantes
+  -> tier 0, mismo que unico), excepcion en el builder de
+  `_loop_backedge_names` (retroceso COPY de diamante cuyo latch compara
+  via INT_SUB(diamante,1) -> mapea los bytes del diamante al nombre del
+  phi y los marca en `_cond_diamond_sub_bytes`), y guard en
+  `_pieces_expr` (en condicion, piezas del diamante marcado -> nombre
+  del mapa de retroceso, cortocircuitando el fold de grupo).
+  LE/PE collatz_steps intactos. Pytest 680/23/288 sin cambios.

@@ -8009,6 +8009,40 @@ class ArmArtifactsBuilder:
             )
             if _u16_form is not None:
                 return _u16_form
+        if self._condition_refs and ids and bits == 8 * len(ids):
+            _dia_sub = getattr(self, "_cond_diamond_sub_bytes", None)
+            if _dia_sub:
+                def _byte_root(_vid):
+                    _seen_b = set()
+                    _cur_b = _vid
+                    while _cur_b not in _seen_b:
+                        _seen_b.add(_cur_b)
+                        _val_b = self.ssa.value(_cur_b)
+                        if (
+                            _val_b is not None
+                            and _val_b.kind == "slice"
+                            and _val_b.source is not None
+                        ):
+                            _cur_b = _val_b.source
+                            continue
+                        break
+                    return _cur_b
+
+                _roots_d = [_byte_root(_i) for _i in ids]
+                if (
+                    _roots_d[0] in self._condition_refs
+                    and all(_r in _dia_sub for _r in _roots_d)
+                ):
+                    # Latch con INT_SUB sobre el diamante: la
+                    # comparacion lee el registro del phi ya copiado
+                    # (`while (param_1 != 1)`), no el temporal del
+                    # diamante que el fold de grupo materializaria.
+                    return _Expr(
+                        "var",
+                        self._resolve_alias(self._condition_refs[_roots_d[0]]),
+                        (),
+                        bits,
+                    )
         folded = self._folded_pieces(ids)
         if folded is not None:
             return folded
@@ -15900,6 +15934,7 @@ class ArmArtifactsBuilder:
                 self._snapshot_refs[_root] = _snap
 
         backedge_names: dict[int, str] = {}
+        self._cond_diamond_sub_bytes: set[int] = set()
         for entry in plan["order"]:
             if entry.get("exit_only"):
                 continue
@@ -15922,6 +15957,55 @@ class ArmArtifactsBuilder:
                     inputs
                     and all(item in self._phi_group_of_byte for item in inputs)
                 ):
+                    # Excepcion (collatz_steps Thumb): la condicion del
+                    # latch es INT_EQUAL sobre INT_SUB(diamante, 1) --
+                    # el `cmp` lee el registro ya copiado al phi del
+                    # bucle -- y se imprime con el nombre del phi
+                    # (`while (param_1 != 1)`); LE/PE comparan el
+                    # diamante directo y conservan su nombre.
+                    _dia_roots = [
+                        _i for _i in inputs if _i in self._phi_group_of_byte
+                    ]
+                    if _dia_roots and entry.get("back") is not None:
+                        _latch_blk = self.ssa.block_by_id.get(entry["back"])
+                        _cond_vals = []
+                        if _latch_blk is not None:
+                            for _op_c in _latch_blk.operations:
+                                if (
+                                    _op_c.opcode == "CBRANCH"
+                                    and _op_c.inputs
+                                    and len(_op_c.inputs) >= 2
+                                ):
+                                    _cond_vals = list(
+                                        _op_c.inputs[1].values or ()
+                                    )
+                        _seen_c: set[int] = set()
+                        _stack_c = list(_cond_vals)
+                        _hit_sub = False
+                        while _stack_c and not _hit_sub:
+                            _cur_c = _stack_c.pop()
+                            _root_c = _slice_root(_cur_c)
+                            if _root_c in _seen_c:
+                                continue
+                            _seen_c.add(_root_c)
+                            _def_c = self._defs.get(_root_c)
+                            if _def_c is None:
+                                continue
+                            if _def_c.opcode == "INT_SUB":
+                                _sub_roots = {
+                                    _slice_root(_v)
+                                    for _inp_c in (_def_c.inputs or ())
+                                    for _v in (_inp_c.values or ())
+                                }
+                                if _sub_roots & set(_dia_roots):
+                                    _hit_sub = True
+                                    break
+                            for _inp_c in (_def_c.inputs or ()):
+                                _stack_c.extend(_inp_c.values or ())
+                        if _hit_sub:
+                            for _dr in _dia_roots:
+                                backedge_names.setdefault(_dr, display)
+                            self._cond_diamond_sub_bytes.update(_dia_roots)
                     continue
                 backedge_names[root_id] = display
                 # Las lecturas fuera del latch (el retorno) alcanzan el
@@ -20107,8 +20191,33 @@ class ArmArtifactsBuilder:
                     rep[2] or 0, (_grp2.get("size_bits") or 0) // 8
                 )
             _desc_unique = rep[0] == "unique" and _phi_unique and _win64
+            _diamond_phi = False
+            if not _win64:
+                # Phi diamante (join if/else, no cabecera de bucle): en
+                # Ghidra el varnode del join vive en unique y se numera
+                # antes que los de registro (collatz_steps Thumb: el
+                # join `uVar1` antes que el contador de cabecera
+                # `iVar2`), aunque nuestros bytes phi residan en
+                # registro.  Cabecera = grupo presente en el plan de
+                # bucle de su funcion.
+                _loop_names = getattr(self, "_renum_loop_names", None)
+                if _loop_names is None:
+                    _loop_names = set()
+                    try:
+                        _plan_rn = self._loop_phi_plan()
+                        for _e_rn in _plan_rn.get("order", ()):
+                            _loop_names.add(_e_rn["name"]())
+                    except Exception:
+                        pass
+                    self._renum_loop_names = _loop_names
+                if disp not in _loop_names:
+                    for _g in list(getattr(self, "_phi_groups", ()) or ()):
+                        if _g.get("name") == disp and _g.get("bytes"):
+                            if len(_g.get("incoming") or ()) >= 2:
+                                _diamond_phi = True
+                            break
             keys[disp] = (
-                0 if rep[0] == "unique" else 1,
+                0 if rep[0] == "unique" or _diamond_phi else 1,
                 -rep[1] if _desc_unique else rep[1],
                 _eff_size,
                 rep[3][0],
