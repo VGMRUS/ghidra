@@ -8516,6 +8516,13 @@ class ArmArtifactsBuilder:
                     r"\((ulong|long)\)(?=[A-Za-z_(*])", r"(\1long)", rendered
                 )
             rendered = self._strip_typed_pointer_load_anywhere(rendered)
+            # Los renombres/strip anteriores desincronizan el texto
+            # del catalogo (registrado pre-transform): el statement
+            # no agrupaba en _expr_from_text y caia a opaque con el
+            # texto crudo (loadfields PE).  Registrar la clave final.
+            _cat = getattr(self.engine, "_render_catalog", None)
+            if _cat is not None:
+                _cat.setdefault(rendered, expression)
         return rendered
 
     def _append_statement(self, block_lines: list, address: int, text: str) -> None:
@@ -8534,13 +8541,16 @@ class ArmArtifactsBuilder:
 
         def _repl(match) -> str:
             digits = match.group(1)[len("undefined"):]
-            variable = match.group(2)
+            variable = match.group(2) or match.group(3)
             if digits.isdigit() and pointers.get(variable) == int(digits):
                 return f"*{variable}"
             return match.group(0)
 
+        # Solo puntero entero: `var` o `(var)` tras el cast.  Un
+        # `(var + off)` NO se toca: el regex anterior consumia el
+        # `(` y dejaba `*param_1 + 4)` desbalanceado (loadfields PE).
         return _re.sub(
-            r"\*\((undefined[0-9]+) \*\)\(?([A-Za-z_][A-Za-z0-9_]*)\)?",
+            r"\*\((undefined[0-9]+) \*\)(?:\(([A-Za-z_][A-Za-z0-9_]*)\)|([A-Za-z_][A-Za-z0-9_]*))",
             _repl,
             rendered,
         )

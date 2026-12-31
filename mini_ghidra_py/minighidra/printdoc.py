@@ -1601,6 +1601,42 @@ class ExpressionConverter:
                 # sobre loadfields, opPtrsub con print_load_value).
                 ext_ctype = operand.ctype
             if (
+                kind == "trunc"
+                and operand is not None
+                and operand.kind == "sext"
+                and operand.args
+                and 0 < ext_bits < (operand.bits or 0)
+                and (operand.args[0].bits or 0) <= ext_bits
+            ):
+                # trunc(sext(x)) con el trunc mas estrecho que el
+                # sext: efecto neto = extender con signo hasta el
+                # ancho del trunc.  El sext intermedio a 64 bits es
+                # artefacto del ancho de registro AArch64; Ghidra
+                # imprime el cast unico (`(int)(short)param_1[2]`
+                # en loadfields PE), no `(uint)(longlong)(short)`.
+                import copy as _copy
+
+                collapsed = _copy.copy(operand)
+                collapsed.bits = ext_bits
+                _signed_ctype = self.resolver.integer(ext_bits, True)
+                if self.undefined_loads:
+                    _pe_llp64 = (
+                        getattr(self.resolver.database, "format", "") == "PE"
+                    )
+                    _name64 = (
+                        "longlong"
+                        if self.bits == 32 or _pe_llp64
+                        else "long"
+                    )
+                    _arm_name = {(32, True): "int", (64, True): _name64}.get(
+                        (ext_bits, True)
+                    )
+                    if _arm_name is not None:
+                        _signed_ctype = self.resolver.from_spec(_arm_name)
+                collapsed.ctype = _signed_ctype
+                collapsed.op = op
+                return collapsed
+            if (
                 kind == "zext"
                 and operand is not None
                 and operand.kind == "zext"
