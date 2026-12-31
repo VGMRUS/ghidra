@@ -3689,3 +3689,13 @@ debe estar presente y la tabla debe casar una comparacion directa.
 `_flag_tower_expr` con sustitucion en `_phi_run_expr`.
 Censo: ARM32 53/68, Thumb 49/68, PE 35/47, LE 47/47, BE 40/47,
 O0 47/47; pytest 680/23/288 sin cambios.
+
+## Inc.178 (`arm_print.py`): fsel EXACTO ARM32+Thumb (+2)
+
+La torre FPSCR tambien pliega como condicion de CBRANCH
+(`_flag_tower_cond` factorizado; `_cbranch_condition` lo consulta
+con soporte de complemento via `_negate_condition`), y el phi
+selectivo de `param_3` coalesce: `_phi_param_coalescible` cuenta
+los bytes de entrada del mismo slot de 4 bytes como una raiz.
+Censo: ARM32 54/68, Thumb 50/68, PE 35/47, LE 47/47, BE 40/47,
+O0 47/47; pytest 680/23/288 sin cambios.

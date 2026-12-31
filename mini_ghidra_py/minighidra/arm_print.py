@@ -141,6 +141,17 @@ _FLAG_BYTE_OPS = {
     "INT_SGREATEREQUAL",
 }
 
+# Candidatas del pliegue de la torre FPSCR (tabla sobre los estados
+# a<b, a==b, a>b, NaN); ver `_flag_tower_plan`.
+_FLAG_TOWER_CANDIDATES = (
+    ("lt", False, (1, 0, 0, 0)),
+    ("lt", True, (0, 0, 1, 0)),
+    ("eq", False, (0, 1, 0, 0)),
+    ("le", False, (1, 1, 0, 0)),
+    ("le", True, (0, 1, 1, 0)),
+    ("ne", False, (1, 0, 1, 1)),
+)
+
 # Pure p-code opcodes: no side effects, so their outputs can die with their
 # last use (Ghidra's dead-code elimination) or be propagated into expression
 # trees (Ghidra's ActionMarkImplied).  ``LOAD`` joins for the DCE pass only.
@@ -4706,9 +4717,23 @@ class ArmArtifactsBuilder:
             )
 
         roots = {r for r in roots if not _is_zero_root(r)}
-        if len(roots) != 1:
+
+        def _slot_key(_r):
+            _v = ssa.value(_r)
+            if (
+                _v is not None
+                and _v.kind in {"input", "memory_input"}
+                and _v.storage is not None
+                and _v.storage.space == "register"
+            ):
+                # Bytes de entrada del mismo slot de parametro de
+                # 4 bytes: una sola raiz logica (fsel: param_3 son
+                # cuatro inputs de 8 bits en s2).
+                return ("reg", _v.storage.offset // 4)
+            return ("vid", _r)
+
+        if len({_slot_key(_r) for _r in roots}) != 1:
             return False
-        param_root = next(iter(roots))
         if ssa.block_by_id.get(guard_block_id) is None:
             return False
         group_bytes = set(group["bytes"])
@@ -4721,7 +4746,7 @@ class ArmArtifactsBuilder:
         # (`param_2 <= param_1`) pasaba inadvertido porque
         # `machine_block_start` es el mismo en toda la funcion.
         sources: set[int] = set()
-        stack = [param_root]
+        stack = list(roots)
         seen_back: set[int] = set()
         while stack:
             vid = stack.pop()
@@ -5749,6 +5774,38 @@ class ArmArtifactsBuilder:
             return None
         taken_val = consts[_idx[cbranch_block if taken_id == join_id else taken_id]]
         fall_val = consts[_idx[cbranch_block if fall_id == join_id else fall_id]]
+        _res = self._flag_tower_cond(cond_vid)
+        if _res is None:
+            return None
+        _cond_truth, less_op = _res
+        _truth = tuple(
+            taken_val if _c else fall_val for _c in _cond_truth
+        )
+        for _cmp, _swapped, _vec in _FLAG_TOWER_CANDIDATES:
+            if _truth == _vec:
+                return (_cmp, less_op, _swapped, False)
+        for _cmp, _swapped, _vec in _FLAG_TOWER_CANDIDATES:
+            if _truth == tuple(1 - _v for _v in _vec):
+                # Complemento exacto: se emite negado via
+                # get_booleanflip (difiere solo en NaN, que Ghidra
+                # ignora en comparaciones: RuleIgnoreNan).
+                return (_cmp, less_op, _swapped, True)
+        return None
+
+    def _flag_tower_cond(self, cond_vid):
+        """Tabla de verdad (a<b, a==b, a>b, NaN) de una condicion
+        sobre la torre de flags FPSCR, o None si el cono no se
+        deriva por completo del snapshot ensamblado.  Devuelve
+        (truth, less_op): la comparacion FLOAT_LESS que define
+        los operandos (a, b) de los estados."""
+        _FLOAT_OPS = {
+            "FLOAT_LESS", "FLOAT_EQUAL", "FLOAT_LESSEQUAL", "FLOAT_NAN",
+            "FLOAT_GREATER", "FLOAT_GREATEREQUAL", "FLOAT_NOTEQUAL",
+        }
+
+        class _FlagAbort(Exception):
+            pass
+
         # Fase 1: raiz F del snapshot ensamblado (operandos de los RIGHT).
         F_roots = set()
         seen = set()
@@ -6048,31 +6105,48 @@ class ArmArtifactsBuilder:
         try:
             for _st in range(4):
                 _c = _eval_value(cond_vid, _st, {}) != 0
-                truth.append(1 if (taken_val if _c else fall_val) else 0)
+                truth.append(1 if _c else 0)
         except _FlagAbort:
             return None
-        _truth = tuple(truth)
-        for _cmp, _swapped, _vec in (
-            ("lt", False, (1, 0, 0, 0)),
-            ("lt", True, (0, 0, 1, 0)),
-            ("eq", False, (0, 1, 0, 0)),
-            ("le", False, (1, 1, 0, 0)),
-            ("le", True, (0, 1, 1, 0)),
-            ("ne", False, (1, 0, 1, 1)),
-        ):
-            if _truth == _vec:
-                return (_cmp, less_op, _swapped)
-        return None
+        return tuple(truth), less_op
+
+    def _flag_tower_cond_fold(self, cond_vid):
+        """Plan (cmp, less_op, swapped) si la condicion de un
+        CBRANCH casa exactamente una comparacion float directa
+        sobre la torre FPSCR (misma tabla que `_flag_tower_plan`)."""
+        _cache = getattr(self, "_flag_tower_cond_cache", None)
+        if _cache is None:
+            _cache = self._flag_tower_cond_cache = {}
+        if cond_vid in _cache:
+            return _cache[cond_vid]
+        _plan = None
+        _res = self._flag_tower_cond(cond_vid)
+        if _res is not None:
+            _truth, _less_op = _res
+            for _cmp, _swapped, _vec in _FLAG_TOWER_CANDIDATES:
+                if _truth == _vec:
+                    _plan = (_cmp, _less_op, _swapped, False)
+                    break
+            if _plan is None:
+                for _cmp, _swapped, _vec in _FLAG_TOWER_CANDIDATES:
+                    if _truth == tuple(1 - _v for _v in _vec):
+                        _plan = (_cmp, _less_op, _swapped, True)
+                        break
+        _cache[cond_vid] = _plan
+        return _plan
 
     def _flag_tower_expr(self, plan) -> _Expr:
-        cmp_op, less_op, swapped = plan
+        cmp_op, less_op, swapped, negate = plan
         _left = less_op.inputs[1] if swapped else less_op.inputs[0]
         _right = less_op.inputs[0] if swapped else less_op.inputs[1]
-        return _fp_compare(
+        _expr = _fp_compare(
             cmp_op,
             self._operand_expr(_left, _left.size_bits or 0),
             self._operand_expr(_right, _right.size_bits or 0),
         )
+        if negate:
+            _expr = _negate_condition(_expr)
+        return _expr
 
     def _phi_run_expr(self, ids) -> _Expr | None:
         """Reassembly of one whole phi-group's bytes is the group variable."""
@@ -13661,6 +13735,19 @@ class ArmArtifactsBuilder:
         _prev_expand = getattr(self, "_cond_expand", False)
         self._cond_expand = True
         try:
+            if not (self._cbranch_negated or {}).get(
+                (operation.block_id, operation.sequence)
+            ) and len(operation.inputs or ()) > 1:
+                # Torre de flags FPSCR: la condicion es una
+                # comparacion float directa por tabla de verdad
+                # (fsel: `param_1 < param_2`, no el snapshot inline).
+                _cond_ids = operation.inputs[1].values or ()
+                if len(_cond_ids) == 1:
+                    _ftp = self._flag_tower_cond_fold(_cond_ids[0])
+                    if _ftp is not None:
+                        return self._collapse_bool(
+                            self._flag_tower_expr(_ftp)
+                        )
             condensed = self._condition_by_cbranch.get(
                 (operation.block_id, operation.sequence)
             )
