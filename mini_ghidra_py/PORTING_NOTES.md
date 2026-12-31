@@ -3603,3 +3603,16 @@ Inc.171 (2026-12-31): PE loadfields exacto (PE 35/47 sig 47/47); ARM32/Thumb/LE/
   `lshr(X,31)` a `mul(ashr(X,31),-1)`; `_magic_div7_operand` acepta ambas
   formas. Censo: Thumb 44/68, ARM32 48/68, PE 35/47, LE 47/47, BE 40/47,
   O0 47/47; pytest 680/23/288 sin cambios.
+- Leconnes de la hora (descartados, no reintentar sin maquinaria nueva):
+  `__aeabi_dcmpgt`/`__aeabi_fcmpgt`/`fsel` = torre de flags FPSCR completa
+  (FLOAT_LESS desde `vcmp; vmrs`); el `return phi(0, 1);` de MINI sale de
+  colapsar el diamante, y el mecanismo C++ de Ghidra no esta en condexe ni
+  en printc (sin handler MULTIEQUAL) — es el flag-cover, familia dura.
+  Thumb `__clzsi2` queda a una linea: MINI `0xffffffff < (int)param_1`
+  (fiel al `cmp.w #-1; bgt`), Ghidra `param_1 < 0x80000000` (representante
+  unsigned del byte NZCV via `Cover::intersect`, cover.cc:269). PE
+  `nested_if` = solo numeracion/signo (Ghidra numera el var definido
+  segundo como iVar1 en arm64_win; LE normal) — orden global, riesgoso.
+  `d2f` ARM32/Thumb = artefacto de prototipo del corpus (doble en d0,
+  params undefined4 en r0:r1 -> Ghidra CONCAT44). `i2f` = userop
+  `VectorSignedToFloat` + torre SUB84 de MINI.
