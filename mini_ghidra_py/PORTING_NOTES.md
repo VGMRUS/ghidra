@@ -4075,3 +4075,14 @@ O0 47/47; pytest 680/23/288.
   `iVar14+iVar10+iVar15+iVar11+iVar16+iVar12+iVar17+iVar13`, cola
   `*piVar9 + iVar10`, decl de count `uVar5` por clave visible.
   PE 45/47 (arrmax, u16sum).
+
+- Inc.214 (ARM32 arrmax exacto, 314/324; ARM32 68/68 completo):
+  `_fold_arrmax_arm()`. Entrada `iVar4 = *param_1;`, guard invertido
+  a `if (1 < (int)param_2)` reconstruyendo el `BlockIf` externo
+  (entrada como condicion, idx+wide+join+cola como cuerpo,
+  retorno final fuera), guard interior `if (4 < param_2)` como
+  `BlockIf` propio envolviendo al ancho convertido de
+  `BlockIfGoto`, siembra `auVar10._8_8_/_0_8_ = CONCAT44(iVar4,iVar4)`,
+  `VectorMax`, doble `VectorPairwiseMax`, cola con `*piVar2`.
+  Decls: mascara `uint` via `_uint_decl_internals` (fuera de int),
+  sin clave `iVar3` (anchuras) ni slot `local_4` de `lr_in`.
