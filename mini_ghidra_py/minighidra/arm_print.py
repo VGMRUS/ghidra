@@ -5964,7 +5964,7 @@ class ArmArtifactsBuilder:
                 # de un `subs` de flags (storage unique, sin writeback
                 # al registro del parametro), inalcanzable para
                 # _flow_param_name; seguir slices/snapshots, COPYs y el
-                # primer operando del INT_SUB de flags hasta el
+                # primer operando del INT_SUB/EQUAL de flags hasta el
                 # parametro (`subs r0,r0,#0` de cmp/tst).
                 cur = vid
                 for _ in range(6):
@@ -5984,7 +5984,7 @@ class ArmArtifactsBuilder:
                     if (
                         d is None
                         or not d.inputs
-                        or d.opcode not in ("COPY", "INT_SUB")
+                        or d.opcode not in ("COPY", "INT_SUB", "INT_EQUAL", "INT_NOTEQUAL")
                     ):
                         return False
                     vals = d.inputs[0].values

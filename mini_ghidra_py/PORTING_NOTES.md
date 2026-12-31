@@ -3485,10 +3485,17 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   if (param_1 != 0) { uVar1 = uVar2; } if (bVar3) { uVar1 = 0; }`)
   en vez del if/else limpio con la carga inline. Censo y tests
   identicos a inc.166.
+- inc.168 (sin cambio de censo): el seguidor del veto tambien
+  desciende por el primer operando de INT_EQUAL/INT_NOTEQUAL (el
+  byte de flags Thumb es COPY de otro EQUAL: la torre compara el
+  resultado de un EQUAL contra 0); early_ret Thumb ya nombra temp
+  como LIVE. Bloqueo unico restante del retorno predicado: el
+  structurador emite dos diamantes con temp de flags y no inlinea
+  la carga del entrante, en vez del if/else de LIVE.
 - Causas raiz pinneadas (sin arreglo aun): (a) mis-fold de retorno
   predicado en early_ret ARM32, __ctzsi2 Thumb y strchr2 Thumb:
   `bVarX = cond; VAR = 0; if (VAR != 0) {...} if (bVarX) { VAR = 0; }`
-  en vez del if/return limpio; desde inc.167 el veto ya no coalesce
+  en vez del if/return limpio; desde inc.167/168 el veto ya no coalesce
   el phi con el parametro en ARM32/Thumb (temp como LIVE), pero el
   structurador no colapsa los dos diamantes anidados ni inlinea la
   carga del entrante; en PE si coalesce y ya es exacto.  (b) torre de flags
