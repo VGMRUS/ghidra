@@ -3498,7 +3498,21 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   en vez del if/return limpio; desde inc.167/168 el veto ya no coalesce
   el phi con el parametro en ARM32/Thumb (temp como LIVE), pero el
   structurador no colapsa los dos diamantes anidados ni inlinea la
-  carga del entrante; en PE si coalesce y ya es exacto.  (b) torre de flags
+  carga del entrante; en PE si coalesce y ya es exacto. Resto del mis-fold (probes 90-105): el bVar temporal sale de
+  _materialize_multiuse_compares (arm_print def 18054), que
+  materializa compares con >=2 CBRANCH consumidores; desactivarlo
+  inlinea la condicion en early_ret pero cuesta signum ARM32+Thumb
+  (censo 47/42, revertido). Caminos a CBRANCH (probe105): signum va
+  por COPY/INT_EQUAL/BOOL_AND y COPY/INT_NOTEQUAL (movcc) y LIVE si
+  materializa bVar1; early_ret va solo por COPY/BOOL_NEGATE (guard)
+  y LIVE inlinea. Gate fino pendiente: materializar solo si algun
+  camino pasa por un op combinador (BOOL_AND/OR, INT_EQUAL/
+  INT_NOTEQUAL), no si todos son cadenas puras COPY/BOOL_NEGATE.
+  Ademas _diamond_phi_lines (def 4778, caller 16042) no inlinea la
+  carga del entrante (`uVar1 = uVar2` vs `*param_2`; LOAD de blk4,
+  partes 89-92) ni fusiona los dos diamantes anidados en el
+  if/else de LIVE; strchr2 Thumb comparte familia (bVar4 mas
+  diamante `if (bVar4) { param_1 = 0; }`).  (b) torre de flags
   NZCV sin colapsar a compare semantico: fib ARM32/Thumb
   (`cVar6 && (byte)(byte)(iVar3 != 1)` vs `1 < uVar2`),
   __clzsi2/__clzdi2 (condicion + sig uint) y __ctzdi2
