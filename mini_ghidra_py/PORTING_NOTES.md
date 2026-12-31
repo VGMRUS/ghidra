@@ -3537,8 +3537,16 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   3961: un INT_SLESS/SLESSEQUAL sobre derivados via SUB/COPY en la
   torre anula la evidencia uint del latch; en fib el SLESS es
   directo sobre el parametro y vale int, en __clzsi2 solo sobre
-  derivados de la resta: discriminador candidato para la proxima
-  sesion, con absdiff ARM32 como control de regresion) y __ctzdi2
+  derivados de la resta. Probes 110-112: los hits firmados de
+  __clzsi2/__clzdi2/fib/absdiff van todos por trails INT_SUB; el
+  SUB de los clz es de flags (param-const) y el de absdiff var-var,
+  y fib conserva via INT_ADD. Ignorar en la precedencia los SLESS
+  sobre derivados de SUB-con-constante fue neutro (sig de los clz
+  sin cambiar; censo y tests identicos) y se revirtio: el bloqueo
+  esta en otro punto de la decision de tipo del parametro (la
+  evidencia uint del latch via phi de bucle no alcanza, o manda
+  _load_rooted_signed_compare). Trazar _value_is_unsigned sobre
+  param_1 de __clzsi2 la proxima sesion) y __ctzdi2
   (`(uint)(byte)(byte)(param_2 & 1) << 0x1f` + estructura
   if+do-while vs while).  (c) BE solo se mueve con NEON
   (arrmax/arrsum/dotp/fsum/u16sum/memcpy_fwd/memset_fwd).
