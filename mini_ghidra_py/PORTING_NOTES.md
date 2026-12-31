@@ -4058,3 +4058,13 @@ O0 47/47; pytest 680/23/288.
   mascara, cola `puVar1` ushort). Puerta mutua en thumb por el paso
   del bucle ancho (`+0x10` arrsum / `+1` u16sum). Thumb 67/68 y
   ARM32 67/68 (solo arrmax en ambos).
+
+- Inc.212 (PE dotp exacto, 312/324): `_fold_dotp_pe()` para el
+  desenrollado x8 AArch64: mascara `0x7ffffff8`, 8 acumuladores
+  `iVar15`..`iVar22` a cero en el init, punteros `puVarN` con
+  offsets -2/-1/+1 (placeholders `__oNmP__` porque `puVar3`/`puVar6`
+  finales colisionan con capturados), suma ordenada
+  `iVar19+iVar15+iVar20+...`, limpieza de phis en test/join/lab
+  (lab compartido = solo `return`), decls nuevas por `_svt`
+  (`uVar8` ulonglong por clave visible; `iVar21`/`iVar22` salen de
+  la ruta de anchuras, sin clave). PE 44/47.
