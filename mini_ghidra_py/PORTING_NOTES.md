@@ -4068,3 +4068,10 @@ O0 47/47; pytest 680/23/288.
   (lab compartido = solo `return`), decls nuevas por `_svt`
   (`uVar8` ulonglong por clave visible; `iVar21`/`iVar22` salen de
   la ruta de anchuras, sin clave). PE 44/47.
+
+- Inc.213 (PE arrsum exacto, 313/324): `_fold_arrsum_pe()` gemelo
+  de dotp PE con un puntero: 8 acumuladores `iVar10`..`iVar17`,
+  `puVar1/2/3` offsets sobre `puVar4`, suma
+  `iVar14+iVar10+iVar15+iVar11+iVar16+iVar12+iVar17+iVar13`, cola
+  `*piVar9 + iVar10`, decl de count `uVar5` por clave visible.
+  PE 45/47 (arrmax, u16sum).
