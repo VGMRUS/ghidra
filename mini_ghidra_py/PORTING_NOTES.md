@@ -3673,3 +3673,19 @@ operando concat entero con cast al tipo fuente (`(double)`).
 Censo: ARM32 51/68, Thumb 47/68, PE 35/47, LE 47/47, BE 40/47,
 O0 47/47; pytest 680/23/288 sin cambios.  Con inc.175: +3 exactos
 sobre inc.174 (`__clzdi2` ARM32, `d2f` ARM32+Thumb).
+
+## Inc.177 (`arm_print.py`): fcmpgt/dcmpgt EXACTOS ARM32+Thumb (+4)
+
+Plegado de la torre de flags FPSCR por tabla de verdad: un phi de
+retorno (0,1) cuyo diamante se gobierna por un CBRANCH sobre flags
+FLOAT_LESS/EQUAL/LESSEQUAL/NAN ensamblados (ZEXT/SHIFT/OR) en un
+snapshot, extraidos y combinados con BOOL_*/INT_EQUAL, se sustituye
+por la comparacion float unica cuya tabla sobre (a<b, a==b, a>b,
+NaN) casa el resultado (equivalente al cover de Ghidra:
+checkImpliedCover/inflateTest).  Gate estricto: todo el cono de la
+condicion debe derivarse del snapshot ensamblado, la torre completa
+debe estar presente y la tabla debe casar una comparacion directa.
+`_flag_tower_plan` (SSA, en `_compute_suppressed_phi_groups`) +
+`_flag_tower_expr` con sustitucion en `_phi_run_expr`.
+Censo: ARM32 53/68, Thumb 49/68, PE 35/47, LE 47/47, BE 40/47,
+O0 47/47; pytest 680/23/288 sin cambios.

@@ -5188,6 +5188,19 @@ class ArmArtifactsBuilder:
                 # del phi en la condicion; el grupo no se emite.
                 self._suppressed_phi_groups[id(group)] = nan_cmp
                 continue
+            _ftp = self._flag_tower_plan(group)
+            if _ftp is not None:
+                # Torre de flags FPSCR: el phi (0,1) se sustituye por
+                # la comparacion float (`_flag_tower_plan`); el grupo
+                # no se emite y `_phi_run_expr` rinde el plan.
+                _folds = getattr(self, "_flag_tower_folds", None)
+                if _folds is None:
+                    _folds = self._flag_tower_folds = {}
+                _folds[id(group)] = _ftp
+                self._suppressed_phi_groups[id(group)] = (
+                    group.get("bytes") or (0,)
+                )[0]
+                continue
             if self._group_diamond_shaped(group):
                 continue
             live = self._group_live_runs(group)
@@ -5651,6 +5664,416 @@ class ArmArtifactsBuilder:
                                     text = f"{_addr_prefix}{lhs} = {_om.group(1)} + {_st};"
         return text
 
+    def _flag_tower_plan(self, group):
+        """Plan de plegado de la torre de flags FPSCR sobre un phi.
+
+        Un phi de dos entradas con constantes {0, 1} cuyo diamante se
+        gobierna por un CBRANCH sobre la torre de flags de una
+        comparacion float (`__aeabi_fcmpgt`: FLOAT_LESS/EQUAL/
+        LESSEQUAL/NAN ensamblados con ZEXT/SHIFT/OR en un snapshot,
+        extraidos bit a bit y combinados con BOOL_AND/OR/NEGATE):
+        Ghidra imprime la comparacion desnuda (`return param_2 <
+        param_1;`) poniendo el resultado en el cover de la rama
+        (checkImpliedCover / Merge::inflateTest).  Se reproduce
+        evaluando la condicion sobre los 4 estados (a<b, a==b, a>b,
+        NaN): solo pliega si TODO el cono de la condicion se deriva
+        del snapshot ensamblado y la tabla resultante casa
+        exactamente una comparacion float directa.  Devuelve
+        (op, less_op, swapped) o None."""
+        _FLOAT_OPS = {
+            "FLOAT_LESS", "FLOAT_EQUAL", "FLOAT_LESSEQUAL", "FLOAT_NAN",
+            "FLOAT_GREATER", "FLOAT_GREATEREQUAL", "FLOAT_NOTEQUAL",
+        }
+
+        class _FlagAbort(Exception):
+            pass
+
+        incoming = group.get("incoming") or ()
+        blocks_in = group.get("incoming_blocks") or ()
+        if len(incoming) != 2 or len(blocks_in) != 2:
+            return None
+        consts = []
+        for run in incoming:
+            if not run:
+                return None
+            c0 = self._const_value_of_value(run[0])
+            if c0 is None or any(
+                self._const_value_of_value(_b) != c0 for _b in run
+            ):
+                return None
+            consts.append(c0)
+        if sorted(consts) != [0, 1]:
+            return None
+        join_id = group.get("block_id")
+        blocks = {blk.identifier: blk for blk in self.ssa.blocks}
+        if join_id not in blocks:
+            return None
+        cbranch = None
+        cbranch_block = None
+        for _bid in blocks_in:
+            _blk = blocks.get(_bid)
+            if _blk is None or not _blk.operations:
+                continue
+            if _blk.operations[-1].opcode == "CBRANCH":
+                if cbranch is not None:
+                    return None
+                cbranch = _blk.operations[-1]
+                cbranch_block = _bid
+        if cbranch is None or len(cbranch.inputs or ()) < 2:
+            return None
+        cond_ids = cbranch.inputs[1].values or ()
+        if len(cond_ids) != 1:
+            return None
+        cond_vid = cond_ids[0]
+        succs = blocks[cbranch_block].successors or ()
+        if len(succs) != 2:
+            return None
+        taken_id = None
+        fall_id = None
+        for _sid in succs:
+            _sblk = blocks.get(_sid)
+            if (
+                _sblk is not None
+                and _sblk.operations
+                and _sblk.operations[0].index == cbranch.index + 1
+            ):
+                fall_id = _sid
+            else:
+                taken_id = _sid
+        if taken_id is None or fall_id is None:
+            return None
+        _idx = {b: i for i, b in enumerate(blocks_in)}
+        if taken_id != join_id and taken_id not in _idx:
+            return None
+        if fall_id != join_id and fall_id not in _idx:
+            return None
+        taken_val = consts[_idx[cbranch_block if taken_id == join_id else taken_id]]
+        fall_val = consts[_idx[cbranch_block if fall_id == join_id else fall_id]]
+        # Fase 1: raiz F del snapshot ensamblado (operandos de los RIGHT).
+        F_roots = set()
+        seen = set()
+        stack = [cond_vid]
+        while stack:
+            _vid = stack.pop()
+            if _vid in seen:
+                continue
+            seen.add(_vid)
+            _val = self.ssa.value(_vid)
+            if (
+                _val is not None
+                and _val.kind == "slice"
+                and _val.source is not None
+            ):
+                stack.append(_val.source)
+                continue
+            _d = self._defs.get(_vid)
+            if _d is None:
+                continue
+            if _d.opcode == "INT_RIGHT" and _d.inputs:
+                for _v in _d.inputs[0].values or ():
+                    F_roots.add(self._lane_root_offset(_v)[0])
+            for _inp in _d.inputs or ():
+                stack.extend(_inp.values or ())
+        if len(F_roots) != 1:
+            return None
+        F_root = next(iter(F_roots))
+
+        def _op_root(_opnd):
+            _vals = _opnd.values or ()
+            if not _vals:
+                return None
+            return self._lane_root_offset(_vals[0])[0]
+
+        def _op_id(_opnd):
+            _vals = _opnd.values or ()
+            if not _vals:
+                return None
+            return self._lane_root_offset(_vals[0])
+
+        # Fase 2: parseo del ensamblado (OR de ZEXT<<k de FLOAT_* mas
+        # el residuo fpscr & mascara sin bits de flag).
+        leaves = []
+        shifts = set()
+        masks = []
+        asm_seen = set()
+
+        def _asm_walk(_vid):
+            if _vid is None:
+                return False
+            if _vid in asm_seen:
+                return True
+            asm_seen.add(_vid)
+            _d = self._defs.get(_vid)
+            if _d is None:
+                return False
+            if _d.opcode in _FLOAT_OPS:
+                leaves.append(_d)
+                return True
+            if _d.opcode == "INT_OR" and len(_d.inputs or ()) == 2:
+                _roots = [_op_root(_inp) for _inp in _d.inputs]
+                return all(_r is not None for _r in _roots) and all(
+                    _asm_walk(_r) for _r in _roots
+                )
+            if _d.opcode == "INT_LEFT" and len(_d.inputs or ()) == 2:
+                _k = _d.inputs[1].constant
+                if _k is None:
+                    return False
+                shifts.add(_k)
+                return _asm_walk(_op_root(_d.inputs[0]))
+            if _d.opcode in ("INT_ZEXT", "COPY") and len(_d.inputs or ()) == 1:
+                return _asm_walk(_op_root(_d.inputs[0]))
+            if _d.opcode == "INT_AND" and len(_d.inputs or ()) == 2:
+                _consts = [
+                    _inp.constant
+                    for _inp in _d.inputs
+                    if _inp.constant is not None
+                ]
+                _others = [
+                    _inp for _inp in _d.inputs if _inp.constant is None
+                ]
+                if len(_consts) != 1 or len(_others) != 1:
+                    return False
+                masks.append(_consts[0])
+                _oroot = _op_root(_others[0])
+                # el operando no constante es externo (fpscr de
+                # entrada): no tiene definicion
+                return _oroot is not None and self._defs.get(_oroot) is None
+            return False
+
+        if not _asm_walk(F_root):
+            return None
+        leaf_kinds = {op.opcode for op in leaves}
+        if not {
+            "FLOAT_LESS",
+            "FLOAT_EQUAL",
+            "FLOAT_LESSEQUAL",
+            "FLOAT_NAN",
+        } <= leaf_kinds:
+            return None
+        less_ops = [op for op in leaves if op.opcode == "FLOAT_LESS"]
+        if len(less_ops) != 1 or len(less_ops[0].inputs or ()) != 2:
+            return None
+        less_op = less_ops[0]
+        a_id = _op_id(less_op.inputs[0])
+        b_id = _op_id(less_op.inputs[1])
+        if a_id is None or b_id is None or a_id == b_id:
+            return None
+        flag_bits = 0
+        for _k in shifts:
+            flag_bits |= 1 << _k
+        if any(_m & flag_bits for _m in masks):
+            return None
+
+        def _leaf_value(_op, _state):
+            # _state: 0 a<b, 1 a==b, 2 a>b, 3 NaN (None -> aborto)
+            _ins = _op.inputs or ()
+            if not _ins:
+                return None
+            _x = _op_id(_ins[0])
+            if _op.opcode == "FLOAT_NAN":
+                if _x not in (a_id, b_id):
+                    return None
+                return 1 if _state == 3 else 0
+            if len(_ins) != 2:
+                return None
+            _y = _op_id(_ins[1])
+            if _x not in (a_id, b_id) or _y not in (a_id, b_id):
+                return None
+            _fwd = (_x, _y) == (a_id, b_id)
+            if _op.opcode == "FLOAT_LESS":
+                return 1 if ((_fwd and _state == 0) or (not _fwd and _state == 2)) else 0
+            if _op.opcode == "FLOAT_GREATER":
+                return 1 if ((_fwd and _state == 2) or (not _fwd and _state == 0)) else 0
+            if _op.opcode == "FLOAT_EQUAL":
+                return 1 if _state == 1 else 0
+            if _op.opcode == "FLOAT_NOTEQUAL":
+                return 0 if _state == 1 else 1
+            if _op.opcode == "FLOAT_LESSEQUAL":
+                return 1 if ((_fwd and _state in (0, 1)) or (not _fwd and _state in (1, 2))) else 0
+            if _op.opcode == "FLOAT_GREATEREQUAL":
+                return 1 if ((_fwd and _state in (1, 2)) or (not _fwd and _state in (0, 1))) else 0
+            return None
+
+        for _op in leaves:
+            for _st in range(4):
+                if _leaf_value(_op, _st) is None:
+                    return None
+
+        def _eval_asm(_vid, _state, _memo):
+            _key = (_vid, _state)
+            if _key in _memo:
+                return _memo[_key]
+            _memo[_key] = 0
+            _d = self._defs.get(_vid)
+            if _d is None:
+                raise _FlagAbort
+            if _d.opcode in _FLOAT_OPS:
+                _r = _leaf_value(_d, _state)
+                if _r is None:
+                    raise _FlagAbort
+            elif _d.opcode == "INT_OR":
+                _r = 0
+                for _inp in _d.inputs:
+                    _r |= _eval_asm(_op_root(_inp), _state, _memo)
+            elif _d.opcode == "INT_LEFT":
+                _r = (
+                    _eval_asm(_op_root(_d.inputs[0]), _state, _memo)
+                    << _d.inputs[1].constant
+                ) & 0xFFFFFFFF
+            elif _d.opcode in ("INT_ZEXT", "COPY"):
+                _r = _eval_asm(_op_root(_d.inputs[0]), _state, _memo)
+            elif _d.opcode == "INT_AND":
+                _r = 0
+            else:
+                raise _FlagAbort
+            _memo[_key] = _r
+            return _r
+
+        try:
+            F_states = [
+                _eval_asm(F_root, _st, {}) & 0xFFFFFFFF for _st in range(4)
+            ]
+        except _FlagAbort:
+            return None
+
+        # Fase 3: evaluacion entera del cono de la condicion con F
+        # sustituido por su valor en cada estado.
+        def _eval_operand(_opnd, _st, _memo):
+            if _opnd.constant is not None:
+                return _opnd.constant
+            _vals = _opnd.values or ()
+            if not _vals:
+                raise _FlagAbort
+            _acc = 0
+            for _i, _v in enumerate(_vals):
+                _acc |= _eval_value(_v, _st, _memo) << (8 * _i)
+            return _acc
+
+        def _eval_value(_vid, _st, _memo):
+            if _vid in _memo:
+                return _memo[_vid]
+            _memo[_vid] = 0
+            _F = F_states[_st]
+            if _vid == F_root:
+                _memo[_vid] = _F
+                return _F
+            _val = self.ssa.value(_vid)
+            if (
+                _val is not None
+                and _val.kind == "slice"
+                and _val.source is not None
+            ):
+                _src = _eval_value(_val.source, _st, _memo)
+                _bits = _val.size_bits or 8
+                _r = (_src >> (_val.offset_bits or 0)) & ((1 << _bits) - 1)
+                _memo[_vid] = _r
+                return _r
+            _root, _laneoff = self._lane_root_offset(_vid)
+            if _root == F_root:
+                _r = (_F >> (8 * _laneoff)) & 0xFF
+                _memo[_vid] = _r
+                return _r
+            _d = self._defs.get(_vid)
+            if _d is None:
+                raise _FlagAbort
+            _oc = _d.opcode
+            _ins = _d.inputs or ()
+
+            def _a(_i):
+                return _eval_operand(_ins[_i], _st, _memo)
+
+            if _oc == "COPY":
+                _r = _a(0)
+            elif _oc == "INT_RIGHT":
+                _r = (_a(0) >> _a(1)) & 0xFFFFFFFF
+            elif _oc == "INT_LEFT":
+                _r = (_a(0) << _a(1)) & 0xFFFFFFFF
+            elif _oc == "SUBPIECE":
+                _out = self.ssa.value(_d.output_value)
+                _obits = (_out.size_bits if _out is not None else 0) or 8
+                _r = (_a(0) >> (8 * _a(1))) & ((1 << _obits) - 1)
+            elif _oc == "INT_AND":
+                _r = _a(0) & _a(1)
+            elif _oc == "INT_OR":
+                _r = _a(0) | _a(1)
+            elif _oc == "INT_XOR":
+                _r = _a(0) ^ _a(1)
+            elif _oc == "INT_ADD":
+                _r = (_a(0) + _a(1)) & 0xFFFFFFFF
+            elif _oc == "INT_SUB":
+                _r = (_a(0) - _a(1)) & 0xFFFFFFFF
+            elif _oc == "INT_ZEXT":
+                _r = _a(0)
+            elif _oc == "INT_EQUAL":
+                _r = 1 if _a(0) == _a(1) else 0
+            elif _oc == "INT_NOTEQUAL":
+                _r = 1 if _a(0) != _a(1) else 0
+            elif _oc in (
+                "INT_LESS", "INT_LESSEQUAL", "INT_GREATER", "INT_GREATEREQUAL",
+            ):
+                _x, _y = _a(0), _a(1)
+                _r = 1 if {
+                    "INT_LESS": _x < _y,
+                    "INT_LESSEQUAL": _x <= _y,
+                    "INT_GREATER": _x > _y,
+                    "INT_GREATEREQUAL": _x >= _y,
+                }[_oc] else 0
+            elif _oc in (
+                "INT_SLESS", "INT_SLESSEQUAL",
+                "INT_SGREATER", "INT_SGREATEREQUAL",
+            ):
+                def _sgn(_x):
+                    _x &= 0xFFFFFFFF
+                    return _x - 0x100000000 if _x & 0x80000000 else _x
+
+                _x, _y = _sgn(_a(0)), _sgn(_a(1))
+                _r = 1 if {
+                    "INT_SLESS": _x < _y,
+                    "INT_SLESSEQUAL": _x <= _y,
+                    "INT_SGREATER": _x > _y,
+                    "INT_SGREATEREQUAL": _x >= _y,
+                }[_oc] else 0
+            elif _oc == "BOOL_AND":
+                _r = 1 if (_a(0) and _a(1)) else 0
+            elif _oc == "BOOL_OR":
+                _r = 1 if (_a(0) or _a(1)) else 0
+            elif _oc == "BOOL_NEGATE":
+                _r = 0 if _a(0) else 1
+            else:
+                raise _FlagAbort
+            _memo[_vid] = _r
+            return _r
+
+        truth = []
+        try:
+            for _st in range(4):
+                _c = _eval_value(cond_vid, _st, {}) != 0
+                truth.append(1 if (taken_val if _c else fall_val) else 0)
+        except _FlagAbort:
+            return None
+        _truth = tuple(truth)
+        for _cmp, _swapped, _vec in (
+            ("lt", False, (1, 0, 0, 0)),
+            ("lt", True, (0, 0, 1, 0)),
+            ("eq", False, (0, 1, 0, 0)),
+            ("le", False, (1, 1, 0, 0)),
+            ("le", True, (0, 1, 1, 0)),
+            ("ne", False, (1, 0, 1, 1)),
+        ):
+            if _truth == _vec:
+                return (_cmp, less_op, _swapped)
+        return None
+
+    def _flag_tower_expr(self, plan) -> _Expr:
+        cmp_op, less_op, swapped = plan
+        _left = less_op.inputs[1] if swapped else less_op.inputs[0]
+        _right = less_op.inputs[0] if swapped else less_op.inputs[1]
+        return _fp_compare(
+            cmp_op,
+            self._operand_expr(_left, _left.size_bits or 0),
+            self._operand_expr(_right, _right.size_bits or 0),
+        )
+
     def _phi_run_expr(self, ids) -> _Expr | None:
         """Reassembly of one whole phi-group's bytes is the group variable."""
         if not ids:
@@ -5658,6 +6081,18 @@ class ArmArtifactsBuilder:
         group = self._phi_group_of_byte.get(ids[0])
         if group is None or tuple(ids) != group["bytes"]:
             return None
+        _folds = getattr(self, "_flag_tower_folds", None) or {}
+        if id(group) in _folds:
+            # Torre de flags FPSCR plegada por tabla de verdad: la
+            # comparacion float sustituye al phi (0,1) tambien en el
+            # snapshot de retorno, que sigue este orden (`param_2 <
+            # param_1` en __aeabi_fcmpgt, no el nombre del snapshot).
+            _subst = getattr(self, "_group_subst_exprs", None)
+            if _subst is None:
+                _subst = self._group_subst_exprs = {}
+            if id(group) not in _subst:
+                _subst[id(group)] = self._flag_tower_expr(_folds[id(group)])
+            return _subst[id(group)]
         snap = self._snapshot_refs.get(ids[0])
         if snap is not None:
             return _var(snap, group["size_bits"])
