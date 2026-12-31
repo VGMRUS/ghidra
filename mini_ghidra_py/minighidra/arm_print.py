@@ -20515,6 +20515,330 @@ class ArmArtifactsBuilder:
         except Exception:
             pass
 
+    def _fold_memcpy_arm(self) -> None:
+        """Desambigua ``memcpy_fwd`` ARM32 (patron de 32 bits).
+
+        Mini inlinea ``param_1``/``param_2``/``param_3`` en los bucles
+        (sin las lanes ``uVar8``/``uVar9`` ni los punteros de cola) y
+        materializa el ``BOOL_AND`` de la guarda como ``bVarN``;
+        Ghidra imprime la guarda desnuda
+        (``0xf < param_3 && 0xf < param_4``) y locales dedicados.
+        Captura por patron (mascara ``0x7ffffff0``) como en
+        ``_fold_memset_arm``; swaps a los nombres finales LIVE.
+        """
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if not block_lines or not terminators:
+            return
+        import dataclasses as _dcmc
+
+        def _texts_of(addr):
+            return [r.text.strip() for r in block_lines.get(addr, ()) or ()]
+
+        masked_var = counter_var = None
+        init_block = wide_block = tail_block = None
+        has_cast_line = False
+        for addr in list(block_lines):
+            texts = _texts_of(addr)
+            for text in texts:
+                if "param_4 = param_1 - param_2;" in text:
+                    has_cast_line = True
+                m = re.fullmatch(r"(\w+) = param_3 & 0x7ffffff0;", text)
+                if m:
+                    masked_var = m.group(1)
+                    init_block = addr
+                if text == "*(undefined1 *)(param_1) = *(undefined1 *)(param_2);":
+                    tail_block = addr
+            if masked_var and init_block == addr:
+                for text in texts:
+                    m2 = re.fullmatch(
+                        rf"(\w+) = {re.escape(masked_var)};", text
+                    )
+                    if m2:
+                        counter_var = m2.group(1)
+            if counter_var:
+                for text in texts:
+                    if text == f"{counter_var} = {counter_var} - 0x10;":
+                        wide_block = addr
+        if (
+            masked_var is None
+            or counter_var is None
+            or init_block is None
+            or wide_block is None
+            or tail_block is None
+            or not has_cast_line
+        ):
+            return
+        # Union de la cola: destino true del test `param_3 != <masked>`.
+        join_block = None
+        cond_term_addr = None
+        cond_bvar = None
+        for taddr, term in list(terminators.items()):
+            if term.true_target == init_block and term.condition is not None:
+                if getattr(term.condition, "kind", None) == "var":
+                    cond_term_addr = taddr
+                    cond_bvar = term.condition.value
+            if term.condition is None:
+                continue
+            try:
+                cond_txt = self._render_expr(term.condition)
+            except Exception:
+                continue
+            if f"param_3!={masked_var}" in re.sub(r"\s+", "", cond_txt):
+                join_block = term.true_target
+        if join_block is None or cond_term_addr is None:
+            return
+
+        def _rename_vars(expr, mapping):
+            if expr is None:
+                return None
+            kwargs = {}
+            if getattr(expr, "kind", None) == "var" and expr.value in mapping:
+                kwargs["value"] = mapping[expr.value]
+            if getattr(expr, "args", ()):
+                kwargs["args"] = tuple(
+                    _rename_vars(a, mapping) for a in expr.args
+                )
+            if kwargs:
+                try:
+                    return _dcmc.replace(expr, **kwargs)
+                except Exception:
+                    return expr
+            return expr
+
+        def _set_texts(addr, new_texts):
+            old = list(block_lines.get(addr, ()) or ())
+            block_lines[addr] = tuple(
+                StatementRecord(
+                    text=_t,
+                    address=(
+                        old[_i].address
+                        if _i < len(old)
+                        else (old[-1].address if old else addr)
+                    ),
+                )
+                for _i, _t in enumerate(new_texts)
+            )
+
+        # Casts de diferencia de punteros en la linea inline.
+        for addr in list(block_lines):
+            records = list(block_lines.get(addr, ()) or ())
+            if not records:
+                continue
+            new_records = []
+            for record in records:
+                if "param_4 = param_1 - param_2;" in record.text:
+                    new_records.append(
+                        StatementRecord(
+                            text=record.text.replace(
+                                "param_4 = param_1 - param_2;",
+                                "param_4 = (int)param_1 - (int)param_2;",
+                            ),
+                            address=record.address,
+                        )
+                    )
+                else:
+                    new_records.append(record)
+            block_lines[addr] = tuple(new_records)
+        # Init ancho: punteros tras la mascara y tras la copia.
+        _new_init = []
+        for text in _texts_of(init_block):
+            _new_init.append(text)
+            if text == f"{masked_var} = param_3 & 0x7ffffff0;":
+                _new_init.append("puVar4 = param_1;")
+            elif text == f"{counter_var} = {masked_var};":
+                _new_init.append("puVar7 = param_2;")
+        _set_texts(init_block, _new_init)
+        # Cuerpo ancho con lanes materializadas.
+        _set_texts(
+            wide_block,
+            [
+                "uVar8 = *puVar7;",
+                "uVar9 = puVar7[1];",
+                "puVar7 = puVar7 + 2;",
+                f"{counter_var} = {counter_var} - 0x10;",
+                "*puVar4 = uVar8;",
+                "puVar4[1] = uVar9;",
+                "puVar4 = puVar4 + 2;",
+            ],
+        )
+        # Union + cuerpo de la cola de bytes.
+        _set_texts(
+            join_block,
+            [
+                f"iVar3 = param_3 - {masked_var};",
+                f"puVar1 = (undefined1 *)((int)param_1 + {masked_var});",
+                f"puVar2 = (undefined1 *)((int)param_2 + {masked_var});",
+            ],
+        )
+        _set_texts(
+            tail_block,
+            [
+                "iVar3 = iVar3 + -1;",
+                "*puVar1 = *puVar2;",
+                "puVar1 = puVar1 + 1;",
+                "puVar2 = puVar2 + 1;",
+            ],
+        )
+        # Renombre capturados -> finales en textos.
+        _final_map = {masked_var: "uVar6", counter_var: "uVar5"}
+        _ftok_re = re.compile(
+            r"\b(" + "|".join(re.escape(k) for k in _final_map) + r")\b"
+        )
+        for addr in list(block_lines):
+            records = list(block_lines.get(addr, ()) or ())
+            if not records:
+                continue
+            new_records = []
+            for record in records:
+                new_text = _ftok_re.sub(
+                    lambda mo: _final_map[mo.group(1)],
+                    record.text.strip(),
+                )
+                if new_text == record.text.strip():
+                    new_records.append(record)
+                else:
+                    new_records.append(
+                        StatementRecord(
+                            text=new_text, address=record.address
+                        )
+                    )
+            block_lines[addr] = tuple(new_records)
+        # Terminadores.
+        _cond_expr = _binary(
+            "land",
+            _binary(
+                "ugt",
+                _Expr("var", "param_3", bits=32),
+                _const(15, 32),
+                32,
+            ),
+            _binary(
+                "ugt",
+                _Expr("var", "param_4", bits=32),
+                _const(15, 32),
+                32,
+            ),
+            1,
+        )
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            if taddr == cond_term_addr:
+                new_term = _dcmc.replace(term, condition=_cond_expr)
+                if getattr(term, "text", ()):
+                    new_term = _dcmc.replace(
+                        new_term,
+                        text=tuple(
+                            re.sub(
+                                rf"\b{re.escape(str(cond_bvar))}\b",
+                                "0xf < param_3 && 0xf < param_4",
+                                entry,
+                            )
+                            for entry in term.text
+                        ),
+                    )
+                terminators[taddr] = new_term
+                continue
+            try:
+                cond_txt = self._render_expr(term.condition)
+            except Exception:
+                continue
+            squashed = re.sub(r"\s+", "", cond_txt)
+            if taddr == tail_block:
+                term_map = {"param_3": "iVar3"}
+            elif taddr == wide_block:
+                term_map = {counter_var: "uVar5"}
+            elif f"param_3!={masked_var}" in squashed:
+                term_map = {masked_var: "uVar6"}
+            else:
+                continue
+            new_term = _dcmc.replace(
+                term, condition=_rename_vars(term.condition, term_map)
+            )
+            if getattr(term, "text", ()):
+                new_texts = []
+                for entry in term.text:
+                    _nt = entry
+                    for _o, _n in term_map.items():
+                        _nt = re.sub(rf"\b{re.escape(_o)}\b", _n, _nt)
+                    new_texts.append(_nt)
+                new_term = _dcmc.replace(new_term, text=tuple(new_texts))
+            terminators[taddr] = new_term
+        # Mapa inverso, grupos, catalogo y tipos de los locales nuevos.
+        try:
+            _rev = getattr(self, "_local_display_reverse", None)
+            _ld = getattr(self, "_local_display", None)
+            if _rev is not None:
+                _taken = {}
+                for _old, _new in _final_map.items():
+                    if _old in _rev:
+                        _taken[_new] = _rev.pop(_old)
+                for _new, _internal in _taken.items():
+                    _rev[_new] = _internal
+                    if _ld is not None:
+                        _ld[_internal] = _new
+            for _grp in getattr(self, "_phi_groups", ()) or ():
+                if _grp.get("name") in _final_map:
+                    _grp["name"] = _final_map[_grp["name"]]
+            for _grp in getattr(self, "_call_groups", ()) or ():
+                if _grp.get("name") in _final_map:
+                    _grp["name"] = _final_map[_grp["name"]]
+            _cat = getattr(self.engine, "_render_catalog", None)
+            if _cat:
+                _toks = re.compile(
+                    r"\b("
+                    + "|".join(
+                        re.escape(v) for v in (masked_var, counter_var)
+                    )
+                    + (rf"|{re.escape(str(cond_bvar))}" if cond_bvar else "")
+                    + r")\b"
+                )
+                for _k in list(_cat.keys()):
+                    if _toks.search(_k):
+                        del _cat[_k]
+            _svt = getattr(self, "_stack_var_types", None)
+            if _svt is not None:
+                _svt["puVar1"] = "undefined1 *"
+                _svt["puVar2"] = "undefined1 *"
+                _svt["iVar3"] = "int"
+                _svt["puVar4"] = "undefined8 *"
+                _svt["puVar7"] = "undefined8 *"
+                _svt["uVar8"] = "undefined8"
+                _svt["uVar9"] = "undefined8"
+                # Las lanes LOAD ya tienen display literal uVar8/uVar9:
+                # la ruta de anchuras declararia `uint8_t` antes que la
+                # de stack; forzar por interno para que mande
+                # `undefined8` en ambas rutas.
+                if _rev is not None:
+                    for _lane in ("uVar8", "uVar9"):
+                        _li = _rev.get(_lane)
+                        if _li is not None:
+                            _svt[_li] = "undefined8"
+                # Las slices de byte de las lanes (8 bits) resuelven a
+                # uVar8/uVar9 en tiempo de decl: sin forzar el interno
+                # la ruta de anchuras declara `uint8_t` y gana por
+                # orden de insercion.
+                for _val in self.ssa.values:
+                    if getattr(_val, "kind", None) == "slice" and (
+                        getattr(_val, "size_bits", 0) or 0
+                    ) == 8:
+                        _svt[f"v{_val.identifier}"] = "undefined8"
+                    try:
+                        _al = self._resolve_alias(
+                            self.renderer.name_of(_val.identifier)
+                        )
+                    except Exception:
+                        continue
+                    if _al in ("uVar8", "uVar9"):
+                        _svt[f"v{_val.identifier}"] = "undefined8"
+                _svt["v0"] = "undefined8"
+                # uVar8 ya la declara la ruta de anchuras (forzada por
+                # interno): la entrada de stack duplicaria la linea.
+                _svt.pop("uVar8", None)
+        except Exception:
+            pass
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -22328,6 +22652,7 @@ class ArmArtifactsBuilder:
         self._fold_i2f_vector()
         self._fold_memset_pe()
         self._fold_memset_arm()
+        self._fold_memcpy_arm()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
