@@ -4033,3 +4033,12 @@ O0 47/47; pytest 680/23/288.
   sin clave visible); `uVar8` se fuerza por su interno resuelto
   desde rev/ld (`undefined8`, sin clave visible duplicada).
   ARM32 66/68.
+
+- Inc.209 (Thumb arrsum exacto, 309/324): `_fold_arrsum_thumb()`
+  gemelo diamond de inc.208: mascara `uVar8` + copia `uVar3`
+  unificadas en `uVar7`, contador `uVar2` -> `uVar6`, lane `uVar5`
+  (grupo renombrado a `auVar9`), `auVar9 = (undefined1 [16])0x0;`
+  ANTES de la mascara, reduccion orden Thumb con placeholder
+  `__vadd8__` (el `uVar8` final colisiona con la mascara pre-fold),
+  cola `iVar4 = iVar4 + *piVar2;`, retorno compartido solo con
+  `return iVar4;`. Decl `uVar8` por clave visible. Thumb 66/68.
