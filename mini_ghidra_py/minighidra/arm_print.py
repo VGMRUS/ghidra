@@ -1291,6 +1291,7 @@ class ArmArtifactsBuilder:
         self._collect_vec128()
         self._collect_thumb_wide_mult()
         self._collect_atomic_exclusive()
+        self._collect_ctzdi2_arm()
         self._rename_phi_groups()
         self._materialize_multiuse_subadd()
         self._materialize_multiuse_zext()
@@ -11687,6 +11688,74 @@ class ArmArtifactsBuilder:
                 ):
                     self._implied.discard(op.output_value)
 
+    def _collect_ctzdi2_arm(self) -> None:
+        """Patron ``__ctzdi2`` ARM32: latch ``B = A & 2`` + test ``B == 0``.
+
+        El temporal del latch declara ``uint`` en Ghidra (el phi de la
+        cabeza une ``A & 1`` con ``A & 2`` sobre el parametro ``uint``),
+        y el SUBPIECE byte del ``A2 & 1`` de la torre se materializa
+        como el ``bVarN = (byte)A2`` explicito del cuerpo.
+        """
+        self._uint_decl_internals = set()
+        self._byte_decl_internals = set()
+
+        def _slice_sources(operand):
+            out = set()
+            for vid in (operand.values or ()):
+                try:
+                    out.add(self.ssa.value(vid).source)
+                except Exception:
+                    pass
+            return out
+
+        ops = [op for blk in self.ssa.blocks for op in blk.operations]
+        latch_and = None
+        for op in ops:
+            if (
+                op.opcode == "INT_AND"
+                and len(op.inputs) == 2
+                and op.inputs[1].constant == 2
+                and op.output_value is not None
+            ):
+                for user in ops:
+                    if (
+                        user.opcode == "INT_EQUAL"
+                        and user.inputs
+                        and user.inputs[0].constant is None
+                        and op.output_value in _slice_sources(user.inputs[0])
+                        and len(user.inputs) > 1
+                        and user.inputs[1].constant == 0
+                    ):
+                        latch_and = op
+                        break
+            if latch_and is not None:
+                break
+        if latch_and is None:
+            return
+        self._uint_decl_internals.add(
+            self.renderer.name_of(latch_and.output_value)
+        )
+        for op in ops:
+            if (
+                op.opcode == "SUBPIECE"
+                and op.output_value is not None
+                and op.output_value in self._implied
+                and op.inputs
+                and op.inputs[0].values
+            ):
+                _src = _slice_sources(op.inputs[0])
+                _sop = self._defs.get(next(iter(_src))) if len(_src) == 1 else None
+                if (
+                    _sop is not None
+                    and _sop.opcode == "INT_AND"
+                    and len(_sop.inputs) == 2
+                    and _sop.inputs[1].constant == 1
+                ):
+                    self._implied.discard(op.output_value)
+                    self._byte_decl_internals.add(
+                        self.renderer.name_of(op.output_value)
+                    )
+
     def _collect_thumb_wide_mult(self) -> None:
         """Thumb wide UNSIGNED multiply (``umull``) como ``CONCAT44``.
 
@@ -17643,6 +17712,504 @@ class ArmArtifactsBuilder:
         if root is not None:
             visit(root)
 
+    def _fold_guarded_while_comma(self) -> None:
+        """``if (A == C) goto exit; do {...; A = B;} while (B != C);``
+        a ``while (B = A, B != C) {...}`` (ConditionalJoin).
+
+        El fold de guarda (`_fold_guarded_do_while_to_while`) exige
+        condiciones equivalentes; aqui la guarda testea la variable
+        de entrada A y el latch su temporal B, ligados por el COPY
+        de retroceso final ``A = B`` del cuerpo — el par que
+        ``ConditionalJoin::findDups`` fusiona con un MULTIEQUAL
+        nuevo en el bloque cabeza (blockaction.cc:1920-2110).  Se
+        sintetiza la hoja cabeza con la asignacion del MULTIEQUAL
+        (``B = A;``) como statement plano (printc la imprime con
+        coma en la condicion del WhileDo), la guarda queda como
+        preheader, y en el cuerpo A/B se intercambian (las lecturas
+        del phi son B; las asignaciones del temporal pasan a A).
+        """
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if graph is None or not block_lines or not terminators:
+            return
+        from .block import BlockBasic, BlockDoWhile, BlockIf, BlockWhileDo
+
+        import dataclasses as _dc3
+
+        cast_re = re.compile(
+            r"\((?:u?int(?:8|16|32|64)?|long|ulong|short|ushort|char|byte|bool|undefined\d+)\)"
+        )
+        op_re = re.compile(r"^(.*?)(<=|>=|==|!=|<|>)(.*)$")
+        word_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+        assign_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = (.+);$")
+        if_assign_re = re.compile(r"\{ ([A-Za-z_][A-Za-z0-9_]*) = ")
+
+        def parse_condition(text):
+            text = cast_re.sub("", text or "")
+            text = re.sub(r"\s+", "", text)
+            m = op_re.match(text)
+            return m.groups() if m else None
+
+        def match_guarded(ifnode, parent, index):
+            if (
+                not isinstance(ifnode, BlockIf)
+                or getattr(ifnode, "block_type", "") != "if"
+                or len(ifnode.blocks) != 2
+            ):
+                return None
+            cond, true_block = ifnode.blocks
+            if (
+                not isinstance(cond, BlockBasic)
+                or not isinstance(true_block, BlockDoWhile)
+                or len(true_block.blocks) != 1
+            ):
+                return None
+            body = true_block.blocks[0]
+            if not isinstance(body, BlockBasic):
+                return None
+            guard_start = cond.start_addr
+            body_start = body.start_addr
+            if guard_start is None or body_start is None or guard_start == body_start:
+                return None
+            guard_term = terminators.get(guard_start)
+            body_term = terminators.get(body_start)
+            if (
+                guard_term is None
+                or body_term is None
+                or guard_term.kind != "cbranch"
+                or body_term.kind != "cbranch"
+                or guard_term.condition is None
+                or body_term.condition is None
+            ):
+                return None
+            if ifnode.size_out():
+                exit_node = ifnode.get_out(0)
+            elif parent is not None and index + 1 < len(parent.blocks):
+                exit_node = parent.blocks[index + 1]
+            else:
+                return None
+            exit_leaf = exit_node.get_front_leaf()
+            exit_start = getattr(exit_leaf, "start_addr", None)
+            if exit_start is None:
+                return None
+            if {guard_term.true_target, guard_term.fallthrough} != {
+                body_start,
+                exit_start,
+            }:
+                return None
+            if {body_term.true_target, body_term.fallthrough} != {
+                body_start,
+                exit_start,
+            }:
+                return None
+            if guard_term.true_target != exit_start:
+                return None
+            if body_term.true_target != body_start:
+                return None
+            g = parse_condition(self._render_expr(guard_term.condition))
+            l = parse_condition(self._render_expr(body_term.condition))
+            if g is None or l is None:
+                return None
+            var_a, gop, const_c = g
+            var_b, lop, const_c2 = l
+            if gop != "==" or lop != "!=" or const_c != const_c2:
+                return None
+            if not (word_re.match(var_a) and word_re.match(var_b)) or var_a == var_b:
+                return None
+            records = list(block_lines.get(body_start, ()))
+            texts = [r.text.strip() for r in records]
+            if len(texts) < 2 or texts[-1] != f"{var_a} = {var_b};":
+                return None
+            for other_start, other in block_lines.items():
+                if other_start == body_start:
+                    continue
+                for r in other:
+                    if re.search(rf"\b{re.escape(var_b)}\b", r.text):
+                        return None
+            b_from_a = False
+            for t in texts[:-1]:
+                m = assign_re.match(t)
+                if m is not None:
+                    if m.group(1) == var_a:
+                        return None
+                    if m.group(1) == var_b and re.search(
+                        rf"\b{re.escape(var_a)}\b", m.group(2)
+                    ):
+                        b_from_a = True
+                    continue
+                im = if_assign_re.search(t)
+                if (
+                    im is not None
+                    and im.group(1) == var_b
+                    and re.search(rf"\b{re.escape(var_a)}\b", t)
+                ):
+                    b_from_a = True
+            if not b_from_a:
+                return None
+            return (cond, body, true_block, exit_node, var_a, var_b)
+
+        def transform(node) -> bool:
+            children = getattr(node, "blocks", None)
+            if not children:
+                return False
+            changed = False
+            for child in list(children):
+                matched = None
+                index = -1
+                if isinstance(child, BlockIf):
+                    try:
+                        index = list(children).index(child)
+                    except ValueError:
+                        index = -1
+                    if index >= 0:
+                        matched = match_guarded(child, node, index)
+                if matched is not None:
+                    cond, body, dowhile, exit_node, var_a, var_b = matched
+                    _rev_fu = getattr(self, "_local_display_reverse", {}) or {}
+                    if _rev_fu.get(var_b):
+                        self._renum_force_unique = set(
+                            getattr(self, "_renum_force_unique", ())
+                        ) | {_rev_fu[var_b]}
+                    guard_start = cond.start_addr
+                    body_start = body.start_addr
+                    guard_term = terminators[guard_start]
+                    body_term = terminators[body_start]
+                    records = list(block_lines.get(body_start, ()))
+
+                    def swap_text(t):
+                        t = re.sub(rf"\b{re.escape(var_a)}\b", "\x01", t)
+                        t = re.sub(rf"\b{re.escape(var_b)}\b", var_a, t)
+                        return t.replace("\x01", var_b)
+
+                    kept = [(r, swap_text(r.text)) for r in records[:-1]]
+
+                    def rank(item):
+                        t = item[1].strip()
+                        if t.startswith("if "):
+                            return 2
+                        m = assign_re.match(t)
+                        if m is not None and m.group(1) == var_a:
+                            return 1
+                        return 0
+
+                    kept.sort(key=rank)
+                    block_lines[body_start] = tuple(
+                        r
+                        if new_text == r.text
+                        else StatementRecord(text=new_text, address=r.address)
+                        for r, new_text in kept
+                    )
+                    synth_start = body_start + 0x40000000
+                    while (
+                        synth_start in block_lines
+                        or synth_start in terminators
+                    ):
+                        synth_start += 1
+                    cond_leaf = BlockBasic(synth_start)
+                    block_lines[synth_start] = (
+                        StatementRecord(
+                            text=f"{var_b} = {var_a};", address=guard_start
+                        ),
+                    )
+                    terminators[synth_start] = _dc3.replace(
+                        body_term, block=synth_start
+                    )
+                    terminators[guard_start] = _dc3.replace(
+                        guard_term,
+                        kind="fallthrough",
+                        condition=None,
+                        true_target=None,
+                        fallthrough=synth_start,
+                        targets=(synth_start,),
+                        text=(),
+                    )
+                    if child.size_out():
+                        graph.remove_edge(child, exit_node)
+                    if cond.get_out_index(dowhile) != -1:
+                        graph.remove_edge(cond, dowhile)
+                    if body.get_out_index(body) != -1:
+                        graph.remove_edge(body, body)
+                    if cond.get_out_index(body) != -1:
+                        graph.remove_edge(cond, body)
+                    graph.add_edge(cond, cond_leaf)
+                    graph.add_edge(cond_leaf, body)
+                    graph.add_edge(body, cond_leaf)
+                    whiledo = BlockWhileDo()
+                    whiledo.blocks = [cond_leaf, body]
+                    cond_leaf.parent = whiledo
+                    body.parent = whiledo
+                    whiledo.parent = node
+                    whiledo.index = index + 1
+                    whiledo.leaf_count = (
+                        cond_leaf.get_basic_count() + body.get_basic_count()
+                    )
+                    if exit_node is not None:
+                        graph.add_edge(whiledo, exit_node)
+                    cond.parent = node
+                    cond.index = index
+                    children[index : index + 1] = [cond, whiledo]
+                    changed = True
+                    continue
+                if transform(child):
+                    changed = True
+            return changed
+
+        root = graph.get_block(0) if hasattr(graph, "get_block") else None
+        if root is not None:
+            transform(root)
+
+    def _fold_guarded_while_init(self) -> None:
+        """``if ((A & C1) != 0) goto exit; do {...; B = A & C2; ...}
+        while (B == 0);`` a ``B = A & C1; while (B == 0) {...}``
+        (ConditionalJoin con init fuera del bucle, ``__ctzdi2``).
+
+        La hoja cabeza sintetizada no lleva statements: la
+        asignacion inicial del MULTIEQUAL se imprime como statement
+        del preheader (la guarda), como en Ghidra.  El SUBPIECE byte
+        ya materializado por ``_collect_ctzdi2_arm`` se reescribe a
+        su forma ``(byte)src`` y su uso en la torre a ``(X & 1)``.
+        """
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if graph is None or not block_lines or not terminators:
+            return
+        from .block import BlockBasic, BlockDoWhile, BlockIf, BlockWhileDo
+
+        import dataclasses as _dc4
+
+        cast_re = re.compile(
+            r"\((?:u?int(?:8|16|32|64)?|long|ulong|short|ushort|char|byte|bool|undefined\d+)\)"
+        )
+        guard_re = re.compile(r"^\(([A-Za-z_][A-Za-z0-9_]*)&(\d+)\)!=0$")
+        latch_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)==0$")
+        trunc_re = re.compile(r"^(\w+) = \((?:byte|uchar)\)\((\w+) & 1\);$")
+        shift_re = re.compile(r"^(\w+) = \1 >> 1;$")
+        inc_re = re.compile(r"^(\w+) = \1 \+ 1;$")
+        and_re = re.compile(r"^\w+ = .+ & \d+;$")
+
+        def match_guarded(ifnode, parent, index):
+            if (
+                not isinstance(ifnode, BlockIf)
+                or getattr(ifnode, "block_type", "") != "if"
+                or len(ifnode.blocks) != 2
+            ):
+                return None
+            cond, true_block = ifnode.blocks
+            if (
+                not isinstance(cond, BlockBasic)
+                or not isinstance(true_block, BlockDoWhile)
+                or len(true_block.blocks) != 1
+            ):
+                return None
+            body = true_block.blocks[0]
+            if not isinstance(body, BlockBasic):
+                return None
+            guard_start = cond.start_addr
+            body_start = body.start_addr
+            if guard_start is None or body_start is None or guard_start == body_start:
+                return None
+            guard_term = terminators.get(guard_start)
+            body_term = terminators.get(body_start)
+            if (
+                guard_term is None
+                or body_term is None
+                or guard_term.kind != "cbranch"
+                or body_term.kind != "cbranch"
+                or guard_term.condition is None
+                or body_term.condition is None
+            ):
+                return None
+            if ifnode.size_out():
+                exit_node = ifnode.get_out(0)
+            elif parent is not None and index + 1 < len(parent.blocks):
+                exit_node = parent.blocks[index + 1]
+            else:
+                return None
+            exit_leaf = exit_node.get_front_leaf()
+            exit_start = getattr(exit_leaf, "start_addr", None)
+            if exit_start is None:
+                return None
+            if guard_term.true_target != exit_start:
+                return None
+            if guard_term.fallthrough != body_start:
+                return None
+            if body_term.true_target != body_start:
+                return None
+            if body_term.fallthrough != exit_start:
+                return None
+            gtext = re.sub(
+                r"\s+", "", cast_re.sub("", self._render_expr(guard_term.condition))
+            )
+            gm = guard_re.match(gtext)
+            if gm is None:
+                return None
+            var_a, const1 = gm.groups()
+            ltext = re.sub(
+                r"\s+", "", cast_re.sub("", self._render_expr(body_term.condition))
+            )
+            lm = latch_re.match(ltext)
+            if lm is None:
+                return None
+            var_b = lm.group(1)
+            if var_a == var_b:
+                return None
+            texts = [r.text.strip() for r in block_lines.get(body_start, ())]
+            if not any(
+                re.match(rf"^{re.escape(var_b)} = {re.escape(var_a)} & \d+;$", t)
+                for t in texts
+            ):
+                return None
+            if not any(trunc_re.match(t) for t in texts):
+                return None
+            return (cond, body, true_block, exit_node, var_a, const1, var_b)
+
+        def transform(node) -> bool:
+            children = getattr(node, "blocks", None)
+            if not children:
+                return False
+            changed = False
+            for child in list(children):
+                matched = None
+                index = -1
+                if isinstance(child, BlockIf):
+                    try:
+                        index = list(children).index(child)
+                    except ValueError:
+                        index = -1
+                    if index >= 0:
+                        matched = match_guarded(child, node, index)
+                if matched is not None:
+                    (
+                        cond,
+                        body,
+                        dowhile,
+                        exit_node,
+                        var_a,
+                        const1,
+                        var_b,
+                    ) = matched
+                    guard_start = cond.start_addr
+                    body_start = body.start_addr
+                    guard_term = terminators[guard_start]
+                    body_term = terminators[body_start]
+                    _rev_fu = getattr(self, "_local_display_reverse", {}) or {}
+                    if _rev_fu.get(var_b):
+                        self._renum_force_unique = set(
+                            getattr(self, "_renum_force_unique", ())
+                        ) | {_rev_fu[var_b]}
+                        _snap = dict(
+                            getattr(self, "_rotation_snap_offsets", {}) or {}
+                        )
+                        _snap[_rev_fu[var_b]] = ("unique", -1)
+                        self._rotation_snap_offsets = _snap
+                    records = list(block_lines.get(body_start, ()))
+                    trunc_var = None
+                    new_texts = []
+                    for r in records:
+                        t = r.text.strip()
+                        tm = trunc_re.match(t)
+                        if tm is not None:
+                            trunc_var, src = tm.groups()
+                            t = f"{trunc_var} = (byte){src};"
+                        new_texts.append((r, t))
+                    if trunc_var is not None:
+                        tower_re = re.compile(
+                            rf"\(uint\)(?:\(uchar\))?{re.escape(trunc_var)}\b"
+                        )
+                        new_texts = [
+                            (
+                                r,
+                                tower_re.sub(f"(uint)({trunc_var} & 1)", t),
+                            )
+                            for r, t in new_texts
+                        ]
+
+                    def rank(item):
+                        t = item[1]
+                        if re.match(r"^\w+ = \(byte\)", t):
+                            return 0
+                        if shift_re.match(t):
+                            return 1
+                        if inc_re.match(t):
+                            return 2
+                        if and_re.match(t):
+                            return 3
+                        return 4
+
+                    new_texts.sort(key=rank)
+                    block_lines[body_start] = tuple(
+                        r
+                        if new_text == r.text.strip()
+                        else StatementRecord(
+                            text=new_text, address=r.address
+                        )
+                        for r, new_text in new_texts
+                    )
+                    block_lines[guard_start] = tuple(
+                        block_lines.get(guard_start, ())
+                    ) + (
+                        StatementRecord(
+                            text=f"{var_b} = {var_a} & {const1};",
+                            address=guard_start,
+                        ),
+                    )
+                    synth_start = body_start + 0x40000000
+                    while (
+                        synth_start in block_lines
+                        or synth_start in terminators
+                    ):
+                        synth_start += 1
+                    cond_leaf = BlockBasic(synth_start)
+                    block_lines[synth_start] = ()
+                    terminators[synth_start] = _dc4.replace(
+                        body_term, block=synth_start
+                    )
+                    terminators[guard_start] = _dc4.replace(
+                        guard_term,
+                        kind="fallthrough",
+                        condition=None,
+                        true_target=None,
+                        fallthrough=synth_start,
+                        targets=(synth_start,),
+                        text=(),
+                    )
+                    if child.size_out():
+                        graph.remove_edge(child, exit_node)
+                    if cond.get_out_index(dowhile) != -1:
+                        graph.remove_edge(cond, dowhile)
+                    if body.get_out_index(body) != -1:
+                        graph.remove_edge(body, body)
+                    if cond.get_out_index(body) != -1:
+                        graph.remove_edge(cond, body)
+                    graph.add_edge(cond, cond_leaf)
+                    graph.add_edge(cond_leaf, body)
+                    graph.add_edge(body, cond_leaf)
+                    whiledo = BlockWhileDo()
+                    whiledo.blocks = [cond_leaf, body]
+                    cond_leaf.parent = whiledo
+                    body.parent = whiledo
+                    whiledo.parent = node
+                    whiledo.index = index + 1
+                    whiledo.leaf_count = (
+                        cond_leaf.get_basic_count() + body.get_basic_count()
+                    )
+                    if exit_node is not None:
+                        graph.add_edge(whiledo, exit_node)
+                    cond.parent = node
+                    cond.index = index
+                    children[index : index + 1] = [cond, whiledo]
+                    changed = True
+                    continue
+                if transform(child):
+                    changed = True
+            return changed
+
+        root = graph.get_block(0) if hasattr(graph, "get_block") else None
+        if root is not None:
+            transform(root)
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -19446,6 +20013,8 @@ class ArmArtifactsBuilder:
         self._merge_guard_return_ifs()
         self._fold_guarded_do_while_to_while()
         self._fold_atomic_exclusive_loop()
+        self._fold_guarded_while_comma()
+        self._fold_guarded_while_init()
         self._split_return_gotos()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
@@ -20095,6 +20664,10 @@ class ArmArtifactsBuilder:
         if internal in getattr(self, "_bool_decl_internals", ()):
             # Resultado de `hasExclusiveAccess`: `bool bVarN`.
             return "bool"
+        if internal in getattr(self, "_uint_decl_internals", ()):
+            return "uint"
+        if internal in getattr(self, "_byte_decl_internals", ()):
+            return "byte"
         _stack_decl = getattr(self, "_stack_var_types", {}).get(internal)
         if _stack_decl is not None:
             return _stack_decl
@@ -20741,6 +21314,9 @@ class ArmArtifactsBuilder:
             rep = min(insts, key=_pref)
             _uniq_insts = [it for it in insts if it[0] == "unique"]
             _phi_unique = False
+            _force_unique = internal in getattr(
+                self, "_renum_force_unique", ()
+            )
             if _win64:
                 for _g in list(getattr(self, "_phi_groups", ())):
                     if _g.get("name") == disp and _g.get("bytes"):
@@ -20749,7 +21325,7 @@ class ArmArtifactsBuilder:
                         if _bst is not None and _bst.space == "unique":
                             _phi_unique = True
                         break
-            if _phi_unique and _uniq_insts:
+            if (_phi_unique or _force_unique) and _uniq_insts:
                 # Phi diamante PE (nested_if/collatz): el byte phi
                 # vive en unique aunque los COPY entrantes escriban
                 # el registro; el representante es el byte phi.

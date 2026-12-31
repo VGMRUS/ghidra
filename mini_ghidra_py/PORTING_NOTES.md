@@ -3918,3 +3918,20 @@ O0 47/47; pytest 680/23/288.
   decls). Censo 290/290 (LE 47, ARM32 58, Thumb 59, PE 39, BE 40,
   O0 47); sigs 290/290. Pytest 680/23/288 sin cambios. Objetivo
   "haz +4" (286 -> 290) cumplido.
+
+- Inc.193 (ARM32 `collatz_steps` y `__ctzdi2` exactos, +2 -> 292):
+  dos folds ConditionalJoin en build, sobre el grafo estructurado +
+  block_lines + terminators. (a) `_fold_guarded_while_comma`:
+  `if (A==C) exit; do{...;A=B;}while(B!=C);` ->
+  `while (B = A, B != C)`: hoja cabeza sintetica con el statement
+  plano `B = A;` (printc lo imprime con coma bajo comma_separate),
+  guarda como preheader, swap A<->B en el cuerpo, y
+  `_renum_force_unique` para que el renumber no aborte con la
+  mezcla register+unique del temporal del latch. (b)
+  `_collect_ctzdi2_arm` + `_fold_guarded_while_init`:
+  `if ((A&1)!=0) exit; do{...;B=A&2;}while(B==0);` ->
+  `B = A & 1; while (B == 0)`: decl `uint` del latch AND y SUBPIECE
+  byte materializado (bVar), init en el preheader, cabeza vacia,
+  offset de renumber forzado para B, torre `(byte)(src & 1)` ->
+  `(byte)src` + `(uint)(bVar & 1)`. Pytest pendiente de verificar
+  en el commit (680/23/288 en inc.192).
