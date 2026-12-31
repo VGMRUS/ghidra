@@ -3741,3 +3741,24 @@ O0 47/47; pytest 680/23/288.
   (`param_1 = param_1 + 1;` sin temporal).
 Censo: ARM32 55/68, Thumb 53/68, PE 36/47, LE 47/47, BE 40/47,
 O0 47/47; pytest 680/23/288.
+
+## Inc.182: experimento de renumeracion unique DESCARTADO (sin cambio de codigo)
+
+- En `nested_if`/`collatz_steps` PE los phis diamante tienen el byte
+  en `unique` y los COPY entrantes en registro; la renumeracion
+  abortaba (guarda rep-registro con instancias unique) y el orden de
+  asignacion no coincidia con LIVE (blk9 antes que blk5).
+- Probar rep = instancia unique del phi + offset descendente en
+  unique: PE 36->33 (absdiff, atomic_add/cas), LE 47->44, BE 40->37,
+  O0 47->45, pytest 680->677. Revertido byte a byte (arbol limpio).
+  No reintentar sin una teoria del representante de Ghidra que
+  explique a la vez nested_if PE, fib LE y atomic_*.
+- Tambien descartado: `_producer_signedness` recursando ZEXT-de-phi
+  (fija el kind uint->int de nested_if pero la Fase 1.5 de mergeType
+  fusiona ambos grupos al igualar la categoria de signo).
+- Aviso operativo: las ediciones sobre arm_print.py (~20k lineas)
+  han corrompido dos veces el final del archivo (cola duplicada /
+  linea basura `larations`); verificar `tail` + `ast.parse` tras
+  cada edicion.
+Censo sin cambio: ARM32 55/68, Thumb 53/68, PE 36/47, LE 47/47,
+BE 40/47, O0 47/47 (278; mandato +8 desde 275: +3); pytest 680/23/288.
