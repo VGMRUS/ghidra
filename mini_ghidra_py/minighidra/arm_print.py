@@ -2943,9 +2943,23 @@ class ArmArtifactsBuilder:
                         continue
                     for operand in operation.inputs:
                         live.update(operand.values)
-            for phi in self._phis:
-                if phi.output_value in live:
-                    live.update(value_id for _block_id, value_id in phi.incoming)
+            # Punto fijo: un phi cuyo incoming es la salida de otro
+            # phi (phi-de-phi, p. ej. early_ret: el phi de blk7 recibe
+            # el de blk5) necesita propagar en cadena antes de
+            # descartar; si no, el productor de la rama lejana
+            # (LOAD de blk4) se elimina por muerto y la rama queda
+            # con un temporal colgante.
+            _phi_changed = True
+            while _phi_changed:
+                _phi_changed = False
+                for phi in self._phis:
+                    if phi.output_value in live:
+                        _before = len(live)
+                        live.update(
+                            value_id for _block_id, value_id in phi.incoming
+                        )
+                        if len(live) != _before:
+                            _phi_changed = True
             for block in self.ssa.blocks:
                 for operation in block.operations:
                     if operation.index in self._dropped_statements:
@@ -15332,6 +15346,140 @@ class ArmArtifactsBuilder:
         if root is not None:
             visit(root)
 
+    def _merge_complementary_ifs(self) -> None:
+        """Fusiona ``V = B; if (C) { V = A; } if (!C) { V = B; }`` en
+        ``if (!C) { V = B; } else { V = A; }`` (estilo Ghidra).
+
+        Cuando dos diamantes encadenados comparten condicion (el phi
+        de un join alimenta el phi del siguiente, p. ej. early_ret),
+        el estructurador emite dos ifs secuenciales con condiciones
+        complementarias mas la asignacion de preambulo del phi
+        externo; Ghidra imprime un solo if/else.  Puerta estricta:
+        preambulo ``V = B`` identico al cuerpo del segundo if y
+        condiciones complementarias texto a texto (comparacion
+        binaria simple volteada u otra negada con ``!(...)``).
+        """
+        import re as _re
+
+        block_lines = getattr(self.engine, "_block_lines", None)
+        if not block_lines:
+            return
+
+        _assign = _re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = (.+);$")
+        _if_assign = _re.compile(
+            r"^if \((.+)\) \{ ([A-Za-z_][A-Za-z0-9_]*) = (.+); \}$"
+        )
+
+        def _strip_outer(text):
+            text = text.strip()
+            while len(text) >= 2 and text[0] == "(" and text[-1] == ")":
+                depth = 0
+                balanced = True
+                for _i, _ch in enumerate(text):
+                    if _ch == "(":
+                        depth += 1
+                    elif _ch == ")":
+                        depth -= 1
+                        if depth == 0 and _i != len(text) - 1:
+                            balanced = False
+                            break
+                if not balanced or depth != 0:
+                    break
+                text = text[1:-1].strip()
+            return text
+
+        def _split_compare(text):
+            """(izq, op, der) si hay exactamente una comparacion
+            binaria de nivel superior; si no, None."""
+            depth = 0
+            hits = []
+            i = 0
+            while i < len(text):
+                ch = text[i]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                elif depth == 0:
+                    two = text[i:i + 2]
+                    if two in ("!=", "==", "<=", ">="):
+                        hits.append((i, two))
+                        i += 2
+                        continue
+                    if ch in "<>":
+                        hits.append((i, ch))
+                    elif ch in "&|^":
+                        return None
+                i += 1
+            if len(hits) != 1:
+                return None
+            pos, op = hits[0]
+            return (
+                text[:pos].strip(),
+                op,
+                text[pos + len(op):].strip(),
+            )
+
+        _flip = {
+            "==": "!=",
+            "!=": "==",
+            "<": ">=",
+            ">=": "<",
+            "<=": ">",
+            ">": "<=",
+        }
+
+        def _complements(a, b):
+            a = _strip_outer(a)
+            b = _strip_outer(b)
+            if a.startswith("!") and _strip_outer(a[1:]) == b:
+                return True
+            if b.startswith("!") and _strip_outer(b[1:]) == a:
+                return True
+            pa = _split_compare(a)
+            pb = _split_compare(b)
+            if pa is None or pb is None:
+                return False
+            return (
+                pa[0] == pb[0]
+                and pa[2] == pb[2]
+                and _flip.get(pa[1]) == pb[1]
+            )
+
+        for start in list(block_lines):
+            records = list(block_lines[start])
+            index = 0
+            changed = False
+            while index + 2 < len(records):
+                preamble = _assign.match(records[index].text.strip())
+                first = _if_assign.match(records[index + 1].text.strip())
+                second = _if_assign.match(records[index + 2].text.strip())
+                if preamble and first and second:
+                    var = preamble.group(1)
+                    init_rhs = preamble.group(2).strip()
+                    if (
+                        first.group(2) == var
+                        and second.group(2) == var
+                        and second.group(3).strip() == init_rhs
+                        and _complements(first.group(1), second.group(1))
+                    ):
+                        merged = (
+                            f"if ({second.group(1).strip()}) "
+                            f"{{ {var} = {init_rhs}; }} "
+                            f"else {{ {var} = {first.group(3).strip()}; }}"
+                        )
+                        records[index:index + 3] = [
+                            StatementRecord(
+                                text=merged,
+                                address=records[index].address,
+                            )
+                        ]
+                        changed = True
+                        continue
+                index += 1
+            if changed:
+                block_lines[start] = tuple(records)
+
     def _redistribute_join_phi_assignments(self) -> None:
         """Redistribuye los ``VAR = phi(...)`` crudos de un join como
         asignaciones por rama (estilo Ghidra: el MULTIEQUAL no se
@@ -17629,6 +17777,7 @@ class ArmArtifactsBuilder:
         body = self.engine._structure_control_flow(body)
         self._redistribute_empty_diamond_ifs()
         self._redistribute_join_phi_assignments()
+        self._merge_complementary_ifs()
         self._fold_guarded_do_while_to_while()
         self._split_return_gotos()
         self._split_return_slot_blocks()

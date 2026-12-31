@@ -3699,3 +3699,14 @@ selectivo de `param_3` coalesce: `_phi_param_coalescible` cuenta
 los bytes de entrada del mismo slot de 4 bytes como una raiz.
 Censo: ARM32 54/68, Thumb 50/68, PE 35/47, LE 47/47, BE 40/47,
 O0 47/47; pytest 680/23/288 sin cambios.
+
+## Inc.179 (`arm_print.py`): early_ret EXACTO ARM32+Thumb (+2)
+
+Dos fixes: (1) `_collect_dead_code` propaga phi->incoming a punto
+fijo dentro de cada iteracion (un phi-de-phi dejaba fuera de `live`
+al LOAD de la rama lejana y colgaba un temporal); (2) nuevo
+`_merge_complementary_ifs`: `V = B; if (C) { V = A; } if (!C) { V =
+B; }` -> `if (!C) { V = B; } else { V = A; }` con puerta estricta de
+complemento textual. Censo: ARM32 55/68, Thumb 51/68, PE 35/47,
+LE 47/47, BE 40/47, O0 47/47; pytest 680/23/288 sin cambios.
+Con esto el mandato "sube 4" queda cumplido (+4 sobre inc.177).
