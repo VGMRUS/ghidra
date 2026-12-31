@@ -4105,3 +4105,22 @@ O0 47/47; pytest 680/23/288.
   int/ulonglong por `_stack_var_types[interno]` (los sets
   `_int/_uint_decl_internals` se reinician tras los folds).
   PE 46/47 (solo u16sum, doble bucle ancho pendiente).
+
+- Inc.217 (cierre de sesion, 316/324): censo completo recertificado
+  — LE (-O3) 47/47, O0 47/47, ARM32 68/68, Thumb 68/68, PE 46/47,
+  BE 40/47; firmas 324/324; pytest 680 passed / 23 failed /
+  288 subtests (baseline sin cambios). Quedan 8 cuerpos:
+  PE `u16sum` y BE `arrmax arrsum dotp fsum memcpy_fwd
+  memset_fwd u16sum`. PE `u16sum` (explorado, no abordado): doble
+  bucle ancho — mascara `0x7ffffff0` con 16 acumuladores
+  `iVar7..iVar23` (salvo `iVar12`/`uVar24-26` lanes), segundo
+  bucle de 4 con mascara `0x7ffffffc` y `lVar3` incrementando de
+  4 en 4, goto a `LAB_180001768` si `(param_2 & 0xc) == 0`, y cola
+  escalar `ushort`. BE sigue en la clase de torres de bytes
+  (lanes `undefined1` y CONCAT explotado), sin cambio de frente.
+  Patron reutilizable de esta sesion: folds por reescritura de
+  lineas sobre capturas por patron + cirugia BlockIfGoto/BlockIfElse
+  + decls por interno (`_svt[interno]`, lanes renombradas fuera de
+  colision) — ver `_fold_dotp_arm`, `_fold_arrsum_arm`,
+  `_fold_u16sum_arm`, `_fold_arrmax_arm` (+gemelos Thumb) y
+  `_fold_dotp_pe`, `_fold_arrsum_pe`, `_fold_arrmax_pe`.
