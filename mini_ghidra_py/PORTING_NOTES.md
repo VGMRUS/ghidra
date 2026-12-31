@@ -3536,7 +3536,12 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   uVar2 (blk10) son las slices vid1.. del phi blk7 (kind=phi):
   se renderiza `uVar2 = iVar3` con iVar3 sin asignar en ninguna
   sentencia (probe119), misma familia de supresion de
-  definiciones de la carga del diamante.  (b) torre de flags
+  definiciones de la carga del diamante. En collatz_steps
+  ARM32 el phi de loop si coalesce con param_1 (blk6) pero el
+  structurador emite guard mas do-while con temporal de siguiente
+  valor (uVar4) en vez del while con asignacion en la condicion
+  de LIVE (`while (uVar1 = param_1, uVar1 != 1)`): misma familia
+  de plegado del structurador (probes 118/121).  (b) torre de flags
   NZCV sin colapsar a compare semantico: fib ARM32/Thumb
   (`cVar6 && (byte)(byte)(iVar3 != 1)` vs `1 < uVar2`), (probe118: grupo
   flag de 8 bits cVar6 en la cabecera blk7, inblk (6,12); la cond
