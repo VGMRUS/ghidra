@@ -3961,10 +3961,17 @@ def _value_is_unsigned(
     def _has_signed_compare_evidence() -> bool:
         users_map = _value_users(ssa)
         reached: set[int] = set(check_ids)
-        frontier = list(check_ids)
+        # Derivados "limpios": alcanzados sin pasar por un INT_SUB de
+        # flags (`subs param,#c` del cmp, con operando constante): su
+        # SLESS es el compare de la torre, no evidencia de signo del
+        # parametro (probe111: __clzsi2/__clzdi2 van por ese SUB y
+        # LIVE los tipa uint; absdiff va por SUB var-var y fib
+        # conserva la via INT_ADD, ambos int en LIVE).
+        clean: set[int] = set(check_ids)
+        frontier = [(vid, True) for vid in check_ids]
         for _depth in range(3):
-            nxt: list[int] = []
-            for vid in frontier:
+            nxt: list[tuple[int, bool]] = []
+            for vid, is_clean in frontier:
                 for user in users_map.get(vid, ()):
                     if isinstance(user, int):
                         continue
@@ -3975,22 +3982,148 @@ def _value_is_unsigned(
                         "INT_NEGATE",
                     }:
                         out = user.output_value
-                        if out is not None and out not in reached:
+                        if out is None:
+                            continue
+                        _flags_sub = user.opcode == "INT_SUB" and any(
+                            getattr(i, "kind", None) == "constant"
+                            for i in (user.inputs or ())
+                        )
+                        out_clean = is_clean and not _flags_sub
+                        if out not in reached:
                             reached.add(out)
-                            nxt.append(out)
+                            nxt.append((out, out_clean))
+                            if out_clean:
+                                clean.add(out)
+                        elif out_clean and out not in clean:
+                            clean.add(out)
+                            nxt.append((out, True))
                     elif hasattr(user, "identifier") and hasattr(user, "source"):
                         # slice del valor derivado: sus usuarios son los
                         # del propio valor
                         if user.identifier not in reached:
                             reached.add(user.identifier)
-                            nxt.append(user.identifier)
+                            nxt.append((user.identifier, is_clean))
+                            if is_clean:
+                                clean.add(user.identifier)
+                        elif is_clean and user.identifier not in clean:
+                            clean.add(user.identifier)
+                            nxt.append((user.identifier, True))
             frontier = nxt
             if not frontier:
                 break
-        return bool(
-            _user_opcodes(ssa, reached, excluded_ops=excluded_ops)
-            & {"INT_SLESS", "INT_SLESSEQUAL"}
-        )
+        # Sin el filtro ciego de _user_opcodes: el SLESS del latch
+        # de fib llega por BOOL_AND de flags (filtrado), pero es
+        # evidencia firmada real sobre el derivado limpio.  Sobre un
+        # derivado de flags (`subs param,#c`) el SLESS solo cuenta
+        # segun `_sless_is_real`: byte muerto del cmp#0, >=2 tests
+        # EQUAL/NOTEQUAL sobre el byte, o uso de datos; el hermano
+        # vivo hacia un solo CBRANCH de la torre no cuenta.
+        _excl = excluded_ops or set()
+
+        _by_out: dict[int, SSAOperation] = {}
+        for _blk_p in ssa.blocks:
+            for _op_p in _blk_p.operations or ():
+                if _op_p.output_value is not None:
+                    _by_out[_op_p.output_value] = _op_p
+
+        def _parent_flags_sub(in_vid, zero_only: bool = True) -> bool:
+            # Padre del valor comparado: un INT_SUB de flags
+            # (`subs param,#0` del cmp de signo) cuyo operando no
+            # constante toca el parametro.  signum/early_ret/
+            # nested_if cuelgan de ese SUB con constante cero; los
+            # SLESS de __clzsi2 cuelgan de ADD/COPY de contador y
+            # los de collatz_steps (Thumb) de SUB(param,#1) del
+            # exit del bucle, cuyo hermano SLESS no tipa.
+            _val_p = ssa.value(in_vid)
+            _src_p = getattr(_val_p, "source", None) if _val_p is not None else None
+            _pop = _by_out.get(_src_p) if _src_p is not None else None
+            if _pop is None or _pop.opcode != "INT_SUB":
+                return False
+            _const_val = None
+            _touches = False
+            for _inp_p in _pop.inputs or ():
+                if getattr(_inp_p, "kind", None) == "constant":
+                    _const_val = _inp_p.constant
+                elif set(_inp_p.values or ()) & check_ids:
+                    _touches = True
+            return (
+                _const_val is not None
+                and (not zero_only or _const_val == 0)
+                and _touches
+            )
+
+        def _sless_is_real(in_vid, out_vid) -> bool:
+            # El SLESS de flags sobre un derivado de flags solo es
+            # evidencia firmada real si su byte se materializa como
+            # valor: la cadena atraviesa COPY/slices/BOOL_*/EQUAL/
+            # NOTEQUAL y alcanza una op de datos, o un INT_EQUAL/
+            # INT_NOTEQUAL sobre un SUB cuyo operando es el parametro
+            # (signum: `subs param,#0` y tests del byte LT; en
+            # __clzsi2 el SLESS hermano de la torre solo alimenta
+            # BOOL_AND/CBRANCH y el de @103 cuelga de un ADD de
+            # contador ajeno al parametro).
+            _frontier = [out_vid]
+            _seen_d: set[int] = set()
+            _equal_hits = 0
+            _saw_non_copy = False
+            for _ in range(6):
+                _nxt_d: list[int] = []
+                for _v_d in _frontier:
+                    if _v_d in _seen_d:
+                        continue
+                    _seen_d.add(_v_d)
+                    for _u_d in users_map.get(_v_d, ()):
+                        if not isinstance(_u_d, SSAOperation):
+                            if hasattr(_u_d, "identifier") and hasattr(_u_d, "source"):
+                                _nxt_d.append(_u_d.identifier)
+                            continue
+                        if _u_d.opcode != "COPY":
+                            _saw_non_copy = True
+                        if _u_d.opcode in {"INT_EQUAL", "INT_NOTEQUAL"}:
+                            _equal_hits += 1
+                        if _u_d.opcode in {
+                            "COPY", "INT_EQUAL", "INT_NOTEQUAL",
+                            "BOOL_AND", "BOOL_OR", "BOOL_XOR", "BOOL_NEGATE",
+                        } and _u_d.output_value is not None:
+                            _nxt_d.append(_u_d.output_value)
+                        elif _u_d.opcode in {
+                            "INT_ZEXT", "INT_SEXT", "INT_ADD", "INT_SUB",
+                            "INT_AND", "INT_OR", "INT_XOR", "INT_LEFT",
+                            "INT_RIGHT", "INT_MULT", "INT_DIV", "INT_REM",
+                            "RETURN", "STORE",
+                        }:
+                            return True
+                _frontier = _nxt_d
+                if not _frontier:
+                    break
+            # >=2 tests de igualdad sobre el byte: el byte se
+            # materializa como valor (signum: EQUAL+NOTEQUAL en ARM32,
+            # 4 en Thumb); un solo test es extraccion de condicion de
+            # rama (la torre de __clzsi2 en Thumb: NOTEQUAL@20 /
+            # EQUAL@88 unicos).
+            if not _saw_non_copy:
+                # Byte muerto: solo COPYs/slices sin consumidores
+                # reales.  El hermano SLESS del paquete de flags del
+                # `cmp param,#0` tipa firmado en LIVE (early_ret/
+                # nested_if); en __clzsi2 los bytes muertos cuelgan
+                # de ADD/COPY de contador ajenos a este SUB de flags.
+                return _parent_flags_sub(in_vid)
+            # La via EQUAL admite cualquier constante del SUB de
+            # flags: fsum (`cmp param_2,#1` + guard firmado) golpea
+            # el byte con 2 NOTEQUAL en ARM32 / EQUAL+2 NOTEQUAL en
+            # Thumb; la via muerta sigue exigiendo cero (collatz).
+            return _equal_hits >= 2 and _parent_flags_sub(in_vid, zero_only=False)
+
+        for _vid_s in reached:
+            for _u_s in users_map.get(_vid_s, ()):
+                if (
+                    isinstance(_u_s, SSAOperation)
+                    and _u_s.opcode in ("INT_SLESS", "INT_SLESSEQUAL")
+                    and _u_s.output_value not in _excl
+                    and (_vid_s in clean or _sless_is_real(_vid_s, _u_s.output_value))
+                ):
+                    return True
+        return False
 
     def _load_rooted_signed_compare() -> bool:
         # Compare firmado semantico descendiendo (COPY/ADD/SUB/NEGATE +
@@ -4087,6 +4220,26 @@ def _value_is_unsigned(
             if not _frontier_d:
                 break
         _uint_ops = _user_opcodes(ssa, _reached_d, excluded_ops=excluded_ops) & _uint_pool
+        if not _uint_ops:
+            # Compares de torre con constante (INT_LESSEQUAL@17 de
+            # __clzsi2: [0, param]) que _user_opcodes filtra por uso
+            # semantico (su salida solo alimenta flags): cuentan
+            # como evidencia uint aqui; con ambos operandos
+            # variables (absdiff) no cuentan.
+            for _vid_c in _reached_d:
+                for _u_c in _users_d.get(_vid_c, ()):
+                    if (
+                        isinstance(_u_c, SSAOperation)
+                        and _u_c.opcode in ("INT_LESS", "INT_LESSEQUAL")
+                        and any(
+                            getattr(_i_c, "kind", None) == "constant"
+                            for _i_c in (_u_c.inputs or ())
+                        )
+                    ):
+                        _uint_ops.add(_u_c.opcode)
+                        break
+                if _uint_ops:
+                    break
     if _uint_ops and _load_rooted_signed_compare():
         # La recarga de slot se compara con signo: Ghidra deja el
         # parametro firmado aunque otra recarga aporte evidencia uint
