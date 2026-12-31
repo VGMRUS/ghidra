@@ -4093,3 +4093,15 @@ O0 47/47; pytest 680/23/288.
   `uVar6` con `iVar8 = uVar6 + 1`, guarda exterior invertida a
   `1 < (int)param_2`. Puerta mutua ARM/Thumb por el init (`| 1;`
   vs `+ 1;`). ARM32 y Thumb completos (68/68).
+
+- Inc.216 (PE arrmax exacto, 316/324): `_fold_arrmax_pe()`. Dos
+  acumuladores `auVar11`/`auVar12` sembrados por pedazos
+  (`CONCAT44` + `_8_4_`/`_12_4_`), `NEON_smax`/`NEON_smaxv`,
+  puntero `pauVar8 = param_1 + 5` con paso 2 y lane `pauVar1`,
+  mascara `0xfffffffffffffff8`, test construido como expr
+  `uVar6 == (uVar6 & mask)` con `_binary("and",...)` inline,
+  cola con copia `iVar3` y contador placeholder `__tctr__` ->
+  `lVar4` (mini reutiliza el nombre del contador ancho). Decls
+  int/ulonglong por `_stack_var_types[interno]` (los sets
+  `_int/_uint_decl_internals` se reinician tras los folds).
+  PE 46/47 (solo u16sum, doble bucle ancho pendiente).
