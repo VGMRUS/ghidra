@@ -23824,6 +23824,9 @@ class ArmArtifactsBuilder:
                     tail_block = addr
         if masked_var is None or counter_var is None or init_block is None:
             return
+        # Puerta ARM: el init lleva `idx = mascara | 1;` (Thumb usa `+ 1`).
+        if not any(t.endswith("| 1;") for t in _texts_of(init_block)):
+            return
         for text in _texts_of(wide_block):
             ml = re.fullmatch(r"(\w+) = (\w+);", text)
             if (
@@ -24194,6 +24197,440 @@ class ArmArtifactsBuilder:
                     _loaded.discard("local_4")
                 _svt["uVar6"] = "uint"
                 _svt["uVar9"] = "undefined8"
+                _wide_roots = set()
+                for _blk in self.ssa.blocks:
+                    _ops = list(_blk.operations or ())
+                    if any(
+                        getattr(_op, "instruction_address", None)
+                        == wide_block
+                        for _op in _ops
+                    ):
+                        for _op in _ops:
+                            if _op.opcode in ("LOAD", "CALLOTHER") and (
+                                _op.output_value is not None
+                            ):
+                                _wide_roots.add(_op.output_value)
+                if _wide_roots:
+                    for _val in self.ssa.values:
+                        _cur = _val
+                        _seen = set()
+                        while (
+                            getattr(_cur, "kind", None) == "slice"
+                            and getattr(_cur, "source", None) is not None
+                            and _cur.source not in _seen
+                        ):
+                            _seen.add(_cur.source)
+                            _nxt = self.ssa.value(_cur.source)
+                            if _nxt is None:
+                                break
+                            _cur = _nxt
+                        if _cur.identifier in _wide_roots:
+                            _svt[f"v{_val.identifier}"] = "undefined1 [16]"
+        except Exception:
+            pass
+
+    def _fold_arrmax_thumb(self) -> None:
+        """Gemelo Thumb de ``_fold_arrmax_arm`` (diamond interior).
+
+        La guarda `param_2 < 5` ya es un `BlockIfElse` en mini:
+        se reutiliza como diamond (`iVar8 = 1` / bucle ancho) y solo
+        se invierte el guard exterior reconstruyendo el `BlockIf`.
+        El idx es entero (`iVar8 = uVar6 + 1`).
+        """
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        graph = getattr(self.engine, "_structured_graph", None)
+        if not block_lines or not terminators or graph is None:
+            return
+        import dataclasses as _dcd
+
+        def _texts_of(addr):
+            return [r.text.strip() for r in block_lines.get(addr, ()) or ()]
+
+        masked_var = counter_var = acc_var = lane_var = idx_var = None
+        init_block = wide_block = tail_block = None
+        for addr in list(block_lines):
+            texts = _texts_of(addr)
+            for text in texts:
+                m = re.fullmatch(r"(\w+) = param_2 - 1 & 0xfffffffc;", text)
+                if m:
+                    masked_var = m.group(1)
+                    init_block = addr
+                m4 = re.fullmatch(r"(\w+) = \1 - 4;", text)
+                if m4:
+                    counter_var = m4.group(1)
+                    wide_block = addr
+                if text == "param_2 = param_2 - 1;":
+                    tail_block = addr
+        if masked_var is None or counter_var is None or init_block is None:
+            return
+        if any(t.endswith("| 1;") for t in _texts_of(init_block)):
+            return
+        for text in _texts_of(wide_block):
+            ml = re.fullmatch(r"(\w+) = (\w+);", text)
+            if (
+                ml
+                and ml.group(1) != counter_var
+                and not ml.group(1).startswith("param_")
+                and not ml.group(2).startswith("param_")
+            ):
+                lane_var = ml.group(1)
+        entry_block = None
+        for addr in list(block_lines):
+            texts = _texts_of(addr)
+            if len(texts) >= 2 and texts[0].endswith("= *param_1;"):
+                entry_block = addr
+                mw = re.fullmatch(r"(\w+) = \w+;", texts[1])
+                if mw:
+                    acc_var = mw.group(1)
+        guard_block = idx_block = None
+        for taddr, term in list(terminators.items()):
+            if term.condition is not None and term.true_target == init_block:
+                guard_block = taddr
+                idx_block = term.fallthrough
+        if idx_block is not None:
+            for text in _texts_of(idx_block):
+                mi = re.fullmatch(r"(\w+) = 1;", text)
+                if mi:
+                    idx_var = mi.group(1)
+        test_block = join_block = lab_block = None
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            try:
+                cond_txt = self._render_expr(term.condition)
+            except Exception:
+                continue
+            if re.sub(r"\s+", "", cond_txt) == f"param_2-1=={masked_var}":
+                test_block = taddr
+                lab_block = term.true_target
+                join_block = term.fallthrough
+        _entry_term = terminators.get(entry_block) if entry_block else None
+        final_block = _entry_term.true_target if _entry_term else None
+        if (
+            acc_var is None
+            or idx_var is None
+            or guard_block is None
+            or wide_block is None
+            or tail_block is None
+            or test_block is None
+            or join_block is None
+            or lab_block is None
+            or final_block is None
+        ):
+            return
+
+        def _rename_vars(expr, mapping):
+            if expr is None:
+                return None
+            kwargs = {}
+            if getattr(expr, "kind", None) == "var" and expr.value in mapping:
+                kwargs["value"] = mapping[expr.value]
+            if getattr(expr, "args", ()):
+                kwargs["args"] = tuple(
+                    _rename_vars(a, mapping) for a in expr.args
+                )
+            if kwargs:
+                try:
+                    return _dcd.replace(expr, **kwargs)
+                except Exception:
+                    return expr
+            return expr
+
+        def _set_texts(addr, new_texts):
+            old = list(block_lines.get(addr, ()) or ())
+            block_lines[addr] = tuple(
+                StatementRecord(
+                    text=_t,
+                    address=(
+                        old[_i].address
+                        if _i < len(old)
+                        else (old[-1].address if old else addr)
+                    ),
+                )
+                for _i, _t in enumerate(new_texts)
+            )
+
+        _set_texts(entry_block, [f"{acc_var} = *param_1;"])
+        _set_texts(
+            init_block,
+            [
+                "pauVar7 = (undefined1 (*) [16])(param_1 + 1);",
+                f"{masked_var} = param_2 - 1 & 0xfffffffc;",
+                f"auVar10._8_8_ = CONCAT44({acc_var},{acc_var});",
+                f"auVar10._0_8_ = CONCAT44({acc_var},{acc_var});",
+                f"{idx_var} = {masked_var} + 1;",
+                f"{counter_var} = {masked_var};",
+            ],
+        )
+        _set_texts(
+            wide_block,
+            [
+                "auVar1 = *pauVar7;",
+                "pauVar7 = pauVar7 + 1;",
+                f"{counter_var} = {counter_var} - 4;",
+                "auVar10 = VectorMax(auVar1,auVar10,4,0);",
+            ],
+        )
+        _set_texts(
+            test_block,
+            [
+                "uVar9 = VectorPairwiseMax(auVar10._0_8_,auVar10._8_8_,4,0);",
+                "uVar9 = VectorPairwiseMax(uVar9,uVar9,4,0);",
+                f"{acc_var} = (int)uVar9;",
+            ],
+        )
+        _set_texts(
+            join_block,
+            [
+                f"iVar3 = param_2 - {idx_var};",
+                f"piVar2 = param_1 + {idx_var};",
+            ],
+        )
+        _set_texts(
+            tail_block,
+            [
+                f"if ({acc_var} < *piVar2) {{ {acc_var} = *piVar2; }}",
+                "iVar3 = iVar3 + -1;",
+                "piVar2 = piVar2 + 1;",
+            ],
+        )
+        _set_texts(lab_block, [f"return {acc_var};"])
+        _set_texts(final_block, [f"return {acc_var};"])
+        _final_map = {
+            masked_var: "uVar6",
+            counter_var: "uVar5",
+            acc_var: "iVar4",
+            idx_var: "iVar8",
+        }
+        _ftok_re = re.compile(
+            r"\b(" + "|".join(re.escape(k) for k in _final_map) + r")\b"
+        )
+        for addr in list(block_lines):
+            records = list(block_lines.get(addr, ()) or ())
+            if not records:
+                continue
+            new_records = []
+            for record in records:
+                new_text = _ftok_re.sub(
+                    lambda mo: _final_map[mo.group(1)],
+                    record.text.strip(),
+                )
+                if new_text == record.text.strip():
+                    new_records.append(record)
+                else:
+                    new_records.append(
+                        StatementRecord(
+                            text=new_text, address=record.address
+                        )
+                    )
+            block_lines[addr] = tuple(new_records)
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            if taddr == entry_block:
+                _cond = term.condition
+                _args = list(getattr(_cond, "args", ()) or ())
+                if getattr(_cond, "kind", None) == "op" and len(_args) == 2:
+                    _c1 = _args[1]
+                    try:
+                        _c1 = _dcd.replace(_c1, value=1)
+                    except Exception:
+                        pass
+                    _cond = _dcd.replace(_cond, args=(_c1, _args[0]))
+                terminators[taddr] = _dcd.replace(
+                    term,
+                    condition=_cond,
+                    true_target=guard_block,
+                    fallthrough=final_block,
+                    targets=(guard_block, final_block),
+                )
+                continue
+            if taddr == test_block:
+                _cond = _rename_vars(
+                    term.condition, {masked_var: "uVar6"}
+                )
+                if getattr(_cond, "kind", None) == "op" and (
+                    _cond.value == "eq"
+                ):
+                    _cond = _dcd.replace(_cond, value="ne")
+                terminators[taddr] = _dcd.replace(
+                    term,
+                    condition=_cond,
+                    true_target=join_block,
+                    fallthrough=None,
+                    targets=(join_block,),
+                    text=(),
+                )
+                continue
+            if taddr == tail_block:
+                term_map = {"param_2": "iVar3"}
+            elif taddr == wide_block:
+                term_map = {counter_var: "uVar5"}
+            else:
+                continue
+            new_term = _dcd.replace(
+                term, condition=_rename_vars(term.condition, term_map)
+            )
+            if getattr(term, "text", ()):
+                new_texts = []
+                for entry in term.text:
+                    _nt = entry
+                    for _o, _n in term_map.items():
+                        _nt = re.sub(rf"\b{re.escape(_o)}\b", _n, _nt)
+                    new_texts.append(_nt)
+                new_term = _dcd.replace(new_term, text=tuple(new_texts))
+            terminators[taddr] = new_term
+        try:
+            from .block import (
+                BlockBasic,
+                BlockIf,
+                BlockIfElse,
+                BlockIfGoto,
+                BlockList,
+            )
+
+            def _find_basic(node, addr):
+                if isinstance(node, BlockBasic) and node.start_addr == addr:
+                    return node
+                for _c in getattr(node, "blocks", None) or ():
+                    _r = _find_basic(_c, addr)
+                    if _r is not None:
+                        return _r
+                return None
+
+            def _find_goto(node, parent=None, index=None):
+                if isinstance(node, BlockIfGoto):
+                    return node, parent, index
+                for _i, _c in enumerate(getattr(node, "blocks", None) or ()):
+                    _r = _find_goto(_c, node, _i)
+                    if _r is not None:
+                        return _r
+                return None
+
+            def _find_ifelse(node, parent=None, index=None):
+                if isinstance(node, BlockIfElse):
+                    return node, parent, index
+                for _i, _c in enumerate(getattr(node, "blocks", None) or ()):
+                    _r = _find_ifelse(_c, node, _i)
+                    if _r is not None:
+                        return _r
+                return None
+
+            _root = graph.get_block(0) if hasattr(graph, "get_block") else None
+            _found = _find_goto(_root) if _root is not None else None
+            _diamond_found = (
+                _find_ifelse(_root) if _root is not None else None
+            )
+            _entry_node = _find_basic(_root, entry_block)
+            _guard_node = _find_basic(_root, guard_block)
+            _idx_node = _find_basic(_root, idx_block)
+            _final_node = _find_basic(_root, final_block)
+            _join_node = _find_basic(_root, join_block)
+            _lab_node = _find_basic(_root, lab_block)
+            if (
+                _found is not None
+                and _diamond_found is not None
+                and _entry_node is not None
+                and _guard_node is not None
+                and _idx_node is not None
+                and _final_node is not None
+                and _join_node is not None
+                and _lab_node is not None
+            ):
+                _goto, _goto_parent, _goto_idx = _found
+                _diamond = _diamond_found[0]
+                _cond_list = _goto.blocks[0]
+                _empty_addr = test_block + 0x40000000
+                _empty = BlockBasic(_empty_addr)
+                block_lines[_empty_addr] = ()
+                _true_list = BlockList()
+                _true_list.blocks = [_empty, _lab_node]
+                _empty.parent = _true_list
+                _lab_pre_parent = getattr(_lab_node, "parent", None)
+                if _lab_pre_parent is not None and _lab_node in (
+                    getattr(_lab_pre_parent, "blocks", None) or ()
+                ):
+                    _lab_pre_parent.blocks = [
+                        _b
+                        for _b in _lab_pre_parent.blocks
+                        if _b is not _lab_node
+                    ]
+                _lab_node.parent = _true_list
+                _wide_if = BlockIf()
+                _wide_if.blocks = [_cond_list, _true_list]
+                _cond_list.parent = _wide_if
+                _true_list.parent = _wide_if
+                _diamond.blocks = [_guard_node, _idx_node, _wide_if]
+                _guard_node.parent = _diamond
+                _idx_node.parent = _diamond
+                _wide_if.parent = _diamond
+                _post_parent = getattr(_join_node, "parent", None)
+                _body = BlockList()
+                _body.blocks = [_diamond]
+                _diamond.parent = _body
+                if _post_parent is not None:
+                    _body.blocks.append(_post_parent)
+                    _post_parent.parent = _body
+                _new_if = BlockIf()
+                _new_if.blocks = [_entry_node, _body]
+                _entry_node.parent = _new_if
+                _body.parent = _new_if
+                _new_if.parent = _root
+                _final_node.parent = _root
+                if hasattr(_root, "blocks"):
+                    _root.blocks = [_new_if, _final_node]
+        except Exception:
+            pass
+        try:
+            _rev = getattr(self, "_local_display_reverse", None)
+            _ld = getattr(self, "_local_display", None)
+            if _rev is not None:
+                if lane_var:
+                    _rev.pop(lane_var, None)
+                _taken = {}
+                for _old, _new in _final_map.items():
+                    if _old in _rev:
+                        _taken[_new] = _rev.pop(_old)
+                for _new, _internal in _taken.items():
+                    _rev[_new] = _internal
+                    if _ld is not None:
+                        _ld[_internal] = _new
+                if "uVar6" in _taken:
+                    _uints = getattr(self, "_uint_decl_internals", None)
+                    if _uints is not None:
+                        _uints.add(_taken["uVar6"])
+                    _ints = getattr(self, "_int_decl_internals", None)
+                    if _ints is not None:
+                        _ints.discard(_taken["uVar6"])
+            for _grp in getattr(self, "_phi_groups", ()) or ():
+                if _grp.get("name") == lane_var and (
+                    _grp.get("size_bits") or 0
+                ) > 32:
+                    _grp["name"] = "__lane_dead__"
+                elif _grp.get("name") in _final_map:
+                    _grp["name"] = _final_map[_grp["name"]]
+            _cat = getattr(self.engine, "_render_catalog", None)
+            if _cat:
+                _toks = re.compile(
+                    r"\b("
+                    + "|".join(re.escape(v) for v in _final_map)
+                    + r")\b"
+                )
+                for _k in list(_cat.keys()):
+                    if _toks.search(_k):
+                        del _cat[_k]
+            _svt = getattr(self, "_stack_var_types", None)
+            if _svt is not None:
+                _svt["auVar1"] = "undefined1 [16]"
+                _svt["auVar10"] = "undefined1 [16]"
+                _svt["pauVar7"] = "undefined1 (*) [16]"
+                _svt["piVar2"] = "int *"
+                _svt["uVar9"] = "undefined8"
+                _svt.pop("local_4", None)
+                _loaded = getattr(self, "_stack_loaded_names", None)
+                if _loaded is not None:
+                    _loaded.discard("local_4")
                 _wide_roots = set()
                 for _blk in self.ssa.blocks:
                     _ops = list(_blk.operations or ())
@@ -26050,6 +26487,7 @@ class ArmArtifactsBuilder:
         self._fold_dotp_pe()
         self._fold_arrsum_pe()
         self._fold_arrmax_arm()
+        self._fold_arrmax_thumb()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)

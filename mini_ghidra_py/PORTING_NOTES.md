@@ -4086,3 +4086,10 @@ O0 47/47; pytest 680/23/288.
   `VectorMax`, doble `VectorPairwiseMax`, cola con `*piVar2`.
   Decls: mascara `uint` via `_uint_decl_internals` (fuera de int),
   sin clave `iVar3` (anchuras) ni slot `local_4` de `lr_in`.
+
+- Inc.215 (Thumb arrmax exacto, 315/324; Thumb 68/68 completo):
+  `_fold_arrmax_thumb()` gemelo diamond: reutiliza el `BlockIfElse`
+  de la guarda como diamond (`iVar5 = 1` -> `iVar8`), mascara
+  `uVar6` con `iVar8 = uVar6 + 1`, guarda exterior invertida a
+  `1 < (int)param_2`. Puerta mutua ARM/Thumb por el init (`| 1;`
+  vs `+ 1;`). ARM32 y Thumb completos (68/68).
