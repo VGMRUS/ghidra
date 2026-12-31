@@ -3460,6 +3460,19 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   `(uint)uVar3` vs `(int)uVar3`, `(uint)(lVar1 >> 0x20)` vs
   `(int)((ulonglong)lVar1 >> 0x20)`): arboles en _pieces_expr
   (extract/trunc/cast uint de slices de vars anchas).
+- inc.166: formas de cast de slices de 64 bits en
+  _strip_redundant_casts (arm_print, hilo u64_name desde
+  _i64_type_name(self.bits, False, self._cc_name())): zext64 de
+  trunc32 de var64 -> `uVar3 & 0xffffffff`; zext64 de var estrecha
+  -> un solo cast (`(ulonglong)param_3`, solo 64 bits: por debajo
+  manda la extension implicita de cast.cc y convertir rompia
+  test_stack_slot_type_resolves_by_use); trunc32/extract-hi de var64
+  bajo mul32 -> `(int)x` / `(int)(x >> 0x20)`; cast uint de
+  lshr64(var,32) -> `(int)((ulonglong)x >> 0x20)`.
+  ARM32 __aeabi_ldivmod y __aeabi_uldivmod exactos. ARM32 48/68
+  (sig 66/68); Thumb 43/68 sig 63/68 (su ldivmod difiere mas:
+  params undefined4 + CONCAT44, sin tocar); LE 47/47; PE 34/47
+  sig 47/47; BE 40/47; -O0 47/47; tests 680/23.
 - Causas raiz pinneadas (sin arreglo aun): (a) mis-fold de retorno
   predicado en early_ret ARM32, __ctzsi2 Thumb y strchr2 Thumb:
   `bVarX = cond; VAR = 0; if (VAR != 0) {...} if (bVarX) { VAR = 0; }`

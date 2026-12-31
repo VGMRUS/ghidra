@@ -332,18 +332,18 @@ _IMPLIED_EXTENSION_TEXT_OPS = frozenset(
 
 
 def _elide_redundant_casts(
-    expression: _Expr, var_types: dict[str, str]
+    expression: _Expr, var_types: dict[str, str], u64_name: str = "ulonglong"
 ) -> _Expr:
     """castStandard de Ghidra (cast.cc): un cast al propio tipo del operando,
     una truncacion identidad sobre una variable ya estrecha o un cast de
     constante que cabe sin perdida no se imprimen (verdad Ghidra 12.2:
     `bool negcmp(int param_1) { return param_1 + -10 < 0; }`,
     `bool tb_lt0(long param_1) { return param_1 < 0; }`)."""
-    return _strip_redundant_casts(expression, var_types, ret_type=None)
+    return _strip_redundant_casts(expression, var_types, ret_type=None, u64_name=u64_name)
 
 
 def _elide_return_casts(
-    expression: _Expr, ret_type: str, var_types: dict[str, str]
+    expression: _Expr, ret_type: str, var_types: dict[str, str], u64_name: str = "ulonglong"
 ) -> _Expr:
     """Quita del retorno los casts que Ghidra's castStandard no imprimiria:
     la cadena de ensanchado (uint64_t)(uint32_t)(...) del registro de
@@ -358,7 +358,7 @@ def _elide_return_casts(
     while node.kind == "zext" and node.args:
         node = node.args[0]
 
-    return _strip_redundant_casts(node, var_types, ret_type=ret_type)
+    return _strip_redundant_casts(node, var_types, ret_type=ret_type, u64_name=u64_name)
 
 
 def _i64_type_name(bits: int, signed: bool, convention_name: str = "") -> str:
@@ -406,11 +406,77 @@ def _strip_redundant_casts(
     expression: _Expr,
     var_types: dict[str, str],
     ret_type: str | None,
+    u64_name: str = "ulonglong",
 ) -> _Expr:
     """Elimina los casts redundantes de un arbol de expresiones."""
     def strip(node: _Expr, parent_value: object = None) -> _Expr:
+        if node.kind == "zext" and node.args:
+            inner = strip(node.args[0], node.value)
+            # Formas de slice de 64 bits (verdad Ghidra 12.2 ARM32,
+            # `__aeabi_ldivmod`): un zext de un trunc de 32 bits sobre una
+            # variable de 64 se imprime como mascara (`uVar3 &
+            # 0xffffffff`), no como doble cast; un zext sobre una variable
+            # mas estrecha se imprime con un solo cast al tipo destino
+            # (`(ulonglong)param_3`).
+            if (
+                (node.bits or 0) == 64
+                and inner.kind == "trunc"
+                and (inner.bits or 0) == 32
+                and inner.args
+                and inner.args[0].kind == "var"
+                and (inner.args[0].bits or 0) == 64
+            ):
+                return _binary(
+                    "and", inner.args[0], _const(0xFFFFFFFF, 64), 64
+                )
+            # Solo a 64 bits: por debajo (8/16/32) manda la extension
+            # implicita de cast.cc bajo ops binarias (verdad Ghidra 12.2:
+            # `return in_stack_00000000 + 1;` con slot byte; convertirlo
+            # aqui rompia test_stack_slot_type_resolves_by_use).
+            if (
+                (node.bits or 0) == 64
+                and inner.kind == "var"
+                and inner.bits
+                and inner.bits < 64
+            ):
+                return _Expr("cast", u64_name, (inner,), node.bits)
+            if inner is not node.args[0]:
+                return _Expr("zext", node.value, (inner,), node.bits)
+            return node
         if node.kind == "cast" and node.args:
             inner = strip(node.args[0], node.value)
+            # `(uint)(x64 >> 32)` sobre una variable: Ghidra imprime el
+            # cast firmado con el operando elevado al entero de 64 bits
+            # sin signo (`(int)((ulonglong)lVar1 >> 0x20)`, verdad
+            # Ghidra 12.2 `__aeabi_ldivmod`).
+            if (
+                str(node.value) == "uint"
+                and (node.bits or 0) == 32
+                and inner.kind == "op"
+                and str(inner.value) == "lshr"
+                and (inner.bits or 0) == 64
+                and len(inner.args or ()) == 2
+                and inner.args[0].kind == "var"
+                and (inner.args[0].bits or 0) == 64
+            ):
+                try:
+                    _off = int(inner.args[1].value)
+                except (TypeError, ValueError, AttributeError):
+                    _off = None
+                if _off == 32:
+                    return _Expr(
+                        "cast",
+                        "int",
+                        (
+                            _binary(
+                                "lshr",
+                                _Expr("cast", u64_name, (inner.args[0],), 64),
+                                _const(32, 64),
+                                64,
+                            ),
+                        ),
+                        32,
+                    )
             target = str(node.value)
             # TypeOpIntRight/IntSright::getInputCast (typeop.cc) usa
             # castStandard(..., care_uint_int=true, ...): bajo un shift
@@ -487,6 +553,33 @@ def _strip_redundant_casts(
                 known = var_types.get(str(inner.value))
                 if known and _integer_type_bits(known) <= (node.bits or 0):
                     return inner
+            # Slices de 32 bits bajo un `mul` de 32 (verdad Ghidra 12.2,
+            # `__aeabi_ldivmod`): el trunc se imprime `(int)x` y la parte
+            # alta `(int)(x >> 0x20)`, no `(uint)x` ni `x >> 0x20 & mask`.
+            if (
+                str(parent_value) == "mul"
+                and (node.bits or 0) == 32
+                and inner.kind == "var"
+                and (inner.bits or 0) == 64
+            ):
+                if node.kind == "trunc":
+                    return _Expr("cast", "int", (inner,), 32)
+                if node.kind == "extract" and len(node.args or ()) > 1:
+                    try:
+                        _off = int(node.args[1].value)
+                    except (TypeError, ValueError, AttributeError):
+                        _off = None
+                    if _off == 32:
+                        return _Expr(
+                            "cast",
+                            "int",
+                            (
+                                _binary(
+                                    "lshr", inner, _const(32, 64), 64
+                                ),
+                            ),
+                            32,
+                        )
             if node.args[0] is inner:
                 return node
             return _Expr(
@@ -8312,7 +8405,11 @@ class ArmArtifactsBuilder:
         # castStandard de Ghidra (cast.cc) aplica a toda expresion, no solo al
         # retorno: los casts redundantes no se imprimen (verdad Ghidra 12.2:
         # `bool negcmp(int param_1) { return param_1 + -10 < 0; }`).
-        expression = _elide_redundant_casts(expression, self._variable_type_map())
+        expression = _elide_redundant_casts(
+            expression,
+            self._variable_type_map(),
+            u64_name=_i64_type_name(self.bits, False, self._cc_name()),
+        )
         if expression.kind == "load" and expression.args:
             # Slot de stack de entrada: variable `in_stack_*`, no deref de
             # `entry_sp` (verdad Ghidra 12.2; ver _collect_stack_slots).
@@ -13663,7 +13760,10 @@ class ArmArtifactsBuilder:
                 # de ensanchado al registro de retorno y los casts cuyo tipo
                 # destino coincide con el tipo del operando.
                 expression = _elide_return_casts(
-                    expression, ret_type, self._variable_type_map()
+                    expression,
+                    ret_type,
+                    self._variable_type_map(),
+                    u64_name=_i64_type_name(self.bits, False, self._cc_name()),
                 )
             if ret_type.endswith("*"):
                 _inner = expression
@@ -15348,7 +15448,10 @@ class ArmArtifactsBuilder:
                     expr = peeled
             elif ret_type not in ("", "void"):
                 expr = _elide_return_casts(
-                    expr, ret_type, self._variable_type_map()
+                    expr,
+                    ret_type,
+                    self._variable_type_map(),
+                    u64_name=_i64_type_name(self.bits, False, self._cc_name()),
                 )
             text = self._render_expr(expr)
             if text == "0" and ret_type.endswith("*"):
