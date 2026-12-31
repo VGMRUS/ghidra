@@ -5943,7 +5943,7 @@ class ArmArtifactsBuilder:
             _depth = 0
             while (
                 cdef is not None
-                and cdef.opcode == "BOOL_NEGATE"
+                and cdef.opcode in ("BOOL_NEGATE", "COPY")
                 and _depth < 4
             ):
                 _depth += 1
@@ -5958,8 +5958,41 @@ class ArmArtifactsBuilder:
             _param_width = None
             _matched = False
             has_param = False
+
+            def _derives_from_param(vid) -> bool:
+                # Torre de flags ARM32/Thumb: el EQUAL compara un slice
+                # de un `subs` de flags (storage unique, sin writeback
+                # al registro del parametro), inalcanzable para
+                # _flow_param_name; seguir slices/snapshots, COPYs y el
+                # primer operando del INT_SUB de flags hasta el
+                # parametro (`subs r0,r0,#0` de cmp/tst).
+                cur = vid
+                for _ in range(6):
+                    if cur is None:
+                        return False
+                    if self._flow_param_name(cur, {}) == param_name:
+                        return True
+                    val = self.ssa.value(cur)
+                    if (
+                        val is not None
+                        and val.kind in ("slice", "snapshot")
+                        and getattr(val, "source", None) is not None
+                    ):
+                        cur = val.source
+                        continue
+                    d = self._defs.get(cur)
+                    if (
+                        d is None
+                        or not d.inputs
+                        or d.opcode not in ("COPY", "INT_SUB")
+                    ):
+                        return False
+                    vals = d.inputs[0].values
+                    cur = vals[0] if vals else None
+                return False
+
             for i in cdef.inputs:
-                if i.values and self._flow_param_name(i.values[0], {}) == param_name:
+                if i.values and _derives_from_param(i.values[0]):
                     _matched = True
                     _param_width = i.size_bits
                     break

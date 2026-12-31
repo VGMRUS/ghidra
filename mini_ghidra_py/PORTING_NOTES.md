@@ -3473,13 +3473,25 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   (sig 66/68); Thumb 43/68 sig 63/68 (su ldivmod difiere mas:
   params undefined4 + CONCAT44, sin tocar); LE 47/47; PE 34/47
   sig 47/47; BE 40/47; -O0 47/47; tests 680/23.
+- inc.167 (sin cambio de censo; prepara el mis-fold de retorno
+  predicado): el veto de coalescencia de _edge_fixes_const ahora
+  atraviesa la torre de flags ARM32/Thumb: desenvuelve tambien COPY
+  tras los BOOL_NEGATE y _derives_from_param sigue slices/snapshots,
+  COPYs y el primer operando del INT_SUB de flags (`subs r0,r0,#0`
+  de cmp/tst, storage unique sin writeback: ahi cortaba
+  _flow_param_name, probes 97-101). early_ret ARM32/Thumb ya nombra
+  temp como LIVE, pero el structurador aun emite dos diamantes con
+  temp de flags (`bVar3 = param_1 == 0; uVar1 = 0;
+  if (param_1 != 0) { uVar1 = uVar2; } if (bVar3) { uVar1 = 0; }`)
+  en vez del if/else limpio con la carga inline. Censo y tests
+  identicos a inc.166.
 - Causas raiz pinneadas (sin arreglo aun): (a) mis-fold de retorno
   predicado en early_ret ARM32, __ctzsi2 Thumb y strchr2 Thumb:
   `bVarX = cond; VAR = 0; if (VAR != 0) {...} if (bVarX) { VAR = 0; }`
-  en vez del if/return limpio; los grupos phi se coalescen con el
-  parametro por flujo (storage de registro) cuando LIVE usa temp
-  (en ARM32 los entrantes del guard son snapshots COPY de la torre
-  de flags; en PE si coalesce y ya es exacto).  (b) torre de flags
+  en vez del if/return limpio; desde inc.167 el veto ya no coalesce
+  el phi con el parametro en ARM32/Thumb (temp como LIVE), pero el
+  structurador no colapsa los dos diamantes anidados ni inlinea la
+  carga del entrante; en PE si coalesce y ya es exacto.  (b) torre de flags
   NZCV sin colapsar a compare semantico: fib ARM32/Thumb
   (`cVar6 && (byte)(byte)(iVar3 != 1)` vs `1 < uVar2`),
   __clzsi2/__clzdi2 (condicion + sig uint) y __ctzdi2
