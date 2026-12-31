@@ -1128,8 +1128,4 @@ class CollapseStructure:
                 raise StructureError("collapseAll exceeded its budget")
             targetbl = self.select_goto()
             isolated_count = self.collapse_internal(targetbl)
-        # ActionPreferComplement (blockaction.cc:2148) corre tras
-        # collapseAll en Ghidra: normaliza los BlockIfNoExit volteando
-        # test y cuerpos cuando el primer cuerpo es el grande.
-        self.graph.prefer_complements()
         self.change_count = self.dataflow_changecount

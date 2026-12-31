@@ -14,7 +14,6 @@ from .action import (
     ActionReturnRecovery,
 )
 from .analysis import Analyzer
-from .compare import CmpCase, CmpResult, format_report, load_reference, run_cmp
 from .clangdoc import (
     ClangBitFieldToken,
     ClangBlock,
@@ -116,7 +115,6 @@ from .paramlist import (
     TrialMapResult,
 )
 from .printc import PrintC
-from .progress import ProgressTracker, StderrProgress, iter_progress
 from .printdoc import (
     PrintableFunction,
     PrintAddress,
@@ -185,11 +183,6 @@ __all__ = [
     "ActionActiveReturn",
     "ActionReturnRecovery",
     "Analyzer",
-    "CmpCase",
-    "CmpResult",
-    "format_report",
-    "load_reference",
-    "run_cmp",
     "AARCH64_AAPCS",
     "ARM_AAPCS",
     "ARM_AAPCS_SOFTFP",
@@ -283,9 +276,6 @@ __all__ = [
     "PrimitiveExtractor",
     "PrintAddress",
     "PrintC",
-    "ProgressTracker",
-    "StderrProgress",
-    "iter_progress",
     "PrintExpr",
     "PrintLanguage",
     "PrintLanguageCapability",

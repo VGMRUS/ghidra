@@ -13,8 +13,6 @@ opcodes stay explicit as ``pcode_<OP>(...)`` calls.
 
 from __future__ import annotations
 
-import re
-
 from .abi import calling_convention_for
 from .ssa import SSAFunction, SSAOperand, SSAOperation, SSAValue
 
@@ -104,7 +102,7 @@ def decompile_arm(analyzer, function, *, ssa=None, signature=None) -> str:
 
 class _ArmRenderer:
     def __init__(self, analyzer, function, ssa: SSAFunction, signature) -> None:
-        self.convention = calling_convention_for(analyzer, function)
+        self.convention = None
         self.analyzer = analyzer
         self.function = function
         self.ssa = ssa
@@ -147,29 +145,11 @@ class _ArmRenderer:
         for parameter in self.signature.parameters:
             for location in parameter.locations:
                 if location.register:
-                    reg_name = location.register.lower()
-                    span = self.registers.get(reg_name)
-                    if span is None and reg_name[:1] == "v" and reg_name[1:].isdigit():
-                        # Los parametros vectoriales se localizan en
-                        # `vN`, pero el registro SLEIGH no tiene esa
-                        # clave: los aliases q/d/s/zN comparten offset.
-                        idx = reg_name[1:]
-                        for alias in (f"q{idx}", f"d{idx}", f"s{idx}", f"z{idx}"):
-                            span = self.registers.get(alias)
-                            if span is not None:
-                                break
+                    span = self.registers.get(location.register.lower())
                     if span is not None:
-                        # Vectores: solo los bytes del tamano del
-                        # parametro (un float en v0 no nombra los lanes
-                        # superiores); enteros: span completo (legado).
-                        if reg_name[:1] == "v" and location.size:
-                            count = location.size
-                        else:
-                            count = span.size
-                        for byte in range(count):
+                        for byte in range(span.size):
                             param_by_byte.setdefault(
-                                span.offset + (location.register_offset or 0) + byte,
-                                parameter.name,
+                                span.offset + byte, parameter.name
                             )
         self.param_by_byte = param_by_byte
 
@@ -282,18 +262,8 @@ class _ArmRenderer:
 
     def render(self) -> str:
         signature = self.signature
-        def _param_text(parameter) -> str:
-            # Puntero a array: Ghidra lo imprime con el nombre dentro
-            # del declarador (`undefined1 (*param_1) [16]`), no con el
-            # tipo canonico abstracto (`undefined1[16] * param_1`).
-            _tn = parameter.type_name or ""
-            _m = re.match(r"^(.+)\[(\d+)\] \*$", _tn)
-            if _m:
-                return f"{_m.group(1)} (*{parameter.name}) [{_m.group(2)}]"
-            return f"{_tn} {parameter.name}"
-
         parameters = ", ".join(
-            _param_text(parameter)
+            f"{parameter.type_name} {parameter.name}"
             for parameter in signature.parameters
             if not parameter.implicit
         )

@@ -130,15 +130,6 @@ class CastStrategyC:
             return reqtype
         if curtype == reqtype:
             return None
-        # cast.cc (rama TYPE_CODE): castear a `code *` desde un tipo que
-        # no es codigo siempre lleva cast (`(*(code *)param_1)(...)` en
-        # PE, donde el parametro tipa `undefined *`).  El metatipo de
-        # `code` en mini resuelve como entero, asi que se decide por
-        # nombre.
-        if getattr(reqtype, "name", "") == "code *" and getattr(
-            curtype, "name", ""
-        ) != "code *":
-            return reqtype
         if curtype.metatype == METATYPE_VOID:
             return reqtype
         reqbase = reqtype
@@ -487,9 +478,6 @@ class PrintC(PrintLanguage):
         # Phi statements of a loop head are held back while the head is printed
         # inside a `while(...)`/`for(...)` header and re-emitted in the body.
         self._phi_defer: list[_PhiDefer] = []
-        # Statements extracted into a `for` header (iterate/pre-statements)
-        # that must not print again when their block is emitted.
-        self._suppressed_stmt_ids: set[int] = set()
 
         # Set the flip tokens
         PrintC.less_than.negate = PrintC.greater_equal
@@ -619,7 +607,6 @@ class PrintC(PrintLanguage):
         self._visited_blocks = set()
         self._label_targets = _collect_label_targets(doc)
         self._phi_defer = []
-        self._suppressed_stmt_ids = set()
 
     def doc_function(self, fd: PrintableFunction) -> None:
         """Emit the declaration and body of a complete function."""
@@ -743,10 +730,7 @@ class PrintC(PrintLanguage):
     def push_symbol_scope(self, symbol: PrintSymbol) -> None:
         """Push the namespace elements needed to resolve a symbol."""
         if self.namespc_strategy == NamespaceStrategy.MINIMAL_NAMESPACES:
-            # El scope global es visible desde cualquier funcion: Ghidra
-            # nunca lo cualifica (`global::` solo nace de namespaces
-            # intermedios, que el modelo de scopes de mini no crea).
-            scopedepth = 0
+            scopedepth = 1 if symbol.scope.is_global and self.curscope is not None else 0
         elif self.namespc_strategy == NamespaceStrategy.ALL_NAMESPACES:
             scopedepth = 0 if symbol.scope is self.curscope else 1
         else:
@@ -764,9 +748,7 @@ class PrintC(PrintLanguage):
 
     def emit_symbol_scope(self, symbol: PrintSymbol) -> None:
         if self.namespc_strategy == NamespaceStrategy.MINIMAL_NAMESPACES:
-            # Sin namespaces intermedios en el modelo de scopes: el
-            # scope global se resuelve sin cualificar (ver push_symbol_scope).
-            scopedepth = 0
+            scopedepth = 1 if symbol.scope.is_global and self.curscope is not None else 0
         elif self.namespc_strategy == NamespaceStrategy.ALL_NAMESPACES:
             scopedepth = 0 if symbol.scope is self.curscope else 1
         else:
@@ -1378,34 +1360,19 @@ class PrintC(PrintLanguage):
             # a constant c is printed as INT_ADD(x, -c); the add inherits sign
             # from the constant, so push_constant prints it as a signed
             # negative (`param_1 + -0x10`, verified against Ghidra 12.2).
-            # RuleAddUnsigned (cleanup, ruleaction.cc) convierte el ADD de
-            # vuelta a SUB cuando el tipo leido por la constante es UINT
-            # (en la practica: el del otro operando) y el cuarto superior
-            # de bits de la constante negada esta todo a 1: `uVar4 - 1`
-            # (fib, uint) frente a `lVar7 + -1` (long) o `puVar5 + -2`
-            # (puntero), que conservan la forma ADD.
             constant = node.args[1]
             size_bits = constant.bits or node.bits or 32
             mask = (1 << size_bits) - 1
             negated = (-int(constant_value(constant))) & mask
-            other_type = getattr(node.args[0], "ctype", None)
-            shift = (size_bits // 8) * 6
-            quarter = ((mask >> shift) << shift) if shift < size_bits else mask
-            add_unsigned = (
-                other_type is not None
-                and getattr(other_type, "metatype", None) == METATYPE_UINT
-                and (negated & quarter) == quarter
+            token = PrintC.binary_plus
+            node = PrintExpr(
+                kind="op",
+                name="add",
+                args=(node.args[0], _negated_constant_node(constant, negated, size_bits)),
+                bits=node.bits,
+                ctype=node.ctype,
+                op=node.op,
             )
-            if not add_unsigned:
-                token = PrintC.binary_plus
-                node = PrintExpr(
-                    kind="op",
-                    name="add",
-                    args=(node.args[0], _negated_constant_node(constant, negated, size_bits)),
-                    bits=node.bits,
-                    ctype=node.ctype,
-                    op=node.op,
-                )
         self.op_binary_token(token, node, op)
 
     def op_comparison(self, node: PrintExpr, op: Any) -> None:
@@ -1424,17 +1391,7 @@ class PrintC(PrintLanguage):
                 widths.append(arg_type.size * 8)
             else:
                 widths.append(arg.bits or 0)
-        all_typed = all(
-            getattr(arg, "ctype", None) is not None
-            and getattr(arg.ctype, "size", None)
-            for arg in args
-        )
-        # Con ambos operandos ya tipados manda su ancho real (sin el suelo
-        # de 32 bits): `char` contra constante `char` no lleva cast
-        # (verdad Ghidra 12.2: `ldrsb x0,[x0]; cmp x0,#0; cset w0,lt` ->
-        # `return *param_1 < '\0';`). El suelo de 32 solo cubre operandos
-        # sin tipo declarado.
-        width = max(widths + [node.bits, 8 if all_typed else 32])
+        width = max(widths + [node.bits, 32])
         signed = node.name in self._SIGNED_COMPARISONS
         if resolver is None or not signed and node.name not in self._UNSIGNED_COMPARISONS:
             self.op_binary_token(token, node, op)
@@ -1450,23 +1407,7 @@ class PrintC(PrintLanguage):
         # so that args[0] is printed first, exactly like Ghidra's opBinary.
         for arg in reversed(args):
             arg_type = getattr(arg, "ctype", None)
-            if arg_type is not None and (
-                getattr(arg_type, "name", None) == ctype.name
-                or (
-                    arg_type.size == ctype.size
-                    and bool(getattr(arg_type, "signed", False))
-                    == bool(getattr(ctype, "signed", False))
-                )
-            ):
-                self.push_node(arg, node, self.mods)
-            elif arg.kind == "opaque" and (
-                (getattr(arg, "text", "") or "").startswith("*(long *)")
-                or (
-                    (getattr(arg, "text", "") or "").startswith("auVar")
-                    and "._" in (getattr(arg, "text", "") or "")
-                    and (getattr(arg, "text", "") or "").endswith("_8_")
-                )
-            ):
+            if arg_type is not None and getattr(arg_type, "name", None) == ctype.name:
                 self.push_node(arg, node, self.mods)
             elif arg.kind in ("const", "int", "integer") and _constant_fits_print(
                 arg, ctype
@@ -1570,11 +1511,6 @@ class PrintC(PrintLanguage):
         return (
             name in PrintC._UNSIGNED_COMPARISONS
             or name in PrintC._SIGNED_COMPARISONS
-            # TypeOpIntRight/IntSright::getInputCast (typeop.cc:1565,1604)
-            # tambien piden care_uint_int=true: `(long)param_1 >> 1`.
-            # INT_SDIV/INT_SREM igual: el operando sin signo se castea
-            # (`(long)local_8 / 2` en collatz_steps -O0).
-            or name in {">>", "ashr", "lshr", "sdiv", "srem"}
         )
 
     def op_hidden_func(self, node: PrintExpr, op: Any) -> None:
@@ -1606,58 +1542,8 @@ class PrintC(PrintLanguage):
         self.push_op(PrintC.typecast, node)
         self.push_type(outer)
         # El cast interno lleva la SEMÁNTICA de la extensión (p.ej.
-        # ``(int64_t)(int32_t)a``): siempre se materializa. Excepcion: un
-        # operando var/load que ya lleva su tipo semantico declarado se
-        # imprime con un solo cast al tipo salida (Ghidra opTypeCast;
-        # verdad Ghidra 12.2: `return (long)*param_1;` para el sext de un
-        # load `char`, `return (long)param_1;` para `sxtw` de un `int`).
-        operand_ct = getattr(operand, "ctype", None)
-        _arch = (
-            getattr(getattr(resolver, "database", None), "architecture", "") or ""
-        )
-        # Un operando booleano (comparacion de 1 bit) tampoco lleva cast
-        # interno: Ghidra imprime un solo cast (`(ulong)(0 < param_1)`,
-        # verdad Ghidra 12.2 en signum), no `(ulong)(uint8_t)(...)`.
-        bool_operand = (operand.bits or 0) <= 1
-        # El atajo de un solo cast solo vale si el signo del operando
-        # coincide con el de la extension: un sext sobre una variable
-        # unsigned imprime el cast interno firmado
-        # (`(longlong)(int)param_1`, divconst ARM32; TypeOpIntSext::
-        # getInputCast pide int).
-        _sign_mismatch = (
-            operand_ct is not None
-            and operand_ct.metatype
-            in {METATYPE_INT, METATYPE_UINT}
-            and (
-                (signed and operand_ct.metatype == METATYPE_UINT)
-                or (not signed and operand_ct.metatype == METATYPE_INT)
-            )
-        )
-        if (
-            not (_sign_mismatch and not bool_operand)
-            and _arch.startswith(("arm", "aarch64"))
-            and (
-                bool_operand
-                or getattr(operand, "kind", None) in {"var", "load"}
-                or (
-                    getattr(operand, "kind", None) == "trunc"
-                    and bool(getattr(operand, "args", ()))
-                    and getattr(operand.args[0], "kind", None) in {"var", "load"}
-                )
-                or (
-                    getattr(operand, "kind", None) == "opaque"
-                    and str(getattr(operand, "text", "") or "").startswith(
-                        "in_stack_"
-                    )
-                )
-            )
-            and operand_ct is not None
-            and operand_ct.size
-            and operand_ct.size * 8 != outer.size * 8
-        ):
-            self.push_node(operand, node, self.mods)
-        else:
-            self.push_type_cast(inner, operand, node, force=True)
+        # ``(int64_t)(int32_t)a``): siempre se materializa.
+        self.push_type_cast(inner, operand, node, force=True)
 
     def op_subpiece(self, node: PrintExpr, op: Any) -> None:
         """SUBPIECE/truncation: the backend prints it as an unsigned cast."""
@@ -1872,39 +1758,8 @@ class PrintC(PrintLanguage):
         self.push_op(PrintC.dereference, node)
         if resolver is not None and not self.option_nocasts:
             target = node.ctype or resolver.integer(node.bits, False)
-            # Un puntero al tipo del load imprime ``*ptr`` sin cast
-            # (verdad Ghidra 12.2 ARM: `long *param_1` con `ldp` ->
-            # `*param_1 + param_1[1]`; el cast solo aparece si el tipo
-            # del puntero no es el del acceso).
-            address_ct = getattr(address, "ctype", None)
-            pointee = (
-                address_ct.pointer_to
-                if address_ct is not None
-                and address_ct.metatype == METATYPE_PTR
-                else None
-            )
-            elide_cast = (
-                target is not None
-                and getattr(address, "kind", None) == "var"
-                and pointee is not None
-                and (
-                    pointee.name == target.name
-                    or (
-                        # Puntero resuelto por uso (`char *param_1`):
-                        # el load del mismo ancho imprime `*param_1`
-                        # sin cast (verdad Ghidra 12.2). Solo si el
-                        # pointee declarado es del ancho del acceso.
-                        pointee.size == target.size
-                        and (
-                            str(target.name).startswith("undefined")
-                            or pointee.name == target.name
-                        )
-                    )
-                )
-            )
-            if not elide_cast:
-                self.push_op(PrintC.typecast, node)
-                self.push_type(resolver.pointer(target))
+            self.push_op(PrintC.typecast, node)
+            self.push_type(resolver.pointer(target))
         self.push_node(node.args[0], node, self.mods)
 
     def op_store(self, node: PrintExpr, op: Any) -> None:
@@ -1922,30 +1777,8 @@ class PrintC(PrintLanguage):
         self.push_op(PrintC.dereference, node)
         resolver = self.resolver
         if resolver is not None and not self.option_nocasts:
-            # Direccion var ya tipada como puntero al ancho del store:
-            # `*param_2 = ...` sin cast (verdad Ghidra 12.2:
-            # `ldrb w8,[x0]; strb w8,[x1]` -> `*param_2 = *param_1;`).
-            store_size = (
-                node.ctype.size
-                if getattr(node, "ctype", None) is not None
-                else (node.bits // 8 if node.bits else 0)
-            )
-            address_ct = getattr(address, "ctype", None)
-            pointee = (
-                address_ct.pointer_to
-                if address_ct is not None
-                and address_ct.metatype == METATYPE_PTR
-                else None
-            )
-            elide = (
-                getattr(address, "kind", None) == "var"
-                and pointee is not None
-                and store_size > 0
-                and pointee.size == store_size
-            )
-            if not elide:
-                self.push_op(PrintC.typecast, node)
-                self.push_type(resolver.pointer(node.ctype or resolver.integer(node.bits)))
+            self.push_op(PrintC.typecast, node)
+            self.push_type(resolver.pointer(node.ctype or resolver.integer(node.bits)))
         self.push_node(args[1], node, self.mods)
         self.push_node(args[0], node, self.mods)
 
@@ -2142,20 +1975,6 @@ class PrintC(PrintLanguage):
                 ),
             )
             return
-        if kind == "if_block" and stmt.expression is not None:
-            self.emit.tag_op(self.KEYWORD_IF, SyntaxHighlight.keyword_color, op)
-            self.emit.spaces(1)
-            _id = self.emit.open_paren(self.OPEN_PAREN)
-            self.push_node(stmt.expression, op, self.mods)
-            self.recurse()
-            self.emit.close_paren(self.CLOSE_PAREN, _id)
-            self.emit.spaces(1)
-            self.emit.print("{", SyntaxHighlight.no_color)
-            self.emit.spaces(1)
-            self.emit.print(stmt.body_text + ";", SyntaxHighlight.no_color)
-            self.emit.spaces(1)
-            self.emit.print("}", SyntaxHighlight.no_color)
-            return
         # Anything the bridge could not re-associate with the AST keeps its
         # rendered text as plain syntax.
         if stmt.text:
@@ -2186,48 +2005,17 @@ class PrintC(PrintLanguage):
             self.push_op(PrintC.assignment, op)
             self.push_symbol(call.result_symbol, None, op)
         self.push_op(PrintC.function_call, op)
+        self._push_call_target(call, op)
         args = call.arguments
-        if call.indirect and call.target_expr is not None:
-            # Puerto de PrintC::opCallind (printc.cc): el orden de
-            # encolado manda porque recurse() consume la pila al reves.
-            # Con >1 parametros el objetivo va primero y el primer
-            # pushOp de coma dispara su emision bajo el dereference;
-            # con 1 parametro se encola el argumento y el objetivo va
-            # ultimo (sale primero); sin parametros, objetivo y vacio.
-            self.push_op(PrintC.dereference, op)
-            if len(args) > 1:
-                self.push_node(call.target_expr, op, self.mods)
-                for _ in range(len(args) - 1):
-                    self.push_op(PrintC.comma, op)
-                for index in range(len(args) - 1, -1, -1):
-                    self.push_node(args[index], op, self.mods)
-            elif len(args) == 1:
-                self.push_node(args[0], op, self.mods)
-                self.push_node(call.target_expr, op, self.mods)
-            else:
-                self.push_node(call.target_expr, op, self.mods)
-                self.push_atom(
-                    Atom(
-                        self.EMPTY_STRING,
-                        TagType.blanktoken,
-                        SyntaxHighlight.no_color,
-                    )
-                )
+        if args:
+            for _ in range(len(args) - 1):
+                self.push_op(PrintC.comma, op)
+            for index in range(len(args) - 1, -1, -1):
+                self.push_node(args[index], op, self.mods)
         else:
-            self._push_call_target(call, op)
-            if args:
-                for _ in range(len(args) - 1):
-                    self.push_op(PrintC.comma, op)
-                for index in range(len(args) - 1, -1, -1):
-                    self.push_node(args[index], op, self.mods)
-            else:
-                self.push_atom(
-                    Atom(
-                        self.EMPTY_STRING,
-                        TagType.blanktoken,
-                        SyntaxHighlight.no_color,
-                    )
-                )
+            self.push_atom(
+                Atom(self.EMPTY_STRING, TagType.blanktoken, SyntaxHighlight.no_color)
+            )
         self.recurse()
         if call.no_return:
             self.emit.spaces(1)
@@ -2277,7 +2065,6 @@ class PrintC(PrintLanguage):
         if not self.is_set(Modifier.comma_separate.value) and stmt.kind not in (
             "comment",
             "label",
-            "if_block",
         ):
             self.emit.print(self.SEMICOLON)
 
@@ -2500,13 +2287,6 @@ class PrintC(PrintLanguage):
         if suppress and stmt_list and stmt_list[-1].text.strip() == "return;":
             stmt_list = stmt_list[:-1]
         for stmt in stmt_list:
-            if id(stmt) in self._suppressed_stmt_ids:
-                continue
-            if defer is not None and id(stmt) in defer.consumed:
-                # Statement extraido al encabezado del bucle (el merge de
-                # `emitForLoop` o el iterate/pre-statement de la forma por
-                # asignaciones): no se imprime en el cuerpo.
-                continue
             if stmt.kind == "phi" and defer is not None:
                 # Ghidra never prints a MULTIEQUAL: heritage has already
                 # folded it into the variable names.  The AST backend keeps it
@@ -2642,27 +2422,7 @@ class PrintC(PrintLanguage):
             return
         if kind == "tail_call":
             id = self.emit.begin_statement(term.op)
-            if getattr(term, "tail_call_statement", False):
-                # Tail-call void->void: sentencia pelada + return
-                # (`__aeabi_idiv(); return;`, sdivf ARM32).
-                self.push_op(PrintC.function_call, term.op)
-                self.push_atom(
-                    Atom(
-                        term.tail_call or "",
-                        TagType.functoken,
-                        SyntaxHighlight.funcname_color,
-                        op=term.op,
-                    )
-                )
-                self.push_atom(
-                    Atom(self.EMPTY_STRING, TagType.blanktoken, SyntaxHighlight.no_color)
-                )
-                self.recurse()
-                self.emit.print(self.SEMICOLON)
-                self.emit.tag_line()
-                self.emit.tag_op(self.KEYWORD_RETURN, SyntaxHighlight.keyword_color, term.op)
-                self.emit.print(self.SEMICOLON)
-            elif term.tail_call_no_return:
+            if term.tail_call_no_return:
                 self.push_op(PrintC.function_call, term.op)
                 self.push_atom(
                     Atom(
@@ -2797,22 +2557,11 @@ class PrintC(PrintLanguage):
             return
         raw = PrintAddress("ram", address)
         self.emit.tag_label(
-            self._address_label(address, raw),
+            f"code_{raw.shortcut}{raw.print_raw()}",
             SyntaxHighlight.no_color,
             raw,
             address,
         )
-
-    def _address_label(self, address: int, raw: PrintAddress) -> str:
-        # Ghidra nombra las etiquetas por defecto `LAB_<hex>`; en el
-        # corpus ARM vivo: `LAB_01010a40`.  El resto de arquitecturas
-        # conserva el formato historico del mini (`code_r0x...`).
-        arch = str(
-            getattr(getattr(self.resolver, "database", None), "architecture", "") or ""
-        )
-        if arch.startswith(("arm", "aarch64")):
-            return f"LAB_{address:08x}"
-        return f"code_{raw.shortcut}{raw.print_raw()}"
 
     def emit_label(self, bl: Any) -> None:
         leaf = front_leaf(bl)
@@ -2821,7 +2570,7 @@ class PrintC(PrintLanguage):
             label = self.doc.labels.get(address)
             raw = PrintAddress("ram", address)
             self.emit.tag_label(
-                label if label is not None else self._address_label(address, raw),
+                label if label is not None else f"code_{raw.shortcut}{raw.print_raw()}",
                 SyntaxHighlight.no_color,
                 raw,
                 address,
@@ -3000,56 +2749,6 @@ class PrintC(PrintLanguage):
         )
 
         cond_block = _condition_block(bl)
-        # Nodo `if` sobre un cuerpo sin statements (todas las ops del
-        # cuerpo implied: el estructurador crea el BlockIf del CBRANCH
-        # aunque el cuerpo no pinte nada, p. ej. early_ret PE donde el
-        # COPY/LOAD/ZEXT del cuerpo ya viven en el pliegue del phi en
-        # el join).  Ghidra no emite un `if { }` vacio: se emite solo el
-        # bloque de condicion.  Solo BlockIf plano, solo si el bloque
-        # de salida ya contiene el pliegue textual del diamante
-        # (statement que empieza con `if (`), y nunca si la salida es
-        # destino de goto.
-        _tb = getattr(bl, "true_block", None)
-        _fb = getattr(bl, "false_block", None)
-        _doc0 = self.doc
-        if (
-            getattr(bl, "block_type", "if") == "if"
-            and _tb is not None
-            and _fb is None
-            and _doc0 is not None
-        ):
-            from .block import BlockBasic as _BB
-
-            if isinstance(_tb, _BB):
-                _tstart = getattr(_tb, "start_addr", None)
-                _targets = getattr(self, "_label_targets", None) or ()
-                _exit_leaf = None
-                try:
-                    _exit_leaf = bl.get_exit_leaf()
-                except Exception:
-                    _exit_leaf = None
-                _exit_start = getattr(_exit_leaf, "start_addr", None)
-                # El pliegue textual del diamante vive como statement
-                # en el bloque join (hermano siguiente en la lista del
-                # padre, no alcanzable via get_exit_leaf): basta que
-                # el documento contenga un statement `if (...) { ... }`
-                # ya emitido por la capa ARM.
-                _join_has_fold = any(
-                    s.text.strip().startswith("if (")
-                    for _recs in _doc0.statements_by_block.values()
-                    for s in _recs
-                )
-                if (
-                    _tstart is not None
-                    and not _doc0.statements_by_block.get(_tstart, ())
-                    and _exit_start not in _targets
-                    and _join_has_fold
-                ):
-                    self.push_mod()
-                    self.set_mod(Modifier.no_branch.value)
-                    self.emit_block(cond_block, boolean_flip=boolean_flip)
-                    self.pop_mod()
-                    return
         self.push_mod()
         self.set_mod(Modifier.no_branch.value)
         self.emit_block(cond_block)
@@ -3076,12 +2775,8 @@ class PrintC(PrintLanguage):
         if block_type == "ifgoto":
             self.emit.spaces(1)
             id = self.emit.begin_statement(None)
-            _goto_type = F_GOTO_GOTO
-            _get_goto_type = getattr(bl, "get_goto_type", None)
-            if callable(_get_goto_type):
-                _goto_type = _get_goto_type()
             self.emit_goto_statement(
-                cond_block, getattr(bl, "gototarget", None), _goto_type
+                cond_block, getattr(bl, "gototarget", None), F_GOTO_GOTO
             )
             self.emit.end_statement(id)
         else:
@@ -3145,85 +2840,6 @@ class PrintC(PrintLanguage):
         if form is not None:
             self.emit_for_loop(bl, form)
             return
-        if getattr(bl, "has_overflow_syntax", None) is not None and bl.has_overflow_syntax():
-            # PrintC::emitBlockWhileDo con overflow syntax
-            # (printc.cc:3165): `while( true ) { <cond> if (...) break; <body> }`.
-            self.push_mod()
-            self.unset_mod(Modifier.no_branch.value | Modifier.only_branch.value)
-            self.emit_any_label_statement(bl)
-            cond_block = bl.cond_block
-            # Phi sintetico de variable de bucle derramada en la cabeza
-            # (printdoc lo crea para el `for`): sin for, el init sale
-            # antes del bucle y el iterate al final del cuerpo, como
-            # los statements reales del predecesor/tail (strchr2 -O0).
-            _suppressed_phis: set[int] = set()
-            _phi_inits: list = []
-            _phi_iterates: list = []
-            _doc = self.doc
-            _head_start = getattr(front_leaf(cond_block), "start_addr", None)
-            if _doc is not None and _head_start is not None:
-                for _stmt in _doc.statements_by_block.get(_head_start, ()):
-                    if _stmt.kind != "phi" or not _stmt.out_name:
-                        continue
-                    _init_v, _iter_v = _split_phi_inputs(_stmt, _stmt.out_name)
-                    if _iter_v is None:
-                        continue
-                    _suppressed_phis.add(id(_stmt))
-                    _phi_inits.append(_assign_from_phi(_stmt, _init_v))
-                    _phi_iterates.append(_assign_from_phi(_stmt, _iter_v))
-            self._suppressed_stmt_ids.update(_suppressed_phis)
-            if _phi_inits:
-                self.emit_deferred_statements(_phi_inits)
-            self.emit.tag_line()
-            self.emit.tag_op(self.KEYWORD_WHILE, SyntaxHighlight.keyword_color, None)
-            id1 = self.emit.open_paren(self.OPEN_PAREN)
-            self.emit.spaces(1)
-            self.emit.print(self.KEYWORD_TRUE, SyntaxHighlight.const_color)
-            self.emit.spaces(1)
-            self.emit.close_paren(self.CLOSE_PAREN, id1)
-            indent = self.emit.open_brace_indent(self.OPEN_CURLY, self.option_brace_loop)
-            self.push_mod()
-            self.set_mod(Modifier.no_branch.value)
-            self._phi_defer.append(_PhiDefer())
-            self.emit_block(cond_block)
-            _deferred = self._phi_defer.pop()
-            self.pop_mod()
-            self.emit_comment_block_tree(cond_block)
-            self.emit.tag_line()
-            self.emit.tag_op(self.KEYWORD_IF, SyntaxHighlight.keyword_color, None)
-            self.emit.spaces(1)
-            self.push_mod()
-            self.set_mod(Modifier.only_branch.value)
-            self.emit_block(
-                cond_block,
-                boolean_flip=(
-                    not _loop_condition_flipped(
-                        self, cond_block, getattr(front_leaf(bl.body_block), "start_addr", None)
-                    )
-                )
-                != boolean_flip,
-            )
-            self.pop_mod()
-            self.emit.spaces(1)
-            self.emit_goto_statement(cond_block, None, F_BREAK_GOTO)
-            self.set_mod(Modifier.no_branch.value)
-            id2 = self.emit.begin_block(bl.body_block)
-            self.emit_deferred_statements(_deferred.statements)
-            self.emit_block(bl.body_block)
-            for _it in _phi_iterates:
-                if _it is not None:
-                    self.emit.tag_line()
-                    self.emit_statement(_it)
-            self.emit.end_block(id2)
-            self.emit.close_brace_indent(self.CLOSE_CURLY, indent)
-            self._suppressed_stmt_ids.difference_update(_suppressed_phis)
-            self.pop_mod()
-            return
-        # Rotacion de la cabecera (fib -O0): el auto-decremento de la
-        # condicion se imprime al final del cuerpo, no con coma.
-        rotated = _head_self_assign_stmt(self, bl)
-        if rotated is not None:
-            self._suppressed_stmt_ids.add(id(rotated))
         # whiledo block NEVER prints final branch
         self.push_mod()
         self.unset_mod(Modifier.no_branch.value | Modifier.only_branch.value)
@@ -3252,11 +2868,6 @@ class PrintC(PrintLanguage):
         id2 = self.emit.begin_block(bl.body_block)
         self.emit_deferred_statements(deferred.statements)
         self.emit_block(bl.body_block)
-        if rotated is not None:
-            self.emit_comment_group(rotated)
-            self.emit.tag_line()
-            self.emit_statement(rotated)
-            self._suppressed_stmt_ids.discard(id(rotated))
         self.emit.end_block(id2)
         self.emit.close_brace_indent(self.CLOSE_CURLY, indent)
         self.pop_mod()
@@ -3272,11 +2883,6 @@ class PrintC(PrintLanguage):
         self.unset_mod(Modifier.no_branch.value | Modifier.only_branch.value)
         self.emit_any_label_statement(bl)
         cond_block = bl.cond_block
-        if form.pre_statements:
-            # Initializers of other loop variables in the head block: in
-            # Ghidra they live in the predecessor block of the joined head
-            # and print before the loop.
-            self.emit_deferred_statements(list(form.pre_statements))
         self.emit_comment_block_tree(cond_block)
         self.emit.tag_line()
         self.emit.tag_op(self.KEYWORD_FOR, SyntaxHighlight.keyword_color, form.op)
@@ -3284,14 +2890,7 @@ class PrintC(PrintLanguage):
         id1 = self.emit.open_paren(self.OPEN_PAREN)
         self.push_mod()
         self.set_mod(Modifier.comma_separate.value)
-        self._phi_defer.append(
-            _PhiDefer(
-                consumed=frozenset(
-                    {id(form.loop_def)}
-                    | {id(stmt) for stmt in form.pre_statements}
-                )
-            )
-        )
+        self._phi_defer.append(_PhiDefer(consumed=frozenset({id(form.loop_def)})))
         if form.initialize is not None:  # Emit the (optional) initializer
             id3 = self.emit.begin_statement(form.initialize.op)
             self.emit_expression(form.initialize)
@@ -3316,16 +2915,7 @@ class PrintC(PrintLanguage):
         self.set_mod(Modifier.no_branch.value)  # Dont print goto at bottom of clause
         id2 = self.emit.begin_block(bl.body_block)
         self.emit_deferred_statements(deferred.statements)
-        # The iterate statement was extracted into the header: suppress it
-        # in the body (the deferred-phi stack is already popped here).
-        suppressed = {id(form.loop_def)} | {
-            id(stmt) for stmt in form.pre_statements
-        }
-        self._suppressed_stmt_ids.update(suppressed)
-        try:
-            self.emit_block(bl.body_block)
-        finally:
-            self._suppressed_stmt_ids.difference_update(suppressed)
+        self.emit_block(bl.body_block)
         self.emit.end_block(id2)
         self.emit.close_brace_indent(self.CLOSE_CURLY, indent)
         self.pop_mod()
@@ -3734,9 +3324,6 @@ def _calc_mask(sz: int) -> int:
 
 
 def _char_hex_escape(val: int) -> str:
-    if val < 0:
-        # Guarda defensiva: un negativo no debe salir como `\x-1`.
-        val &= 0xFF
     if val < 256:
         return f"\\x{val:02x}"
     if val < 65536:
@@ -3902,11 +3489,6 @@ class ForLoopForm:
     loop_def: PrintStatement
     iterate: PrintStatement
     initialize: Optional[PrintStatement] = None
-    # Statements of the head block that precede the loop (the ARM builder
-    # coalesces the head merges into plain assignments, so the initializer
-    # of another loop variable lives in the guard block and stays outside
-    # the `for` header, unlike the catalog form where it is `initialize`).
-    pre_statements: tuple[PrintStatement, ...] = ()
 
 
 def _expr_mentions(node: Any, name: str) -> bool:
@@ -3964,67 +3546,6 @@ def _block_successors(doc: PrintableFunction, start: int) -> tuple[int, ...]:
     return ()
 
 
-def _expr_var_names(node: Any) -> set[str]:
-    """Variable names read by a printed expression."""
-    if node is None:
-        return set()
-    if node.kind == "var":
-        names = {node.name} if node.name else set()
-        symbol = node.symbol
-        if symbol is not None and getattr(symbol, "name", None):
-            names.add(symbol.name)
-        return names
-    names: set[str] = set()
-    for arg in node.args or ():
-        names.update(_expr_var_names(arg))
-    return names
-
-
-def _head_self_assign_stmt(printer: "PrintC", bl: Any) -> Any:
-    """Auto-assign aritmetico unico de la cabecera de un whiledo
-    (`local_4 = local_4 - 1;` en fib -O0): Ghidra lo imprime al final
-    del cuerpo (`while (0 < local_4) { ...; local_4 = local_4 + -1; }`),
-    no como coma de la condicion. Puerta: la hoja de condicion tiene
-    exactamente ese statement y el terminador lee la variable."""
-    doc = getattr(printer, "doc", None)
-    if doc is None:
-        return None
-    cond_block = getattr(bl, "cond_block", None)
-    if cond_block is None:
-        return None
-    head = front_leaf(cond_block)
-    start = getattr(head, "start_addr", None)
-    if start is None:
-        return None
-    stmts = doc.statements_by_block.get(start, ())
-    if len(stmts) != 1:
-        return None
-    stmt = stmts[0]
-    if stmt.kind != "assign" or not stmt.out_name:
-        return None
-    expr = stmt.expression
-    if (
-        expr is None
-        or getattr(expr, "kind", None) != "op"
-        or getattr(expr, "name", None) not in {"sub", "add"}
-        or len(getattr(expr, "args", ()) or ()) != 2
-    ):
-        return None
-    first, second = expr.args
-    if (
-        getattr(first, "kind", None) != "var"
-        or getattr(first, "name", None) != stmt.out_name
-        or getattr(second, "kind", None) not in {"const", "const_unsigned"}
-    ):
-        return None
-    term = doc.terminators.get(start)
-    if term is None or getattr(term, "condition", None) is None:
-        return None
-    if stmt.out_name not in _expr_var_names(term.condition):
-        return None
-    return stmt
-
-
 def _for_loop_form(printer: "PrintC", bl: Any) -> Optional[ForLoopForm]:
     """``BlockWhileDo::finalTransform``: recover the ``for`` form of a loop."""
     if not printer.analyze_for_loops:
@@ -4035,12 +3556,6 @@ def _for_loop_form(printer: "PrintC", bl: Any) -> Optional[ForLoopForm]:
     cond_block = getattr(bl, "cond_block", None)
     body_block = getattr(bl, "body_block", None)
     if cond_block is None or body_block is None:
-        return None
-    # Overflow syntax (condicion compleja): Ghidra imprime
-    # `while( true )` con el bloque de condicion dentro del cuerpo;
-    # jamas un `for` con la condicion compuesta en la cabecera
-    # (strchr2 -O0: ni el phi sintetico de slot debe forzar el for).
-    if getattr(bl, "has_overflow_syntax", None) is not None and bl.has_overflow_syntax():
         return None
     head = front_leaf(cond_block)
     start = getattr(head, "start_addr", None)
@@ -4058,16 +3573,7 @@ def _for_loop_form(printer: "PrintC", bl: Any) -> Optional[ForLoopForm]:
     if tail_start is None:
         return None
     successors = _block_successors(doc, tail_start)
-    tail_to_head = successors == (start,)
-    if not tail_to_head:
-        # The structured graph may already carry the back edge to the head
-        # even when the flat document blocks still list the machine-level
-        # successors (the ARM builder's joined-head rewrite).
-        for out in getattr(tail, "out_edges", ()) or ():
-            if front_leaf(out) is head:
-                tail_to_head = True
-                break
-    if not tail_to_head:
+    if successors != (start,):
         return None
     for stmt in doc.statements_by_block.get(start, ()):
         if stmt.kind != "phi" or not stmt.out_name:
@@ -4085,38 +3591,7 @@ def _for_loop_form(printer: "PrintC", bl: Any) -> Optional[ForLoopForm]:
             iterate=_assign_from_phi(stmt, iterate_value),
             initialize=_assign_from_phi(stmt, init_value),
         )
-    # Assignment form: the ARM builder coalesces the head merges into
-    # plain assignments (`param_1 = param_1 >> 1;` in the tail) instead of
-    # phi statements.  This is the same `findLoopVariable` test in the
-    # printed document: the branch reads the variable, and the tail's
-    # assignment to it reads it back as the iterate statement.  The other
-    # assignments of the head block are loop-variable initializers that
-    # print before the loop (`pre_statements`).
-    cond_vars = _expr_var_names(term.condition)
-    iterate = None
-    for stmt in reversed(doc.statements_by_block.get(tail_start, ())):
-        if (
-            stmt.kind == "assign"
-            and stmt.out_name in cond_vars
-            and _expr_mentions(stmt.expression, stmt.out_name)
-        ):
-            iterate = stmt
-            break
-    if iterate is None:
-        return None
-    pre_statements = tuple(
-        stmt
-        for stmt in doc.statements_by_block.get(start, ())
-        if stmt.kind != "phi"
-    )
-    return ForLoopForm(
-        op=iterate.op,
-        head=head,
-        loop_def=iterate,
-        iterate=iterate,
-        initialize=None,
-        pre_statements=pre_statements,
-    )
+    return None
 
 
 def _loop_condition_flipped(
@@ -4273,18 +3748,6 @@ def _canonicalize_condition_node(node: PrintExpr) -> PrintExpr:
             op=node.op,
             create_index=node.create_index,
         )
-    # `boolvar != 0` tras un flip: Ghidra imprime el varnode bool pelado
-    # como condicion (`if (bVar3)`, atomic_add -O0).
-    if op == "ne":
-        for _var_side, _const_side in ((left, right), (right, left)):
-            if (
-                _var_side.kind == "var"
-                and _const_side.kind == "const"
-                and int(_const_side.int_value or 0) == 0
-                and _var_side.ctype is not None
-                and getattr(_var_side.ctype, "metatype", "") == "bool"
-            ):
-                return _var_side
     if op in _GREATER_TO_LESS:
         op = _GREATER_TO_LESS[op]
         left, right = right, left
@@ -4387,13 +3850,7 @@ def _if_condition_flipped(printer: "PrintC", bl: Any) -> bool:
         return False
     if term.true_target == entry:
         return False
-    if term.fallthrough == entry:
-        return True
-    # Fallthrough no registrado (borde interno del mismo bloque
-    # maquina): si el cuerpo no es el destino verdadero, solo puede
-    # ser el borde fallthrough y la condicion debe invertirse
-    # (`if (bVar3) return ...` en atomic_add -O0).
-    return term.true_target is not None and term.fallthrough is None
+    return term.fallthrough == entry
 
 
 def _bare_type_name(ct: PrintType) -> str:

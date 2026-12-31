@@ -3967,3 +3967,10 @@ O0 47/47; pytest 680/23/288.
   renumber abortaba en fsum (insts mixtas): el fold fuerza
   unique+rango0+offsets por sufijo (cast al hueco 35) en los temps
   del cuerpo gateado por el patron. Pytest 680/23/288.
+
+- Inc.197 (ARM32+Thumb `atomic_cas` exactos, +2 -> 297): token 42
+  -> `ClearExclusiveLocal`; `_fold_atomic_cas` reestructura el
+  diamante de flags a `if (b) { *p1 = p3; goto L; }` (Thumb anade
+  `b = true;`), recarga directa, post-bucle `b = false`/`F = 0` y
+  store final condicionado; renombra valor/flag a `iVar` con decl
+  `int` forzado (`_int_decl_internals`) y snap bVar-first en ARM32.

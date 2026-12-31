@@ -938,22 +938,7 @@ class SSAHeritage:
             target_index = operation_index + self._signed_offset(target)
             pcode = item.sleigh.ops if item.sleigh is not None else ()
             if target_index == len(pcode):
-                # Salto al final de la instruccion = siguiente
-                # instruccion (p. ej. el CBRANCH del `bx lr` bajo
-                # bloque IT en Thumb, que salta el segmento RETURN):
-                # _add_continuations preferiria el segmento
-                # fallthrough de la misma instruccion y el cuerpo
-                # siguiente quedaria inalcanzable.
-                _next = self._instruction_next.get(instruction.address)
-                _dest = (
-                    self._instruction_entry.get(_next.address)
-                    if _next is not None
-                    else None
-                )
-                if _dest is not None:
-                    self._add_edge(item.identifier, _dest)
-                else:
-                    self._add_continuations(item)
+                self._add_continuations(item)
             elif 0 <= target_index < len(pcode):
                 self._add_edge(
                     item.identifier,
@@ -971,18 +956,8 @@ class SSAHeritage:
                 self._add_continuations(item)
                 return
             if target.offset == instruction.next_address:
-                pcode = item.sleigh.ops if item.sleigh is not None else ()
-                if operation_index + 1 >= len(pcode):
-                    # Salto a la siguiente instruccion sin ops restantes
-                    # en esta: es el fallthrough natural.
-                    self._add_continuations(item)
-                    return
-                # Quedan ops tras el salto dentro de la misma instruccion
-                # (el `goto inst_next` de ftestNAN/fcsel de AARCH64): el
-                # destino es el bloque de la siguiente instruccion; las
-                # ops restantes son el segmento fallthrough, que el
-                # llamador enlaza aparte. flow.cc (collectEdges) siempre
-                # crea la arista al destino del CBRANCH.
+                self._add_continuations(item)
+                return
             destination = self._instruction_entry.get(target.offset)
             if destination is None:
                 destination = self._machine_entry.get(target.offset)
@@ -1009,23 +984,6 @@ class SSAHeritage:
             and instruction.is_call
             and instruction.address in self._no_return_calls
         ):
-            return
-        # Fallthrough intra-instruccion: si este micro-bloque no es el
-        # ultimo segmento de su instruccion, el sucesor es el segmento
-        # siguiente dentro de la misma instruccion. Sin esto, el
-        # segmento fallthrough de un `csel` (``temp = Xm``) saltaba a
-        # la siguiente instruccion perdiendo el join `x0 = temp` y el
-        # phi del temporal compartido (el destino del CBRANCH).
-        pcode = (
-            item.sleigh.ops
-            if item.sleigh is not None and not item.sleigh.error
-            else ()
-        )
-        if instruction is not None and item.operation_end < len(pcode):
-            self._add_edge(
-                item.identifier,
-                self._op_to_block.get((instruction.address, item.operation_end)),
-            )
             return
         if instruction is not None:
             next_instruction = self._instruction_next.get(instruction.address)

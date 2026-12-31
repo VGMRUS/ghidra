@@ -45,7 +45,6 @@ from .model import (
 from .noreturn import NoReturnCatalog
 from .ssa import SSAFunction, SSAHeritage
 from .typesys import TypeDatabase, TypeKind
-from .progress import coerce_progress
 
 # Centinela: ``compiler_hint`` sin valor ⇒ detección automática.
 _COMPILER_HINT_UNSET: object = object()
@@ -239,20 +238,6 @@ _NORETURN_WRAPPER_EVIDENCE = (
 )
 
 
-#: Pesos de las fases del análisis x86 para el informe de progreso.
-_X86_ANALYSIS_PHASES = {
-    "índices": 1.0,
-    "desensamblado": 55.0,
-    "resincronización": 4.0,
-    "cadenas": 2.0,
-    "semillas": 4.0,
-    "funciones": 16.0,
-    "patrones": 6.0,
-    "tablas": 4.0,
-    "punto fijo": 8.0,
-}
-
-
 class Analyzer:
     """Build an in-memory static-analysis index for one :class:`BinaryImage`."""
 
@@ -271,10 +256,8 @@ class Analyzer:
         noreturn_evidence_threshold: int = 3,
         analysis_ranges: Iterable[tuple[int, int]] | None = None,
         compiler_hint: str | None | object = _COMPILER_HINT_UNSET,
-        progress=None,
     ) -> None:
         self._compiler_hint = compiler_hint
-        self._progress = coerce_progress(progress)
         if (
             not isinstance(noreturn_evidence_threshold, int)
             or isinstance(noreturn_evidence_threshold, bool)
@@ -376,25 +359,16 @@ class Analyzer:
         self.no_return_evidence: dict[int, list[str]] = {}
         self.no_return_imports: list[tuple[object, str]] = []
         self._name_by_address: dict[int, str] = {}
-        self._progress.declare(_X86_ANALYSIS_PHASES)
-        self._progress.begin("índices")
         self._index_names()
-        self._progress.begin("desensamblado")
         self._disassemble_sections()
-        self._progress.begin("resincronización")
         self.resynced_flow_boundaries = self._resync_flow_boundaries()
-        self._progress.begin("cadenas")
         self._find_strings()
-        self._progress.begin("semillas")
         self._find_function_seeds()
         self._mark_known_noreturns()
         self._catalog_noreturns = set(self.no_return_addresses)
-        self._progress.begin("funciones")
         self._recover_functions()
-        self._progress.begin("patrones")
         self._discover_macho_function_starts()
         self._discover_pattern_function_starts()
-        self._progress.begin("tablas")
         self._record_scalar_reference_xrefs()
         # Las promociones van después de haber reunido *todas* las semillas
         # (símbolos, llamadas, patrones, escalares): si corren antes, un thunk
@@ -411,7 +385,6 @@ class Analyzer:
         # Subroutine References (FunctionAnalyzer, CODE_ANALYSIS.before()) +
         # Shared Return Calls iterados hasta punto fijo: en Ghidra la creación
         # de funciones por calls es TEMPRANA y la evidencia noreturn la ve.
-        self._progress.begin("punto fijo")
         self._promote_by_flow_fixpoint()
         self._infer_no_return_functions()
         # Las llamadas no retornantes cierran el cuerpo en el sitio de llamada;
@@ -426,7 +399,6 @@ class Analyzer:
         self._promote_by_flow_fixpoint()
         self._infer_stack_purge_sizes()
         self.instruction_addresses = sorted(self.instructions)
-        self._progress.finish()
 
     def _index_names(self) -> None:
         # Prefer user names, then exports/functions, then other symbols.
@@ -455,13 +427,6 @@ class Analyzer:
             self._name_by_address.setdefault(address, name)
 
     def _disassemble_sections(self) -> None:
-        _sections = list(self.image.executable_sections)
-        _total_bytes = sum(len(section.data) for section in _sections)
-        _prefix: dict[int, int] = {}
-        _running = 0
-        for section in _sections:
-            _prefix[id(section)] = _running
-            _running += len(section.data)
         for section in self.image.executable_sections:
             try:
                 # capstone-python materializa todas las CsInsn de una llamada a
@@ -487,11 +452,6 @@ class Analyzer:
                             self.instructions[instruction.address] = instruction
                             self._record_instruction_xrefs(instruction)
                     pos = last_end if last_end > pos else pos + _DECODE_CHUNK
-                    self._progress.advance(
-                        _prefix[id(section)] + pos,
-                        _total_bytes,
-                        f"{section.name} {pos}/{total}",
-                    )
             except Exception as exc:
                 raise RuntimeError(
                     f"Error desensamblando la sección {section.name} en {section.start:#x}: {exc}"
@@ -2567,8 +2527,6 @@ class Analyzer:
         labels: str = "goto",
         for_loops: bool = True,
         packed: bool = False,
-        _follow_thunks: bool = True,
-        _thunk_depth: int = 0,
     ) -> str | bytes:
         """Emit a whole function through the ported Ghidra printing engine.
 
@@ -2600,102 +2558,6 @@ class Analyzer:
             raise NotImplementedError(
                 f"La impresión de {self.image.architecture} todavía no está portada."
             )
-        # Thunks ARM de una sola rama (`b ext_fn`): Ghidra sigue el
-        # thunk y despliega el cuerpo del destino con la firma propia
-        # (`long tail_wrap(long param_1) { return param_1 * 3 + 1; }`,
-        # verdad Ghidra 12.2), no una llamada `return ext_fn();`.
-        # Solo en modo texto; las cadenas siguen el thunk con tope de
-        # profundidad y los ciclos caen en la ruta normal.
-        if (
-            _follow_thunks
-            and _thunk_depth < 8
-            and not markup
-            and not packed
-            and self.image.architecture
-            in {"arm", "arm_be", "arm_thumb", "arm_thumb_be", "aarch64", "aarch64_be"}
-        ):
-            _fn = function
-            if isinstance(_fn, int):
-                _fn = self.functions.get(_fn)
-            if _fn is not None:
-                _ins = list(getattr(_fn, "instructions", ()) or ())
-                if (
-                    len(_ins) == 1
-                    and _ins[0].is_jump
-                    and not _ins[0].is_conditional_jump
-                    and not _ins[0].is_call
-                    and not _ins[0].is_return
-                    and _ins[0].branch_target is not None
-                    and _ins[0].branch_target != _fn.address
-                ):
-                    _target = self.functions.get(_ins[0].branch_target)
-                    if _target is not None:
-                        _own_text = self.print_function(
-                            _fn,
-                            document=document,
-                            max_line_size=max_line_size,
-                            indent_increment=indent_increment,
-                            flat=flat,
-                            comment_style=comment_style,
-                            integer_format=integer_format,
-                            casts=casts,
-                            convention=convention,
-                            brace=brace,
-                            labels=labels,
-                            for_loops=for_loops,
-                            _follow_thunks=False,
-                        )
-                        _target_text = self.print_function(
-                            _target,
-                            document=document,
-                            max_line_size=max_line_size,
-                            indent_increment=indent_increment,
-                            flat=flat,
-                            comment_style=comment_style,
-                            integer_format=integer_format,
-                            casts=casts,
-                            convention=convention,
-                            brace=brace,
-                            labels=labels,
-                            for_loops=for_loops,
-                            _thunk_depth=_thunk_depth + 1,
-                        )
-                        if isinstance(_own_text, str) and isinstance(
-                            _target_text, str
-                        ):
-                            _own_brace = _own_text.find("{\n")
-                            _target_brace = _target_text.find("{\n")
-                            if _own_brace >= 0 and _target_brace >= 0:
-                                _body = _target_text[_target_brace:]
-                                try:
-                                    _own_sig = self.infer_prototype(_fn)
-                                    _target_sig = self.infer_prototype(_target)
-                                    _rename = {
-                                        _tp.name: _op.name
-                                        for _op, _tp in zip(
-                                            _own_sig.parameters,
-                                            _target_sig.parameters,
-                                        )
-                                        if _tp.name != _op.name
-                                    }
-                                except Exception:
-                                    _rename = {}
-                                if _rename:
-                                    import re as _re
-
-                                    _body = _re.sub(
-                                        r"\b("
-                                        + "|".join(
-                                            _re.escape(k)
-                                            for k in sorted(
-                                                _rename, key=len, reverse=True
-                                            )
-                                        )
-                                        + r")\b",
-                                        lambda m: _rename[m.group(1)],
-                                        _body,
-                                    )
-                                return _own_text[:_own_brace] + _body
         import io
 
         from .decompiler import SemanticDecompiler

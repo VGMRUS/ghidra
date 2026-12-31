@@ -239,7 +239,6 @@ class TerminatorRecord:
     tail_call: str | None = None
     tail_call_address: int | None = None
     tail_call_no_return: bool = False
-    tail_call_statement: bool = False
     text: tuple[str, ...] = ()
 
 
@@ -271,9 +270,6 @@ class DecompileArtifacts:
     structure: object | None
     structured_body: tuple[str, ...]
     is_thunk: bool = False
-    # ARM: tabla (offset, ancho_bytes) -> texto ``in_stack_*`` de los slots
-    # de stack de entrada (None en x86). Ver arm_print._collect_stack_slots.
-    stack_slots: Any = None
 
 
 # Ops del arbol _Expr con booloutput (comparaciones): su resultado es bool en
@@ -386,65 +382,20 @@ _NO_DEST_MNEMONICS = {"cmp", "test", "push", "ret", "nop", "jmp", "ucomiss", "uc
 _RAX_FAMILY = {"rax", "eax", "ax", "al", "ah"}
 
 
-def _function_rdx_pair_liveout(instructions) -> bool:
-    """Senal de par rdx:rax de 128 bits (vivo, s34): rdx queda escrito y
-    vivo a la salida.
-
-    Ultimo write explicito a la familia `rdx` (o `mul/imul` de un
-    operando, que escribe el par rdx:rax) sin lectura de la familia como
-    fuente despues ni `call` intermedio.
-
-    Verdad Ghidra 12.2 (vivo): `mov rax,rdi; movabs rdx,imm; ret` ->
-    `[16]`; `mov rax,rdi; mov edx,5; ret` -> `[16]`; `mov rax,rdi;
-    mul rsi; ret` -> `[16]` incluso con una copia posterior sobre rax
-    (`mul; mov rax,rcx; ret` tambien `[16]`); `mov rdx,rsi; add rax,rdx;
-    ret` -> `long` (rdx se lee: no es mitad alta); `div rcx; ret` ->
-    `ulong` (el cociente: `div` no cuenta como write del par y lo mata).
-    La forma estrecha anterior (ultimo write = `mov rdx,<reg>`) era el
-    caso frecuente en s33 (19/28 `[16]`); los 9 restantes de s33_v81/
-    v82/v84/v85 tenian `or/adc/btr/lea/movabs/load` como ultimo write.
-    """
-    items = list(instructions or ())
-    rdx_family = {"rdx", "edx", "dx", "dl", "dh"}
-    last_write = None
-    for index, instruction in enumerate(items):
-        mnemonic = str(
-            getattr(instruction, "_mnemonic", None)
-            or getattr(instruction, "mnemonic", "")
-            or ""
-        ).lower()
-        token = mnemonic.split()[-1] if mnemonic.split() else ""
+def _function_last_rdx_is_reg_copy(instructions) -> bool:
+    """Senal de retorno de 128 bits: la ultima escritura a `rdx` (sin `call`
+    intermedio) es `mov rdx, <registro>`. Medida: 19/28 `undefined1 [16]`
+    frente a 8/477 sin senal (11 muestras, incl. v84 ciega 2/2)."""
+    last = None
+    for instruction in list(instructions or ()):
+        mnemonic = str(getattr(instruction, "mnemonic", "") or "").lower()
         op_str = str(getattr(instruction, "op_str", "") or "").lower()
-        ops = [part.strip() for part in op_str.split(",") if part.strip()]
-        if token in ("div", "idiv"):
-            # `xor edx,edx; div rcx; ret` -> `ulong` (el cociente): el
-            # par muere en el div aunque rdx se escribiera antes.
-            return False
-        if token in ("mul", "imul") and len(ops) == 1:
-            last_write = index
-            continue
-        if (
-            ops
-            and ops[0] in rdx_family
-            and not token.startswith("j")
-            and token not in {"push", "cmp", "test", "call"}
-        ):
-            last_write = index
-    if last_write is None:
-        return False
-    for instruction in items[last_write + 1 :]:
-        mnemonic = str(
-            getattr(instruction, "_mnemonic", None)
-            or getattr(instruction, "mnemonic", "")
-            or ""
-        ).lower()
-        token = mnemonic.split()[-1] if mnemonic.split() else ""
-        if token == "call" or token.startswith("call"):
-            return False
-        op_str = str(getattr(instruction, "op_str", "") or "").lower()
-        if op_str and re.search(r"\b(rdx|edx|dx|dl|dh)\b", op_str):
-            return False
-    return True
+        first = op_str.split(",")[0].strip()
+        if mnemonic in ("mov", "xor", "lea", "movzx", "add", "sub", "or", "and") and first in ("rdx", "edx"):
+            last = f"{mnemonic} {op_str}"
+        elif mnemonic == "call" or first in ("rdx", "edx"):
+            last = None
+    return bool(last and last.startswith("mov rdx, r"))
 
 
 def _function_writes_register_family(instructions, family: str) -> bool:
@@ -634,7 +585,6 @@ class SemanticDecompiler:
         "imul": "*",
         "udiv": "/",
         "sdiv": "/",
-        "fdiv": "/",
         "urem": "%",
         "srem": "%",
         "and": "&",
@@ -1215,30 +1165,13 @@ class SemanticDecompiler:
             if (
                 self._declared_signature is None
                 and self._saw_value_return
-                and return_type in {"long", "ulong", "uint64_t", "int64_t"}
-                and not any(
-                    (
-                        str(
-                            getattr(item, "_mnemonic", "") or item.mnemonic
-                        )
-                        .lower()
-                        .split()
-                        or [""]
-                    )[-1]
-                    == "cmpxchg"
-                    for item in (
-                        getattr(self._function, "instructions", None) or ()
-                    )
-                )
-                and _function_rdx_pair_liveout(
+                and return_type in {"long", "ulong"}
+                and _function_last_rdx_is_reg_copy(
                     getattr(self._function, "instructions", None)
                 )
             ):
                 # Senal rdx (ver _function_last_rdx_is_reg_copy): Ghidra usa
-                # el par rdx:rax de 128 bits. Un `lock cmpxchg` en bucle
-                # tambien deja `mov rdx,rax` como ultimo write a rdx, pero
-                # ahi rdx es el valor viejo del CAS (vivo, s34: `ulong`),
-                # no la mitad alta de un __int128.
+                # el par rdx:rax de 128 bits.
                 return_type = "undefined1 [16]"
             signature = FunctionSignature(
                 return_type, tuple(parameters), self._calling_convention.name
@@ -5900,18 +5833,11 @@ class SemanticDecompiler:
                         elif (
                             ret_bits == 64
                             and not getattr(self, "_x86_process_entry", False)
-                            and (
-                                _contains_unsigned_bitop(return_tree)
-                                or (
-                                    return_tree.kind == "unary"
-                                    and return_tree.value == "bitnot"
-                                )
-                            )
+                            and _contains_unsigned_bitop(return_tree)
                         ):
                             # Verdad Ghidra 12.2 (corpus libc, s33, c043/c089):
                             # un retorno de 64 bits con and/or/xor/desplazamiento
-                            # logico es `ulong`, no `long`. Vivo (s34):
-                            # `not rax; ret` -> `ulong fn(ulong)` tambien.
+                            # logico es `ulong`, no `long`.
                             self._return_type = "ulong"
                         elif (
                             (
@@ -5936,80 +5862,6 @@ class SemanticDecompiler:
                             # bit a bit o de desplazamiento logico es `uint` (`and
                             # eax,0x100f; ret` -> `uint fn(...)`), no `int`.
                             self._return_type = "uint"
-                        elif (
-                            return_tree.kind == "unary"
-                            and return_tree.value == "bitnot"
-                            and ret_bits == 32
-                            and not getattr(self, "_x86_process_entry", False)
-                        ):
-                            # Verdad Ghidra 12.2 (vivo, s34): `not eax; ret`
-                            # -> `uint fn(uint)` y `~(a & b)` -> `uint`, no
-                            # `int` (gemelo de 64 bits arriba).
-                            self._return_type = "uint"
-                        elif (
-                            return_tree.kind == "op"
-                            and return_tree.value in {"div", "udiv", "sdiv"}
-                            and ret_bits in (32, 64)
-                            and not getattr(self, "_x86_process_entry", False)
-                            and not _mentions_initial_rax(return_tree)
-                        ):
-                            # Verdad Ghidra 12.2 (vivo, s34): a 64 bits el
-                            # cociente de `div` es `ulong` (`xor edx,edx;
-                            # mov rax,rdi; div rcx; ret`) y el de `idiv`
-                            # es `long`; a 32 bits Ghidra modela el par
-                            # edx:eax (cociente:resto) como `[16]` tanto
-                            # para `div` como para `idiv`.
-                            if ret_bits == 32:
-                                self._return_type = "undefined1 [16]"
-                            elif return_tree.value in {"div", "udiv"}:
-                                self._return_type = "ulong"
-                            else:
-                                self._return_type = "long"
-                        elif (
-                            return_tree.kind == "load"
-                            and ret_bits in (32, 64)
-                            and not getattr(self, "_x86_process_entry", False)
-                            and self._return_register_dedicated_final_copy()
-                            and self._atomic_cmpxchg_signedness() is not None
-                        ):
-                            # Verdad Ghidra 12.2 (vivo, s34): en un bucle CAS
-                            # el valor devuelto es el viejo leido de memoria;
-                            # su signo es el de la operacion del bucle
-                            # (`or`/`and`/`xor`/`not` -> ulong/uint,
-                            # `add` via lea -> long). Sin el bucle, un load
-                            # pelado sigue siendo `undefinedN` (abajo).
-                            unsigned = self._atomic_cmpxchg_signedness()
-                            if ret_bits == 64:
-                                self._return_type = "ulong" if unsigned else "long"
-                            else:
-                                self._return_type = "uint" if unsigned else "int"
-                        elif (
-                            self._movzx_return_source_bits() in (8, 16)
-                            and not getattr(self, "_x86_process_entry", False)
-                        ):
-                            # Verdad Ghidra 12.2 (vivo, s34): un retorno por
-                            # `movzx` desde 8/16 bits es `undefined1/2`
-                            # (el ancho de la fuente manda sobre el destino
-                            # de 32/64 bits: `movzx rax,dil; ret`).
-                            self._return_type = _ghidra_undefined_type(
-                                self._movzx_return_source_bits()
-                            )
-                        elif (
-                            return_tree.kind == "var"
-                            and ret_bits in (32, 64)
-                            and not getattr(self, "_x86_process_entry", False)
-                            and self._bare_mov_copy_return()
-                            and not _function_rdx_pair_liveout(
-                                getattr(self._function, "instructions", None)
-                                or ()
-                            )
-                        ):
-                            # Verdad Ghidra 12.2 (vivo, s34): una copia
-                            # pelada `mov rax,<reg>; ret` devuelve el
-                            # registro sin tipo (`undefined8`/`undefined4`),
-                            # aunque el registro fuente se use despues
-                            # (`add rsi,1`, `cmp rax,0` no consumen).
-                            self._return_type = _ghidra_undefined_type(ret_bits)
                         elif (
                             return_tree.kind == "load"
                             and return_tree.bits in (8, 16, 32, 64)
@@ -7070,276 +6922,6 @@ class SemanticDecompiler:
 
             fb.complexity_check = check
 
-    def _prune_constant_branch_blocks(self):
-        """Copias de los bloques basicos sin las aristas muertas por
-        ramas de condicion constante y sin los bloques inalcanzables
-        resultantes (espejo de `ActionDeadCode` + `ActionUnreachable`
-        de Ghidra: el bloque `ram,0x1010cdc` de atomic_cas desaparece
-        porque el `tbz` sobre el `mov w0,#0` es constante).  Devuelve
-        None si no hay nada que podar (el grafo se construye de los
-        bloques originales)."""
-        terminators = self._terminators or {}
-        blocks = getattr(self, "_blocks", None) or []
-        dead: dict[int, set[int]] = {}
-        for raw in blocks:
-            term = terminators.get(getattr(raw, "start", None))
-            if term is None or term.kind != "cbranch":
-                continue
-            cond = term.condition
-            if cond is None or cond.kind != "const":
-                continue
-            succs = list(getattr(raw, "successors", ()) or ())
-            if term.true_target is None or len(succs) < 2:
-                continue
-            if int(cond.value or 0):
-                dead_targets = {s for s in succs if s != term.true_target}
-            else:
-                dead_targets = {term.true_target}
-            if dead_targets:
-                dead[raw.start] = dead_targets
-        if not dead:
-            return None
-        from dataclasses import replace as _dc_replace
-
-        # El terminador de un bloque podado deja de ser una rama: con
-        # un solo sucesor vivo el impresor no debe emitir su
-        # `if (1) goto ...` (en Ghidra la rama constante ya no existe
-        # tras `ActionDeadCode`).
-        if self._terminators is not None:
-            for start, dead_targets in dead.items():
-                record = self._terminators.get(start)
-                if record is None:
-                    continue
-                remaining = [
-                    s
-                    for s in (record.targets or ())
-                    if s not in dead_targets
-                ]
-                self._terminators[start] = _dc_replace(
-                    record,
-                    kind="none",
-                    condition=None,
-                    text=(),
-                    targets=tuple(remaining),
-                    true_target=remaining[0] if remaining else None,
-                    fallthrough=None,
-                )
-
-        pruned = []
-        succ_by_start: dict[int, list[int]] = {}
-        for raw in blocks:
-            succs = [
-                s
-                for s in (getattr(raw, "successors", ()) or ())
-                if s not in dead.get(raw.start, ())
-            ]
-            succ_by_start[raw.start] = succs
-            if raw.start in dead:
-                raw = _dc_replace(raw, successors=tuple(succs))
-            pruned.append(raw)
-        starts = {b.start for b in pruned}
-        # La alcanzabilidad se mide desde el bloque de entrada (como
-        # `ActionUnreachable`): un bloque cuya unica arista entrante
-        # era la muerta queda huerfano aunque no tenga predecesores.
-        func_addr = getattr(getattr(self, "_function", None), "address", None)
-        if func_addr in starts:
-            entry_start = func_addr
-        elif pruned:
-            entry_start = pruned[0].start
-        else:
-            entry_start = None
-        stack = [entry_start] if entry_start is not None else []
-        reachable: set[int] = set()
-        while stack:
-            current = stack.pop()
-            if current in reachable:
-                continue
-            reachable.add(current)
-            stack.extend(succ_by_start.get(current, ()))
-        result = [b for b in pruned if b.start in reachable]
-        # `_blocks` alimenta el documento de printc
-        # (`emit_uncovered_blocks`): los bloques inalcanzables por la
-        # poda no deben salir ni alli ni como destino de un goto.
-        if len(result) < len(pruned) and blocks:
-            blocks[:] = result
-        return result or None
-
-    def _stamp_halt_types(self, graph) -> None:
-        """Sella `halt_type` (bits de `PcodeOp`) y la condicion del
-        terminador en los `BlockBasic` del grafo desde los registros de
-        terminador: el primero para el desempate de
-        `BlockIfNoExit::preferComplement` (`FlowBlock::getHaltType`) y la
-        segunda para `flipInPlaceTest` (`Funcdata::opFlipInPlaceTest`
-        sobre la op que alimenta al CBRANCH)."""
-        terms = self._terminators or {}
-        if not terms:
-            return
-        from .block import BlockBasic
-
-        stack = [graph]
-        while stack:
-            cur = stack.pop()
-            for child in getattr(cur, "blocks", ()):
-                if isinstance(child, BlockBasic):
-                    rec = terms.get(getattr(child, "start_addr", None))
-                    kind = getattr(rec, "kind", None)
-                    if kind == "return":
-                        child.halt_type = 0x200000  # PcodeOp::halt
-                    elif kind == "noreturn_call":
-                        child.halt_type = 0x1000000  # PcodeOp::noreturn
-                    if rec is not None and getattr(rec, "condition", None) is not None:
-                        child.branch_condition = rec.condition
-                else:
-                    stack.append(child)
-
-    def _return_block_splittable(self, start) -> bool:
-        """``ActionReturnSplit::isSplittable`` (blockaction.cc:2246) sobre
-        las líneas ya impresas: el bloque RETURN solo puede contener
-        ``return`` y MULTIEQUAL (líneas ``x = phi(...);``). Los COPY de
-        Ghidra no se distinguen en texto; una asignación ordinaria hace
-        el bloque no divisible (conservador)."""
-        import re
-
-        lines = getattr(self, "_block_lines", {}).get(start) or ()
-        if not lines:
-            return False
-        for line in lines:
-            text = str(getattr(line, "text", line)).strip()
-            if re.match(r"return(\s|;|$)", text):
-                # Un phi dentro del retorno se resuelve por arista en la
-                # capa ARM (strchr2: `return phi(param_1, 0);`); al
-                # duplicar la hoja con el mismo start la resolución se
-                # pierde y ambos clones imprimirían el phi crudo. En
-                # Ghidra el clon reescribe los inputs del MULTIEQUAL;
-                # aquí ese bloque no se parte.
-                if "phi(" in text:
-                    return False
-                continue
-            if re.match(r".*=\s*phi\(", text):
-                continue
-            return False
-        return True
-
-    def _return_split(self, graph, source_blocks):
-        """``ActionReturnSplit`` (blockaction.cc:2209) +
-        ``Funcdata::nodeSplit`` (funcdata_block.cc:864).
-
-        Por cada bloque RETURN con más de una arista entrante, marca los
-        ``BlockGoto``/``BlockIfGoto`` de la primera estructura que saltan
-        a ese bloque y duplica el bloque básico por cada arista marcada
-        (salvo una). Sobre el grafo plano ya partido, el equivalente a
-        ``structureReset`` reconstruye la estructura: las guardias se
-        cierran como ``BlockIfNoExit`` y cada clon imprime su propio
-        ``return;``. Devuelve el grafo reestructurado o ``None`` si no
-        hay nada que partir.
-        """
-        from .block import (
-            BlockBasic,
-            BlockGoto,
-            BlockGraph,
-            BlockIfGoto,
-            F_ENTRY_POINT,
-        )
-        from .collapse import CollapseStructure
-
-        terms = getattr(self, "_terminators", None) or {}
-        if not terms:
-            return None
-        leaf_by_start = {}
-        stack = [graph]
-        while stack:
-            cur = stack.pop()
-            if isinstance(cur, BlockBasic):
-                leaf_by_start.setdefault(cur.start_addr, cur)
-            stack.extend(getattr(cur, "blocks", ()) or ())
-
-        def first_leaf(bl):
-            while bl is not None and not isinstance(bl, BlockBasic):
-                bl = bl.sub_block(0)
-            return bl
-
-        def chain_contains(leaf, marked):
-            node = leaf
-            while node is not None:
-                if id(node) in marked:
-                    return True
-                node = getattr(node, "parent", None)
-            return False
-
-        flat = BlockGraph()
-        flat.build_copy(source_blocks)
-        splits = []
-        for parent in list(flat.blocks):
-            if not isinstance(parent, BlockBasic):
-                continue
-            start = parent.start_addr
-            rec = terms.get(start)
-            if rec is None or getattr(rec, "kind", None) != "return":
-                continue
-            if parent.size_in() <= 1:
-                continue
-            if not self._return_block_splittable(start):
-                continue
-            ret_leaf = leaf_by_start.get(start)
-            if ret_leaf is None:
-                continue
-            marked = set()
-            for pred in parent.in_edges:
-                node = leaf_by_start.get(pred.start_addr)
-                while node is not None:
-                    target = None
-                    if isinstance(node, BlockIfGoto):
-                        target = node.get_goto_target()
-                    elif isinstance(node, BlockGoto) and node.goto_prints():
-                        target = node.get_goto_target()
-                    if target is not None and first_leaf(target) is ret_leaf:
-                        marked.add(id(node))
-                    node = getattr(node, "parent", None)
-            if not marked:
-                continue
-            parent_splits = []
-            for i in range(parent.size_in() - 1, -1, -1):
-                leaf = leaf_by_start.get(parent.in_edges[i].start_addr)
-                if leaf is not None and chain_contains(leaf, marked):
-                    parent_splits.append(i)
-            if len(parent_splits) == parent.size_in():
-                parent_splits.pop()
-            splits.extend((parent, i) for i in parent_splits)
-        if not splits:
-            return None
-        for parent, i in splits:
-            pred = parent.in_edges[i]
-            clone = BlockBasic(parent.start_addr)
-            clone.name = getattr(parent, "name", "")
-            clone.statement_count = getattr(parent, "statement_count", 1)
-            clone.last_instruction = getattr(parent, "last_instruction", None)
-            clone.leaf_count = 1
-            clone.index = parent.index
-            clone.flags |= getattr(parent, "flags", 0)
-            if hasattr(parent, "complexity_check"):
-                clone.complexity_check = parent.complexity_check
-            flat.add_block(clone)
-            pred._replace_out_edge(parent.in_rev[i], clone)
-        # structureReset: índices en orden post-inverso y dominadores
-        # sobre el grafo ya partido.
-        rootlist = flat.structure_loops()
-        flat.calc_forward_dominator(rootlist)
-        flat.clear_visit_count()
-        if rootlist:
-            rootlist[0]._set_flag(F_ENTRY_POINT)
-        flat.edge_size = sum(len(bl.out_edges) for bl in flat.blocks)
-        self._install_switch_defaults(flat)
-        self._attach_complexity(flat)
-        self._stamp_halt_types(flat)
-        collapse = CollapseStructure(flat)
-        collapse.collapse_all()
-        flat.order_blocks()
-        flat.finalize_printing()
-        flat.scope_break(-1, -1)
-        flat.mark_unstructured()
-        flat.mark_label_bump_up(False)
-        return flat
-
     def _structure_control_flow(self, body: list[str]) -> list[str]:
         from .block import (
             BlockGraph,
@@ -7395,12 +6977,10 @@ class SemanticDecompiler:
 
         # Build graph
         graph = BlockGraph()
-        source_blocks = self._prune_constant_branch_blocks() or self._blocks
         try:
-            graph.build_copy(source_blocks)
+            graph.build_copy(self._blocks)
             self._install_switch_defaults(graph)
             self._attach_complexity(graph)
-            self._stamp_halt_types(graph)
             collapse = CollapseStructure(graph)
             collapse.collapse_all()
             # ActionFinalStructure::apply (blockaction.cc:2195): orden
@@ -7410,12 +6990,6 @@ class SemanticDecompiler:
             graph.scope_break(-1, -1)
             graph.mark_unstructured()
             graph.mark_label_bump_up(False)
-            # ActionReturnSplit (blockaction.cc:2209): si hay guardias con
-            # goto a un RETURN compartido, nodeSplit duplica el bloque y
-            # se re-estructura el grafo partido (structureReset).
-            split_graph = self._return_split(graph, source_blocks)
-            if split_graph is not None:
-                graph = split_graph
         except (StructureError, RecursionError):
             # Ghidra lanza LowlevelError cuando no puede terminar de colapsar la
             # estructura; aquí se vuelve a la impresion plana con etiquetas/goto
@@ -9037,8 +8611,6 @@ class SemanticDecompiler:
             return CInteger(value, base, "U")
         if kind == "aggregate_value":
             return self._aggregate_value_ast(expression)
-        if kind == "raw":
-            return CRawExpression(str(expression.value))
         if kind == "var":
             return CIdentifier(str(expression.value))
         if kind == "fp_const":
@@ -9159,14 +8731,10 @@ class SemanticDecompiler:
                     if kind == "sext"
                     else _ghidra_unsigned_type(source_bits, self.bits)
                 )
-                if (
-                    source_bits > 1
-                    and source.kind != "load"
-                    and not (
-                        getattr(self, "_x86_process_entry", False)
-                        and source.kind == "var"
-                        and str(source.value) in getattr(self, "_signed_value_inputs", {})
-                    )
+                if source.kind != "load" and not (
+                    getattr(self, "_x86_process_entry", False)
+                    and source.kind == "var"
+                    and str(source.value) in getattr(self, "_signed_value_inputs", {})
                 ):
                     # Verdad Ghidra 12.2: `0fbe07c3` -> `int processEntry
                     # entry(void){char *in_RDI; return (int)*in_RDI;}` -- un
@@ -9174,14 +8742,6 @@ class SemanticDecompiler:
                     # adicional.
                     value = CCast(source_type, value)
             return CCast(type_name, value)
-        if kind == "cast" and expression.args:
-            # Cast explicito entre familias (conversiones FP de ARM:
-            # `return (float)param_1;`, verdad Ghidra 12.2): el tipo
-            # destino viaja en el propio nodo.
-            return CCast(
-                str(expression.value),
-                self._expression_child_ast(expression.args[0]),
-            )
         if kind == "concat":
             high, low = expression.args
             low_bits = int(expression.value)
@@ -9779,8 +9339,6 @@ class SemanticDecompiler:
             return _format_integer(int(expression.value))
         if kind == "const_unsigned":
             return f"{_format_integer(int(expression.value))}U"
-        if kind == "raw":
-            return str(expression.value)
         if kind == "var":
             return str(expression.value)
         if kind == "fp_const":
@@ -11373,464 +10931,6 @@ class SemanticDecompiler:
             inner = inner.args[0]
         return self._render(inner)
 
-    def _atomic_cmpxchg_signedness(self) -> bool | None:
-        """Signo del valor viejo en un bucle ``lock cmpxchg``: ``True``
-        (unsigned) si la operacion del bucle es and/or/xor/not/shr,
-        ``False`` (signed) si es add/sub/lea/neg/sar, ``None`` si no hay
-        cmpxchg o la operacion es mixta/ausente.
-
-        Verdad Ghidra 12.2 (vivo, s34): bucle CAS con `or` ->
-        `ulong fn(ulong *,ulong)`, el mismo bucle con el nuevo valor por
-        `lea rcx,[rdx+rsi]` (fetch-add) -> `long fn(long *,long)`.
-        """
-        function = getattr(self, "_function", None)
-        instructions = list(getattr(function, "instructions", ()) or ())
-        if not instructions:
-            return None
-        unsigned_ops = {"and", "or", "xor", "not", "shr"}
-        signed_ops = {"add", "sub", "lea", "neg", "adc", "sbb", "sar"}
-        has_cmpxchg = False
-        has_unsigned = False
-        has_signed = False
-        for item in instructions:
-            mnemonic = str(
-                getattr(item, "_mnemonic", "") or item.mnemonic
-            ).lower()
-            base = mnemonic.split()[-1] if mnemonic.split() else mnemonic
-            if base == "cmpxchg":
-                # Exacto: `lock cmpxchg16b` es el CAS de 128 bits (par
-                # rdx:rax), no el CAS escalar de 32/64 bits de aqui.
-                has_cmpxchg = True
-                continue
-            first_operand = (
-                str(getattr(item, "op_str", "") or "").lower().split(",")[0].strip()
-            )
-            # Solo writes a registro: `and byte ptr [rdi+0x38],0xf9` es un
-            # store, no la operacion sobre el valor atomico.
-            if "[" in first_operand or not first_operand:
-                continue
-            if base in unsigned_ops:
-                has_unsigned = True
-            elif base in signed_ops:
-                has_signed = True
-        if not has_cmpxchg or has_unsigned == has_signed:
-            return None
-        return has_unsigned
-
-    def _movzx_return_source_bits(self) -> int:
-        """Ancho de la fuente si el ultimo write al registro de retorno
-        antes de un ``ret`` es un ``movzx``; 0 en caso contrario.
-
-        Verdad Ghidra 12.2 (vivo, s34): `movzx eax,dil; ret` y
-        `movzx rax,dil; ret` -> `undefined1`, `movzx eax,di; ret` ->
-        `undefined2` (la extension cero tipa por la fuente, no por el
-        destino; `movsx` es el gemelo firmado y no entra aqui).
-        """
-        function = getattr(self, "_function", None)
-        instructions = list(getattr(function, "instructions", ()) or ())
-        if not instructions:
-            return 0
-        return_family = self._calling_convention.integer_return_registers[0]
-        family = (
-            {"rax", "eax", "ax", "al", "ah"}
-            if self.bits == 64
-            else {"eax", "ax", "al", "ah"}
-        )
-        if return_family not in family:
-            return 0
-        width8 = {
-            "ah", "bh", "ch", "dh", "al", "bl", "cl", "dl",
-            "sil", "dil", "bpl", "spl",
-        } | {f"r{i}b" for i in range(8, 16)}
-        width16 = {
-            "ax", "bx", "cx", "dx", "si", "di", "bp", "sp",
-        } | {f"r{i}w" for i in range(8, 16)}
-        ordered = sorted(instructions, key=lambda item: item.address)
-        for ret in ordered:
-            mnemonic = str(getattr(ret, "_mnemonic", "") or ret.mnemonic).lower()
-            if not (ret.is_return or mnemonic.startswith("ret")):
-                continue
-            preceding = [item for item in ordered if item.address < ret.address]
-            for item in reversed(preceding):
-                ops = [
-                    part.strip().lower()
-                    for part in str(getattr(item, "op_str", "") or "").split(",")
-                    if part.strip()
-                ]
-                if not ops or ops[0] not in family:
-                    continue
-                item_mnemonic = str(
-                    getattr(item, "_mnemonic", "") or item.mnemonic
-                ).lower()
-                if item_mnemonic != "movzx" or len(ops) != 2:
-                    return 0
-                if ops[1] in width8 or "byte ptr" in ops[1]:
-                    return 8
-                if ops[1] in width16 or "word ptr" in ops[1]:
-                    return 16
-                return 0
-        return 0
-
-    def _bare_mov_copy_return(self) -> bool:
-        """True si el ultimo write a la familia de retorno antes de un
-        ``ret`` es un ``mov/movabs`` pelado desde un registro ajeno y no
-        hay ``mul/div/xadd/cmpxchg`` en la funcion (esas familias tipan
-        por sus propias ramas: par 128, cociente, CAS).
-
-        Verdad Ghidra 12.2 (vivo, s34): `mov rax,rsi; ret`,
-        `mov rax,rsi; add rsi,1; ret` y `mov rax,rsi; cmp rax,0; ret`
-        -> `undefined8` (32 bits: `mov eax,esi; ret` -> `undefined4`).
-        Con aritmetica sobre la familia tras la copia (`mov rax,rdx;
-        add rax,1; ret` -> `long`) la copia ya no es el ultimo write y
-        esta funcion no entra.
-        """
-        function = getattr(self, "_function", None)
-        instructions = list(getattr(function, "instructions", ()) or ())
-        if not instructions:
-            return False
-        return_family = self._calling_convention.integer_return_registers[0]
-        family = (
-            {"rax", "eax", "ax", "al", "ah"}
-            if self.bits == 64
-            else {"eax", "ax", "al", "ah"}
-        )
-        if return_family not in family:
-            return False
-        register_names = set(family)
-        for base in ("bx", "cx", "dx", "si", "di", "bp", "sp"):
-            register_names.update({base, "e" + base, "r" + base, base + "l"})
-        register_names.update(
-            {"ah", "bh", "ch", "dh", "sil", "dil", "bpl", "spl"}
-        )
-        for index in range(8, 16):
-            register_names.update(
-                {f"r{index}", f"r{index}d", f"r{index}w", f"r{index}b"}
-            )
-        ordered = sorted(instructions, key=lambda item: item.address)
-        for ret in ordered:
-            mnemonic = str(getattr(ret, "_mnemonic", "") or ret.mnemonic).lower()
-            if not (ret.is_return or mnemonic.startswith("ret")):
-                continue
-            preceding = [item for item in ordered if item.address < ret.address]
-            for item in preceding:
-                token = (
-                    str(getattr(item, "_mnemonic", "") or item.mnemonic)
-                    .lower()
-                    .split()
-                )
-                word = token[-1] if token else ""
-                if word in {"mul", "imul", "div", "idiv", "xadd"} or "cmpxchg" in word:
-                    return False
-            for item in reversed(preceding):
-                ops = [
-                    part.strip().lower()
-                    for part in str(getattr(item, "op_str", "") or "").split(",")
-                    if part.strip()
-                ]
-                if not ops or ops[0] not in family:
-                    continue
-                last_mnemonic = str(
-                    getattr(item, "_mnemonic", "") or item.mnemonic
-                ).lower()
-                word = last_mnemonic.split()[-1] if last_mnemonic.split() else ""
-                if word in _NO_DEST_MNEMONICS or word.startswith("j"):
-                    # `cmp rax,0` / `test rax,rax` leen pero no escriben:
-                    # la copia pelada sigue siendo el ultimo write
-                    # (vivo, s34: `mov rax,rsi; cmp rax,0; ret` -> undefined8).
-                    continue
-                if word not in {"mov", "movabs"} or len(ops) != 2:
-                    return False
-                if ops[1] not in register_names - family:
-                    return False
-                # La fuente debe ser el valor de entrada del registro:
-                # si el cuerpo lo reescribio antes de la copia, Ghidra
-                # tipa el parametro por ese uso (`long`) y la copia
-                # devuelve `long`, no `undefined8` (medido s34: sin esta
-                # condicion la rama restaba 2 netos en el censo).
-                families = [
-                    {"rax", "eax", "ax", "al", "ah"},
-                    {"rbx", "ebx", "bx", "bl", "bh"},
-                    {"rcx", "ecx", "cx", "cl", "ch"},
-                    {"rdx", "edx", "dx", "dl", "dh"},
-                    {"rsi", "esi", "si", "sil"},
-                    {"rdi", "edi", "di", "dil"},
-                    {"rbp", "ebp", "bp", "bpl"},
-                    {"rsp", "esp", "sp", "spl"},
-                ] + [
-                    {f"r{i}", f"r{i}d", f"r{i}w", f"r{i}b"}
-                    for i in range(8, 16)
-                ]
-                source_family = next(
-                    (fam for fam in families if ops[1] in fam), set()
-                )
-                copy_index = preceding.index(item)
-                for earlier in preceding[:copy_index]:
-                    earlier_ops = [
-                        part.strip().lower()
-                        for part in str(
-                            getattr(earlier, "op_str", "") or ""
-                        ).split(",")
-                        if part.strip()
-                    ]
-                    if not earlier_ops or earlier_ops[0] not in source_family:
-                        continue
-                    earlier_word = (
-                        str(getattr(earlier, "_mnemonic", "") or earlier.mnemonic)
-                        .lower()
-                        .split()
-                    )
-                    earlier_token = (
-                        earlier_word[-1] if earlier_word else ""
-                    )
-                    if earlier_token in _NO_DEST_MNEMONICS or (
-                        earlier_token.startswith("j")
-                    ):
-                        continue
-                    return False
-                return True
-        return False
-
-    def _final_copy_consumed(self) -> bool:
-        """True si tras la copia final al registro de retorno hay un
-        ``push`` de la familia antes del ``ret``.
-
-        Verdad Ghidra 12.2 (vivo, s34): `mov rax,rsi; push rax; add rsp,8;
-        ret` -> `void`, aunque el texto del valor no reaparezca en el
-        cuerpo (el ``push`` no deja rastro textual y la caida por texto
-        no lo ve). El resto de consumos (store como fuente, salto por
-        registro, llamada) ya los caza la caida por texto; forzarlos aqui
-        en escaneo lineal rompia bucles CAS (copia dentro del bucle con
-        store posterior lineal: v83, medido s34). `test`/`cmp` NO
-        consumen: `mov rax,rsi; test rax,rax; ret` -> `undefined8`.
-        """
-        function = getattr(self, "_function", None)
-        instructions = list(getattr(function, "instructions", ()) or ())
-        if not instructions:
-            return False
-        return_family = self._calling_convention.integer_return_registers[0]
-        family = (
-            {"rax", "eax", "ax", "al", "ah"}
-            if self.bits == 64
-            else {"eax", "ax", "al", "ah"}
-        )
-        if return_family not in family:
-            return False
-        register_names = set(family)
-        for base in ("bx", "cx", "dx", "si", "di", "bp", "sp"):
-            register_names.update({base, "e" + base, "r" + base, base + "l"})
-        register_names.update(
-            {"ah", "bh", "ch", "dh", "sil", "dil", "bpl", "spl"}
-        )
-        for index in range(8, 16):
-            register_names.update(
-                {f"r{index}", f"r{index}d", f"r{index}w", f"r{index}b"}
-            )
-
-        def operands(instruction) -> list[str]:
-            text = str(getattr(instruction, "op_str", "") or "").lower()
-            return [part.strip() for part in text.split(",") if part.strip()]
-
-        def tokens(text: str) -> set[str]:
-            return set(re.findall(r"[a-z0-9]+", text))
-
-        ordered = sorted(instructions, key=lambda item: item.address)
-        for ret in ordered:
-            mnemonic = str(getattr(ret, "_mnemonic", "") or ret.mnemonic).lower()
-            if not (ret.is_return or mnemonic.startswith("ret")):
-                continue
-            preceding = [item for item in ordered if item.address < ret.address]
-            copy_index = None
-            for index in range(len(preceding) - 1, -1, -1):
-                item = preceding[index]
-                ops = operands(item)
-                if not ops or ops[0] not in family:
-                    continue
-                word = (
-                    str(getattr(item, "_mnemonic", "") or item.mnemonic)
-                    .lower()
-                    .split()
-                )
-                token = word[-1] if word else ""
-                if token in _NO_DEST_MNEMONICS or token.startswith("j"):
-                    continue
-                if token not in {"mov", "movabs", "movzx", "movsx"}:
-                    return False
-                if len(ops) != 2 or ops[1] not in register_names:
-                    return False
-                if token in {"mov", "movabs"} and ops[1] in family:
-                    return False
-                copy_index = index
-                break
-            if copy_index is None:
-                return False
-            for item in preceding[copy_index + 1 :]:
-                word = (
-                    str(getattr(item, "_mnemonic", "") or item.mnemonic)
-                    .lower()
-                    .split()
-                )
-                token = word[-1] if word else ""
-                if token not in {"push", "pushf", "pushfq"}:
-                    continue
-                ops = operands(item)
-                if ops and (tokens(", ".join(ops)) & family):
-                    return True
-            return False
-        return False
-
-    def _return_register_dedicated_final_copy(self) -> bool:
-        """True si el ultimo write al registro de retorno antes de un
-        ``ret`` es una copia ``mov`` desde otro registro y ninguna
-        instruccion posterior (hasta ese ``ret``) lee la familia del
-        registro de retorno como fuente.
-
-        Verdad Ghidra 12.2 (vivo, s34): `mov rax,rdx; ret` devuelve
-        `param_3`; `mov rax,rdx; mov [rdi],rax; ret` es void (el store lee
-        rax tras la copia); `mov rax,rdx; add rax,1; ret` devuelve
-        `param_3+1` (el add transforma el valor, no lo consume). En el
-        corpus s33 esto separa los bucles CAS de libgcc (`lock cmpxchg;
-        jne; mov rax,rdx; ret` -> `ulong`, 17 casos) de los void por store
-        tardio (`mov eax,[rax+0xc8]; mov [rsi+8],eax; ret` -> void).
-        """
-        function = getattr(self, "_function", None)
-        instructions = list(getattr(function, "instructions", ()) or ())
-        if not instructions:
-            return False
-        return_family = self._calling_convention.integer_return_registers[0]
-        family = (
-            {"rax", "eax", "ax", "al", "ah"}
-            if self.bits == 64
-            else {"eax", "ax", "al", "ah"}
-        )
-        register_names = set(family)
-        for base in ("bx", "cx", "dx", "si", "di", "bp", "sp"):
-            register_names.update(
-                {base, "e" + base, "r" + base, base + "l"}
-            )
-        register_names.update({"ah", "bh", "ch", "dh", "sil", "dil", "bpl", "spl"})
-        for index in range(8, 16):
-            register_names.update(
-                {f"r{index}", f"r{index}d", f"r{index}w", f"r{index}b"}
-            )
-        if return_family not in register_names:
-            return False
-
-        def operands(instruction) -> list[str]:
-            text = str(getattr(instruction, "op_str", "") or "").lower()
-            return [part.strip() for part in text.split(",") if part.strip()]
-
-        def tokens(text: str) -> set[str]:
-            return set(re.findall(r"[a-z0-9]+", text))
-
-        def writes_return(instruction) -> bool:
-            ops = operands(instruction)
-            return bool(ops) and ops[0] in family
-
-        ordered = sorted(instructions, key=lambda item: item.address)
-        for ret in ordered:
-            mnemonic = str(getattr(ret, "_mnemonic", "") or ret.mnemonic).lower()
-            if not (ret.is_return or mnemonic.startswith("ret")):
-                continue
-            preceding = [item for item in ordered if item.address < ret.address]
-            # Variante xadd (vivo, s34): `mov eax,esi; lock xadd [rdi],eax;
-            # ret` -> `int` (el valor viejo) y con `add eax,esi` tras el
-            # xadd -> `int` (`return iVar1 + param_2`). El xadd escribe la
-            # familia de retorno implicitamente; solo writes aritmeticos
-            # posteriores a la misma familia pueden seguir hasta el `ret`.
-            arithmetic = {
-                "add", "sub", "adc", "sbb", "and", "or", "xor", "shl", "shr",
-                "sar", "rol", "ror", "rcl", "rcr", "neg", "not", "imul",
-            }
-            for xadd_index, item in enumerate(preceding):
-                item_mnemonic = str(
-                    getattr(item, "_mnemonic", "") or item.mnemonic
-                ).lower()
-                if "xadd" not in item_mnemonic:
-                    continue
-                item_ops = operands(item)
-                if len(item_ops) < 2 or tokens(item_ops[1]) & family == set():
-                    continue
-                dedicated = True
-                for after in preceding[xadd_index + 1 :]:
-                    after_mnemonic = str(
-                        getattr(after, "_mnemonic", "") or after.mnemonic
-                    ).lower()
-                    if after.is_call or after_mnemonic.startswith("call"):
-                        dedicated = False
-                        break
-                    after_ops = operands(after)
-                    if not after_ops:
-                        continue
-                    if after_ops[0] in family and after_mnemonic in arithmetic:
-                        continue
-                    if tokens(", ".join(after_ops)) & family:
-                        dedicated = False
-                        break
-                if dedicated:
-                    return True
-            last_write_index = None
-            for index, item in enumerate(preceding):
-                if writes_return(item):
-                    last_write_index = index
-            if last_write_index is None:
-                continue
-            candidate = preceding[last_write_index]
-            cand_mnemonic = str(
-                getattr(candidate, "_mnemonic", "") or candidate.mnemonic
-            ).lower()
-            if cand_mnemonic not in {"mov", "movabs", "movzx", "movsx"}:
-                continue
-            ops = operands(candidate)
-            if len(ops) != 2 or ops[1] not in register_names:
-                continue
-            if cand_mnemonic in {"mov", "movabs"} and ops[1] in family:
-                continue
-            if ops[1] == ops[0]:
-                continue
-            # `movzx eax,al` tras un `sete al` (libgomp `omp_test_lock`,
-            # vivo s34: `bool`) materializa el valor estrecho de la misma
-            # familia; por eso movzx/movsx admiten fuente subregistro.
-            # Sin lecturas por fuente entre la copia y el `ret`: un store
-            # `mov [mem], rax`, un `push rax`, un `test rax,rax`, un salto
-            # por registro o una llamada (clobber) anulan la copia
-            # dedicada. Escribir de nuevo la familia como destino
-            # (`add rax,1`) no: transforma el valor devuelto.
-            dedicated = True
-            for item in preceding[last_write_index + 1 :]:
-                item_mnemonic = str(
-                    getattr(item, "_mnemonic", "") or item.mnemonic
-                ).lower()
-                if item.is_call or item_mnemonic.startswith("call"):
-                    dedicated = False
-                    break
-                item_ops = operands(item)
-                if not item_ops:
-                    continue
-                if item_mnemonic in {"test", "cmp"}:
-                    if tokens(", ".join(item_ops)) & family:
-                        dedicated = False
-                        break
-                    continue
-                if tokens(item_ops[0]) & family and "[" in item_ops[0]:
-                    dedicated = False
-                    break
-                if len(item_ops) > 1 and tokens(", ".join(item_ops[1:])) & family:
-                    dedicated = False
-                    break
-                if item_mnemonic.startswith(("j", "loop")) and (
-                    tokens(", ".join(item_ops)) & family
-                ):
-                    dedicated = False
-                    break
-                if item_mnemonic in {"push", "pushf", "pushfq"} and (
-                    tokens(", ".join(item_ops)) & family
-                ):
-                    dedicated = False
-                    break
-            if dedicated:
-                return True
-        return False
-
     def _drop_entry_return_used_elsewhere(self, body: list[str]) -> list[str]:
         """Drop a ``processEntry`` return value that another statement also uses.
 
@@ -11865,22 +10965,6 @@ class SemanticDecompiler:
             )
             if value_returns != 1:
                 return body
-            if self._return_register_dedicated_final_copy():
-                # Verdad Ghidra 12.2 (vivo, s34): `mov rax,rdx; ret` y el
-                # bucle CAS de libgcc (`lock cmpxchg ...; jne loop; mov
-                # rax,rdx; ret`) devuelven el valor copiado al registro de
-                # retorno al final, aunque la misma expresion aparezca en el
-                # cuerpo (el store del bucle). Lo que anula el retorno no es
-                # que el valor se use, sino que se LEA el registro de
-                # retorno despues de esa copia (`mov rax,rdx; mov [rdi],rax;
-                # ret` -> void, vivo).
-                return body
-            if self._final_copy_consumed():
-                # Verdad Ghidra 12.2 (vivo, s34): una lectura consumidora
-                # tras la copia final (`push rax`, store, salto por
-                # registro, llamada) anula el retorno aunque el texto del
-                # valor no reaparezca en el cuerpo.
-                return self._replace_entry_return_with_void(body)
         for line in body:
             stripped = line.strip()
             is_return = stripped.startswith("return ") or (
@@ -12735,27 +11819,9 @@ def _fold_neqv_to_signed_compare(op: str, left: _Expr, right: _Expr):
 
     for flag_side, sign_side in ((right, left), (left, right)):
         flag = peel(flag_side)
-        if flag.kind != "flag_call" or len(flag.args or ()) != 2:
+        if flag.kind != "flag_call" or not str(flag.value).startswith("SBORROW"):
             continue
-        fname = str(flag.value)
-        if fname.startswith("SBORROW"):
-            a, b = flag.args
-            b_eff = b
-            want_op = "sub"
-        elif fname.startswith("SCARRY"):
-            # `SCARRY(a, c)` con diff `ADD(a, c)` == `SBORROW(a, -c)` con
-            # `SUB(a, -c)`: el `cmp x, #-1` de ARM32 (no Thumb) levanta
-            # como `adds x, x, #1`, con flags de ADD.
-            a, b = flag.args
-            # El segundo operando del SCARRY llega a 8 bits (byte de
-            # flags); la constante efectiva va al ancho de `a` (el
-            # operando de 32 bits de la comparacion).
-            if b.kind in {"const", "const_unsigned"}:
-                b_eff = _const(-int(b.value or 0), a.bits or b.bits or 0)
-            else:
-                b_eff = _unary("neg", b, a.bits or b.bits or 0)
-            want_op = "add"
-        else:
+        if len(flag.args or ()) != 2:
             continue
         sign = peel(sign_side)
         if sign.kind != "op" or sign.value not in {"slt", "sge"} or len(sign.args or ()) != 2:
@@ -12771,18 +11837,19 @@ def _fold_neqv_to_signed_compare(op: str, left: _Expr, right: _Expr):
             diff = peel(sign.args[1])
         else:
             continue
-        if diff.kind != "op" or diff.value != want_op or len(diff.args or ()) != 2:
+        if diff.kind != "op" or diff.value != "sub" or len(diff.args or ()) != 2:
             continue
         # gatherTwoTermsSubtract/Root: la resta de los dos lados debe coincidir
         # con los operandos del sborrow (tras desenvolver casts).
+        a, b = flag.args
         if same(diff.args[0], a) and same(diff.args[1], b):
             # Ghidra coloca los operandos segun zside:
             #   NOTEQUAL -> INT_SLESS(avn en 1-zside, bvn en zside)
             #   EQUAL    -> INT_SLESSEQUAL(avn en zside, bvn en 1-zside)
             if op == "ne":
-                first, second = (a, b_eff) if zside == 1 else (b_eff, a)
+                first, second = (a, b) if zside == 1 else (b, a)
                 return _binary("slt", first, second, sign.bits or 1)
-            first, second = (b_eff, a) if zside == 1 else (a, b_eff)
+            first, second = (b, a) if zside == 1 else (a, b)
             return _binary("sle", first, second, sign.bits or 1)
     return None
 
@@ -12818,20 +11885,6 @@ def _fold_ne_and_le_to_less(left: _Expr, right: _Expr):
         # de la comparacion estricta es SIEMPRE el del (s)lessequal:
         #   a != b && X <= Y  <=>  X < Y   (con {X, Y} = {a, b}).
         if (same(a, la) and same(b, lb)) or (same(a, lb) and same(b, la)):
-            if (
-                le_node.value == "sle"
-                and la.kind in {"const", "const_unsigned"}
-                and (la.bits or 0) >= 1
-                and (int(la.value or 0) & _mask(la.bits or 0)) == _mask(la.bits or 0)
-            ):
-                # `sle(-1, x) && x != -1` desde un `SUB(x, -1)`: Ghidra
-                # imprime el latch `bgt` como `x <u 2^(w-1)`
-                # (`param_1 < 0x80000000` en Thumb __clzsi2).  El
-                # `-1 < x` firmado de los guards (`SUB(x, 0)`) nace en
-                # `_canonicalize_condition` y no pasa por aqui.
-                return _binary(
-                    "ult", lb, _const(1 << ((la.bits or 0) - 1), la.bits or 0), 1
-                )
             strict = "ult" if le_node.value == "ule" else "slt"
             return _binary(strict, la, lb, le_node.bits or 1)
     return None
@@ -12858,90 +11911,6 @@ def _shift_to_mult_operand(expression: _Expr) -> _Expr:
                 expression.bits or 0,
             )
     return expression
-
-
-def _nzmask(expression: _Expr, _depth: int = 0) -> int:
-    """Mascara de bits posiblemente no-cero de una expresion.
-
-    Puerto de ``PcodeOp::getNZMaskLocal`` (op.cc) y ``Funcdata::calcNZMask``
-    (funcdata_varnode.cc): una constante vale su propio valor, un AND
-    interseca las mascaras de sus entradas, un OR/XOR las une, los shifts
-    desplazan la mascara, ZEXT conserva (los altos son cero) y todo lo
-    demas es la mascara completa (nada conocido).  Es la base de las
-    reglas RuleAndMask/RuleShiftBitops/RuleShiftAnd de ruleaction.cc.
-    """
-    bits = expression.bits or 0
-    full = _mask(bits) if bits else 0
-    if _depth > 48:
-        return full
-    kind = expression.kind
-    if kind == "const":
-        try:
-            return int(expression.value) & full
-        except (TypeError, ValueError):
-            return full
-    if kind == "zext" and expression.args:
-        return _nzmask(expression.args[0], _depth + 1) & full
-    if kind == "sext" and expression.args:
-        inner = expression.args[0]
-        nz = _nzmask(inner, _depth + 1)
-        in_bits = inner.bits or 0
-        if in_bits and in_bits < bits and (nz >> (in_bits - 1)) & 1:
-            # Extension de signo: los bits altos copian el signo.
-            nz |= full ^ _mask(in_bits)
-        return nz & full
-    if kind == "trunc" and expression.args:
-        return _nzmask(expression.args[0], _depth + 1) & full
-    if kind == "extract" and len(expression.args or ()) == 2:
-        offset = 0
-        if expression.args[1].kind == "const":
-            try:
-                offset = int(expression.args[1].value or 0)
-            except (TypeError, ValueError):
-                offset = 0
-        if offset < 0:
-            return full
-        return (_nzmask(expression.args[0], _depth + 1) >> offset) & full
-    if kind == "unary" and expression.args:
-        if str(expression.value) == "boolnot":
-            return 1 & full
-        return full
-    if kind == "op" and len(expression.args or ()) == 2:
-        op = str(expression.value)
-        left, right = expression.args
-        if op in {
-            "eq", "ne", "ult", "ule", "ugt", "uge",
-            "slt", "sle", "sgt", "sge", "land", "lor",
-        }:
-            return 1 & full
-        if op == "and":
-            return (
-                _nzmask(left, _depth + 1) & _nzmask(right, _depth + 1) & full
-            )
-        if op in {"or", "xor"}:
-            return (
-                _nzmask(left, _depth + 1) | _nzmask(right, _depth + 1)
-            ) & full
-        if op in {"shl", "lshr", "ashr"} and right.kind == "const":
-            try:
-                sa = int(right.value or 0)
-            except (TypeError, ValueError):
-                return full
-            if sa < 0:
-                return full
-            nz = _nzmask(left, _depth + 1)
-            if op == "shl":
-                return (nz << sa) & full
-            if op == "lshr":
-                return (nz >> sa) & full
-            # ashr (op.cc): si el bit de signo puede ser 1, los bits altos
-            # del resultado son desconocidos.
-            result = nz >> sa
-            in_bits = left.bits or bits
-            if in_bits and (nz & (1 << (in_bits - 1))):
-                result |= full ^ (full >> sa)
-            return result & full
-    return full
 
 
 def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
@@ -12995,72 +11964,6 @@ def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
     if op in {"eq", "ne"} and left.kind == "const" and int(left.value or 0) == 0:
         if right.kind == "op" and right.value == "sub" and len(right.args) == 2:
             return _binary(op, right.args[0], right.args[1], right.bits or bits)
-    if op in {"eq", "ne"} and right.kind == "const" and int(right.value or 0) == 0:
-        # Espejo ADD de RuleEqual2Zero (acotado a constante): (A + c)
-        # ==/!= 0 -> A ==/!= -c.  El `cmp x, #-1` de ARM32 levanta como
-        # `ADD(x, 1)` (flags de ADD), y sin esto el latch `bgt` no
-        # combina con el sle del fold SCARRY (__clzsi2 ARM32).
-        if (
-            left.kind == "op"
-            and left.value == "add"
-            and len(left.args) == 2
-            and left.args[1].kind in {"const", "const_unsigned"}
-        ):
-            _c = left.args[1]
-            return _binary(
-                op,
-                left.args[0],
-                _const(-int(_c.value or 0), _c.bits or 0),
-                left.bits or bits,
-            )
-    if op in {"eq", "ne"} and left.kind == "const" and int(left.value or 0) == 0:
-        if (
-            right.kind == "op"
-            and right.value == "add"
-            and len(right.args) == 2
-            and right.args[0].kind in {"const", "const_unsigned"}
-        ):
-            _c = right.args[0]
-            return _binary(
-                op,
-                _const(-int(_c.value or 0), _c.bits or 0),
-                right.args[1],
-                right.bits or bits,
-            )
-    if op in {"eq", "ne"}:
-        # `(x << c) ==/!= 0` -> `(x & (2^(w-c)-1)) ==/!= 0` (verdad
-        # Ghidra 12.2: el test del bit bajo de __ctzsi2 Thumb imprime
-        # `(param_1 & 1) != 0`, no `param_1 != 0` ni el shift pelado).
-        for _side, _other in ((left, right), (right, left)):
-            if (
-                _other.kind == "const"
-                and int(_other.value or 0) == 0
-                and _side.kind == "op"
-                and _side.value == "shl"
-                and len(_side.args or ()) == 2
-                and _side.args[1].kind == "const"
-            ):
-                _x = _side.args[0]
-                _w = _x.bits or _side.bits or bits
-                try:
-                    _c = int(_side.args[1].value or 0)
-                except (TypeError, ValueError):
-                    continue
-                if _w and 0 < _c < _w:
-                    return _binary(
-                        op,
-                        _binary(
-                            "and", _x, _const((1 << (_w - _c)) - 1, _w), _w
-                        )
-                        if _side is left
-                        else _const(0, _other.bits or 8),
-                        _const(0, _other.bits or 8)
-                        if _side is left
-                        else _binary(
-                            "and", _x, _const((1 << (_w - _c)) - 1, _w), _w
-                        ),
-                        1,
-                    )
     if op in {"add", "sub", "mul"}:
         # RuleShift2Mult de Ghidra (ruleaction.cc, "shift2mult"): un
         # INT_LEFT(x, c) con desplazamiento constante < 32 cuyo resultado lo
@@ -13109,263 +12012,6 @@ def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
         return _resize(left, bits)
     if op == "and" and right.kind == "const" and int(right.value) == _mask(bits):
         return _resize(left, bits)
-
-    # --- Reglas Rule*Mask/Rule*Shift* de ruleaction.cc sobre NZMask ---
-    # (op.cc getNZMaskLocal, puerto en _nzmask).  El patron BFI/BFM de
-    # AArch64 (`(dst & ~wmask) | (((src>>r)|(src<<(32-r))) & wmask)`) solo
-    # se reduce a la forma viva con estas reglas: sin ellas el cuerpo de
-    # `bitmask` imprimia la secuencia de mascaras cruda de SLEIGH.
-    if op == "and":
-        # RuleAndMask: interseccion vacia -> 0; constante que cubre todos
-        # los bits posibles del otro operando -> el otro operando.
-        nz_left = _nzmask(left)
-        nz_right = _nzmask(right)
-        andmask = nz_left & nz_right
-        if andmask == 0:
-            return _const(0, bits)
-        # Guarda: `x & 1` no se pliega a `x` aunque la mascara sobre.
-        # El ejecutor simbolico de SLEIGH reconoce el patron
-        # `(shift & 1) == 0` (_sleigh_branch_fact) para podar los paths
-        # de los bucles de bit-scan (BSF/BSR); sin el AND los paths
-        # explotan y la instruccion cae al fallback "unsupported".
-        # Upstream no lo necesita: sus reglas operan sobre el grafo
-        # pcode ya construido, sin ejecucion simbolica de por medio.
-        if (
-            andmask == nz_left
-            and right.kind == "const"
-            and int(right.value or 0) != 1
-        ):
-            return _resize(left, bits)
-        if (
-            andmask == nz_right
-            and left.kind == "const"
-            and int(left.value or 0) != 1
-        ):
-            return _resize(right, bits)
-        # RuleAndCommute (ruleaction.cc): `(V << c) & d => (V & (d >> c)) << c`
-        # (y la forma espejo para lshr).  Para LEFT con mascara constante
-        # siempre conmuta (el shift solo alimenta este AND en un arbol de
-        # expresiones); en el resto de casos upstream exige que V lo
-        # produzca un OR/PIECE con un lado disjunto a la mascara conmutada.
-        for side, other in ((left, right), (right, left)):
-            if (
-                side.kind != "op"
-                or str(side.value) not in {"shl", "lshr"}
-                or len(side.args or ()) != 2
-                or side.args[1].kind != "const"
-            ):
-                continue
-            try:
-                commute_sa = int(side.args[1].value or 0)
-            except (TypeError, ValueError):
-                continue
-            if commute_sa < 0:
-                continue
-            fullmask = _mask(bits)
-            othermask = _nzmask(other)
-            if str(side.value) == "lshr":
-                if (fullmask >> commute_sa) == othermask:
-                    continue
-                commuted_mask = othermask << commute_sa
-            else:
-                if ((fullmask << commute_sa) & fullmask) == othermask:
-                    continue
-                commuted_mask = othermask >> commute_sa
-            if commuted_mask == 0 or commuted_mask == fullmask:
-                continue
-            value_arg = side.args[0]
-            if str(side.value) == "shl" and other.kind == "const":
-                break
-            if value_arg.kind != "op" or str(value_arg.value) != "or":
-                if value_arg.kind != "concat" or len(value_arg.args or ()) != 2:
-                    continue
-                low_nz = _nzmask(value_arg.args[1])
-                high_nz = _nzmask(value_arg.args[0]) << (
-                    value_arg.args[1].bits or 0
-                )
-                if (low_nz & commuted_mask) == 0 or (
-                    high_nz & commuted_mask
-                ) == 0:
-                    break
-                continue
-            if len(value_arg.args or ()) != 2:
-                continue
-            mask_1 = _nzmask(value_arg.args[0])
-            mask_2 = _nzmask(value_arg.args[1])
-            if (
-                (mask_1 & commuted_mask) == 0
-                or (mask_2 & commuted_mask) == 0
-                or (
-                    other.kind == "const"
-                    and (mask_1 & commuted_mask) == mask_1
-                )
-                or (
-                    other.kind == "const"
-                    and (mask_2 & commuted_mask) == mask_2
-                )
-            ):
-                break
-        else:
-            side = None
-        if side is not None:
-            commute_op = "lshr" if str(side.value) == "shl" else "shl"
-            new_mask = _binary(
-                commute_op,
-                other,
-                _const(commute_sa, side.args[1].bits or 32),
-                bits,
-            )
-            anded = _binary("and", side.args[0], new_mask, bits)
-            return _binary(str(side.value), anded, side.args[1], bits)
-        # RuleAndDistribute: distribuir AND sobre OR cuando el AND cancela
-        # un lado, o (con constante) lo deja trivial.
-        fullmask = _mask(bits)
-        for side, other in ((left, right), (right, left)):
-            if (
-                side.kind != "op"
-                or str(side.value) != "or"
-                or len(side.args or ()) != 2
-            ):
-                continue
-            othermask = _nzmask(other)
-            if othermask == 0 or othermask == fullmask:
-                continue
-            mask_a = _nzmask(side.args[0])
-            mask_b = _nzmask(side.args[1])
-            if (
-                (mask_a & othermask) == 0
-                or (mask_b & othermask) == 0
-                or (other.kind == "const" and (mask_a & othermask) == mask_a)
-                or (other.kind == "const" and (mask_b & othermask) == mask_b)
-            ):
-                return _binary(
-                    "or",
-                    _binary("and", side.args[0], other, bits),
-                    _binary("and", side.args[1], other, bits),
-                    bits,
-                )
-    if op == "or":
-        # RuleOrMask: OR con constante de mascara completa -> la constante.
-        for side in (left, right):
-            if side.kind == "const" and (int(side.value) & _mask(bits)) == _mask(bits):
-                return _const(_mask(bits), bits)
-    if op in {"shl", "lshr", "ashr"} and right.kind == "const":
-        try:
-            shift_amount = int(right.value or 0)
-        except (TypeError, ValueError):
-            shift_amount = -1
-        if shift_amount >= 0:
-            fullmask = _mask(bits)
-            inner = left
-            inner_op = str(inner.value) if inner.kind == "op" else ""
-            inner_args = inner.args or ()
-            # RuleShiftBitops: un lado del bitop desplazado se anula por
-            # completo tras el shift -> desaparece (o anula el AND).
-            if (
-                inner_op in {"and", "or", "xor", "add"}
-                and len(inner_args) == 2
-                and not (inner_op == "add" and op != "shl")
-            ):
-                for index in (0, 1):
-                    nz_arg = _nzmask(inner_args[index])
-                    shifted = (
-                        (nz_arg << shift_amount)
-                        if op == "shl"
-                        else (nz_arg >> shift_amount)
-                    ) & fullmask
-                    if shifted == 0:
-                        if inner_op == "and":
-                            return _const(0, bits)
-                        return _binary(op, inner_args[1 - index], right, bits)
-            # RuleShiftAnd / RuleRightShiftAnd: el AND bajo el shift es
-            # redundante si la mascara cubre todos los bits que el shift
-            # conserva del operando (nunca para un var libre: upstream
-            # exige !isFree()).
-            if inner_op == "and" and len(inner_args) == 2:
-                for index in (0, 1):
-                    if inner_args[index].kind != "const":
-                        continue
-                    value_arg = inner_args[1 - index]
-                    if value_arg.kind in {"var", "load", "address"}:
-                        continue
-                    try:
-                        mask_value = int(inner_args[index].value or 0)
-                    except (TypeError, ValueError):
-                        continue
-                    nz_value = _nzmask(value_arg)
-                    width_mask = _mask(value_arg.bits or bits)
-                    if op == "shl":
-                        test_mask = (mask_value << shift_amount) & width_mask
-                        test_nz = (nz_value << shift_amount) & width_mask
-                    else:
-                        test_mask = mask_value >> shift_amount
-                        test_nz = nz_value >> shift_amount
-                    if (test_mask & test_nz) == test_nz:
-                        return _binary(op, value_arg, right, bits)
-            # RuleDoubleShift: shifts encadenados con constantes se
-            # combinan; los opuestos se cancelan insertando la mascara
-            # de los bits supervivientes.
-            if (
-                inner_op in {"shl", "lshr"}
-                and op in {"shl", "lshr"}
-                and len(inner_args) == 2
-                and inner_args[1].kind == "const"
-            ):
-                try:
-                    inner_amount = int(inner_args[1].value or 0)
-                except (TypeError, ValueError):
-                    inner_amount = -1
-                if inner_amount >= 0:
-                    size_bits = inner.bits or bits
-                    full_inner = _mask(size_bits)
-                    if inner_op == op:
-                        total = shift_amount + inner_amount
-                        if total < size_bits:
-                            return _binary(
-                                op,
-                                inner_args[0],
-                                _const(total, right.bits or 32),
-                                bits,
-                            )
-                        return _const(0, bits)
-                    if op == "lshr":
-                        # (V << inner) >> outer
-                        cancel_mask = (full_inner >> inner_amount) & full_inner
-                        diff = inner_amount - shift_amount
-                    else:
-                        # (V >> inner) << outer: upstream solo pliega la
-                        # cancelacion exacta (guarda loneDescend + diff!=0).
-                        cancel_mask = (full_inner << inner_amount) & full_inner
-                        diff = shift_amount - inner_amount
-                        if diff != 0:
-                            cancel_mask = None
-                    if cancel_mask is not None:
-                        if diff == 0:
-                            return _binary(
-                                "and",
-                                inner_args[0],
-                                _const(cancel_mask, size_bits),
-                                bits,
-                            )
-                        anded = _binary(
-                            "and",
-                            inner_args[0],
-                            _const(cancel_mask, size_bits),
-                            bits,
-                        )
-                        if diff > 0:
-                            return _binary(
-                                "shl",
-                                anded,
-                                _const(diff, right.bits or 32),
-                                bits,
-                            )
-                        return _binary(
-                            "lshr",
-                            anded,
-                            _const(-diff, right.bits or 32),
-                            bits,
-                        )
 
     if left.kind == "const" and right.kind == "const":
         lhs = int(left.value)
@@ -13468,23 +12114,6 @@ def _negate_condition(expression: _Expr) -> _Expr:
     ``if`` cuyo cuerpo es la caida: la condicion impresa ya es la de la
     rama estructurada.
     """
-    if expression.kind == "fp_compare" and len(expression.args) == 2:
-        # get_booleanflip (opcodes.cc:94) para comparaciones float:
-        # LESS<->LESSEQUAL con reordenacion; EQUAL<->NOTEQUAL sin ella.
-        flip = {
-            "lt": ("le", True),
-            "le": ("lt", True),
-            "eq": ("ne", False),
-            "ne": ("eq", False),
-        }
-        fp_op = str(expression.value)
-        if fp_op in flip:
-            new_op, reorder = flip[fp_op]
-            left, right = expression.args
-            if reorder:
-                left, right = right, left
-            return _fp_compare(new_op, left, right)
-        return _unary("not", expression, 1)
     if expression.kind != "op" or len(expression.args) != 2:
         return _unary("not", expression, 1)
     op = str(expression.value)

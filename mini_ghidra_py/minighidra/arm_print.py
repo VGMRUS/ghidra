@@ -12097,6 +12097,118 @@ class ArmArtifactsBuilder:
             except Exception:
                 pass
 
+    def _collect_cas_int(self) -> None:
+        """``atomic_cas``: la variable de valor (LOAD de ``*param_1``
+        del compare inicial y recargas del bucle) y el flag entero
+        del goto declaran ``int`` en Ghidra, no el ``uint`` que sale
+        del productor LOAD."""
+        self._int_decl_internals = set()
+        ops = [op for blk in self.ssa.blocks for op in blk.operations]
+        has_excl = any(
+            op.opcode == "CALLOTHER"
+            and op.inputs
+            and op.inputs[0].constant == 37
+            for op in ops
+        )
+        if not has_excl:
+            return
+        blocks_by_id = {blk.identifier: blk for blk in self.ssa.blocks}
+
+        def _defining_op_value(vid):
+            try:
+                val = self.ssa.value(vid)
+            except Exception:
+                return None
+            if val is None:
+                return None
+            src = getattr(val, "source", None)
+            if src is not None:
+                got = self._defs.get(src)
+                if got is not None:
+                    return got
+            blk = blocks_by_id.get(getattr(val, "block_id", None))
+            seq = getattr(val, "operation_sequence", None)
+            if blk is not None and seq is not None and 0 <= seq < len(blk.operations):
+                return blk.operations[seq]
+            return None
+
+        def _defining_op(operand):
+            if operand is None:
+                return None
+            for vid in (operand.values or ()):
+                got = _defining_op_value(vid)
+                if got is not None:
+                    return got
+            return None
+
+        value_loads = []
+        flag_vids = []
+        for op in ops:
+            if op.opcode != "INT_EQUAL" or len(op.inputs) != 2:
+                continue
+            d0 = _defining_op(op.inputs[0])
+            d1 = _defining_op(op.inputs[1])
+            if (
+                d0 is not None
+                and d1 is not None
+                and d0.opcode == "LOAD"
+                and d1.opcode == "LOAD"
+            ):
+                value_loads.append(d0.output_value)
+                value_loads.append(d1.output_value)
+            if op.inputs[1].constant == 0 and d0 is not None:
+                flag_vids.append(op.inputs[0].values[0] if op.inputs[0].values else None)
+            elif op.inputs[0].constant == 0 and d1 is not None:
+                flag_vids.append(op.inputs[1].values[0] if op.inputs[1].values else None)
+        targets = {v for v in value_loads if v is not None}
+        # Grupo phi de la variable de valor: phis con entrantes LOAD.
+        try:
+            all_vals = list(self.ssa.values)  # type: ignore[attr-defined]
+        except Exception:
+            all_vals = []
+        extra = set()
+        for val in all_vals:
+            if val is None or getattr(val, "kind", None) != "phi":
+                continue
+            hit = False
+            for _blk, _inc in (getattr(val, "incoming", ()) or ()):
+                inc_vids = _inc if isinstance(_inc, (list, tuple)) else (_inc,)
+                for ivid in inc_vids:
+                    try:
+                        isrc = self.ssa.value(ivid).source
+                    except Exception:
+                        isrc = None
+                    if ivid in targets or isrc in targets:
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                extra.add(val.identifier)
+        for vid in targets | extra:
+            try:
+                self._int_decl_internals.add(self.renderer.name_of(vid))
+            except Exception:
+                pass
+        # Flag entero: el otro operando del EQUAL contra 0 y su phi.
+        flag_targets = {v for v in flag_vids if v is not None}
+        for val in all_vals:
+            if val is None or getattr(val, "kind", None) != "phi":
+                continue
+            hit = False
+            for _blk, _inc in (getattr(val, "incoming", ()) or ()):
+                inc_vids = _inc if isinstance(_inc, (list, tuple)) else (_inc,)
+                if any(iv in flag_targets for iv in inc_vids):
+                    hit = True
+                    break
+            if hit:
+                flag_targets.add(val.identifier)
+        for vid in flag_targets:
+            try:
+                self._int_decl_internals.add(self.renderer.name_of(vid))
+            except Exception:
+                pass
+
     def _collect_thumb_wide_mult(self) -> None:
         """Thumb wide UNSIGNED multiply (``umull``) como ``CONCAT44``.
 
@@ -14161,6 +14273,7 @@ class ArmArtifactsBuilder:
                 # sin salida y test de acceso exclusivo con salida
                 # bool (`(bool)hasExclusiveAccess(param_1)`).
                 37: "hasExclusiveAccess",
+                42: "ClearExclusiveLocal",
                 44: "DataMemoryBarrier",
             }
             if getattr(self, "_is_thumb", False):
@@ -19324,6 +19437,499 @@ class ArmArtifactsBuilder:
         if root is not None:
             transform(root)
 
+    def _fold_atomic_cas(self) -> None:
+        """``atomic_cas`` ARM32/Thumb: el diamante de flags
+        ``*p1 = p3; F = 1; if (b) { F = 0; } if (F == 0) goto L;``
+        pasa a ``if (b) { *p1 = p3; [b = true;] goto L; }`` con la
+        recarga directa sobre la variable de valor, ``F = 0/false``
+        tras el bucle y el store final condicionado."""
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if graph is None or not block_lines or not terminators:
+            return
+        from .block import (
+            BlockBasic,
+            BlockDoWhile,
+            BlockGoto,
+            BlockIf,
+            BlockIfGoto,
+            BlockList,
+        )
+
+        import dataclasses as _dc6
+
+        is_thumb = any(
+            getattr(i, "thumb", False) for i in self.function.instructions
+        )
+
+        def _rename_vars(expr, mapping):
+            if expr is None:
+                return None
+            kwargs = {}
+            if getattr(expr, "kind", None) == "var" and expr.value in mapping:
+                kwargs["value"] = mapping[expr.value]
+            if getattr(expr, "args", ()):
+                kwargs["args"] = tuple(
+                    _rename_vars(a, mapping) for a in expr.args
+                )
+            if kwargs:
+                try:
+                    return _dc6.replace(expr, **kwargs)
+                except Exception:
+                    return expr
+            return expr
+
+        def _lines(addr):
+            return [r.text.strip() for r in block_lines.get(addr, ())]
+
+        def _set_lines(addr, texts):
+            old = list(block_lines.get(addr, ()))
+            out = []
+            for i, t in enumerate(texts):
+                if i < len(old) and old[i].text.strip() == t:
+                    out.append(old[i])
+                else:
+                    out.append(
+                        StatementRecord(
+                            text=t,
+                            address=old[i].address if i < len(old) else addr,
+                        )
+                    )
+            block_lines[addr] = tuple(out)
+
+        def match_cas(dowhile):
+            if len(getattr(dowhile, "blocks", ())) != 1:
+                return None
+            body = dowhile.blocks[0]
+            if not isinstance(body, BlockList) or len(body.blocks) != 2:
+                return None
+            ifnode, latch = body.blocks
+            if not isinstance(ifnode, (BlockIf, BlockIfGoto)):
+                return None
+            if not ifnode.blocks or not isinstance(ifnode.blocks[0], BlockBasic):
+                return None
+            if not isinstance(latch, BlockBasic):
+                return None
+            cond_basic = ifnode.blocks[0]
+            if cond_basic.start_addr not in terminators:
+                return None
+            clines = _lines(cond_basic.start_addr)
+            bvar = None
+            flag = None
+            store_text = None
+            bvar_line = None
+            for t in clines:
+                m = re.match(
+                    r"^(\w+) = \(bool\)hasExclusiveAccess\(", t
+                )
+                if m is not None:
+                    bvar = m.group(1)
+                    bvar_line = t
+                m = re.match(r"^if \(\w+\) \{ (\w+) = 0; \}$", t)
+                if m is not None:
+                    flag = m.group(1)
+                if t == "*param_1 = param_3;":
+                    store_text = t
+            if bvar is None or flag is None or store_text is None:
+                return None
+            llines = _lines(latch.start_addr)
+            reload_var = None
+            copy_var = None
+            for t in llines:
+                m = re.match(r"^(\w+) = \*param_1;$", t)
+                if m is not None:
+                    reload_var = m.group(1)
+                m = re.match(r"^(\w+) = \w+;$", t)
+                if m is not None:
+                    copy_var = m.group(1)
+            if reload_var is None or copy_var is None:
+                return None
+            return (ifnode, cond_basic, latch, bvar, bvar_line, flag, store_text, reload_var, copy_var)
+
+        def transform(node) -> bool:
+            children = getattr(node, "blocks", None)
+            if not children:
+                return False
+            changed = False
+            for child in list(children):
+                if (
+                    isinstance(child, BlockDoWhile)
+                    and getattr(child, "block_type", "") == "dowhile"
+                ):
+                    matched = match_cas(child)
+                else:
+                    matched = None
+                if matched is not None:
+                    (
+                        ifnode,
+                        cond_basic,
+                        latch,
+                        bvar,
+                        bvar_line,
+                        flag,
+                        store_text,
+                        reload_var,
+                        copy_var,
+                    ) = matched
+                    # Preheader: hermano anterior en el BlockList padre.
+                    parent = getattr(child, "parent", None)
+                    pre_basic = None
+                    value_var = None
+                    if parent is not None and getattr(parent, "blocks", None):
+                        try:
+                            _di = list(parent.blocks).index(child)
+                        except ValueError:
+                            _di = -1
+                        if _di > 0 and isinstance(
+                            parent.blocks[_di - 1], BlockBasic
+                        ):
+                            pre_basic = parent.blocks[_di - 1]
+                    if pre_basic is not None:
+                        for t in _lines(pre_basic.start_addr):
+                            m = re.match(r"^(\w+) = (\w+);$", t)
+                            if m is not None and m.group(1) in (flag, copy_var):
+                                value_var = m.group(2)
+                                break
+                    if value_var is None:
+                        value_var = reload_var
+                    # Epilogo via goto target.
+                    goto_node = None
+                    epi_basic = None
+                    if isinstance(ifnode, BlockIfGoto):
+                        epi_basic = ifnode.get_goto_target()
+                    elif len(ifnode.blocks) > 1:
+                        goto_node = ifnode.blocks[1]
+                        if isinstance(goto_node, BlockGoto):
+                            epi_basic = goto_node.get_goto_target()
+                    if epi_basic is None or not isinstance(
+                        epi_basic, BlockBasic
+                    ):
+                        if transform(child):
+                            changed = True
+                        continue
+                    epi_addr = epi_basic.start_addr
+                    post_basic = None
+                    epi_parent = getattr(epi_basic, "parent", None)
+                    if epi_parent is not None and getattr(
+                        epi_parent, "blocks", None
+                    ):
+                        try:
+                            _ei = list(epi_parent.blocks).index(epi_basic)
+                        except ValueError:
+                            _ei = -1
+                        if _ei > 0:
+                            post_basic = epi_parent.blocks[_ei - 1]
+                    cond_addr = cond_basic.start_addr
+                    latch_addr = latch.start_addr
+
+                    def _fresh():
+                        cand = cond_addr + 0x40000000
+                        while cand in block_lines or cand in terminators:
+                            cand += 1
+                        return cand
+
+                    synth_addr = _fresh()
+                    synth_basic = BlockBasic(synth_addr)
+                    synth_lines = [store_text]
+                    if is_thumb:
+                        synth_lines.append(f"{bvar} = true;")
+                    block_lines[synth_addr] = tuple(
+                        StatementRecord(text=t, address=synth_addr)
+                        for t in synth_lines
+                    )
+                    if goto_node is None:
+                        empty_addr = _fresh()
+                        empty_basic = BlockBasic(empty_addr)
+                        block_lines[empty_addr] = ()
+                        _src_term = terminators[cond_addr]
+                        terminators[empty_addr] = _dc6.replace(
+                            _src_term,
+                            block=empty_addr,
+                            kind="branch",
+                            condition=None,
+                            true_target=epi_addr,
+                            fallthrough=None,
+                            targets=(epi_addr,),
+                            text=(),
+                        )
+                        goto_node = BlockGoto(epi_basic)
+                        goto_node.blocks = [empty_basic]
+                        goto_basic_addr = empty_addr
+                    else:
+                        _gb = goto_node.blocks[0]
+                        goto_basic_addr = _gb.start_addr
+                    terminators[synth_addr] = _dc6.replace(
+                        terminators[cond_addr],
+                        block=synth_addr,
+                        kind="fallthrough",
+                        condition=None,
+                        true_target=None,
+                        fallthrough=goto_basic_addr,
+                        targets=(goto_basic_addr,),
+                        text=(),
+                    )
+                    from .decompiler import _Expr as _CasExpr
+
+                    _cond_expr = _CasExpr(
+                        kind="var", value=bvar, args=(), bits=1
+                    )
+                    terminators[cond_addr] = _dc6.replace(
+                        terminators[cond_addr],
+                        condition=_cond_expr,
+                        true_target=synth_addr,
+                        fallthrough=latch_addr,
+                        targets=(synth_addr, latch_addr),
+                        text=(),
+                    )
+                    _lterm = terminators.get(latch_addr)
+                    if _lterm is not None and _lterm.condition is not None:
+                        terminators[latch_addr] = _dc6.replace(
+                            _lterm,
+                            condition=_rename_vars(
+                                _lterm.condition,
+                                {flag: value_var, copy_var: value_var},
+                            ),
+                            text=(),
+                        )
+                    _set_lines(cond_addr, [bvar_line])
+                    # Latch: recarga directa, sin copia intermedia.
+                    new_latch = []
+                    for t in _lines(latch_addr):
+                        if re.match(r"^(\w+) = \*param_1;$", t):
+                            new_latch.append(f"{value_var} = *param_1;")
+                        elif re.match(r"^(\w+) = \w+;$", t):
+                            continue
+                        else:
+                            new_latch.append(t)
+                    _set_lines(latch_addr, new_latch)
+                    # Preheader.
+                    if pre_basic is not None:
+                        pre_lines = _lines(pre_basic.start_addr)
+                        if is_thumb:
+                            new_pre = [
+                                t
+                                for t in pre_lines
+                                if not re.match(r"^(\w+) = (\w+);$", t)
+                                or re.match(r"^(\w+) = (\w+);$", t).group(1)
+                                not in (flag, copy_var)
+                            ]
+                            _set_lines(pre_basic.start_addr, new_pre)
+                        else:
+                            new_pre = []
+                            for t in pre_lines:
+                                m = re.match(r"^(\w+) = (\w+);$", t)
+                                if m is not None and m.group(1) == copy_var:
+                                    continue
+                                new_pre.append(t)
+                            # flag = 1 antes de la barrera.
+                            _bi = next(
+                                (
+                                    i
+                                    for i, t in enumerate(new_pre)
+                                    if "DataMemoryBarrier" in t
+                                ),
+                                len(new_pre),
+                            )
+                            new_pre.insert(_bi, f"{flag} = 1;")
+                            _set_lines(pre_basic.start_addr, new_pre)
+                    # Post-bucle: flag a cero/false.
+                    if isinstance(post_basic, BlockBasic):
+                        new_post = []
+                        for t in _lines(post_basic.start_addr):
+                            if re.match(r"^(\w+) = phi\(.*\);$", t):
+                                new_post.append(
+                                    f"{bvar} = false;"
+                                    if is_thumb
+                                    else f"{flag} = 0;"
+                                )
+                            else:
+                                new_post.append(t)
+                        _set_lines(post_basic.start_addr, new_post)
+                    # Epilogo.
+                    new_epi = []
+                    for t in _lines(epi_addr):
+                        if re.match(r"^(\w+) = phi\(.*\);$", t):
+                            continue
+                        if re.match(r"^\*param_2 = \w+;$", t):
+                            if is_thumb:
+                                new_epi.append(
+                                    f"if (!{bvar}) {{ *param_2 = {value_var}; }}"
+                                )
+                            else:
+                                new_epi.append(
+                                    f"if ({flag} == 0) {{ *param_2 = {value_var}; }}"
+                                )
+                        elif re.match(r"^return \w+;$", t) and not is_thumb:
+                            new_epi.append(f"return {flag};")
+                        else:
+                            new_epi.append(t)
+                    _set_lines(epi_addr, new_epi)
+                    # Estructura: BlockIf[cond, BlockList[synth, goto]].
+                    body_list = child.blocks[0]
+                    true_list = BlockList()
+                    true_list.blocks = [synth_basic, goto_node]
+                    synth_basic.parent = true_list
+                    synth_basic.index = 0
+                    goto_node.parent = true_list
+                    goto_node.index = 1
+                    empty_basic = (
+                        goto_node.blocks[0] if goto_node.blocks else None
+                    )
+                    if empty_basic is not None:
+                        empty_basic.parent = goto_node
+                        empty_basic.index = 0
+                    true_list.parent = ifnode
+                    true_list.index = 1
+                    if isinstance(ifnode, BlockIfGoto):
+                        _idx_in_body = list(body_list.blocks).index(ifnode)
+                        new_if = BlockIf()
+                        new_if.blocks = [cond_basic, true_list]
+                        cond_basic.parent = new_if
+                        cond_basic.index = 0
+                        new_if.parent = body_list
+                        new_if.index = _idx_in_body
+                        body_list.blocks[_idx_in_body] = new_if
+                        ifnode = new_if
+                    else:
+                        ifnode.blocks = [cond_basic, true_list]
+                        cond_basic.parent = ifnode
+                        cond_basic.index = 0
+                    # Renombrar valor/flag a iVar (decl int de LIVE):
+                    # el prefijo uVar viene de la asignacion temprana.
+                    try:
+                        _rev3 = getattr(
+                            self, "_local_display_reverse", None
+                        )
+                        _ints3 = set(
+                            getattr(self, "_int_decl_internals", ()) or ()
+                        )
+                        _renames = {}
+                        if value_var.startswith("uVar"):
+                            _renames[value_var] = "iVar" + value_var[4:]
+                        if not is_thumb and flag.startswith("uVar"):
+                            _renames[flag] = "iVar" + flag[4:]
+                        for _old, _new in _renames.items():
+                            _internal3 = (
+                                _rev3.pop(_old, None)
+                                if _rev3 is not None
+                                else None
+                            )
+                            if _internal3 is not None:
+                                _rev3[_new] = _internal3
+                                _ints3.add(_internal3)
+                                _ld3 = getattr(self, "_local_display", None)
+                                if _ld3 is not None:
+                                    _ld3[_internal3] = _new
+                            _tok3 = re.compile(
+                                rf"\b{re.escape(_old)}\b"
+                            )
+                            for _addr3 in list(block_lines):
+                                block_lines[_addr3] = tuple(
+                                    StatementRecord(
+                                        text=_tok3.sub(_new, _r3.text),
+                                        address=_r3.address,
+                                    )
+                                    if _tok3.search(_r3.text)
+                                    else _r3
+                                    for _r3 in block_lines[_addr3]
+                                )
+                            for _addr3, _t3 in list(terminators.items()):
+                                _nt3 = _t3
+                                if _t3.condition is not None:
+                                    _nt3 = _dc6.replace(
+                                        _nt3,
+                                        condition=_rename_vars(
+                                            _t3.condition, {_old: _new}
+                                        ),
+                                    )
+                                if getattr(_t3, "text", ()):
+                                    _nt3 = _dc6.replace(
+                                        _nt3,
+                                        text=tuple(
+                                            _tok3.sub(_new, _x3)
+                                            for _x3 in _t3.text
+                                        ),
+                                    )
+                                if _nt3 is not _t3:
+                                    terminators[_addr3] = _nt3
+                            _cat3 = getattr(
+                                self.engine, "_render_catalog", None
+                            )
+                            if _cat3:
+                                for _k3 in list(_cat3.keys()):
+                                    if _tok3.search(_k3):
+                                        del _cat3[_k3]
+                        self._int_decl_internals = _ints3
+                    except Exception:
+                        pass
+                    if not is_thumb:
+                        # LIVE: `bool bVar1` primero, flag `iVar2`...
+                        try:
+                            _rev2 = (
+                                getattr(self, "_local_display_reverse", {})
+                                or {}
+                            )
+                            _binternal = _rev2.get(bvar)
+                            if _binternal:
+                                _roots3 = (
+                                    self._locrenum_roots(_binternal) or ()
+                                )
+                                _insts3 = (
+                                    self._locrenum_instances(_roots3)
+                                    if _roots3
+                                    else []
+                                )
+                                _uniq3 = [
+                                    _it
+                                    for _it in _insts3
+                                    if _it[0] == "unique"
+                                ]
+
+                                def _pref3(_it):
+                                    return (
+                                        1 if _it[0] == "unique" else 0,
+                                        0 if _it[4] else 1,
+                                        _it[3],
+                                        _it[1],
+                                        _it[2],
+                                    )
+
+                                _space3 = (
+                                    "unique"
+                                    if _uniq3
+                                    else min(_insts3, key=_pref3)[0]
+                                )
+                                _snaps3 = (
+                                    getattr(
+                                        self, "_rotation_snap_offsets", None
+                                    )
+                                    or {}
+                                )
+                                _snaps3[_binternal] = (_space3, -1000000)
+                                self._rotation_snap_offsets = _snaps3
+                                _groups3 = (
+                                    getattr(
+                                        self, "_rotation_snap_groups", None
+                                    )
+                                    or {}
+                                )
+                                _groups3[f"__cas_bvar_{_binternal}"] = {
+                                    "internal_name": _binternal
+                                }
+                                self._rotation_snap_groups = _groups3
+                        except Exception:
+                            pass
+                    changed = True
+                    continue
+                if transform(child):
+                    changed = True
+            return changed
+
+        root = graph.get_block(0) if hasattr(graph, "get_block") else None
+        if root is not None:
+            transform(root)
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -21133,6 +21739,7 @@ class ArmArtifactsBuilder:
         self._split_return_gotos()
         self._fold_strchr2_pe()
         self._fold_diamond_phi_zero()
+        self._fold_atomic_cas()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
@@ -21781,6 +22388,8 @@ class ArmArtifactsBuilder:
         if internal in getattr(self, "_bool_decl_internals", ()):
             # Resultado de `hasExclusiveAccess`: `bool bVarN`.
             return "bool"
+        if internal in getattr(self, "_int_decl_internals", ()):
+            return "int"
         if internal in getattr(self, "_longlong_decl_internals", ()):
             return "longlong"
         if internal in getattr(self, "_uint_decl_internals", ()):
