@@ -20343,6 +20343,12 @@ class ArmArtifactsBuilder:
         # Reescrituras de lineas del bloque de entrada.
         _new_init = []
         for text in _texts_of(init_block):
+            if text != f"{counter_var} = {masked_var};" and re.fullmatch(
+                rf"\w+ = {re.escape(masked_var)};", text
+            ):
+                # Copia intermedia del diamante (Thumb): LIVE no la
+                # imprime (el phi del enmascarado es uVar6 directo).
+                continue
             if text == (
                 f"{or8_var} = (ulonglong)param_2 | "
                 f"(ulonglong)param_2 << 8;"
@@ -20414,6 +20420,20 @@ class ArmArtifactsBuilder:
                         )
                     )
             block_lines[addr] = tuple(new_records)
+        # Diamante Thumb: el `= 0;` del enmascarado entra con el
+        # nombre del intermedio; en LIVE es `uVar6 = 0;` directo.
+        _zero_line = f"{_final_map[or8_var]} = 0;"
+        if _zero_line != "uVar6 = 0;":
+            for addr in list(block_lines):
+                records = list(block_lines.get(addr, ()) or ())
+                new_records = [
+                    StatementRecord(text="uVar6 = 0;", address=r.address)
+                    if r.text.strip() == _zero_line
+                    else r
+                    for r in records
+                ]
+                if new_records != records:
+                    block_lines[addr] = tuple(new_records)
         for taddr, term in list(terminators.items()):
             if term.condition is None:
                 continue
