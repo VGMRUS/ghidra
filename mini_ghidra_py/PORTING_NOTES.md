@@ -3902,3 +3902,19 @@ O0 47/47; pytest 680/23/288.
   a `undefined4` en la firma. Gate: `instruction.thumb` (image arch es
   "arm" tambien en Thumb). Censo 288 (Thumb 58/68, sig 68/68).
   Pytest 680/23/288 sin cambios.
+
+- Inc.192 (ARM32+Thumb `atomic_add` exactos, +2 -> 290): el bucle de
+  exclusivos se reestructura en dos piezas. (1) `_collect_atomic_exclusive`:
+  el resultado CALLOTHER 37 (`hasExclusiveAccess`) declara `bool`
+  (`_bool_decl_internals` en `_local_decl_type`, prefijo bVar via
+  `_local_kind`), y en Thumb el LOAD implied que comparte bloque con
+  el CALLOTHER 297 se des-implica (se materializa como temporal);
+  token 297 -> `ExclusiveAccess` gateado por thumb. (2)
+  `_fold_atomic_exclusive_loop` (build, junto al fold de guarda):
+  patron exacto STORE+flag-diamante al final del DoWhile ->
+  STORE al frente del bloque siguiente, latch con condicion positiva
+  y destinos intercambiados (`while (!bVar1)` via isBooleanFlip de
+  printc), text goto vaciado (el temporal del flag desaparece de
+  decls). Censo 290/290 (LE 47, ARM32 58, Thumb 59, PE 39, BE 40,
+  O0 47); sigs 290/290. Pytest 680/23/288 sin cambios. Objetivo
+  "haz +4" (286 -> 290) cumplido.

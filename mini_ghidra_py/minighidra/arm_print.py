@@ -1290,6 +1290,7 @@ class ArmArtifactsBuilder:
         self._collect_u16_split()
         self._collect_vec128()
         self._collect_thumb_wide_mult()
+        self._collect_atomic_exclusive()
         self._rename_phi_groups()
         self._materialize_multiuse_subadd()
         self._materialize_multiuse_zext()
@@ -11650,6 +11651,42 @@ class ArmArtifactsBuilder:
             64,
         )
 
+    def _collect_atomic_exclusive(self) -> None:
+        """Exclusivos ARM (``atomic_add``): el resultado bool de
+        ``hasExclusiveAccess`` (CALLOTHER 37) declara ``bool`` en
+        Ghidra, y en Thumb el LOAD del bucle, cuando comparte bloque
+        con el ``ExclusiveAccess`` (CALLOTHER 297), se materializa
+        como temporal (no implied)."""
+        self._bool_decl_internals = set()
+        self._is_thumb = any(
+            getattr(i, "thumb", False) for i in self.function.instructions
+        )
+        for blk in self.ssa.blocks:
+            _has_excl = any(
+                op.opcode == "CALLOTHER"
+                and op.inputs
+                and op.inputs[0].constant == 297
+                for op in blk.operations
+            )
+            for op in blk.operations:
+                if (
+                    op.opcode == "CALLOTHER"
+                    and op.inputs
+                    and op.inputs[0].constant == 37
+                    and op.output_value is not None
+                ):
+                    self._bool_decl_internals.add(
+                        self.renderer.name_of(op.output_value)
+                    )
+                elif (
+                    self._is_thumb
+                    and _has_excl
+                    and op.opcode == "LOAD"
+                    and op.output_value is not None
+                    and op.output_value in self._implied
+                ):
+                    self._implied.discard(op.output_value)
+
     def _collect_thumb_wide_mult(self) -> None:
         """Thumb wide UNSIGNED multiply (``umull``) como ``CONCAT44``.
 
@@ -13716,6 +13753,10 @@ class ArmArtifactsBuilder:
                 37: "hasExclusiveAccess",
                 44: "DataMemoryBarrier",
             }
+            if getattr(self, "_is_thumb", False):
+                # `ExclusiveAccess(param_1);` inicial del bucle Thumb
+                # (`atomic_add`): userop sin salida del bucle exclusivo.
+                _exclusive_names[297] = "ExclusiveAccess"
             _token = (
                 operation.inputs[0].constant
                 if operation.inputs
@@ -17461,6 +17502,147 @@ class ArmArtifactsBuilder:
         if root is not None:
             transform(root)
 
+    def _fold_atomic_exclusive_loop(self) -> None:
+        """Saca el STORE y el flag del bucle de exclusivos del cuerpo.
+
+        En Ghidra, el ``LoopBody`` de ``atomic_add`` marca la arista
+        CAS->STORE como salida del bucle (``while (!bVar1)`` con el
+        STORE ya fuera): el cuerpo conserva LOAD + test, y la
+        condicion del latch es la negacion directa del bool del
+        ``hasExclusiveAccess`` (el phi diamante de flags y su
+        materializacion ``flag=1; if (b) flag=0; while(flag!=0)`` son
+        artefactos de la capa de bloques maquina de mini).  El STORE
+        pasa al frente del bloque siguiente al bucle.
+        """
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if graph is None or not block_lines or not terminators:
+            return
+        from .block import BlockBasic, BlockDoWhile
+
+        cas_re = re.compile(
+            r"^([A-Za-z_][A-Za-z0-9_]*) = \(bool\)hasExclusiveAccess\((.+)\);$"
+        )
+        store_re = re.compile(
+            r"^\*(.+) = ([A-Za-z_][A-Za-z0-9_]*) \+ ([A-Za-z_][A-Za-z0-9_]*);$"
+        )
+        flag_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = 1;$")
+        if_re = re.compile(
+            r"^if \(([A-Za-z_][A-Za-z0-9_]*)\) \{ ([A-Za-z_][A-Za-z0-9_]*) = 0; \}$"
+        )
+        cast_re = re.compile(
+            r"\((?:u?int(?:8|16|32|64)?|long|ulong|short|ushort|char|byte|bool|undefined\d+)\)"
+        )
+
+        def cas_value_id(name):
+            for blk in self.ssa.blocks:
+                for op in blk.operations:
+                    if (
+                        op.opcode == "CALLOTHER"
+                        and op.inputs
+                        and op.inputs[0].constant == 37
+                        and op.output_value is not None
+                    ):
+                        expr = self._value_ref(op.output_value)
+                        while (
+                            expr is not None
+                            and expr.kind in ("trunc", "extract")
+                            and expr.args
+                        ):
+                            expr = expr.args[0]
+                        if (
+                            expr is not None
+                            and expr.kind == "var"
+                            and expr.value == name
+                        ):
+                            return op.output_value
+            return None
+
+        def _try_fold(body, exit_node):
+            body_start = body.start_addr
+            if body_start is None:
+                return
+            records = list(block_lines.get(body_start, ()))
+            texts = [r.text.strip() for r in records]
+            cas_idx = None
+            for i, text in enumerate(texts):
+                if cas_re.match(text):
+                    cas_idx = i
+                    break
+            if cas_idx is None or cas_idx + 3 >= len(texts):
+                return
+            if cas_idx + 3 != len(texts) - 1:
+                return
+            cas_m = cas_re.match(texts[cas_idx])
+            store_m = store_re.match(texts[cas_idx + 1])
+            flag_m = flag_re.match(texts[cas_idx + 2])
+            if_m = if_re.match(texts[cas_idx + 3])
+            if not (store_m and flag_m and if_m):
+                return
+            cas_name, ptr = cas_m.groups()
+            if store_m.group(1) != ptr or if_m.group(1) != cas_name:
+                return
+            flag_name = flag_m.group(1)
+            if if_m.group(2) != flag_name:
+                return
+            term = terminators.get(body_start)
+            if (
+                term is None
+                or term.kind != "cbranch"
+                or term.condition is None
+            ):
+                return
+            cond_text = cast_re.sub("", self._render_expr(term.condition))
+            cond_text = re.sub(r"\s+", "", cond_text)
+            if cond_text != f"{flag_name}!=0":
+                return
+            cas_id = cas_value_id(cas_name)
+            if cas_id is None:
+                return
+            exit_leaf = exit_node.get_front_leaf()
+            exit_start = getattr(exit_leaf, "start_addr", None)
+            if exit_start is None or exit_start == body_start:
+                return
+            import dataclasses as _dc2
+
+            # Condicion positiva con destinos intercambiados: el
+            # do-while la imprime volteada (`while (!bVar1)`), como el
+            # `isBooleanFlip` de Ghidra.  El `text` goto previo se cae
+            # (mencionaba el temporal del flag ya eliminado).
+            terminators[body_start] = _dc2.replace(
+                term,
+                condition=self._value_ref(cas_id),
+                true_target=term.fallthrough,
+                fallthrough=term.true_target,
+                targets=(term.fallthrough, term.true_target),
+                text=(),
+            )
+            block_lines[body_start] = tuple(records[: cas_idx + 1])
+            block_lines[exit_start] = (records[cas_idx + 1],) + tuple(
+                block_lines.get(exit_start, ())
+            )
+
+        def visit(node):
+            children = getattr(node, "blocks", None)
+            if not children:
+                return
+            for index, child in enumerate(list(children)):
+                if (
+                    isinstance(child, BlockDoWhile)
+                    and child.block_type == "dowhile"
+                    and len(child.blocks) == 1
+                    and index + 1 < len(children)
+                ):
+                    body = child.blocks[0]
+                    if isinstance(body, BlockBasic):
+                        _try_fold(body, children[index + 1])
+                visit(child)
+
+        root = graph.get_block(0) if hasattr(graph, "get_block") else None
+        if root is not None:
+            visit(root)
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -19263,6 +19445,7 @@ class ArmArtifactsBuilder:
         self._merge_complementary_ifs()
         self._merge_guard_return_ifs()
         self._fold_guarded_do_while_to_while()
+        self._fold_atomic_exclusive_loop()
         self._split_return_gotos()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
@@ -19909,6 +20092,9 @@ class ArmArtifactsBuilder:
             # Producto Thumb umull fusionado con el grupo de llamada:
             # declara `longlong` (verdad Ghidra 12.2 __aeabi_ldivmod).
             return "longlong"
+        if internal in getattr(self, "_bool_decl_internals", ()):
+            # Resultado de `hasExclusiveAccess`: `bool bVarN`.
+            return "bool"
         _stack_decl = getattr(self, "_stack_var_types", {}).get(internal)
         if _stack_decl is not None:
             return _stack_decl
