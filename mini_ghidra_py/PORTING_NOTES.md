@@ -3529,7 +3529,10 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   de la rama dentro del if.  (b) torre de flags
   NZCV sin colapsar a compare semantico: fib ARM32/Thumb
   (`cVar6 && (byte)(byte)(iVar3 != 1)` vs `1 < uVar2`),
-  __clzsi2/__clzdi2 (condicion + sig uint) y __ctzdi2
+  __clzsi2/__clzdi2 (condicion + sig uint: probe109, los inputs
+  directos de param solo alimentan COPY/INT_LESSEQUAL/INT_SBORROW/
+  INT_SUB de la torre; el compare unsigned del latch llega por
+  slices y _value_is_unsigned (arm_infer:3800) decide signed) y __ctzdi2
   (`(uint)(byte)(byte)(param_2 & 1) << 0x1f` + estructura
   if+do-while vs while).  (c) BE solo se mueve con NEON
   (arrmax/arrsum/dotp/fsum/u16sum/memcpy_fwd/memset_fwd).
