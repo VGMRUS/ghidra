@@ -4042,3 +4042,12 @@ O0 47/47; pytest 680/23/288.
   `__vadd8__` (el `uVar8` final colisiona con la mascara pre-fold),
   cola `iVar4 = iVar4 + *piVar2;`, retorno compartido solo con
   `return iVar4;`. Decl `uVar8` por clave visible. Thumb 66/68.
+
+- Inc.210 (ARM32 u16sum exacto, 310/324): `_fold_u16sum_arm()`
+  clon de `_fold_arrsum_arm` con plantillas de lanes de 2 bytes:
+  `uVar8 = *puVar4; ... auVar7 = VectorAdd(auVar7,uVar8,2,1);`,
+  cola `puVar1 = (ushort *)((int)param_1 + uVar6 * 2);` y
+  `iVar3 = iVar3 + (uint)*puVar1;`. Puerta mutua por el paso del
+  bucle ancho en el bloque: arrsum exige `param_1 + 0x10`, u16sum
+  exige `param_1 + 1` (sin puerta, arrsum disparaba sobre u16sum).
+  ARM32 67/68 (solo arrmax).
