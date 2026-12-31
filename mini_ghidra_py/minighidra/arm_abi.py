@@ -11,7 +11,11 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from .abi import PROCESS_ENTRY_CALLING_CONVENTION_NAME, CallingConvention
+from .abi import (
+    PROCESS_ENTRY_CALLING_CONVENTION_NAME,
+    CallingConvention,
+    process_entry_calling_convention,
+)
 from .model import FunctionParameter, FunctionSignature
 from .prototype import PrototypeLayout
 from .typesys import CType, StorageLocation, TypeDatabase, TypeKind
@@ -173,6 +177,11 @@ def arm_calling_convention(
         "win_arm64",
     }:
         return ARM64_WIN
+    if normalized_name == PROCESS_ENTRY_CALLING_CONVENTION_NAME.lower():
+        # El modelo de entrada (ARM.cspec:288): print_name=True para que
+        # PrintC anteponga `processEntry` al prototipo.  Sin esto,
+        # print_function degradaba al fallback experimental.
+        return process_entry_calling_convention(selected)
     if is_aarch64 and normalized_name == "__cdecl":
         return selected
     if not is_aarch64:
@@ -546,6 +555,26 @@ class ArmPrototypeResolver:
                 stack_offset += _align(size, 4)
                 result.append(replace(parameter, locations=(location,)))
                 continue
+            if base.kind == TypeKind.UNKNOWN and size == 4:
+                # Parametro `undefined4` inferido de una lectura
+                # live-in del banco vectorial (el par de conversion
+                # de d2f: s0/s1 consumidos por un unico operando de
+                # 8 bytes): Ghidra lo liga por storage a ese registro
+                # sN, no al siguiente entero libre (r0/r1).  Sin esto
+                # el run de entrada se imprime `in_d0` en vez de
+                # `CONCAT44(param_2,param_1)`.
+                _sreg = None
+                for _ev in parameter.evidence or ():
+                    if _ev.startswith("ssa-live-in-read:s") and _ev[18:].isdigit():
+                        _sreg = int(_ev[18:])
+                        break
+                if _sreg is not None and _sreg < 16:
+                    location = StorageLocation(
+                        "register", size, register=f"s{_sreg}"
+                    )
+                    float_word_index = max(float_word_index, _sreg + 1)
+                    result.append(replace(parameter, locations=(location,)))
+                    continue
 
             if size > 4 and alignment >= 8 and core_index % 2:
                 core_index += 1
