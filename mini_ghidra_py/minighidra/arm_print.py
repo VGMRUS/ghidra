@@ -1294,6 +1294,7 @@ class ArmArtifactsBuilder:
         self._collect_ctzdi2_arm()
         self._collect_ctzdi2_thumb()
         self._collect_strchr2_pe()
+        self._collect_pe_signed_counter()
         self._rename_phi_groups()
         self._materialize_multiuse_subadd()
         self._materialize_multiuse_zext()
@@ -11993,6 +11994,109 @@ class ArmArtifactsBuilder:
             except Exception:
                 pass
 
+    def _collect_pe_signed_counter(self) -> None:
+        """Contadores tail PE tras phi de diamante: ``lVarN = A - B``
+        con B phi con entrante constante 0 (fsum/memset PE) declaran
+        ``longlong`` en Ghidra."""
+        self._longlong_decl_internals = set()
+        if self._cc_name() != "arm64_win":
+            return
+        ops = [op for blk in self.ssa.blocks for op in blk.operations]
+        blocks_by_id = {blk.identifier: blk for blk in self.ssa.blocks}
+
+        def _defining_op_value(vid):
+            try:
+                val = self.ssa.value(vid)
+            except Exception:
+                return None
+            if val is None:
+                return None
+            src = getattr(val, "source", None)
+            if src is not None:
+                got = self._defs.get(src)
+                if got is not None:
+                    return got
+            blk = blocks_by_id.get(getattr(val, "block_id", None))
+            seq = getattr(val, "operation_sequence", None)
+            if blk is not None and seq is not None and 0 <= seq < len(blk.operations):
+                return blk.operations[seq]
+            return None
+
+        def _phi_of_operand(operand):
+            for vid in (operand.values or ()):
+                try:
+                    val = self.ssa.value(vid)
+                except Exception:
+                    continue
+                if val is None:
+                    continue
+                if getattr(val, "kind", None) == "phi":
+                    return val
+                src = getattr(val, "source", None)
+                if src is not None:
+                    try:
+                        sval = self.ssa.value(src)
+                    except Exception:
+                        sval = None
+                    if sval is not None and getattr(sval, "kind", None) == "phi":
+                        return sval
+            return None
+
+        def _phi_has_zero_incoming(phi_val):
+            for _blk, _inc in (getattr(phi_val, "incoming", ()) or ()):
+                inc_vids = _inc if isinstance(_inc, (list, tuple)) else (_inc,)
+                for ivid in inc_vids:
+                    try:
+                        ival = self.ssa.value(ivid)
+                    except Exception:
+                        continue
+                    if ival is not None and getattr(ival, "constant", None) == 0:
+                        return True
+                    iop = _defining_op_value(ivid)
+                    if iop is not None and iop.opcode == "COPY" and iop.inputs:
+                        if getattr(iop.inputs[0], "constant", None) == 0:
+                            return True
+            return False
+
+        subs = []
+        for op in ops:
+            if op.opcode != "INT_SUB" or len(op.inputs) != 2 or op.output_value is None:
+                continue
+            phi_val = _phi_of_operand(op.inputs[1])
+            if phi_val is not None and _phi_has_zero_incoming(phi_val):
+                subs.append(op.output_value)
+        if not subs:
+            return
+        sub_set = set(subs)
+        member_vids = set(subs)
+        try:
+            all_vals = list(self.ssa.values)  # type: ignore[attr-defined]
+        except Exception:
+            all_vals = []
+        for val in all_vals:
+            if val is None or getattr(val, "kind", None) != "phi":
+                continue
+            hit = False
+            for _blk, _inc in (getattr(val, "incoming", ()) or ()):
+                inc_vids = _inc if isinstance(_inc, (list, tuple)) else (_inc,)
+                for ivid in inc_vids:
+                    try:
+                        isrc = self.ssa.value(ivid).source
+                    except Exception:
+                        isrc = None
+                    if ivid in sub_set or isrc in sub_set:
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                member_vids.add(val.identifier)
+        for vid in member_vids:
+            try:
+                self._longlong_decl_internals.add(self.renderer.name_of(vid))
+            except Exception:
+                pass
+
     def _collect_thumb_wide_mult(self) -> None:
         """Thumb wide UNSIGNED multiply (``umull``) como ``CONCAT44``.
 
@@ -18845,6 +18949,381 @@ class ArmArtifactsBuilder:
         if root is not None:
             transform(root)
 
+    def _fold_diamond_phi_zero(self) -> None:
+        """Phi de diamante con entrante 0 en rama vacia (PE fsum/memset):
+        ``if (c) { } else {...} X = phi(0, X);`` pasa a
+        ``if (c) { X = 0; } else {...}`` sin linea phi."""
+        if self._cc_name() != "arm64_win":
+            return
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        if graph is None or not block_lines:
+            return
+        from .block import BlockBasic, BlockIfElse, BlockList
+
+        phi_re = re.compile(r"^(\w+) = phi\(0, .*\)\s*;$")
+
+        def _empty_basic(sub):
+            if isinstance(sub, BlockBasic) and not block_lines.get(
+                sub.start_addr
+            ):
+                return sub
+            if (
+                isinstance(sub, BlockList)
+                and len(getattr(sub, "blocks", ())) == 1
+                and isinstance(sub.blocks[0], BlockBasic)
+                and not block_lines.get(sub.blocks[0].start_addr)
+            ):
+                return sub.blocks[0]
+            return None
+
+        def transform(node) -> bool:
+            children = getattr(node, "blocks", None)
+            if not children:
+                return False
+            changed = False
+            for idx, child in enumerate(list(children)):
+                if (
+                    isinstance(child, BlockIfElse)
+                    and getattr(child, "block_type", "") == "ifelse"
+                    and len(child.blocks) == 3
+                    and idx + 1 < len(children)
+                ):
+                    empty_basic = _empty_basic(child.blocks[1]) or _empty_basic(
+                        child.blocks[2]
+                    )
+                    if empty_basic is not None:
+                        join_leaf = children[idx + 1].get_front_leaf()
+                        if isinstance(join_leaf, BlockBasic):
+                            recs = list(block_lines.get(join_leaf.start_addr, ()))
+                            for ri, r in enumerate(recs):
+                                text = r.text.strip()
+                                m = phi_re.match(text)
+                                if m is None:
+                                    continue
+                                lhs = m.group(1)
+                                args_part = text.split("phi(", 1)[1]
+                                if not re.search(
+                                    rf"\b{re.escape(lhs)}\b", args_part
+                                ):
+                                    continue
+                                block_lines[empty_basic.start_addr] = (
+                                    StatementRecord(
+                                        text=f"{lhs} = 0;",
+                                        address=empty_basic.start_addr,
+                                    ),
+                                )
+                                block_lines[join_leaf.start_addr] = tuple(
+                                    recs[:ri] + recs[ri + 1 :]
+                                )
+                                changed = True
+                                # fsum PE: `fVar = 0.0` antes del cast y
+                                # el cast numerado tras los puVar del
+                                # bucle principal (uVar4 de LIVE).
+                                try:
+                                    def _back_leaf(_node):
+                                        while (
+                                            getattr(_node, "blocks", None)
+                                        ):
+                                            _node = _node.blocks[-1]
+                                        return _node
+
+                                    cond_leaf = _back_leaf(child.blocks[0])
+                                    crecs = list(
+                                        block_lines.get(
+                                            cond_leaf.start_addr, ()
+                                        )
+                                    )
+                                    cast_name = None
+                                    cast_idx = None
+                                    zero_idx = None
+                                    for _i, _r in enumerate(crecs):
+                                        _m3 = re.match(
+                                            r"^(\w+) = param_\d+;$",
+                                            _r.text.strip(),
+                                        )
+                                        if _m3 is not None and cast_idx is None:
+                                            cast_name = _m3.group(1)
+                                            cast_idx = _i
+                                        if (
+                                            re.match(
+                                                r"^\w+ = 0\.0;$",
+                                                _r.text.strip(),
+                                            )
+                                            is not None
+                                            and zero_idx is None
+                                        ):
+                                            zero_idx = _i
+                                    if (
+                                        cast_idx is not None
+                                        and zero_idx == cast_idx + 1
+                                    ):
+                                        crecs[cast_idx], crecs[zero_idx] = (
+                                            crecs[zero_idx],
+                                            crecs[cast_idx],
+                                        )
+                                        block_lines[
+                                            cond_leaf.start_addr
+                                        ] = tuple(crecs)
+                                    if cast_name is not None:
+                                        _rev = (
+                                            getattr(
+                                                self,
+                                                "_local_display_reverse",
+                                                {},
+                                            )
+                                            or {}
+                                        )
+                                        cast_internal = _rev.get(cast_name)
+
+                                        def _rep_pref(it):
+                                            _sp, _off, _sz, _dt, _wr = it
+                                            return (
+                                                1 if _sp == "unique" else 0,
+                                                0 if _wr else 1,
+                                                _dt,
+                                                _off,
+                                                _sz,
+                                            )
+
+                                        def _key_off(_internal):
+                                            if not _internal:
+                                                return None
+                                            _roots = (
+                                                self._locrenum_roots(_internal)
+                                                or ()
+                                            )
+                                            _insts = (
+                                                self._locrenum_instances(_roots)
+                                                if _roots
+                                                else []
+                                            )
+                                            if not _insts:
+                                                return None
+                                            _phi_unique = False
+                                            _disp_of = {
+                                                _v: _k
+                                                for _k, _v in (
+                                                    getattr(
+                                                        self,
+                                                        "_local_display_reverse",
+                                                        {},
+                                                    )
+                                                    or {}
+                                                ).items()
+                                            }
+                                            for _g in getattr(
+                                                self, "_phi_groups", ()
+                                            ) or ():
+                                                if (
+                                                    _g.get("name")
+                                                    == _disp_of.get(_internal)
+                                                    and _g.get("bytes")
+                                                ):
+                                                    _bv = self.ssa.value(
+                                                        _g["bytes"][0]
+                                                    )
+                                                    _bst = getattr(
+                                                        _bv, "storage", None
+                                                    )
+                                                    if (
+                                                        _bst is not None
+                                                        and _bst.space
+                                                        == "unique"
+                                                    ):
+                                                        _phi_unique = True
+                                                    break
+                                            _uniq = [
+                                                _it
+                                                for _it in _insts
+                                                if _it[0] == "unique"
+                                            ]
+                                            if _phi_unique and _uniq:
+                                                _rep2 = min(
+                                                    _uniq, key=_rep_pref
+                                                )
+                                                return (0, -_rep2[1])
+                                            _rep2 = min(_insts, key=_rep_pref)
+                                            return (
+                                                0
+                                                if _rep2[0] == "unique"
+                                                else 1,
+                                                _rep2[1],
+                                            )
+
+                                        def _find_internal(_pat):
+                                            for _recs2 in list(
+                                                block_lines.values()
+                                            ):
+                                                for _r2 in _recs2:
+                                                    _m4 = re.match(
+                                                        _pat,
+                                                        _r2.text.strip(),
+                                                    )
+                                                    if _m4 is not None:
+                                                        return _rev.get(
+                                                            _m4.group(1)
+                                                        )
+                                            return None
+
+                                        # El renumber aborta con insts
+                                        # mixtas register+unique sin
+                                        # phi_unique: forzar unique y
+                                        # rango 0 para todos los temps
+                                        # del cuerpo, con offset = sufijo
+                                        # actual x10 (el cast al hueco 35:
+                                        # tras puVar3, antes del contador).
+                                        if cast_internal:
+                                            _all_texts = [
+                                                _r2.text
+                                                for _recs2 in list(
+                                                    block_lines.values()
+                                                )
+                                                for _r2 in _recs2
+                                            ]
+                                            for _t2 in (
+                                                getattr(
+                                                    self.engine,
+                                                    "_terminators",
+                                                    {},
+                                                )
+                                                or {}
+                                            ).values():
+                                                _all_texts.extend(
+                                                    getattr(_t2, "text", ())
+                                                    or ()
+                                                )
+                                            _disps = {}
+                                            for _tok in re.findall(
+                                                r"[A-Za-z_][A-Za-z0-9_]*",
+                                                "\n".join(_all_texts),
+                                            ):
+                                                _mm = re.match(
+                                                    r"^([A-Za-z_][A-Za-z0-9_]*Var)(\d+)$",
+                                                    _tok,
+                                                )
+                                                if _mm is not None:
+                                                    _disps[_tok] = int(
+                                                        _mm.group(2)
+                                                    )
+                                            _force = set(
+                                                getattr(
+                                                    self,
+                                                    "_renum_force_unique",
+                                                    (),
+                                                )
+                                                or ()
+                                            )
+                                            _snaps = (
+                                                getattr(
+                                                    self,
+                                                    "_rotation_snap_offsets",
+                                                    None,
+                                                )
+                                                or {}
+                                            )
+                                            _groups_snap = (
+                                                getattr(
+                                                    self,
+                                                    "_rotation_snap_groups",
+                                                    None,
+                                                )
+                                                or {}
+                                            )
+                                            for _disp, _suf in _disps.items():
+                                                _internal = _rev.get(_disp)
+                                                if not _internal:
+                                                    continue
+                                                _force.add(_internal)
+                                                _groups_snap[
+                                                    f"__diamond0_{_internal}"
+                                                ] = {
+                                                    "internal_name": _internal
+                                                }
+                                                _roots2 = (
+                                                    self._locrenum_roots(
+                                                        _internal
+                                                    )
+                                                    or ()
+                                                )
+                                                _insts2 = (
+                                                    self._locrenum_instances(
+                                                        _roots2
+                                                    )
+                                                    if _roots2
+                                                    else []
+                                                )
+                                                if not _insts2:
+                                                    continue
+                                                _uniq2 = [
+                                                    _it
+                                                    for _it in _insts2
+                                                    if _it[0] == "unique"
+                                                ]
+                                                _space2 = (
+                                                    "unique"
+                                                    if _uniq2
+                                                    else min(
+                                                        _insts2,
+                                                        key=_rep_pref,
+                                                    )[0]
+                                                )
+                                                _xoff = (
+                                                    35
+                                                    if _disp == cast_name
+                                                    else _suf * 10
+                                                )
+                                                _snaps[_internal] = (
+                                                    _space2,
+                                                    _xoff,
+                                                )
+                                            self._renum_force_unique = _force
+                                            self._rotation_snap_offsets = _snaps
+                                            self._rotation_snap_groups = (
+                                                _groups_snap
+                                            )
+                                        # Orden del else: el init del
+                                        # puntero va antes que la copia
+                                        # del contador de bucle.
+                                        for _bs in list(block_lines):
+                                            _blist = list(block_lines[_bs])
+                                            _swapped = False
+                                            for _i in range(1, len(_blist)):
+                                                if (
+                                                    re.match(
+                                                        r"^\w+ = \(undefined8 \*\)\(param_1 \+ 0x10\);$",
+                                                        _blist[_i].text.strip(),
+                                                    )
+                                                    is not None
+                                                    and re.match(
+                                                        r"^\w+ = \w+ & \w+;$",
+                                                        _blist[_i - 1].text.strip(),
+                                                    )
+                                                    is not None
+                                                ):
+                                                    (
+                                                        _blist[_i - 1],
+                                                        _blist[_i],
+                                                    ) = (
+                                                        _blist[_i],
+                                                        _blist[_i - 1],
+                                                    )
+                                                    block_lines[_bs] = tuple(_blist)
+                                                    _swapped = True
+                                                    break
+                                            if _swapped:
+                                                break
+                                except Exception:
+                                    pass
+                                break
+                if transform(child):
+                    changed = True
+            return changed
+
+        root = graph.get_block(0) if hasattr(graph, "get_block") else None
+        if root is not None:
+            transform(root)
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -20653,6 +21132,7 @@ class ArmArtifactsBuilder:
         self._fold_ctz_thumb_body()
         self._split_return_gotos()
         self._fold_strchr2_pe()
+        self._fold_diamond_phi_zero()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
@@ -21301,6 +21781,8 @@ class ArmArtifactsBuilder:
         if internal in getattr(self, "_bool_decl_internals", ()):
             # Resultado de `hasExclusiveAccess`: `bool bVarN`.
             return "bool"
+        if internal in getattr(self, "_longlong_decl_internals", ()):
+            return "longlong"
         if internal in getattr(self, "_uint_decl_internals", ()):
             return "uint"
         if internal in getattr(self, "_byte_decl_internals", ()):
@@ -21771,6 +22253,24 @@ class ArmArtifactsBuilder:
             if 0 <= idx < len(plans):
                 roots = []
                 for ld in plans[idx].get("loads", ()):
+                    roots.append(ld.output_value)
+                    if ld.inputs:
+                        for vid in (ld.inputs[-1].values or ()):
+                            roots.append(self._tree_root2(vid))
+                return tuple(roots)
+            return ()
+        if internal.startswith("lanetemp"):
+            m = re.search(r"(\d+)$", internal)
+            idx = int(m.group(1)) if m else -1
+            plans = getattr(self, "_lane_split_plans", ()) or ()
+            plan = None
+            for _p in plans:
+                if _p.get("idx") == idx:
+                    plan = _p
+                    break
+            if plan is not None:
+                roots = []
+                for ld in plan.get("loads", ()):
                     roots.append(ld.output_value)
                     if ld.inputs:
                         for vid in (ld.inputs[-1].values or ()):

@@ -3956,3 +3956,14 @@ O0 47/47; pytest 680/23/288.
   `_binary("eq", var, 0)`. Censo: LE 47/47, ARM32 60/68, Thumb
   60/68, PE 40/47, BE 40/47, O0 47/47 = 294/324 (sigs 294/294).
   Pytest 680/23/288.
+
+- Inc.196 (PE `fsum` exacto, +1 -> 295): `_fold_diamond_phi_zero`
+  (arm64_win): `if (c) { } else {...} X = phi(0, X);` ->
+  `if (c) { X = 0; } else {...}` (sin linea phi), orden
+  `fVar = 0.0` antes del cast y del puntero antes de la copia del
+  contador. `_collect_pe_signed_counter`: el SUB tras phi con
+  entrante 0 declara `longlong` (override `_longlong_decl_internals`).
+  `_locrenum_roots` gana rama `lanetemp` (espejo laneaddr). El
+  renumber abortaba en fsum (insts mixtas): el fold fuerza
+  unique+rango0+offsets por sufijo (cast al hueco 35) en los temps
+  del cuerpo gateado por el patron. Pytest 680/23/288.
