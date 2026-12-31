@@ -1291,6 +1291,7 @@ class ArmArtifactsBuilder:
         self._collect_vec128()
         self._rename_phi_groups()
         self._materialize_multiuse_subadd()
+        self._materialize_multiuse_zext()
         self._collect_cover_explicit_values()
         self._cover_redefine_explicit()
         self._collect_tower_temps()
@@ -15477,12 +15478,14 @@ class ArmArtifactsBuilder:
             _bytes_b = set(_group_b["bytes"])
             _back_root_b = _slice_root(_entry_b["back_run"][0])
             _def_b = self._defs.get(_back_root_b)
+            _direct_b = False
             if _def_b is not None and _def_b.opcode in {"INT_ADD", "INT_SUB"}:
                 # Retroceso directo sin COPY envolvente (fib ARM32:
                 # el ADD alimenta el phi sin copia intermedia): la
                 # aritmetica es el propio retroceso de B.
                 _arith_root = _back_root_b
                 _def_arith = _def_b
+                _direct_b = True
             else:
                 if _def_b is None or _def_b.opcode != "COPY":
                     continue
@@ -15542,13 +15545,25 @@ class ArmArtifactsBuilder:
                 ):
                     continue
                 _rotations_found.append(
-                    (_entry_a, _entry_b, _back_root_a, _back_root_b, _arith_root)
+                    (
+                        _entry_a,
+                        _entry_b,
+                        _back_root_a,
+                        _back_root_b,
+                        _arith_root,
+                        _direct_b,
+                    )
                 )
                 break
         if len(_rotations_found) == 1:
-            _entry_a, _entry_b, _back_root_a, _back_root_b, _arith_root = (
-                _rotations_found[0]
-            )
+            (
+                _entry_a,
+                _entry_b,
+                _back_root_a,
+                _back_root_b,
+                _arith_root,
+                _direct_b,
+            ) = _rotations_found[0]
             _header_block = _entry_b["group"]["block_id"]
             _header_entries = [
                 _entry
@@ -15560,7 +15575,10 @@ class ArmArtifactsBuilder:
                 self.renderer.name_of(_group["bytes"][0]) for _group in _header_groups
             ]
             _param_names_now = {p.name for p in self.signature.parameters}
-            if set(self._local_display) <= set(_header_internals) and not any(
+            _snap_pre = self.renderer.name_of(_back_root_a)
+            _new_pre = self.renderer.name_of(_back_root_b)
+            _allowed_disp = set(_header_internals) | {_snap_pre, _new_pre}
+            if set(self._local_display) <= _allowed_disp and not any(
                 self._local_display.get(_internal) in _param_names_now
                 for _internal in _header_internals
             ):
@@ -15603,6 +15621,7 @@ class ArmArtifactsBuilder:
                     )
                 )
                 _new_internal = self.renderer.name_of(_back_root_b)
+                _direct_rot = _direct_b
                 _def_arith2 = self._defs.get(_arith_root)
                 _new_space, _new_offset = "unique", 0
                 if _def_arith2 is not None and getattr(
@@ -15613,15 +15632,16 @@ class ArmArtifactsBuilder:
                     )
                     if _new_space is None:
                         _new_space = "unique"
-                _locals.append(
-                    (
-                        _rep_key(_new_space, _new_offset, _def_arith2),
-                        _new_internal,
-                        _entry_b["group"]["size_bits"],
-                        None,
+                if not _direct_rot:
+                    _locals.append(
+                        (
+                            _rep_key(_new_space, _new_offset, _def_arith2),
+                            _new_internal,
+                            _entry_b["group"]["size_bits"],
+                            None,
+                        )
                     )
-                )
-                for _internal in _header_internals:
+                for _internal in _header_internals + [_snap_pre, _new_pre]:
                     _disp = self._local_display.pop(_internal, None)
                     if _disp is not None:
                         self._local_display_reverse.pop(_disp, None)
@@ -15647,7 +15667,27 @@ class ArmArtifactsBuilder:
                         )
                         _entry["rotation_header"] = _header_block
                     _entry_b["rotation_snap"] = _assigned[_snap_internal]
-                    _entry_b["rotation_new"] = _assigned[_new_internal]
+                    _entry_b["rotation_new"] = (
+                        None if _direct_rot else _assigned[_new_internal]
+                    )
+                    _entry_b["rotation_direct"] = _direct_rot
+                    if _direct_rot and self._cc_name() != "arm64_win":
+                        # El snap de la rotacion directa (fib
+                        # ARM32/Thumb) se numera tras el contador y
+                        # antes que B: su varnode (salida del mov)
+                        # comparte registro con A en el modelo SSA,
+                        # pero en el original su localidad cae entre
+                        # ambos (`iVar1`, `uVar2`, `iVar3`, `iVar4`).
+                        _bsp, _boff = _value_space_offset(
+                            _entry_b["group"]["bytes"][0]
+                        )
+                        if _bsp is not None and _boff:
+                            _sro = getattr(
+                                self, "_rotation_snap_offsets", None
+                            )
+                            if _sro is None:
+                                _sro = self._rotation_snap_offsets = {}
+                            _sro[_snap_internal] = (_bsp, _boff - 1)
                     _entry_b["rotation_a_entry"] = _entry_a
                     _rotation_applied = (
                         _back_root_a,
@@ -17358,6 +17398,7 @@ class ArmArtifactsBuilder:
         loop_plan = self._loop_phi_plan()
         self._materialize_latch_cond_operands()
         self._imply_latch_backedge_arith()
+        self._alias_group_entry_temps()
         # Roots de entrada phi definidos en otro grupo maquina que el
         # bloque pred: el original los imprime una vez, en su bloque
         # def, con el nombre del grupo (el ZEXT de strchr2 es uVar1 y
@@ -18096,7 +18137,7 @@ class ArmArtifactsBuilder:
                 (
                     entry
                     for entry, _nm, _rd in back_assignments
-                    if entry.get("rotation_new")
+                    if entry.get("rotation_new") or entry.get("rotation_direct")
                 ),
                 None,
             )
@@ -18325,6 +18366,71 @@ class ArmArtifactsBuilder:
             ] + [(_a[0], _a[1], _a[2], True) for _a in _ba_wbs] + [
                 (_a[0], _a[1], _a[2], False) for _a in _ba_dependents
             ]
+            if _rotation_entry_b is not None and _rotation_entry_b.get(
+                "rotation_direct"
+            ):
+                # Retroceso directo (fib ARM32/Thumb/PE): sin local
+                # temporal nuevo; la aritmetica lee el snapshot y A
+                # lo copia.  Se emite ANTES del bucle de retrocesos
+                # independientes insertando en la posicion de la op
+                # definidora (el COPY del snapshot va antes que el
+                # SUB del contador en el latch ARM32).
+                _b_rendered_d = next(
+                    (
+                        rendered
+                        for _entry_b2, _nm, rendered in back_assignments
+                        if _entry_b2 is _rotation_entry_b
+                    ),
+                    None,
+                )
+                if _b_rendered_d is not None:
+                    _b_name_d = _rotation_entry_b["name"]()
+                    _a_name_d = _rotation_entry_a["name"]()
+                    _snap_name_d = _rotation_entry_b["rotation_snap"]
+                    _b_folded_d = re.sub(
+                        rf"\b{re.escape(_b_name_d)}\b",
+                        _snap_name_d,
+                        _b_rendered_d,
+                    )
+
+                    def _rot_insert_d(_op, _line):
+                        _idx = (
+                            op_line_index.get(_op.index)
+                            if _op is not None
+                            else None
+                        )
+                        if _idx is None or _idx > len(block_lines):
+                            block_lines.append(_line)
+                            return len(block_lines) - 1
+                        block_lines.insert(_idx, _line)
+                        for _key in list(op_line_index):
+                            if op_line_index[_key] > _idx or (
+                                op_line_index[_key] == _idx
+                                and _op is not None
+                                and _key > _op.index
+                            ):
+                                op_line_index[_key] += 1
+                        return _idx
+
+                    _snap_op_d = self._loop_back_op(
+                        _rotation_entry_a["back_run"]
+                    )
+                    _arith_op_d = self._loop_back_op(
+                        _rotation_entry_b["back_run"]
+                    )
+                    _rot_insert_d(_snap_op_d, f"{_snap_name_d} = {_b_name_d};")
+                    _b_pos_d = _rot_insert_d(
+                        _arith_op_d, f"{_b_name_d} = {_b_folded_d};"
+                    )
+                    _a_pos_d = _b_pos_d + 1
+                    block_lines.insert(_a_pos_d, f"{_a_name_d} = {_snap_name_d};")
+                    for _key in list(op_line_index):
+                        if op_line_index[_key] > _a_pos_d or (
+                            op_line_index[_key] == _a_pos_d
+                            and _arith_op_d is not None
+                            and _key > _arith_op_d.index
+                        ):
+                            op_line_index[_key] += 1
             for entry, name, rendered, is_wb in _ba_ordered:
                 if entry is _rotation_entry_b or entry is _rotation_entry_a:
                     # La rotacion emite sus asignaciones agrupadas tras
@@ -18438,7 +18544,9 @@ class ArmArtifactsBuilder:
                 if _lvi is not None and _tci is not None and _tci < _lvi:
                     _moveline = block_lines.pop(_tci)
                     block_lines.insert(_lvi, _moveline)
-            if _rotation_entry_b is not None:
+            if _rotation_entry_b is not None and not _rotation_entry_b.get(
+                "rotation_direct"
+            ):
                 # Rotacion de latch (fib): snapshot del valor previo
                 # de B, aritmetica del retroceso sobre un local nuevo
                 # y copias de fusion de A y B al final del latch.
@@ -18453,9 +18561,8 @@ class ArmArtifactsBuilder:
                 if _b_rendered is not None:
                     _b_name = _rotation_entry_b["name"]()
                     _a_name = _rotation_entry_a["name"]()
-                    block_lines.append(
-                        f"{_rotation_entry_b['rotation_snap']} = {_b_name};"
-                    )
+                    _snap_name = _rotation_entry_b["rotation_snap"]
+                    block_lines.append(f"{_snap_name} = {_b_name};")
                     block_lines.append(
                         f"{_rotation_entry_b['rotation_new']} = {_b_rendered};"
                     )
@@ -19209,6 +19316,7 @@ class ArmArtifactsBuilder:
                 signed = True
             elif any(r is False for r in results):
                 signed = False
+            _residual_signed = False
             if signed is not True:
                 # Residual `param - enmascarado`: el SUB cuyo primer
                 # operando es un parametro `input` y el segundo llega
@@ -19260,7 +19368,36 @@ class ArmArtifactsBuilder:
                     _v0 = self.ssa.value(_decl_root(_in0[0]))
                     if _v0 is not None and _v0.kind == "input" and _reaches_and(_in1[0]):
                         signed = True
+                        _residual_signed = True
                         break
+            if signed is not False and not _residual_signed:
+                # Contador con compare de salida sin signo: el tipo
+                # del HighVariable lo fija el uso (`1 < uVar2` en fib
+                # ARM32/Thumb: INT_LESSEQUAL directo sobre los bytes_x
+                # del phi), no el productor (`param_1 + 1` firmado).
+                # Sin compares firmados y sin coalescencia con un
+                # parametro (cuyo tipo manda el prototipo).
+                _param_names_g = {
+                    _p.name for _p in self.signature.parameters
+                }
+                if group.get("name") not in _param_names_g:
+                    _cmp_unsigned = False
+                    _cmp_signed = False
+                    for _vid in group.get("bytes") or ():
+                        for _user in self._uses.get(_vid, ()) or ():
+                            _uop = getattr(_user, "opcode", None)
+                            if _uop in {
+                                "INT_LESS", "INT_GREAT",
+                                "INT_LESSEQUAL", "INT_GREATER",
+                            }:
+                                _cmp_unsigned = True
+                            elif _uop in {
+                                "INT_SLESS", "INT_SGREAT",
+                                "INT_SLESSEQUAL", "INT_SGREATER",
+                            }:
+                                _cmp_signed = True
+                    if _cmp_unsigned and not _cmp_signed:
+                        signed = False
             if group.get("unsigned64"):
                 # Par devuelto por __aeabi_ldivmod/__aeabi_uldivmod:
                 # el prototipo del helper es ulonglong, sin herencia
@@ -19751,6 +19888,11 @@ class ArmArtifactsBuilder:
             # (`uVar1 = param_1 & 2` antes que el contador iVar2 en
             # __ctzsi2; en popcnt ambos representantes son de registro
             # y manda el offset, como hasta ahora).
+            _snap_off = (
+                getattr(self, "_rotation_snap_offsets", {}) or {}
+            ).get(internal)
+            if _snap_off is not None and rep[0] == _snap_off[0]:
+                rep = (rep[0], _snap_off[1], rep[2], rep[3], rep[4])
             _eff_size = rep[2]
             _grp2 = None
             for _g in list(getattr(self, "_phi_groups", ())) + list(
@@ -19946,6 +20088,128 @@ class ArmArtifactsBuilder:
                 for (_o, _p) in getattr(self, "_implied_candidates", [])
                 if _o not in dropped
             ]
+
+    def _materialize_multiuse_zext(self) -> None:
+        """INT_ZEXT implicito (arm64_win) con >=2 usuarios semanticos
+        y al menos uno de datos: explicito (espejo del SUB).
+
+        El ZEXT de param_2 en fsum PE alimenta los dos AND de la
+        mascara, la resta del resto y la comparacion de salida:
+        Ghidra lo materializa (`uVar4 = (ulonglong)param_2;`) en vez
+        de inlinearlo en cada uso.  Va tras `_rename_phi_groups`."""
+        if self._cc_name() != "arm64_win":
+            return
+        _CMP_OPS = {
+            "INT_LESS", "INT_SLESS", "INT_GREAT", "INT_SGREAT",
+            "INT_LESSEQUAL", "INT_SLESSEQUAL", "INT_GREATER", "INT_SGREATER",
+            "INT_EQUAL", "INT_NOTEQUAL",
+        }
+        dropped: set[int] = set()
+        for out, op in list(self._defs.items()):
+            if op.opcode != "INT_ZEXT" or out not in self._implied:
+                continue
+            if not op.inputs or not op.inputs[0].values:
+                continue
+            _in_root = self._tree_root2(op.inputs[0].values[0])
+            _in_val = self.ssa.value(_in_root)
+            if _in_val is None or _in_val.kind != "input":
+                continue
+            if self._subadd_is_param_writeback(out):
+                continue
+            _sem_users = [
+                user
+                for _opc, user in self._semantic_user_ops(out)
+                if user is not None
+            ]
+            if len({user.index for user in _sem_users}) < 2:
+                continue
+            if not any(
+                _opc not in _CMP_OPS for _opc, _u in self._semantic_user_ops(out)
+            ):
+                continue
+            self._implied.discard(out)
+            dropped.add(out)
+        if dropped:
+            self._implied_candidates = [
+                (_o, _p)
+                for (_o, _p) in getattr(self, "_implied_candidates", [])
+                if _o not in dropped
+            ]
+
+    def _alias_group_entry_temps(self) -> None:
+        """Alias del temporal de entrada de un grupo phi a su nombre.
+
+        Si el entrante de un phi es la salida de una op materializada
+        del bloque pred (el AND de la mascara en fsum PE:
+        `uVar6 = uVar4 & 0x7ffffff8;` es la propia variable del
+        grupo, no un temporal copiado despues), el temporal se
+        aliasa al interno del grupo: la linea de entrada se
+        auto-suprime y las lecturas (comparacion de salida) leen el
+        nombre del grupo.  Solo arm64_win por ahora."""
+        if self._cc_name() != "arm64_win":
+            return
+        byte_group = getattr(self, "_phi_group_of_byte", {}) or {}
+
+        def _root_of(_vid):
+            _r = self._tree_root2(_vid)
+            _seen_r = set()
+            while _r not in _seen_r:
+                _seen_r.add(_r)
+                _d = self._defs.get(_r)
+                if (
+                    _d is not None
+                    and _d.opcode == "COPY"
+                    and _d.inputs
+                    and _d.inputs[0].values
+                ):
+                    _r = self._tree_root2(_d.inputs[0].values[0])
+                    continue
+                break
+            return _r
+
+        _root_groups: dict[int, set[int]] = {}
+        for _phi2 in self._phis:
+            _g2 = byte_group.get(_phi2.output_value)
+            if _g2 is None:
+                continue
+            for _b2, _v2 in _phi2.incoming or ():
+                if isinstance(_v2, int):
+                    _root_groups.setdefault(_root_of(_v2), set()).add(id(_g2))
+        for phi in self._phis:
+            group = byte_group.get(phi.output_value)
+            if group is None:
+                continue
+            _g_internal = group.get("internal_name") or self.renderer.name_of(
+                group["bytes"][0]
+            )
+            for _blk, _val in phi.incoming or ():
+                if not isinstance(_val, int):
+                    continue
+                _root = _root_of(_val)
+                if _root in byte_group:
+                    continue
+                if _root_groups.get(_root) != {id(group)}:
+                    continue
+                _def = self._defs.get(_root)
+                if _def is None:
+                    continue
+                if _def.output_value in self._implied:
+                    if _def.opcode != "INT_AND":
+                        continue
+                    self._implied.discard(_root)
+                    self._implied_candidates = [
+                        (_o, _p)
+                        for (_o, _p) in getattr(
+                            self, "_implied_candidates", []
+                        )
+                        if _o != _root
+                    ]
+                _internal = self.renderer.name_of(_root)
+                if _internal != _g_internal:
+                    _cur = self._alias.get(_internal)
+                    if _cur is not None and _cur != _g_internal:
+                        continue
+                    self._alias[_internal] = _g_internal
 
     def _materialize_multiuse_mults(self, candidates) -> None:
         """INT_MULT implicito con >=2 usuarios semanticos: explicito.

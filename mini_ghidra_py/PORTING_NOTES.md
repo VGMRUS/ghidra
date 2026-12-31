@@ -3804,3 +3804,28 @@ O0 47/47; pytest 680/23/288.
   imprime `0.0` (fsum PE). Sin cambio de censo (280):
   fsum PE aun necesita materializar el ZEXT de param_2 y
   aliasar el AND de entrada al grupo (sin linea copia).
+- Inc.186: rotacion de latch directa (fib ARM32/Thumb EXACTOS,
+  censo 280->282) + idempotencia del plan + puerta uint por
+  compare.  `_loop_phi_plan` se llama dos veces sobre el mismo
+  builder: la 2a veia los displays de snap/new ya asignados y la
+  puerta 1 (subset de `_local_display`) fallaba; se incluyen
+  snap/new en el conjunto permitido y se despueblan antes del
+  clean-slate.  Cuando el retroceso de B es aritmetica directa
+  (sin COPY envolvente), la rotacion pliega el temporal `new`:
+  la aritmetica lee el snapshot (`iVar4 = iVar3 + iVar1`) y A lo
+  copia, con las lineas insertadas en la posicion de su op
+  definidora (el COPY del snapshot precede al SUB del contador).
+  Puerta uint en `_local_decl_type`: grupo con compare sin signo
+  (INT_LESS/GREAT/LESSEQUAL/GREATER) directo sobre sus bytes y
+  ningun compare firmado, no coalescido con parametro y sin la
+  regla residual `param - enmascarado` -> `uint` (fib ARM32:
+  `uVar2 = uVar2 - 1`, sin cast en la condicion; la forma
+  `x + -1` de printc solo cede ante metatipo UINT).  `_renumber_
+  loc_temps`: el snap de la rotacion directa (no-win64) ordena
+  tras el contador (offset de B - 1).  De paso:
+  `_materialize_multiuse_zext` (arm64_win, entrada `input`,
+  espejo del SUB) y `_alias_group_entry_temps` (alias del
+  temporal de entrada de un grupo phi a su nombre, con
+  materializacion del INT_AND implicado) dejan fsum PE mas
+  cerca sin cerrar (faltan renumeracion del ZEXT y forma
+  `phi(...)` del grupo mascara).  pytest 680/23/288.
