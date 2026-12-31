@@ -7318,8 +7318,42 @@ class ArmArtifactsBuilder:
                 # constructor folds `trunc(zext(x))` chains away.
                 return _extract(self._value_ref(first.source), 0, collected)
             return None
-        names = {self._resolve_alias(self.renderer.name_of(item)) for item in ids}
+        _item_names = [
+            self._resolve_alias(self.renderer.name_of(item)) for item in ids
+        ]
+        names = set(_item_names)
         if len(names) != 1:
+            # Corrida de 8 bytes partida en dos mitades de parametro
+            # (par de conversion s0/s1 de d2f, ligado por storage):
+            # CONCAT44(hi,lo) en vez de la torre de bytes del
+            # fallback de `_pieces_expr`.
+            if len(ids) == 8 and all(
+                getattr(self.ssa.value(_i), "kind", None)
+                in {"input", "memory_input"}
+                and getattr(self.ssa.value(_i), "storage", None) is not None
+                and self.ssa.value(_i).storage.space == "register"
+                for _i in ids
+            ):
+                _pairs = sorted(
+                    (self.ssa.value(_i).storage.offset, _n)
+                    for _i, _n in zip(ids, _item_names)
+                )
+                _lo = {_n for _o, _n in _pairs[:4]}
+                _hi = {_n for _o, _n in _pairs[4:]}
+                if (
+                    [_o for _o, _n in _pairs]
+                    == list(range(_pairs[0][0], _pairs[0][0] + 8))
+                    and len(_lo) == 1
+                    and len(_hi) == 1
+                    and _lo != _hi
+                    and next(iter(_lo)).startswith("param_")
+                    and next(iter(_hi)).startswith("param_")
+                ):
+                    return _concat(
+                        _var(next(iter(_hi)), 32),
+                        _var(next(iter(_lo)), 32),
+                        32,
+                    )
             return None
         offsets: list[int] = []
         for value_id in ids:
@@ -7857,6 +7891,17 @@ class ArmArtifactsBuilder:
             # como cast C al tipo destino (`return (float)param_1;`,
             # `return (int)param_1;`, verdad Ghidra 12.2).
             inner = self._operand_expr(inputs[0], 0)
+            if opcode == "FLOAT_FLOAT2FLOAT" and inner.kind == "concat":
+                # El operando concatenado es entero (undefined8):
+                # Ghidra lo viste al tipo float fuente (`(double)`
+                # en d2f) antes de la conversion.
+                _src_bits = inputs[0].size_bits or inner.bits or 64
+                inner = _Expr(
+                    "cast",
+                    "double" if _src_bits >= 64 else "float",
+                    (inner,),
+                    _src_bits,
+                )
             out_value = (
                 self.ssa.value(operation.output_value)
                 if operation.output_value is not None

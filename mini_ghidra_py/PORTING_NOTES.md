@@ -3657,3 +3657,19 @@ al bump (`param_2 = param_2 << 1 | param_1 >> 0x1f` antes que
 rompia la cola de `dotp` LE); el orden del plan se conserva salvo
 restricciones topologicas.  Censo: ARM32 50/68, Thumb 46/68,
 PE 35/47, LE 47/47, BE 40/47, O0 47/47; pytest 680/23/288.
+
+## Inc.176 (`arm_abi.py` + `arm_print.py`): d2f EXACTO ARM32+Thumb (+2)
+
+El par de conversion FLOAT_FLOAT2FLOAT sobre s0/s1 se inferia como
+dos `undefined4` pero el resolver AAPCS32 los reubicaba a r0/r1
+(banco entero por tipo), perdiendo el storage: el run de 8 bytes se
+imprimia `in_d0`.  Cambios: (1) `_layout_arm32` liga por storage los
+parametros UNKNOWN de 4 bytes con evidencia `ssa-live-in-read:sN`
+al registro sN (como el Parameter ID de Ghidra, que bindea por
+solape de storage); (2) `_folded_pieces` parte una corrida de 8
+bytes con dos mitades `param_` en `_concat(hi32,lo32)` ->
+`CONCAT44(param_2,param_1)`; (3) `FLOAT_FLOAT2FLOAT` viste el
+operando concat entero con cast al tipo fuente (`(double)`).
+Censo: ARM32 51/68, Thumb 47/68, PE 35/47, LE 47/47, BE 40/47,
+O0 47/47; pytest 680/23/288 sin cambios.  Con inc.175: +3 exactos
+sobre inc.174 (`__clzdi2` ARM32, `d2f` ARM32+Thumb).
