@@ -12735,9 +12735,27 @@ def _fold_neqv_to_signed_compare(op: str, left: _Expr, right: _Expr):
 
     for flag_side, sign_side in ((right, left), (left, right)):
         flag = peel(flag_side)
-        if flag.kind != "flag_call" or not str(flag.value).startswith("SBORROW"):
+        if flag.kind != "flag_call" or len(flag.args or ()) != 2:
             continue
-        if len(flag.args or ()) != 2:
+        fname = str(flag.value)
+        if fname.startswith("SBORROW"):
+            a, b = flag.args
+            b_eff = b
+            want_op = "sub"
+        elif fname.startswith("SCARRY"):
+            # `SCARRY(a, c)` con diff `ADD(a, c)` == `SBORROW(a, -c)` con
+            # `SUB(a, -c)`: el `cmp x, #-1` de ARM32 (no Thumb) levanta
+            # como `adds x, x, #1`, con flags de ADD.
+            a, b = flag.args
+            # El segundo operando del SCARRY llega a 8 bits (byte de
+            # flags); la constante efectiva va al ancho de `a` (el
+            # operando de 32 bits de la comparacion).
+            if b.kind in {"const", "const_unsigned"}:
+                b_eff = _const(-int(b.value or 0), a.bits or b.bits or 0)
+            else:
+                b_eff = _unary("neg", b, a.bits or b.bits or 0)
+            want_op = "add"
+        else:
             continue
         sign = peel(sign_side)
         if sign.kind != "op" or sign.value not in {"slt", "sge"} or len(sign.args or ()) != 2:
@@ -12753,19 +12771,18 @@ def _fold_neqv_to_signed_compare(op: str, left: _Expr, right: _Expr):
             diff = peel(sign.args[1])
         else:
             continue
-        if diff.kind != "op" or diff.value != "sub" or len(diff.args or ()) != 2:
+        if diff.kind != "op" or diff.value != want_op or len(diff.args or ()) != 2:
             continue
         # gatherTwoTermsSubtract/Root: la resta de los dos lados debe coincidir
         # con los operandos del sborrow (tras desenvolver casts).
-        a, b = flag.args
         if same(diff.args[0], a) and same(diff.args[1], b):
             # Ghidra coloca los operandos segun zside:
             #   NOTEQUAL -> INT_SLESS(avn en 1-zside, bvn en zside)
             #   EQUAL    -> INT_SLESSEQUAL(avn en zside, bvn en 1-zside)
             if op == "ne":
-                first, second = (a, b) if zside == 1 else (b, a)
+                first, second = (a, b_eff) if zside == 1 else (b_eff, a)
                 return _binary("slt", first, second, sign.bits or 1)
-            first, second = (b, a) if zside == 1 else (a, b)
+            first, second = (b_eff, a) if zside == 1 else (a, b_eff)
             return _binary("sle", first, second, sign.bits or 1)
     return None
 
@@ -12978,6 +12995,38 @@ def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
     if op in {"eq", "ne"} and left.kind == "const" and int(left.value or 0) == 0:
         if right.kind == "op" and right.value == "sub" and len(right.args) == 2:
             return _binary(op, right.args[0], right.args[1], right.bits or bits)
+    if op in {"eq", "ne"} and right.kind == "const" and int(right.value or 0) == 0:
+        # Espejo ADD de RuleEqual2Zero (acotado a constante): (A + c)
+        # ==/!= 0 -> A ==/!= -c.  El `cmp x, #-1` de ARM32 levanta como
+        # `ADD(x, 1)` (flags de ADD), y sin esto el latch `bgt` no
+        # combina con el sle del fold SCARRY (__clzsi2 ARM32).
+        if (
+            left.kind == "op"
+            and left.value == "add"
+            and len(left.args) == 2
+            and left.args[1].kind in {"const", "const_unsigned"}
+        ):
+            _c = left.args[1]
+            return _binary(
+                op,
+                left.args[0],
+                _const(-int(_c.value or 0), _c.bits or 0),
+                left.bits or bits,
+            )
+    if op in {"eq", "ne"} and left.kind == "const" and int(left.value or 0) == 0:
+        if (
+            right.kind == "op"
+            and right.value == "add"
+            and len(right.args) == 2
+            and right.args[0].kind in {"const", "const_unsigned"}
+        ):
+            _c = right.args[0]
+            return _binary(
+                op,
+                _const(-int(_c.value or 0), _c.bits or 0),
+                right.args[1],
+                right.bits or bits,
+            )
     if op in {"add", "sub", "mul"}:
         # RuleShift2Mult de Ghidra (ruleaction.cc, "shift2mult"): un
         # INT_LEFT(x, c) con desplazamiento constante < 32 cuyo resultado lo

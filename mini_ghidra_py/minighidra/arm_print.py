@@ -122,6 +122,25 @@ _COMPARE_OPS = {
     "BOOL_XOR",
 }
 
+# Ops cuyo resultado es un byte de flags NZCV (carry/borrow/signo):
+# en la condicion del latch se inlinean (`_fold_neqv_to_signed_compare`
+# los necesita como `flag_call`), no se materializan como temporal.
+_FLAG_BYTE_OPS = {
+    "INT_CARRY",
+    "INT_SCARRY",
+    "INT_SBORROW",
+    "INT_LESS",
+    "INT_LESSEQUAL",
+    "INT_SLESS",
+    "INT_SLESSEQUAL",
+    "INT_EQUAL",
+    "INT_NOTEQUAL",
+    "INT_GREATER",
+    "INT_GREATEREQUAL",
+    "INT_SGREATER",
+    "INT_SGREATEREQUAL",
+}
+
 # Pure p-code opcodes: no side effects, so their outputs can die with their
 # last use (Ghidra's dead-code elimination) or be propagated into expression
 # trees (Ghidra's ActionMarkImplied).  ``LOAD`` joins for the DCE pass only.
@@ -7035,6 +7054,27 @@ class ArmArtifactsBuilder:
         if value_id in self._snapshot_refs:
             return _var(self._snapshot_refs[value_id], bits)
         if self._condition_refs and value_id in self._condition_refs:
+            # Byte NZCV en la condicion del latch (`_cond_expand`): se
+            # inlinea su def de flag en vez del temporal de backedge,
+            # para que el fold signed-compare lo vea como flag_call
+            # (`cVar3` colgante en ARM32 __clzsi2).  Los bytes phi de
+            # programa (collatz) no son ops de flag y conservan el nombre.
+            if getattr(self, "_cond_expand", False):
+                _fdef = self._defs.get(value_id)
+                _fseen: set[int] = set()
+                while (
+                    _fdef is not None
+                    and _fdef.opcode == "COPY"
+                    and _fdef.output_value not in _fseen
+                ):
+                    _fseen.add(_fdef.output_value)
+                    _fin = _fdef.inputs or ()
+                    if not _fin or not _fin[-1].values:
+                        _fdef = None
+                        break
+                    _fdef = self._defs.get(_fin[-1].values[0])
+                if _fdef is not None and _fdef.opcode in _FLAG_BYTE_OPS:
+                    return self._operation_expr(_fdef, bits)
             return _Expr(
                 "var",
                 self._resolve_alias(self._condition_refs[value_id]),
@@ -7888,7 +7928,7 @@ class ArmArtifactsBuilder:
                 # en aritmetica (`param_1 * 2` en __clzsi2, donde el
                 # cmp.w consume el shift con un SUB).
                 _s2m_arith = bool(
-                    self._output_user_opcodes(operation)
+                    self._output_user_opcodes_through_copies(operation)
                     & {"INT_ADD", "INT_SUB", "INT_MULT"}
                 )
                 if not _s2m_arith and inputs[0].values:

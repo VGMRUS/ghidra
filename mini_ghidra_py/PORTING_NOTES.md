@@ -3627,3 +3627,16 @@ Inc.171 (2026-12-31): PE loadfields exacto (PE 35/47 sig 47/47); ARM32/Thumb/LE/
   `_fold_ne_and_le_to_less` (decompiler.py): caso `sle(const(-1@w), x)`
   -> `ult(x, 1<<(w-1))`. Sin regresiones: ARM32 48/68, PE 35/47,
   LE 47/47, BE 40/47, O0 47/47; pytest 680/23/288.
+- Inc.174 (HEAD): ARM32 `__clzsi2` exacto (ARM32 49/68). El `cmp x, #-1`
+  de ARM32 levanta como `adds x, x, #1` (flags de ADD), a diferencia de
+  Thumb (`cmp.w` + SUB). Cadena de fixes: (1) `_fold_neqv_to_signed_compare`
+  acepta `SCARRY(a,c)` con diff `ADD(a,c)` como `SBORROW(a,-c)`/`SUB`,
+  con la constante efectiva al ancho de `a` (el arg del SCARRY llega a
+  8 bits); (2) espejo ADD acotado a constante de RuleEqual2Zero en
+  `_binary`: `(A + c) ==/!= 0 -> A ==/!= -c`, para que el lado Z combine
+  con el sle en `_fold_ne_and_le_to_less`; (3) `_value_ref`: los bytes
+  NZCV en `_condition_refs` con `_cond_expand` se inlinean si su def
+  (tras COPYs) es op de flag (`_FLAG_BYTE_OPS`) en vez del temporal de
+  backedge (`cVar3` colgante); (4) gate de RuleShift2Mult a traves de
+  COPYs (`param_1 * 2`). Censo: ARM32 49/68, Thumb 46/68, PE 35/47,
+  LE 47/47, BE 40/47, O0 47/47; pytest 680/23/288 sin cambios.
