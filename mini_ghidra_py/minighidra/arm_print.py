@@ -4229,6 +4229,23 @@ class ArmArtifactsBuilder:
                         continue
                     if not reaches(writer.block_id, user_block):
                         continue
+                    if defining.opcode in {"INT_ZEXT", "INT_SEXT"}:
+                        _w_users = [
+                            _uu
+                            for _o in outputs
+                            for _uu in self._uses.get(_o, ())
+                        ]
+                        if _w_users and all(
+                            hasattr(_uu, "incoming") for _uu in _w_users
+                        ):
+                            # Escritor puro alimentador de phi
+                            # (retroceso de bucle): su asignacion
+                            # impresa es el backassign, al final del
+                            # cuerpo y tras el uso; inlinear el ZEXT
+                            # es seguro (fib PE: el ZEXT de A dentro
+                            # del ADD de B pese a calcularse el
+                            # retroceso de A antes en SSA).
+                            continue
                     hit = True
                     break
             if hit:
@@ -15205,6 +15222,18 @@ class ArmArtifactsBuilder:
                         break
                     feeds_phi = True
                     continue
+                if uop == "INT_ZEXT" and (
+                    user.output_value in phi_whole
+                    or any(p in phi_whole for p in (user.output_parts or ()))
+                ):
+                    # fib PE: el SUB del contador alimenta el phi via
+                    # el ZEXT del retroceso (`uVar3 = uVar3 - 1`, sin
+                    # temporal intermedio).
+                    if user.block_id != operation.block_id:
+                        ok = False
+                        break
+                    feeds_phi = True
+                    continue
                 if uop in {"LOAD", "STORE"} and (
                     user.block_id == operation.block_id
                 ):
@@ -15543,6 +15572,30 @@ class ArmArtifactsBuilder:
                 return []
             return [_slice_root(v) for v in defining.inputs[0].values]
 
+        def _unwrap_input_roots(value_id: int) -> list[int]:
+            # Raices tras pelar cadenas COPY/INT_ZEXT de un solo
+            # valor (fib PE: el retroceso llega envuelto en ZEXT:
+            # `INT_ZEXT(INT_ADD(...))` y `INT_ZEXT(COPY(...))`).
+            seen_u: set[int] = set()
+            current_u = _slice_root(value_id)
+            while current_u not in seen_u:
+                seen_u.add(current_u)
+                defining_u = self._defs.get(current_u)
+                if (
+                    defining_u is None
+                    or defining_u.opcode not in {"COPY", "INT_ZEXT"}
+                    or not defining_u.inputs
+                    or not defining_u.inputs[0].values
+                ):
+                    return [current_u]
+                _roots_u = [
+                    _slice_root(v) for v in defining_u.inputs[0].values
+                ]
+                if len(set(_roots_u)) != 1:
+                    return _roots_u
+                current_u = _roots_u[0]
+            return [current_u]
+
         # Rotacion de latch con snapshot (fib): dos phis de grupo de la
         # misma cabecera A/B donde B.back = COPY(ARITH(...B..., ~A~)) y
         # A.back = COPY(~B~) definida en un bloque propio del cuerpo,
@@ -15568,7 +15621,7 @@ class ArmArtifactsBuilder:
                 defining = self._defs.get(current)
                 if (
                     defining is None
-                    or defining.opcode != "COPY"
+                    or defining.opcode not in {"COPY", "INT_ZEXT"}
                     or not defining.inputs
                     or not defining.inputs[0].values
                 ):
@@ -15597,11 +15650,9 @@ class ArmArtifactsBuilder:
                 _def_arith = _def_b
                 _direct_b = True
             else:
-                if _def_b is None or _def_b.opcode != "COPY":
+                if _def_b is None or _def_b.opcode not in {"COPY", "INT_ZEXT"}:
                     continue
-                _arith_roots = {
-                    _slice_root(v) for v in _copy_input_roots(_back_root_b)
-                }
+                _arith_roots = set(_unwrap_input_roots(_back_root_b))
                 if len(_arith_roots) != 1:
                     continue
                 _arith_root = next(iter(_arith_roots))
@@ -15611,6 +15662,12 @@ class ArmArtifactsBuilder:
                     "INT_SUB",
                 }:
                     continue
+                if _def_b.opcode == "INT_ZEXT":
+                    # fib PE: retroceso `INT_ZEXT(arith)` a 64 bits
+                    # con grupo de 32: el trunc al varnode de B es
+                    # la propia aritmetica (como el directo ARM32),
+                    # sin temporal nuevo ni copia de fusion.
+                    _direct_b = True
             _arith_values = [
                 _vid
                 for _inp in (_def_arith.inputs or ())
@@ -15631,12 +15688,12 @@ class ArmArtifactsBuilder:
                     continue
                 _back_root_a = _slice_root(_entry_a["back_run"][0])
                 _def_a = self._defs.get(_back_root_a)
-                if _def_a is None or _def_a.opcode != "COPY":
+                if _def_a is None or _def_a.opcode not in {"COPY", "INT_ZEXT"}:
                     continue
                 if _def_a.block_id in {_group_b["block_id"], _def_arith.block_id}:
                     continue
                 if not (
-                    _copy_input_roots(_back_root_a)
+                    _unwrap_input_roots(_back_root_a)
                     and _def_a.inputs
                     and all(
                         _reaches_phi_bytes(_vid, _bytes_b)
@@ -15751,6 +15808,40 @@ class ArmArtifactsBuilder:
                             None,
                         )
                     )
+                elif self._cc_name() == "arm64_win":
+                    # fib PE (directo con ZEXT): la clave de B es la
+                    # del resultado aritmetico (espacio unique, como
+                    # el temporal no directo) y la del snapshot la
+                    # del registro de B: numeracion
+                    # `iVar1(B), iVar2(A), uVar3(contador), iVar4(snap)`.
+                    _b_key = _rep_key(_new_space, _new_offset, _def_arith2)
+                    _bspace_s, _boffset_s = _value_space_offset(
+                        _entry_b["group"]["bytes"][0]
+                    )
+                    _snap_key = _rep_key(
+                        _bspace_s, _boffset_s, self._defs.get(_back_root_a)
+                    )
+                    _locals = [
+                        (
+                            (
+                                _b_key
+                                if _grp is _entry_b["group"]
+                                else _snap_key
+                                if _internal == _snap_internal
+                                else _key
+                            ),
+                            _internal,
+                            _width_l,
+                            _grp,
+                        )
+                        for _key, _internal, _width_l, _grp in _locals
+                    ]
+                    _snap_groups = getattr(
+                        self, "_rotation_snap_groups", None
+                    )
+                    if _snap_groups is None:
+                        _snap_groups = self._rotation_snap_groups = {}
+                    _snap_groups[_snap_internal] = _entry_b["group"]
                 for _internal in _header_internals + [_snap_pre, _new_pre]:
                     _disp = self._local_display.pop(_internal, None)
                     if _disp is not None:
@@ -15769,10 +15860,32 @@ class ArmArtifactsBuilder:
                         _root_entry = _slice_root(_entry["entry_run"][0])
                         _def_entry = self._defs.get(_root_entry)
                         _sp, _off = _value_space_offset(_entry["entry_run"][0])
+                        # Rango por tipo ultimo pelando ZEXT/SEXT:
+                        # aritmetica (0) antes que copias (1); las
+                        # capas ZEXT desempatean tras el tipo (fib PE:
+                        # contador ZEXT(ADD), B COPY, A ZEXT(COPY) ->
+                        # `uVar3 = param_1 + 1; iVar1 = 1; iVar2 = 0;`).
+                        _layers_e = 0
+                        _cur_e = _def_entry
+                        _seen_e: set[int] = set()
+                        while (
+                            _cur_e is not None
+                            and _cur_e.opcode in {"INT_ZEXT", "INT_SEXT"}
+                            and _cur_e.output_value not in _seen_e
+                        ):
+                            _seen_e.add(_cur_e.output_value)
+                            _layers_e += 1
+                            _next_e = None
+                            if _cur_e.inputs and _cur_e.inputs[0].values:
+                                _next_e = self._defs.get(
+                                    _slice_root(_cur_e.inputs[0].values[0])
+                                )
+                            _cur_e = _next_e
                         _entry["rotation_entry_key"] = (
-                            0
-                            if (_def_entry is None or _def_entry.opcode != "COPY")
-                            else 1,
+                            1
+                            if (_cur_e is not None and _cur_e.opcode == "COPY")
+                            else 0,
+                            _layers_e,
                             _off or 0,
                         )
                         _entry["rotation_header"] = _header_block
@@ -18632,7 +18745,7 @@ class ArmArtifactsBuilder:
                         _b_rendered_d,
                     )
 
-                    def _rot_insert_d(_op, _line):
+                    def _rot_insert_d(_op, _line, _bump_earlier=False):
                         _idx = (
                             op_line_index.get(_op.index)
                             if _op is not None
@@ -18647,6 +18760,11 @@ class ArmArtifactsBuilder:
                                 op_line_index[_key] == _idx
                                 and _op is not None
                                 and _key > _op.index
+                            ) or (
+                                _bump_earlier
+                                and op_line_index[_key] == _idx
+                                and _op is not None
+                                and _key < _op.index
                             ):
                                 op_line_index[_key] += 1
                         return _idx
@@ -18657,7 +18775,12 @@ class ArmArtifactsBuilder:
                     _arith_op_d = self._loop_back_op(
                         _rotation_entry_b["back_run"]
                     )
-                    _rot_insert_d(_snap_op_d, f"{_snap_name_d} = {_b_name_d};")
+                    # El snapshot precede a los writebacks del cuerpo
+                    # (fib directo: va el primero del latch aunque el
+                    # SUB del contador se defina antes en SSA: PE).
+                    _rot_insert_d(
+                        _snap_op_d, f"{_snap_name_d} = {_b_name_d};", True
+                    )
                     _b_pos_d = _rot_insert_d(
                         _arith_op_d, f"{_b_name_d} = {_b_folded_d};"
                     )
@@ -19521,6 +19644,17 @@ class ArmArtifactsBuilder:
         """
         signed = None
         internal = self._local_display_reverse.get(name, name)
+        _snap_groups_dt = getattr(self, "_rotation_snap_groups", None)
+        if _snap_groups_dt and internal in _snap_groups_dt:
+            # Snapshot de rotacion directa win64 (fib PE): la copia
+            # del valor previo de B declara como B (`int iVar4`, no
+            # el ulonglong del ZEXT 64 del retroceso de A).
+            _bgrp_dt = _snap_groups_dt[internal]
+            _binternal_dt = _bgrp_dt.get("internal_name")
+            if _binternal_dt and _binternal_dt != internal:
+                return self._local_decl_type(
+                    _binternal_dt, _bgrp_dt.get("size_bits") or width
+                )
         _stack_decl = getattr(self, "_stack_var_types", {}).get(internal)
         if _stack_decl is not None:
             return _stack_decl
@@ -20242,6 +20376,39 @@ class ArmArtifactsBuilder:
                 rep[3][0],
                 cur,
             )
+            if _win64:
+                _snap_groups_rn = (
+                    getattr(self, "_rotation_snap_groups", None) or {}
+                )
+                if _snap_groups_rn and internal in _snap_groups_rn:
+                    _bbyte_rn = (
+                        _snap_groups_rn[internal].get("bytes") or (None,)
+                    )[0]
+                    _bval_rn = (
+                        self.ssa.value(_bbyte_rn)
+                        if _bbyte_rn is not None
+                        else None
+                    )
+                    if (
+                        _bval_rn is not None
+                        and _bval_rn.storage is not None
+                    ):
+                        _k_rn = keys[disp]
+                        keys[disp] = (
+                            _k_rn[0],
+                            _bval_rn.storage.offset,
+                            _k_rn[2],
+                            _k_rn[3],
+                            _k_rn[4],
+                        )
+                elif _snap_groups_rn and any(
+                    _g.get("internal_name") == internal
+                    for _g in _snap_groups_rn.values()
+                ):
+                    # B de la rotacion directa win64: su resultado
+                    # aritmetico vive en unique -> primero.
+                    _k_rn = keys[disp]
+                    keys[disp] = (0, _k_rn[1], _k_rn[2], _k_rn[3], _k_rn[4])
         if not keys or len(keys) != len(seen):
             return {}
         order = sorted(keys.keys(), key=lambda d: keys[d])

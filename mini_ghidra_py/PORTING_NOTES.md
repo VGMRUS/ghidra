@@ -3874,3 +3874,17 @@ O0 47/47; pytest 680/23/288.
   ARM32/Thumb en el diccionario CALLOTHER: 37 `hasExclusiveAccess`
   (cast `(bool)`, como el 63) y 44 `DataMemoryBarrier`.
   Pytest 680/23/288 sin cambios.
+
+- Inc.190 (PE fib EXACT; censo 285 -> 286): rotacion de latch con
+  retrocesos envueltos en INT_ZEXT (PE): `_unwrap_input_roots`
+  (cadenas COPY/ZEXT), `_reaches_phi_bytes` sigue ZEXT, el finder
+  trata `ZEXT(arith)` como retroceso directo (sin temporal ni copia
+  de fusion); claves de entrada conscientes de capas ZEXT; numeracion
+  win64-directa (B por la clave unique de la aritmetica, snap tras el
+  contador) en asignacion y en `_renumber_loc_temps`; tipo/letra del
+  snap = los de B en `_local_decl_type`; `_imply_latch_backedge_arith`
+  acepta usuario INT_ZEXT hacia el phi (contador sin temporal);
+  exencion en `_cover_redefine_explicit` para ZEXT/SEXT con escritor
+  puro alimentador de phi (el ZEXT de A se inlinea en el ADD);
+  el snapshot de la rotacion directa precede a los writebacks
+  anclados en ops SSA anteriores. Pytest 680/23/288 sin cambios.
