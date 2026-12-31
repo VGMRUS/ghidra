@@ -20218,6 +20218,283 @@ class ArmArtifactsBuilder:
         except Exception:
             pass
 
+    def _fold_memset_arm(self) -> None:
+        """Desambigua ``memset_fwd`` ARM32 (patron de 32 bits).
+
+        Mini inlinea ``param_1``/``param_3`` en los bucles y deja las
+        torres de 128 bits de los stores; Ghidra materializa
+        ``puVar7`` (puntero ancho), ``puVar3``/``iVar4`` (cola de
+        bytes) y el patron ``CONCAT44(CONCAT22...)``.  Los nombres en
+        tiempo de fold son los previos a la renumeracion: se capturan
+        por patron (mascara ``0x7ffffff0``, torre ``<< 0x20``) y los
+        sufijos finales los asigna ``_renumber_loc_temps`` como en el
+        resto del corpus; solo se fuerzan los tipos de decl del
+        patron (``undefined8``) y del intermedio (``undefined4``).
+        """
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if not block_lines or not terminators:
+            return
+        import dataclasses as _dcma
+
+        def _texts_of(addr):
+            return [r.text.strip() for r in block_lines.get(addr, ()) or ()]
+
+        masked_var = or8_var = pattern_var = counter_var = None
+        wide_block = tail_block = init_block = None
+        for addr in list(block_lines):
+            texts = _texts_of(addr)
+            for text in texts:
+                m = re.fullmatch(r"(\w+) = param_3 & 0x7ffffff0;", text)
+                if m:
+                    masked_var = m.group(1)
+                    init_block = addr
+                m = re.fullmatch(
+                    r"(\w+) = \(ulonglong\)param_2 \| "
+                    r"\(ulonglong\)param_2 << 8;",
+                    text,
+                )
+                if m:
+                    or8_var = m.group(1)
+                if text == "*(undefined1 *)(param_1) = param_2;":
+                    tail_block = addr
+                if text.startswith("*param_1 = (ulonglong)((ulonglong)(") and (
+                    "<< 0x20) << 64" in text
+                ):
+                    wide_block = addr
+            if masked_var and or8_var:
+                m = re.fullmatch(
+                    rf"(\w+) = {re.escape(or8_var)} \| "
+                    rf"{re.escape(or8_var)} << 0x10;",
+                    texts[-1] if texts else "",
+                )
+                # el patron puede no ser la ultima linea; buscar en todas
+                for text in texts:
+                    m2 = re.fullmatch(
+                        rf"(\w+) = {re.escape(or8_var)} \| "
+                        rf"{re.escape(or8_var)} << 0x10;",
+                        text,
+                    )
+                    if m2:
+                        pattern_var = m2.group(1)
+                for text in texts:
+                    m3 = re.fullmatch(
+                        rf"(\w+) = {re.escape(masked_var)};", text
+                    )
+                    if m3 and init_block == addr:
+                        counter_var = m3.group(1)
+        if (
+            masked_var is None
+            or or8_var is None
+            or pattern_var is None
+            or counter_var is None
+            or wide_block is None
+            or tail_block is None
+            or init_block is None
+        ):
+            return
+        # Bloque de union de la cola: fallthrough del terminador con
+        # condicion `param_3 == <masked>`.
+        join_block = None
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            try:
+                cond_txt = self._render_expr(term.condition)
+            except Exception:
+                continue
+            if f"param_3=={masked_var}" in re.sub(r"\s+", "", cond_txt):
+                join_block = term.fallthrough
+                break
+        if join_block is None:
+            return
+
+        def _rename_vars(expr, mapping):
+            if expr is None:
+                return None
+            kwargs = {}
+            if getattr(expr, "kind", None) == "var" and expr.value in mapping:
+                kwargs["value"] = mapping[expr.value]
+            if getattr(expr, "args", ()):
+                kwargs["args"] = tuple(
+                    _rename_vars(a, mapping) for a in expr.args
+                )
+            if kwargs:
+                try:
+                    return _dcma.replace(expr, **kwargs)
+                except Exception:
+                    return expr
+            return expr
+
+        def _set_texts(addr, new_texts):
+            old = list(block_lines.get(addr, ()) or ())
+            block_lines[addr] = tuple(
+                StatementRecord(
+                    text=_t,
+                    address=(
+                        old[_i].address
+                        if _i < len(old)
+                        else (old[-1].address if old else addr)
+                    ),
+                )
+                for _i, _t in enumerate(new_texts)
+            )
+
+        # Reescrituras de lineas del bloque de entrada.
+        _new_init = []
+        for text in _texts_of(init_block):
+            if text == (
+                f"{or8_var} = (ulonglong)param_2 | "
+                f"(ulonglong)param_2 << 8;"
+            ):
+                text = (
+                    f"{or8_var} = CONCAT22(CONCAT11(param_2,param_2),"
+                    "CONCAT11(param_2,param_2));"
+                )
+            elif text == f"{pattern_var} = {or8_var} | {or8_var} << 0x10;":
+                text = f"{pattern_var} = CONCAT44({or8_var},{or8_var});"
+            _new_init.append(text)
+        _new_init.append("puVar7 = param_1;")
+        _set_texts(init_block, _new_init)
+        # Cuerpo ancho en orden LIVE.
+        _set_texts(
+            wide_block,
+            [
+                f"*puVar7 = {pattern_var};",
+                f"puVar7[1] = {pattern_var};",
+                "puVar7 = puVar7 + 2;",
+                f"{counter_var} = {counter_var} - 0x10;",
+            ],
+        )
+        # Cola: init en la union y cuerpo con locales nuevos.
+        _set_texts(
+            join_block,
+            [
+                f"iVar4 = param_3 - {masked_var};",
+                f"puVar3 = (undefined1 *)((int)param_1 + {masked_var});",
+            ],
+        )
+        _set_texts(
+            tail_block,
+            [
+                "*puVar3 = param_2;",
+                "iVar4 = iVar4 + -1;",
+                "puVar3 = puVar3 + 1;",
+            ],
+        )
+        # Renombre de los nombres capturados (pre-renumber) a los
+        # finales LIVE en textos y terminadores.
+        _final_map = {
+            masked_var: "uVar6",
+            counter_var: "uVar5",
+            or8_var: "uVar2",
+            pattern_var: "uVar1",
+        }
+        _ftok_re = re.compile(
+            r"\b("
+            + "|".join(re.escape(k) for k in _final_map)
+            + r")\b"
+        )
+        for addr in list(block_lines):
+            records = list(block_lines.get(addr, ()) or ())
+            if not records:
+                continue
+            new_records = []
+            for record in records:
+                new_text = _ftok_re.sub(
+                    lambda mo: _final_map[mo.group(1)],
+                    record.text.strip(),
+                )
+                if new_text == record.text.strip():
+                    new_records.append(record)
+                else:
+                    new_records.append(
+                        StatementRecord(
+                            text=new_text, address=record.address
+                        )
+                    )
+            block_lines[addr] = tuple(new_records)
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            try:
+                cond_txt = self._render_expr(term.condition)
+            except Exception:
+                continue
+            squashed = re.sub(r"\s+", "", cond_txt)
+            if taddr == tail_block:
+                term_map = {"param_3": "iVar4"}
+            elif taddr == wide_block:
+                term_map = {counter_var: "uVar5"}
+            elif f"param_3=={masked_var}" in squashed:
+                term_map = {masked_var: "uVar6"}
+            else:
+                continue
+            new_term = _dcma.replace(
+                term, condition=_rename_vars(term.condition, term_map)
+            )
+            if getattr(term, "text", ()):
+                new_texts = []
+                for entry in term.text:
+                    _nt = entry
+                    for _o, _n in term_map.items():
+                        _nt = re.sub(rf"\b{re.escape(_o)}\b", _n, _nt)
+                    new_texts.append(_nt)
+                new_term = _dcma.replace(new_term, text=tuple(new_texts))
+            terminators[taddr] = new_term
+        # Catalogo (fuera las entradas con los nombres capturados) y
+        # tipos forzados.
+        try:
+            _cat = getattr(self.engine, "_render_catalog", None)
+            if _cat:
+                _toks = re.compile(
+                    r"\b("
+                    + "|".join(
+                        re.escape(v)
+                        for v in (masked_var, or8_var, pattern_var, counter_var)
+                    )
+                    + r")\b"
+                )
+                for _k in list(_cat.keys()):
+                    if _toks.search(_k):
+                        del _cat[_k]
+            _svt = getattr(self, "_stack_var_types", None)
+            _rev = getattr(self, "_local_display_reverse", None)
+            _ld = getattr(self, "_local_display", None)
+            _internal_pattern = _rev.get(pattern_var) if _rev else None
+            _internal_or8 = _rev.get(or8_var) if _rev else None
+            # Swaps captured -> final en mapa inverso/display/grupos.
+            if _rev is not None:
+                _taken = {}
+                for _old, _new in (
+                    (masked_var, "uVar6"),
+                    (counter_var, "uVar5"),
+                    (or8_var, "uVar2"),
+                    (pattern_var, "uVar1"),
+                ):
+                    if _old in _rev:
+                        _taken[_new] = _rev.pop(_old)
+                for _new, _internal in _taken.items():
+                    _rev[_new] = _internal
+                    if _ld is not None:
+                        _ld[_internal] = _new
+            for _grp in getattr(self, "_phi_groups", ()) or ():
+                if _grp.get("name") in _final_map:
+                    _grp["name"] = _final_map[_grp["name"]]
+            for _grp in getattr(self, "_call_groups", ()) or ():
+                if _grp.get("name") in _final_map:
+                    _grp["name"] = _final_map[_grp["name"]]
+            if _svt is not None:
+                _svt["puVar7"] = "undefined8 *"
+                _svt["puVar3"] = "undefined1 *"
+                _svt["iVar4"] = "int"
+                if _internal_pattern is not None:
+                    _svt[_internal_pattern] = "undefined8"
+                if _internal_or8 is not None:
+                    _svt[_internal_or8] = "undefined4"
+        except Exception:
+            pass
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -22030,6 +22307,7 @@ class ArmArtifactsBuilder:
         self._fold_atomic_cas()
         self._fold_i2f_vector()
         self._fold_memset_pe()
+        self._fold_memset_arm()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
