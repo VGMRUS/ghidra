@@ -4008,3 +4008,15 @@ O0 47/47; pytest 680/23/288.
   Decl: `_svt['v0']='undefined8'` (la ruta de anchuras resuelve
   por interno) + lanes `undefined1 [16]` por internos de carga,
   sin clave visible `uVar10` (duplicaba). ARM32 65/68.
+
+- Inc.207 (Thumb dotp exacto, 307/324): `_fold_dotp_thumb()` tras
+  `_fold_dotp_arm()`. Gemelo con diamond if/else: unifica mascara
+  `uVar5` y copia `uVar3 = uVar5` en `uVar8` (la puerta exige la
+  copia, asi no dispara en ARM32), elimina la copia del init,
+  rellena el bloque join vacio (fallthrough del test) con
+  `iVar4`/`piVar2`/`piVar3`, reduccion en orden Thumb
+  `(int)((ulonglong)uVar10 >> 0x20) + (int)uVar10`, y el bloque de
+  retorno compartido queda solo `return iVar5;` (sirve al retorno
+  inline y al final). Decl `uVar10`: clave visible
+  `_svt['uVar10']='undefined8'` (en Thumb `v0` es `uVar8` y la ruta
+  de anchuras no emite `uVar10`). Thumb 65/68.
