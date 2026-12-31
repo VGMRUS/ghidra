@@ -3492,6 +3492,11 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   como LIVE. Bloqueo unico restante del retorno predicado: el
   structurador emite dos diamantes con temp de flags y no inlinea
   la carga del entrante, en vez del if/else de LIVE.
+- inc.169 (sin cambio de censo): gate fino de
+  _materialize_multiuse_compares: solo materializa si algun camino
+  a CBRANCH pasa por BOOL_AND/OR/XOR (movcc de signum); early_ret
+  ARM32/Thumb inlinea la condicion. Resta el merge de diamantes y
+  el inline de la carga en el structurador.
 - Causas raiz pinneadas (sin arreglo aun): (a) mis-fold de retorno
   predicado en early_ret ARM32, __ctzsi2 Thumb y strchr2 Thumb:
   `bVarX = cond; VAR = 0; if (VAR != 0) {...} if (bVarX) { VAR = 0; }`
@@ -3506,8 +3511,10 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   por COPY/INT_EQUAL/BOOL_AND y COPY/INT_NOTEQUAL (movcc) y LIVE si
   materializa bVar1; early_ret va solo por COPY/BOOL_NEGATE (guard)
   y LIVE inlinea. Gate fino pendiente: materializar solo si algun
-  camino pasa por un op combinador (BOOL_AND/OR, INT_EQUAL/
-  INT_NOTEQUAL), no si todos son cadenas puras COPY/BOOL_NEGATE.
+  camino pasa por un combinador booleano (BOOL_AND/OR/XOR; el
+  INT_EQUAL de la torre de flags Thumb queda fuera, probe106
+  variante B: inc.169), no si todos son cadenas puras
+  COPY/BOOL_NEGATE/EQUAL.
   Ademas _diamond_phi_lines (def 4778, caller 16042) no inlinea la
   carga del entrante (`uVar1 = uVar2` vs `*param_2`; LOAD de blk4,
   partes 89-92) ni fusiona los dos diamantes anidados en el

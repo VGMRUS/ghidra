@@ -18074,10 +18074,11 @@ class ArmArtifactsBuilder:
             if op.opcode not in _CMP_OPS or out not in self._implied:
                 continue
             cbranches: set[int] = set()
+            _combining_hit = False
             seen: set[int] = set()
-            stack = [out]
+            stack = [(out, False)]
             while stack:
-                vid = stack.pop()
+                vid, _has_comb = stack.pop()
                 if vid in seen:
                     continue
                 seen.add(vid)
@@ -18085,13 +18086,27 @@ class ArmArtifactsBuilder:
                     if not hasattr(user, "opcode"):
                         _uid = getattr(user, "identifier", None)
                         if _uid is not None:
-                            stack.append(_uid)
+                            stack.append((_uid, _has_comb))
                         continue
                     if user.opcode == "CBRANCH":
                         cbranches.add(user.index)
+                        if _has_comb:
+                            _combining_hit = True
                     elif user.opcode in _THROUGH and user.output_value is not None:
-                        stack.append(user.output_value)
-            if len(cbranches) >= 2:
+                        stack.append(
+                            (
+                                user.output_value,
+                                _has_comb
+                                or user.opcode
+                                in ("BOOL_AND", "BOOL_OR", "BOOL_XOR"),
+                            )
+                        )
+            # Gate fino (probes 105/106): materializar solo si algun
+            # camino a CBRANCH pasa por un combinador booleano
+            # (movcc de signum, donde LIVE si crea el bVar); las
+            # cadenas puras COPY/BOOL_NEGATE/EQUAL de guards
+            # (early_ret) se inlinean en la condicion de LIVE.
+            if len(cbranches) >= 2 and _combining_hit:
                 self._implied.discard(out)
                 self._materialized_conds[out] = True
         if self._materialized_conds:
