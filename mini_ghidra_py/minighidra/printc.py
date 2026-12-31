@@ -3735,6 +3735,9 @@ def _calc_mask(sz: int) -> int:
 
 
 def _char_hex_escape(val: int) -> str:
+    if val < 0:
+        # Guarda defensiva: un negativo no debe salir como `\x-1`.
+        val &= 0xFF
     if val < 256:
         return f"\\x{val:02x}"
     if val < 65536:

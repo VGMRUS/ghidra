@@ -13027,6 +13027,40 @@ def _binary(op: str, left: _Expr, right: _Expr, bits: int) -> _Expr:
                 right.args[1],
                 right.bits or bits,
             )
+    if op in {"eq", "ne"}:
+        # `(x << c) ==/!= 0` -> `(x & (2^(w-c)-1)) ==/!= 0` (verdad
+        # Ghidra 12.2: el test del bit bajo de __ctzsi2 Thumb imprime
+        # `(param_1 & 1) != 0`, no `param_1 != 0` ni el shift pelado).
+        for _side, _other in ((left, right), (right, left)):
+            if (
+                _other.kind == "const"
+                and int(_other.value or 0) == 0
+                and _side.kind == "op"
+                and _side.value == "shl"
+                and len(_side.args or ()) == 2
+                and _side.args[1].kind == "const"
+            ):
+                _x = _side.args[0]
+                _w = _x.bits or _side.bits or bits
+                try:
+                    _c = int(_side.args[1].value or 0)
+                except (TypeError, ValueError):
+                    continue
+                if _w and 0 < _c < _w:
+                    return _binary(
+                        op,
+                        _binary(
+                            "and", _x, _const((1 << (_w - _c)) - 1, _w), _w
+                        )
+                        if _side is left
+                        else _const(0, _other.bits or 8),
+                        _const(0, _other.bits or 8)
+                        if _side is left
+                        else _binary(
+                            "and", _x, _const((1 << (_w - _c)) - 1, _w), _w
+                        ),
+                        1,
+                    )
     if op in {"add", "sub", "mul"}:
         # RuleShift2Mult de Ghidra (ruleaction.cc, "shift2mult"): un
         # INT_LEFT(x, c) con desplazamiento constante < 32 cuyo resultado lo

@@ -1249,7 +1249,14 @@ class ExpressionConverter:
             return PrintExpr(
                 kind="const",
                 int_value=int_value,
-                ctype=self.resolver.integer(bits or self.bits, signed),
+                # Negativa con bits de byte (const de flag en la
+                # condicion, bits=8): el tipo char la imprimiria como
+                # literal `'\x-1'`; en Ghidra el varnode de la
+                # comparacion es entero ancho (`-1 < iVar2`).
+                ctype=self.resolver.integer(
+                    max(bits or self.bits, 32) if signed else (bits or self.bits),
+                    signed,
+                ),
                 signed=signed,
                 **common,
             )

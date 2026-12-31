@@ -6246,6 +6246,16 @@ class ArmArtifactsBuilder:
                 _decl = ""
             if _decl in ("float", "double"):
                 return f"{float(int(_text)):.1f}"
+        try:
+            _decl = self._local_decl_type(
+                group.get("name", ""), group["size_bits"]
+            )
+        except Exception:
+            _decl = ""
+        if _decl in ("char", "short", "int", "long", "longlong"):
+            # `iVar2 = -1` (strlen2 PE), no `0xffffffff`: el destino
+            # firmado respellea el literal hex pelado.
+            return _respell_signed_literal(_text, _decl)
         return _text
 
     # -- value -> _Expr ---------------------------------------------------
@@ -6347,6 +6357,53 @@ class ArmArtifactsBuilder:
         self._local_display_reverse[display] = internal
         return display
 
+    def _phi_by_output_map(self) -> dict:
+        cached = getattr(self, "_phi_by_output_cache", None)
+        if cached is None:
+            cached = {}
+            for _phis in self.ssa.phi_by_block.values():
+                for _p in _phis:
+                    cached[_p.output_value] = _p
+            self._phi_by_output_cache = cached
+        return cached
+
+    def _dominator_sets(self) -> dict:
+        cached = getattr(self, "_dominator_cache", None)
+        if cached is not None:
+            return cached
+        blocks = list(self.ssa.blocks)
+        ids = [b.identifier for b in blocks]
+        preds = {i: set() for i in ids}
+        for b in blocks:
+            for s in getattr(b, "successors", ()) or ():
+                if s in preds:
+                    preds[s].add(b.identifier)
+        dom = {i: set(ids) for i in ids}
+        if ids:
+            entry = next(
+                (b.identifier for b in blocks if not preds[b.identifier]),
+                ids[0],
+            )
+            dom[entry] = {entry}
+            changed = True
+            while changed:
+                changed = False
+                for i in ids:
+                    if i == entry:
+                        continue
+                    ps = [p for p in preds[i] if p in dom]
+                    if not ps:
+                        continue
+                    new = set.intersection(*(dom[p] for p in ps)) | {i}
+                    if new != dom[i]:
+                        dom[i] = new
+                        changed = True
+        self._dominator_cache = dom
+        return dom
+
+    def _dominates(self, a, b) -> bool:
+        return a in self._dominator_sets().get(b, set())
+
     def _flow_param_name(self, vid: int, already: dict, _depth: int = 0) -> str | None:
         """Parametro cuyo HighVariable continua en el valor `vid`
         siguiendo slices/snapshots, COPYs, phis ya coalescidos y
@@ -6372,6 +6429,81 @@ class ArmArtifactsBuilder:
             _grp = self._phi_group_of_byte.get(cur)
             if _grp is not None and id(_grp) in already:
                 return already[id(_grp)]
+            if val.kind == "phi":
+                # Seguir el phi: entrantes reales (los de bloque None
+                # son el valor de entrada sin definir).  Si todos
+                # trazan al mismo parametro, ese; si solo uno traza y
+                # su bloque domina el del phi, ese (guardia de
+                # strchr2: el entrante bueno es el de la caida).
+                _phi = self._phi_by_output_map().get(cur)
+                if _phi is None:
+                    return None
+                _results = {}
+                for _b, _v in _phi.incoming:
+                    if _b is None:
+                        continue
+                    _results[_b] = self._flow_param_name(
+                        _v, already, _depth + 1
+                    )
+                _params = {r for r in _results.values() if r}
+                if len(_params) == 1:
+                    _only = next(iter(_params))
+                    if all(r == _only for r in _results.values()):
+                        return _only
+                    # Mixto: solo si todo entrante no-parametro es una
+                    # constante cuyo bloque solo cae en este join
+                    # (cuerpo de la guardia, strchr2) y el entrante
+                    # del parametro domina el bloque del phi.  Un
+                    # join de salida de bucle con retroceso constante
+                    # (blk15 de strchr2) no cumple el succ singleton.
+                    def _is_const_run(_v) -> bool:
+                        _seen = set()
+                        while _v not in _seen:
+                            _seen.add(_v)
+                            _val = self.ssa.value(_v)
+                            if _val is None:
+                                return False
+                            if _val.kind == "slice" and _val.source is not None:
+                                _v = _val.source
+                                continue
+                            _op = self._defs.get(_v)
+                            if (
+                                _op is not None
+                                and _op.opcode == "COPY"
+                                and _op.inputs
+                                and all(
+                                    _ino.kind == "constant"
+                                    for _ino in _op.inputs
+                                )
+                            ):
+                                return True
+                            _blk = self.ssa.block_by_id.get(_phi.block_id)
+                            return False
+                        return False
+
+                    _inc_by_block = {
+                        _b: _v for _b, _v in _phi.incoming if _b is not None
+                    }
+                    if all(
+                        self._dominates(_b, _phi.block_id)
+                        for _b, r in _results.items()
+                        if r == _only
+                    ) and all(
+                        _is_const_run(_inc_by_block[_b])
+                        and set(
+                            getattr(
+                                self.ssa.block_by_id.get(_b),
+                                "successors",
+                                (),
+                            )
+                            or ()
+                        )
+                        == {_phi.block_id}
+                        for _b, r in _results.items()
+                        if r != _only
+                    ):
+                        return _only
+                return None
             _def = self._defs.get(cur)
             if _def is None or not _def.inputs:
                 return None
@@ -7675,11 +7807,21 @@ class ArmArtifactsBuilder:
             # locrenum ya corrio); mintear aqui desplaza la
             # numeracion de locales impresos despues (fib -O0).
             _resolved = self._resolve_alias(_raw_name, assign=False)
+            _shortcut_def = self._defs.get(value_id)
             if (
                 _resolved != _raw_name
                 and _resolved in {p.name for p in self.signature.parameters}
                 and not getattr(self, "_expand_value_refs", False)
                 and value_id in self._phi_incoming_whole_vids()
+                # Un shift implicado no se ataja al parametro: su
+                # expresion es la que pinta la condicion
+                # (`(param_1 & 1) != 0` en __ctzsi2 Thumb, no
+                # `param_1 != 0`); se inlinea via _operation_expr.
+                and (
+                    _shortcut_def is None
+                    or _shortcut_def.opcode
+                    not in {"INT_LEFT", "INT_RIGHT", "INT_SRIGHT"}
+                )
             ):
                 # Writeback aliasado al parametro (absdiff: el sub
                 # `param_1 = param_1 - param_2` se lee como param_1,
@@ -14543,6 +14685,233 @@ class ArmArtifactsBuilder:
                 return operation.instruction_address
         return None
 
+    def _materialize_latch_cond_operands(self) -> None:
+        """Materializa el operando implicado de la condicion del
+        latch definido en el cuerpo del bucle (estilo Ghidra).
+
+        El shift de ``__ctzsi2`` Thumb (``iVar2 = param_1 << 0x1e``
+        en el cuerpo, ``while (-1 < iVar2)``) y el load de
+        ``strlen2`` (``cVar1 = *param_1``) son varnodes de registro
+        del cuerpo que solo lee la condicion del latch: Ghidra los
+        imprime como sentencia en su sitio y la condicion lee el
+        temporal.  Puerta: valor implicado, def en el cuerpo (no el
+        bloque del CBRANCH), fuera de la cadena condensada de flags,
+        usado solo dentro del cono de la condicion.
+        """
+        ssa = self.ssa
+        succ = {
+            b.identifier: list(getattr(b, "successors", ()) or ())
+            for b in ssa.blocks
+        }
+        preds = {}
+        for src, tgts in succ.items():
+            for t in tgts:
+                preds.setdefault(t, set()).add(src)
+
+        def reachable_from(starts):
+            seen = set()
+            stack = list(starts)
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                stack.extend(succ.get(cur, ()))
+            return seen
+
+        def reaching(target):
+            seen = set()
+            stack = [target]
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                stack.extend(preds.get(cur, ()))
+            return seen
+
+        _whitelist = {
+            "INT_LEFT",
+            "INT_RIGHT",
+            "INT_SRIGHT",
+            "LOAD",
+            "INT_AND",
+            "INT_OR",
+            "INT_XOR",
+            "INT_ADD",
+            "INT_SUB",
+            "INT_MULT",
+            "FLOAT_ADD",
+            "FLOAT_SUB",
+        }
+        for block in ssa.blocks:
+            for operation in block.operations:
+                if operation.opcode != "CBRANCH" or not operation.inputs:
+                    continue
+                cond_operand = operation.inputs[-1]
+                if not cond_operand.values:
+                    continue
+                # ¿Es latch? Algun sucesor es cabecera (tiene phi
+                # con entrante desde este bloque).
+                headers = []
+                for succ_id in succ.get(block.identifier, ()):
+                    for phi in ssa.phi_by_block.get(succ_id, ()):
+                        if any(b == block.identifier for b, _v in phi.incoming):
+                            headers.append(succ_id)
+                            break
+                if not headers:
+                    continue
+                loop_blocks = set()
+                for h in headers:
+                    loop_blocks |= reachable_from([h]) & reaching(
+                        block.identifier
+                    )
+                # Cono de la condicion: valores atravesados desde el
+                # vid de condicion siguiendo defs/slices/COPYs.
+                cone_ops = set()
+                cone_values = set()
+                stack = list(cond_operand.values)
+                seen = set()
+                while stack:
+                    vid = stack.pop()
+                    if vid in seen:
+                        continue
+                    seen.add(vid)
+                    cone_values.add(vid)
+                    value = ssa.value(vid)
+                    if value is None:
+                        continue
+                    if value.kind == "slice" and value.source is not None:
+                        stack.append(value.source)
+                        continue
+                    defining = self._defs.get(vid)
+                    if defining is None:
+                        continue
+                    cone_ops.add(defining.index)
+                    for operand in defining.inputs or ():
+                        stack.extend(operand.values or ())
+                # Candidatos: salidas enteras del cono.
+                _phi_incoming_ids = {
+                    v
+                    for _phis in ssa.phi_by_block.values()
+                    for _p in _phis
+                    for _b, v in _p.incoming
+                }
+                _phi_whole = self._phi_incoming_whole_vids()
+                _header_phi_roots = {
+                    phi.output_value
+                    for h in headers
+                    for phi in ssa.phi_by_block.get(h, ())
+                }
+
+                def _root_of(_v):
+                    _seen = set()
+                    while _v not in _seen:
+                        _seen.add(_v)
+                        _val = ssa.value(_v)
+                        if _val is None:
+                            return _v
+                        if _val.kind == "slice" and _val.source is not None:
+                            _v = _val.source
+                            continue
+                        _op = self._defs.get(_v)
+                        if (
+                            _op is not None
+                            and _op.opcode == "COPY"
+                            and _op.inputs
+                            and _op.inputs[0].values
+                        ):
+                            _v = _op.inputs[0].values[0]
+                            continue
+                        return _v
+                    return _v
+
+                def _feeds_phi(_vid, _parts):
+                    # ¿El valor alcanza un entrante de phi hacia
+                    # adelante (retroceso directo o con ops/COPYs
+                    # intermedios: `param_2 << 1` alimenta el OR del
+                    # latch de __clzdi2)?  BFS acotado por profundidad.
+                    _frontier = [(_vid, 0)]
+                    _frontier.extend((p, 0) for p in (_parts or ()))
+                    _seen = set()
+                    while _frontier:
+                        _cur, _depth = _frontier.pop()
+                        if _cur in _seen:
+                            continue
+                        _seen.add(_cur)
+                        if _cur in _phi_incoming_ids:
+                            return True
+                        if _depth >= 8 or len(_seen) > 200:
+                            continue
+                        for _user in self._uses.get(_cur, ()):
+                            if getattr(_user, "opcode", None) is None:
+                                continue
+                            _frontier.extend(
+                                (p, _depth + 1)
+                                for p in (_user.output_parts or ())
+                            )
+                            if _user.output_value is not None:
+                                _frontier.append(
+                                    (_user.output_value, _depth + 1)
+                                )
+                    return False
+
+                for vid in list(cone_values):
+                    if vid not in self._implied:
+                        continue
+                    defining = self._defs.get(vid)
+                    if defining is None or defining.output_value != vid:
+                        continue
+                    if defining.opcode not in _whitelist:
+                        continue
+                    if defining.block_id not in loop_blocks:
+                        continue
+                    if defining.block_id == block.identifier:
+                        continue
+                    if defining.index in self._condensed_chain:
+                        continue
+                    if defining.index in self._dropped_statements:
+                        continue
+                    # Nunca un retroceso: si la salida (o sus slices)
+                    # alimenta un phi, es la asignacion de latch y se
+                    # imprime inline en ella (popcnt/clz/fib).
+                    if vid in _phi_whole:
+                        continue
+                    if _feeds_phi(vid, defining.output_parts):
+                        continue
+                    # La op debe leer un byte de phi de cabecera (el
+                    # puntero/valor que el latch va a sobrescribir):
+                    # asi el load de strlen2 PE y el shift de
+                    # __ctzsi2, no el calculo de direccion inline.
+                    # Si el byte de phi se lee via su snapshot de
+                    # latch (ARM strlen2: `param_1 + iVar2`), la
+                    # lectura en la condicion ya es posterior a la
+                    # sentencia del snapshot: no materializar.
+                    _snap_refs = getattr(self, "_snapshot_refs", {}) or {}
+                    if not any(
+                        _root_of(_iv) in _header_phi_roots
+                        and _root_of(_iv) not in _snap_refs
+                        for _ino in defining.inputs or ()
+                        for _iv in (_ino.values or ())
+                    ):
+                        continue
+                    live_ids = set(defining.output_parts or ()) | {vid}
+                    ok = True
+                    for live_id in live_ids:
+                        for user in self._uses.get(live_id, ()):
+                            if getattr(user, "opcode", None) is None:
+                                ok = False
+                                break
+                            if user.index in self._dropped_statements:
+                                continue
+                            if user.index not in cone_ops:
+                                ok = False
+                                break
+                        if not ok:
+                            break
+                    if ok:
+                        self._implied.discard(vid)
+
     def _loop_back_op(self, run):
         """Op que define el valor de retroceso de un phi de bucle."""
         for vid in run or ():
@@ -14681,8 +15050,17 @@ class ArmArtifactsBuilder:
                 "entry_run": list(entry_run),
                 "back_run": list(back_run),
                 "entry_text": (
-                    lambda run=tuple(entry_run), g=group: (
-                        self._group_entry_text(list(run), g)
+                    # Grupo coalescido al parametro: su entrante ya ES
+                    # el parametro (aunque la raiz del run sea un phi
+                    # intermedio con nombre propio, p. ej. el phi de
+                    # blk9 en __ctzsi2 Thumb); la linea de entrada se
+                    # auto-suprime comparando con el nombre.
+                    (lambda g=group: g["name"])
+                    if param_name is not None
+                    else (
+                        lambda run=tuple(entry_run), g=group: (
+                            self._group_entry_text(list(run), g)
+                        )
                     )
                 ),
                 "back_text": (
@@ -15479,6 +15857,199 @@ class ArmArtifactsBuilder:
                 index += 1
             if changed:
                 block_lines[start] = tuple(records)
+
+    def _merge_guard_return_ifs(self) -> None:
+        """Fusiona el patron de guardia ``V = seed; if (C) { V = K; }``
+        + bloque sucesor ``return V;`` en ``if (C) { return K; }``
+        (estilo Ghidra).
+
+        El phi de diamante de la guardia imprime una asignacion
+        condicional de V y el bloque de retorno devuelve V; Ghidra
+        pliega ambos en un unico retorno temprano con el valor de la
+        rama (fsum: ``if (param_2 < 1) { return DAT_00020884; }``).
+        Puerta estricta: la condicion no menciona a V, el bloque de
+        retorno es sucesor SSA directo del bloque de la guardia y
+        contiene solo ese ``return V;``, y V no aparece en ningun
+        otro registro ni terminador (la semilla puede faltar si V es
+        un parametro, caso strchr2).  Un ``0`` devuelto por una
+        funcion que retorna puntero se emite ``(tipo)0x0``.
+        """
+        import re as _re
+
+        block_lines = getattr(self.engine, "_block_lines", None)
+        if not block_lines:
+            return
+
+        _assign = _re.compile(r"^([A-Za-z_][A-Za-z0-9_]*) = (.+);$")
+        _if_assign = _re.compile(
+            r"^if \((.+)\) \{ ([A-Za-z_][A-Za-z0-9_]*) = (.+); \}$"
+        )
+        _return = _re.compile(r"^return ([A-Za-z_][A-Za-z0-9_]*);$")
+
+        param_names = {p.name for p in self.signature.parameters}
+        return_type = self.signature.return_type or ""
+        terminators = getattr(self.engine, "_terminators", {}) or {}
+
+        # Recorrer hasta que no queden patrones (patrones multiples).
+        for _round in range(8):
+            applied = False
+            for start in list(block_lines):
+                records = list(block_lines[start])
+                term = terminators.get(start)
+                if term is None or getattr(term, "kind", None) != "cbranch":
+                    continue
+                succ_starts = set(getattr(term, "targets", ()) or ())
+                for _tgt in (term.true_target, term.fallthrough):
+                    if _tgt is not None:
+                        succ_starts.add(_tgt)
+                succ_starts.discard(None)
+                for idx, record in enumerate(records):
+                    m = _if_assign.match(record.text.strip())
+                    if not m:
+                        continue
+                    cond, var, kval = m.group(1).strip(), m.group(2), m.group(3).strip()
+                    if re.search(rf"\b{re.escape(var)}\b", cond):
+                        continue
+                    seed_idx = None
+                    if idx > 0:
+                        sm = _assign.match(records[idx - 1].text.strip())
+                        if sm and sm.group(1) == var:
+                            seed_idx = idx - 1
+                    if seed_idx is None and var not in param_names:
+                        continue
+                    # Bloque de retorno: sucesor directo con un solo
+                    # registro `return V;`.
+                    ret_start = None
+                    for cand in succ_starts:
+                        if cand == start or cand not in block_lines:
+                            continue
+                        cand_records = list(block_lines[cand])
+                        if len(cand_records) != 1:
+                            continue
+                        rm = _return.match(cand_records[0].text.strip())
+                        if rm and rm.group(1) == var:
+                            if ret_start is not None:
+                                ret_start = None
+                                break
+                            ret_start = cand
+                    if ret_start is None:
+                        continue
+                    # Seguridad: con semilla, el valor de V tras el
+                    # guardian depende de ella en el camino de caida;
+                    # toda lectura de V alcanzable desde la caida debe
+                    # estar precedida en todos los caminos por una
+                    # redefinicion de V (dataflow de "contaminado":
+                    # contaminado = el valor fluye de la semilla/if
+                    # que se va a borrar).  Sin semilla (V parametro),
+                    # borrar el if no cambia el valor en la caida.
+                    var_re = re.compile(rf"\b{re.escape(var)}\b")
+                    if any(
+                        other_start != start
+                        and var_re.search(
+                            repr(getattr(other_term, "condition", None))
+                        )
+                        for other_start, other_term in terminators.items()
+                    ):
+                        continue
+                    if seed_idx is not None:
+                        def _record_reads_def(text):
+                            """(lee_V, define_V) de un registro."""
+                            t = text.strip()
+                            dm = _assign.match(t)
+                            if dm and dm.group(1) == var:
+                                return (
+                                    var_re.search(dm.group(2)) is not None,
+                                    True,
+                                )
+                            return var_re.search(t) is not None, False
+
+                        ok = True
+                        # Restos del propio bloque guardian tras el if.
+                        tainted = True
+                        for j in range(idx + 1, len(records)):
+                            reads, defines = _record_reads_def(
+                                records[j].text
+                            )
+                            if reads and tainted:
+                                ok = False
+                                break
+                            if defines:
+                                tainted = False
+                        if not ok:
+                            continue
+                        # Dataflow desde la caida: sucesores del
+                        # guardian distintos del bloque de retorno.
+                        fall = {s for s in succ_starts if s != ret_start}
+                        preds = {}
+                        succs = {}
+                        for bs, bt in terminators.items():
+                            tgts = set(getattr(bt, "targets", ()) or ())
+                            for _t2 in (bt.true_target, bt.fallthrough):
+                                if _t2 is not None:
+                                    tgts.add(_t2)
+                            succs[bs] = tgts
+                            for _t2 in tgts:
+                                preds.setdefault(_t2, set()).add(bs)
+                        reachable = set()
+                        stack = list(fall)
+                        while stack:
+                            cur = stack.pop()
+                            if cur in reachable or cur == ret_start:
+                                continue
+                            reachable.add(cur)
+                            stack.extend(succs.get(cur, ()))
+                        # taint_in solo crece (True = hay camino desde
+                        # la caida sin redefinir V): punto fijo.
+                        tainted_out = {bs: bs in fall for bs in reachable}
+                        _stable = False
+                        while not _stable and ok:
+                            _stable = True
+                            for bs in reachable:
+                                taint = bs in fall or any(
+                                    p == start or tainted_out.get(p, False)
+                                    for p in preds.get(bs, ())
+                                    if p != ret_start
+                                )
+                                t = taint
+                                for rec in block_lines.get(bs, ()):
+                                    reads, defines = _record_reads_def(
+                                        rec.text
+                                    )
+                                    if reads and t:
+                                        ok = False
+                                        break
+                                    if defines:
+                                        t = False
+                                if not ok:
+                                    break
+                                if tainted_out.get(bs) != t:
+                                    tainted_out[bs] = t
+                                    _stable = False
+                        if not ok:
+                            continue
+                    # Aplicar: fuera semilla e if; retorno = K.
+                    drop = {idx}
+                    if seed_idx is not None:
+                        drop.add(seed_idx)
+                    block_lines[start] = tuple(
+                        r for j, r in enumerate(records) if j not in drop
+                    )
+                    out_k = kval
+                    if out_k == "0" and return_type.endswith("*"):
+                        out_k = f"({return_type})0x0"
+                    ret_records = list(block_lines[ret_start])
+                    block_lines[ret_start] = (
+                        StatementRecord(
+                            text=f"return {out_k};",
+                            address=ret_records[0].address,
+                        ),
+                    )
+                    applied = True
+                    break
+                if applied:
+                    break
+            if not applied:
+                break
 
     def _redistribute_join_phi_assignments(self) -> None:
         """Redistribuye los ``VAR = phi(...)`` crudos de un join como
@@ -16590,6 +17161,7 @@ class ArmArtifactsBuilder:
         # del phi se coalesce con el parametro (popcnt:
         # `for (; param_1 != 0; param_1 = param_1 >> 1)`).
         loop_plan = self._loop_phi_plan()
+        self._materialize_latch_cond_operands()
         # Roots de entrada phi definidos en otro grupo maquina que el
         # bloque pred: el original los imprime una vez, en su bloque
         # def, con el nombre del grupo (el ZEXT de strchr2 es uVar1 y
@@ -17778,6 +18350,7 @@ class ArmArtifactsBuilder:
         self._redistribute_empty_diamond_ifs()
         self._redistribute_join_phi_assignments()
         self._merge_complementary_ifs()
+        self._merge_guard_return_ifs()
         self._fold_guarded_do_while_to_while()
         self._split_return_gotos()
         self._split_return_slot_blocks()

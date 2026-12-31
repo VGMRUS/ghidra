@@ -3710,3 +3710,24 @@ B; }` -> `if (!C) { V = B; } else { V = A; }` con puerta estricta de
 complemento textual. Censo: ARM32 55/68, Thumb 51/68, PE 35/47,
 LE 47/47, BE 40/47, O0 47/47; pytest 680/23/288 sin cambios.
 Con esto el mandato "sube 4" queda cumplido (+4 sobre inc.177).
+
+## Inc.180: guard-return merge + coalescencia phi + materializacion latch (+2)
+
+- `_merge_guard_return_ifs` (arm_print): `V = seed; if (C) { V = K; }`
+  + sucesor `return V;` -> `if (C) { return K; }`, con dataflow de
+  contaminacion por la semilla sobre el grafo de bloques.
+- `_flow_param_name` sigue phis (entrantes reales; mixto solo si los
+  no-parametro son constantes de bloque-guardia singleton y el del
+  parametro domina el join): coalescen los phis de entrada de
+  `__ctzsi2`/`strchr2` Thumb. `entry_text` de grupo coalescido al
+  parametro se auto-suprime.
+- `_materialize_latch_cond_operands`: des-implica el operando de la
+  condicion del latch definido en el cuerpo que lee un phi de
+  cabecera sin snapshot y no alimenta ningun phi (BFS): shift de
+  `__ctzsi2` Thumb y load de `strlen2` PE exactos.
+- `_binary`: `(x << c) ==/!= 0` -> `(x & mascara) ==/!= 0`;
+  `_value_ref` no ataja shifts implicados al parametro; printdoc:
+  constante negativa con bits=8 -> tipo int (fuera `'\x-1'`, guarda
+  en printc); `_group_entry_text` respellea `-1` en destino firmado.
+Censo: ARM32 55/68, Thumb 52/68, PE 36/47, LE 47/47, BE 40/47,
+O0 47/47; pytest 680/23/288.
