@@ -3975,3 +3975,4 @@ O0 47/47; pytest 680/23/288.
   store final condicionado; renombra valor/flag a `iVar` con decl
   `int` forzado (`_int_decl_internals`) y snap bVar-first en ARM32.
 - Inc.198 (ARM32+Thumb `i2f` exactos, +2 -> 299): `_fold_i2f_vector` pliega la torre `return SUB84(q0_in...` a `uVar1 = VectorSignedToFloat(param_1,(byte)(in_fpscr >> 0x16) & 3); return uVar1;` (`in_fpscr` via `_entry_double_decls`); `_decl_sort_key` pone `in_*` antes que `VarN`.
+- Inc.199 (PE `memset_fwd` exacto, +1 -> 300): `_fold_memset_pe` desambigua `uVar4` (enmascarado `uVar3` vs contador `uVar6` escindido via `_stack_var_types`), borra `uVar4 = uVar10;`, inserta `uVar6 = uVar3;`, test `0x18` sobre `param_3`, phi de decremento `lVar2 = uVar6 - uVar3;`; renombra grupos phi/call y claves de `_stack_var_types`.

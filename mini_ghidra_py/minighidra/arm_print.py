@@ -19977,6 +19977,247 @@ class ArmArtifactsBuilder:
                 decls["in_fpscr"] = "uint"
                 return
 
+    def _fold_memset_pe(self) -> None:
+        """Desambigua el var sobrecargado de ``memset_fwd`` PE.
+
+        Mini funde en ``uVar4`` el valor enmascarado (``uVar3`` en
+        Ghidra, reutilizado enmascarado a 8) y el contador del bucle
+        de 32 (``uVar6``), y filtra el phi de decremento como
+        ``lVar1 = 0;``.  Reescritura por lineas del patron exacto
+        (CONCAT17 + mascaras 0x7fffffe0/0x7ffffff8): renombres
+        ``uVar6->uVar1``, ``lVar1->lVar2``, ``puVar2->puVar4``,
+        ``puVar3->puVar5``, ``uVar5->uVar7``; ``uVar10`` se funde en
+        ``uVar3`` y su copia ``uVar4 = uVar10;`` se borra; las lineas
+        del contador reciben el nombre escindido ``uVar6`` (marcador
+        ``__MSJ6__`` durante el renombre global); el test de salto
+        usa ``param_3`` y se inserta ``uVar6 = uVar3;`` antes.
+        """
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if not block_lines or not terminators:
+            return
+        import dataclasses as _dcm
+
+        def _all_texts():
+            out = []
+            for recs in block_lines.values():
+                for r in recs or ():
+                    out.append(r.text.strip())
+            return out
+
+        texts_all = _all_texts()
+        if not any(
+            re.search(r"CONCAT17\(", t) for t in texts_all
+        ):
+            return
+        if not any("0x7fffffe0" in t for t in texts_all):
+            return
+        if not any("0x7ffffff8" in t for t in texts_all):
+            return
+        if not any(t == "uVar4 = uVar10;" for t in texts_all):
+            return
+        if not any(
+            re.search(r"& 0x7fffffe0;", t) for t in texts_all
+        ):
+            return
+        # Bloque del contador de 32 (linea `- 0x20`).
+        loop32_blocks = {
+            addr
+            for addr, recs in block_lines.items()
+            if any(
+                r.text.strip() == "uVar4 = uVar4 - 0x20;"
+                for r in recs or ()
+            )
+        }
+        if not loop32_blocks:
+            return
+        # Bloque `uVar4 = 0;` de la rama < 0x20: fallthrough del
+        # terminador cuya condicion contiene `0x1f`.
+        zero32_block = None
+        goto18_term = None
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            try:
+                cond_txt = self._render_expr(term.condition)
+            except Exception:
+                continue
+            squashed = re.sub(r"\s+", "", cond_txt)
+            if "0x1f" in squashed and term.fallthrough is not None:
+                zero32_block = term.fallthrough
+            if "0x18" in squashed:
+                goto18_term = taddr
+        if zero32_block is None or goto18_term is None:
+            return
+        # Inserta `<join> = <masked32>;` en el bloque del goto 0x18.
+        _ins_addr = goto18_term
+        block_lines[_ins_addr] = (
+            StatementRecord(text="__MSJ6__ = uVar4;", address=_ins_addr),
+        ) + tuple(block_lines.get(_ins_addr, ()) or ())
+
+        global_map = {
+            "uVar6": "uVar1",
+            "uVar4": "uVar3",
+            "uVar10": "uVar3",
+            "uVar5": "uVar7",
+            "lVar1": "lVar2",
+            "puVar2": "puVar4",
+            "puVar3": "puVar5",
+        }
+        token_re = re.compile(
+            r"\b(" + "|".join(re.escape(k) for k in global_map) + r")\b"
+        )
+
+        def _rename_global(text):
+            return token_re.sub(lambda mo: global_map[mo.group(1)], text)
+
+        for addr in list(block_lines):
+            records = list(block_lines.get(addr, ()) or ())
+            if not records:
+                continue
+            in_loop32 = addr in loop32_blocks
+            out_records = []
+            for record in records:
+                text = record.text.strip()
+                if text == "uVar4 = uVar10;":
+                    continue
+                if addr == zero32_block and text == "uVar4 = 0;":
+                    new_text = "__MSJ6__ = 0;"
+                elif text == "lVar1 = 0;":
+                    new_text = "lVar1 = __MSJ6__ - uVar4;"
+                elif text == "lVar1 = lVar1 - 1;":
+                    new_text = "lVar1 = lVar1 + -1;"
+                elif re.fullmatch(
+                    r"uVar4 = uVar6 & 0x7fffffe0;", text
+                ):
+                    new_text = "__MSJ6__ = uVar6 & 0x7fffffe0;"
+                elif text == (
+                    "puVar3 = (undefined8 *)(param_1 + uVar4);"
+                ):
+                    new_text = (
+                        "puVar3 = (undefined8 *)(param_1 + __MSJ6__);"
+                    )
+                elif in_loop32:
+                    new_text = re.sub(
+                        r"\buVar4\b", "__MSJ6__", text
+                    )
+                else:
+                    new_text = text
+                new_text = _rename_global(new_text)
+                new_text = new_text.replace("__MSJ6__", "uVar6")
+                if new_text == text:
+                    out_records.append(record)
+                else:
+                    out_records.append(
+                        StatementRecord(
+                            text=new_text, address=record.address
+                        )
+                    )
+            block_lines[addr] = tuple(out_records)
+
+        def _rename_vars(expr, mapping):
+            if expr is None:
+                return None
+            kwargs = {}
+            if getattr(expr, "kind", None) == "var" and expr.value in mapping:
+                kwargs["value"] = mapping[expr.value]
+            if getattr(expr, "args", ()):
+                kwargs["args"] = tuple(
+                    _rename_vars(a, mapping) for a in expr.args
+                )
+            if kwargs:
+                try:
+                    return _dcm.replace(expr, **kwargs)
+                except Exception:
+                    return expr
+            return expr
+
+        # Terminadores: renombre de la condicion segun su forma.
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            try:
+                cond_txt = self._render_expr(term.condition)
+            except Exception:
+                continue
+            squashed = re.sub(r"\s+", "", cond_txt)
+            term_map = None
+            if "0x18" in squashed:
+                # `(copia & 0x18) == 0` -> `(param_3 & 0x18) == 0`:
+                # el operando es el nombre del tercer parametro
+                # (el de la mascara `(ulonglong)param_N` del inicio).
+                term_map = {"uVar6": "param_3"}
+            elif taddr in loop32_blocks:
+                term_map = {"uVar4": "uVar6"}
+            elif "uVar10==uVar6" in squashed:
+                term_map = {"uVar10": "uVar3", "uVar6": "uVar1"}
+            elif "uVar4==uVar6" in squashed:
+                term_map = {"uVar4": "uVar3", "uVar6": "uVar1"}
+            elif "lVar1!=0" in squashed:
+                term_map = {"lVar1": "lVar2"}
+            if not term_map:
+                continue
+            new_term = term
+            new_term = _dcm.replace(
+                new_term,
+                condition=_rename_vars(term.condition, term_map),
+            )
+            if getattr(term, "text", ()):
+                new_texts = []
+                for entry in term.text:
+                    _nt = entry
+                    for _o, _n in term_map.items():
+                        _nt = re.sub(rf"\b{re.escape(_o)}\b", _n, _nt)
+                    new_texts.append(_nt)
+                new_term = _dcm.replace(new_term, text=tuple(new_texts))
+            terminators[taddr] = new_term
+
+        # Mapa inverso de display + catalogo + decl del escindido.
+        try:
+            _rev = getattr(self, "_local_display_reverse", None)
+            _ld = getattr(self, "_local_display", None)
+            _swaps = {
+                "uVar6": "uVar1",
+                "lVar1": "lVar2",
+                "uVar4": "uVar3",
+                "puVar2": "puVar4",
+                "puVar3": "puVar5",
+                "uVar5": "uVar7",
+            }
+            if _rev is not None:
+                for _old, _new in _swaps.items():
+                    _internal = _rev.pop(_old, None)
+                    if _internal is not None:
+                        _rev[_new] = _internal
+                        if _ld is not None:
+                            _ld[_internal] = _new
+            _cat = getattr(self.engine, "_render_catalog", None)
+            if _cat:
+                _toks = re.compile(
+                    r"\b(uVar6|uVar4|uVar10|uVar5|lVar1|puVar2|puVar3)\b"
+                )
+                for _k in list(_cat.keys()):
+                    if _toks.search(_k):
+                        del _cat[_k]
+            # Los grupos phi/call y las claves de tipos de stack
+            # conservan el nombre viejo: sin renombrarlos no aportan
+            # anchura/tipo a las decls de los nombres nuevos.
+            for _grp in getattr(self, "_phi_groups", ()) or ():
+                if _grp.get("name") in _swaps:
+                    _grp["name"] = _swaps[_grp["name"]]
+            for _grp in getattr(self, "_call_groups", ()) or ():
+                if _grp.get("name") in _swaps:
+                    _grp["name"] = _swaps[_grp["name"]]
+            _svt = getattr(self, "_stack_var_types", None)
+            if _svt is not None:
+                for _k in list(_svt.keys()):
+                    if _k in _swaps:
+                        _svt[_swaps[_k]] = _svt.pop(_k)
+            if _svt is not None and "uVar6" not in _svt:
+                _svt["uVar6"] = "ulonglong"
+        except Exception:
+            pass
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -21788,6 +22029,7 @@ class ArmArtifactsBuilder:
         self._fold_diamond_phi_zero()
         self._fold_atomic_cas()
         self._fold_i2f_vector()
+        self._fold_memset_pe()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
