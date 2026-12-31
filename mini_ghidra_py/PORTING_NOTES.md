@@ -3443,3 +3443,33 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   Pendiente loadfields PE: subscript con parentesis corrupto y
   casts de extension en vez de subindices tipados: ruta ptradd
   de printdoc/printc en win64 (el arbol SSA es sano, probe76).
+
+- inc.165 (sin cambio de censo; prepara __aeabi_ldivmod/uldivmod
+  ARM32): (1) el ancho declarado del resultado de un CALL es el
+  completo del grupo si todos sus bytes se consumen aunque sea por
+  mitades de 32 bits (antes maximo operando: `uint` en vez de
+  `ulonglong uVar3`); (2) _locrenum_instances ya no aborta con
+  raices call_return (instancia desde el storage del valor) ni con
+  trunc SUBPIECE de un unique (sigue al unique de entrada, como el
+  COPY a registro): la renumeracion da el orden LIVE
+  (lVar1 producto, uVar2 trunc, uVar3 call).  Bqueo restante de
+  ldivmod: formas de cast de pieces en el render del motor
+  compartido (`(ulonglong)(uint)param_3` vs `(ulonglong)param_3`,
+  `(ulonglong)(uint)(uint)uVar3` vs `uVar3 & 0xffffffff`,
+  `(uVar3 >> 0x20 & 0xffffffff)` vs `(int)(uVar3 >> 0x20)`,
+  `(uint)uVar3` vs `(int)uVar3`, `(uint)(lVar1 >> 0x20)` vs
+  `(int)((ulonglong)lVar1 >> 0x20)`): arboles en _pieces_expr
+  (extract/trunc/cast uint de slices de vars anchas).
+- Causas raiz pinneadas (sin arreglo aun): (a) mis-fold de retorno
+  predicado en early_ret ARM32, __ctzsi2 Thumb y strchr2 Thumb:
+  `bVarX = cond; VAR = 0; if (VAR != 0) {...} if (bVarX) { VAR = 0; }`
+  en vez del if/return limpio; los grupos phi se coalescen con el
+  parametro por flujo (storage de registro) cuando LIVE usa temp
+  (en ARM32 los entrantes del guard son snapshots COPY de la torre
+  de flags; en PE si coalesce y ya es exacto).  (b) torre de flags
+  NZCV sin colapsar a compare semantico: fib ARM32/Thumb
+  (`cVar6 && (byte)(byte)(iVar3 != 1)` vs `1 < uVar2`),
+  __clzsi2/__clzdi2 (condicion + sig uint) y __ctzdi2
+  (`(uint)(byte)(byte)(param_2 & 1) << 0x1f` + estructura
+  if+do-while vs while).  (c) BE solo se mueve con NEON
+  (arrmax/arrsum/dotp/fsum/u16sum/memcpy_fwd/memset_fwd).

@@ -5602,6 +5602,7 @@ class ArmArtifactsBuilder:
         if cached is not None:
             return cached
         widths: list[int] = []
+        consumed: set[int] = set()
         slice_children = self._slice_children_map()
         stack = list(group["bytes"])
         seen: set[int] = set()
@@ -5614,8 +5615,28 @@ class ArmArtifactsBuilder:
                 for operand in user.inputs or ():
                     if vid in (operand.values or ()) and operand.size_bits:
                         widths.append(operand.size_bits)
+                        consumed.add(vid)
             stack.extend(slice_children.get(vid, ()))
         width = max(widths) if widths else group["size_bits"]
+        # Si todos los bytes del grupo se consumen (aunque sea por
+        # mitades de 32 bits, __aeabi_ldivmod ARM32: palabra baja en
+        # un ZEXT/MULT y la alta en otro MULT), Ghidra declara el
+        # grupo a su ancho completo (`ulonglong uVar3`), no a la
+        # mitad mayor.  call_ext PE solo consume la palabra baja ->
+        # se conserva el ancho parcial.
+        group_bytes = set(group["bytes"])
+        if group_bytes:
+            covered: set[int] = set()
+            for vid in consumed:
+                if vid in group_bytes:
+                    covered.add(vid)
+                else:
+                    _val = self.ssa.value(vid)
+                    _src = getattr(_val, "source", None) if _val is not None else None
+                    if _src in group_bytes:
+                        covered.add(_src)
+            if group_bytes <= covered:
+                width = group["size_bits"]
         group["decl_width"] = width
         return width
 
@@ -17730,7 +17751,26 @@ class ArmArtifactsBuilder:
             d = self._defs.get(R)
             v = self.ssa.value(R)
             out = self._op_output(d) if d is not None else None
-            if d is not None and d.opcode == "COPY" and out is not None:
+            if d is not None and d.opcode == "SUBPIECE" and out is not None:
+                # Trunc de un valor en espacio unique (p. ej. el
+                # `(uint)lVar1` de __aeabi_ldivmod): su identidad esta
+                # en el unique de entrada, como el COPY a registro;
+                # seguirlo sin instancia de registro propia.
+                _follow = False
+                if out.space == "register" and d.inputs:
+                    for _vid in (d.inputs[0].values or ()):
+                        _r = self._tree_root2(_vid)
+                        _d2 = self._defs.get(_r)
+                        _o2 = self._op_output(_d2) if _d2 is not None else None
+                        if _o2 is not None and _o2.space == "unique":
+                            _follow = True
+                            break
+                if _follow:
+                    for _vid in (d.inputs[0].values or ()):
+                        stack.append(self._tree_root2(_vid))
+                else:
+                    insts.append((out.space, out.offset, out.size, self._op_deftime(d), True))
+            elif d is not None and d.opcode == "COPY" and out is not None:
                 if out.space == "register" and self._input_root_unique(d):
                     for vid in (d.inputs[-1].values or ()):
                         stack.append(self._tree_root2(vid))
@@ -17742,6 +17782,18 @@ class ArmArtifactsBuilder:
                         stack.append(self._tree_root2(vid))
             elif out is not None:
                 insts.append((out.space, out.offset, out.size, self._op_deftime(d), True))
+            if v is not None and v.kind == "call_return" and v.storage is not None:
+                # El valor de retorno de un CALL no tiene op en _defs:
+                # su storage es el del varnode de retorno (registro).
+                insts.append(
+                    (
+                        v.storage.space,
+                        v.storage.offset,
+                        (v.size_bits or 0) // 8 or v.storage.size,
+                        self._op_deftime(d),
+                        True,
+                    )
+                )
             if v is not None and v.kind == "phi":
                 inc_roots = []
                 for _blk, iv in (v.incoming or ()):
@@ -17835,7 +17887,23 @@ class ArmArtifactsBuilder:
             # (`uVar1 = param_1 & 2` antes que el contador iVar2 en
             # __ctzsi2; en popcnt ambos representantes son de registro
             # y manda el offset, como hasta ahora).
-            keys[disp] = (0 if rep[0] == "unique" else 1, rep[1], rep[2], rep[3][0], cur)
+            _eff_size = rep[2]
+            _grp2 = None
+            for _g in list(getattr(self, "_phi_groups", ())) + list(
+                getattr(self, "_call_groups", ())
+            ):
+                if _g.get("name") == disp:
+                    _grp2 = _g
+                    break
+            if _grp2 is not None and not _grp2.get("incoming"):
+                # Grupo de llamada: el representative es un byte de
+                # retorno (tamano 1); el tamano del grupo manda en la
+                # clave (`ulonglong uVar3` tras el trunc de 4 bytes en
+                # __aeabi_ldivmod).
+                _eff_size = max(
+                    rep[2] or 0, (_grp2.get("size_bits") or 0) // 8
+                )
+            keys[disp] = (0 if rep[0] == "unique" else 1, rep[1], _eff_size, rep[3][0], cur)
         if not keys or len(keys) != len(seen):
             return {}
         order = sorted(keys.keys(), key=lambda d: keys[d])
