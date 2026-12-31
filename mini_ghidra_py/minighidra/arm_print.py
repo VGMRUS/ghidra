@@ -7799,6 +7799,47 @@ class ArmArtifactsBuilder:
                     _fdef = self._defs.get(_fin[-1].values[0])
                 if _fdef is not None and _fdef.opcode in _FLAG_BYTE_OPS:
                     return self._operation_expr(_fdef, bits)
+            _cond_root = value_id
+            _seen_cr = set()
+            while _cond_root not in _seen_cr:
+                _seen_cr.add(_cond_root)
+                _cval = self.ssa.value(_cond_root)
+                if (
+                    _cval is not None
+                    and _cval.kind == "slice"
+                    and _cval.source is not None
+                ):
+                    _cond_root = _cval.source
+                    continue
+                _cdef = self._defs.get(_cond_root)
+                if (
+                    _cdef is not None
+                    and _cdef.opcode in ("COPY", "INT_ZEXT", "INT_SEXT")
+                    and _cdef.inputs
+                    and _cdef.inputs[0].values
+                ):
+                    _cond_root = _cdef.inputs[0].values[0]
+                    continue
+                break
+            _cond_name = self._resolve_alias(
+                self._condition_refs[value_id]
+            )
+            if (
+                _cond_root in self._phi_group_of_byte
+                and _cond_name
+                in {p.name for p in self.signature.parameters}
+            ):
+                # La condicion lee el temporal diamante, no el phi
+                # coalescido con el parametro (`while (uVar1 != 1)`
+                # en collatz PE: el retroceso es el ZEXT del byte
+                # del diamante).  Acotado a nombres de parametro:
+                # con nombre de grupo local manda el retroceso
+                # (return lVar3 del snapshot en fib).
+                _gname = self._resolve_alias(
+                    self._phi_group_of_byte[_cond_root]["name"]
+                )
+                if _gname != _cond_name:
+                    return _Expr("var", _gname, (), bits)
             return _Expr(
                 "var",
                 self._resolve_alias(self._condition_refs[value_id]),
@@ -9025,6 +9066,42 @@ class ArmArtifactsBuilder:
                         break
                     _ze_root = _ze_val.source
                 _ze_def = self._defs.get(_ze_root)
+            if getattr(self, "_condition_refs", None) and inputs[0].values:
+                # Traspaso ZEXT (posible doble: retorno de collatz PE
+                # lee el ZEXT del retroceso del contador) sobre un
+                # byte de grupo o un retroceso en condicion/return:
+                # la variable del grupo sin cast (`return iVar2`, no
+                # `(uint)iVar2`).
+                _deep = inputs[0].values[0]
+                _seen_deep = set()
+                _hit_name = None
+                while _deep not in _seen_deep:
+                    _seen_deep.add(_deep)
+                    if _deep in self._condition_refs:
+                        _hit_name = self._resolve_alias(
+                            self._condition_refs[_deep]
+                        )
+                        break
+                    _dval = self.ssa.value(_deep)
+                    if (
+                        _dval is not None
+                        and _dval.kind == "slice"
+                        and _dval.source is not None
+                    ):
+                        _deep = _dval.source
+                        continue
+                    _ddef = self._defs.get(_deep)
+                    if (
+                        _ddef is not None
+                        and _ddef.opcode in ("COPY", "INT_ZEXT", "INT_SEXT")
+                        and _ddef.inputs
+                        and _ddef.inputs[0].values
+                    ):
+                        _deep = _ddef.inputs[0].values[0]
+                        continue
+                    break
+                if _hit_name is not None:
+                    return _var(_hit_name, bits)
             if (
                 _ze_def is not None
                 and _ze_def.opcode == "SUBPIECE"

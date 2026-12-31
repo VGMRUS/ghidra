@@ -3779,3 +3779,18 @@ BE 40/47, O0 47/47 (278; mandato +8 desde 275: +3); pytest 680/23/288.
   (nested_if: merge2 lee merge1) ya no se fusiona con el.
 Censo: ARM32 55/68, Thumb 53/68, PE 37/47, LE 47/47, BE 40/47,
 O0 47/47; pytest 680/23/288.
+
+## Inc.184: collatz_steps PE exacto (condicion lee temporal diamante) (+1)
+
+- `_value_ref` rama `_condition_refs`: si la traza del retroceso
+  (slices/COPY/ZEXT/SEXT) alcanza el byte de otro grupo phi y el
+  nombre del retroceso es un parametro, la condicion lee el nombre
+  del grupo diamante (`while (uVar1 != 1)`). Acotado a nombres de
+  parametro: con nombre de grupo local no se toca (rompia el
+  snapshot `return lVar3` de fib LE/BE).
+- `_operation_expr` INT_ZEXT: bajo `_condition_refs`, si la traza
+  profunda del operando alcanza un retroceso del mapa, se lee la
+  variable sin la torre zext/trunc (`return iVar2`, no
+  `(uint)iVar2`). La version con hit solo-phi rompia fib (snapshot).
+Censo: ARM32 55/68, Thumb 53/68, PE 38/47, LE 47/47, BE 40/47,
+O0 47/47; pytest 680/23/288.
