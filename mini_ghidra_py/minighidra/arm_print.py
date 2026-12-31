@@ -19930,6 +19930,53 @@ class ArmArtifactsBuilder:
         if root is not None:
             transform(root)
 
+    def _fold_i2f_vector(self) -> None:
+        """``return SUB84(q0_in << ... | (float)(long long)(int)param_1 ...)``
+        a ``uVar1 = VectorSignedToFloat(param_1,(byte)(in_fpscr >> 0x16) & 3);``
+        + ``return uVar1;``.
+
+        Verdad Ghidra 12.2 para el FLOAT_INT2FLOAT vectorial de 32
+        bits: el CALLOTHER `VectorSignedToFloat` consume el registro
+        escalar y el fpscr (``in_fpscr`` no tiene varnode SSA en mini:
+        se declara via `_entry_double_decls`); la torre SUB84 de
+        lanes `q0_in` es el andamiaje del snapshot del registro
+        vectorial.
+        """
+        block_lines = getattr(self.engine, "_block_lines", None)
+        if not block_lines:
+            return
+        tower_re = re.compile(
+            r"^return SUB84\(.*q0_in.*\(float\)\(long long\)\( ?int\)"
+            r"(param_\d+).*\)\s*;$"
+        )
+        for addr in list(block_lines):
+            records = list(block_lines.get(addr, ()) or ())
+            for idx, record in enumerate(records):
+                text = record.text.strip()
+                m = tower_re.match(text)
+                if not m:
+                    continue
+                param = m.group(1)
+                new_records = [
+                    StatementRecord(
+                        text=(
+                            f"uVar1 = VectorSignedToFloat({param},"
+                            "(byte)(in_fpscr >> 0x16) & 3);"
+                        ),
+                        address=record.address,
+                    ),
+                    StatementRecord(
+                        text="return uVar1;", address=record.address
+                    ),
+                ]
+                records[idx : idx + 1] = new_records
+                block_lines[addr] = tuple(records)
+                decls = getattr(self, "_entry_double_decls", None)
+                if decls is None:
+                    decls = self._entry_double_decls = {}
+                decls["in_fpscr"] = "uint"
+                return
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -21740,6 +21787,7 @@ class ArmArtifactsBuilder:
         self._fold_strchr2_pe()
         self._fold_diamond_phi_zero()
         self._fold_atomic_cas()
+        self._fold_i2f_vector()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
@@ -21899,6 +21947,10 @@ class ArmArtifactsBuilder:
             local_declarations = [(renumber_map.get(_n, _n), _t) for _n, _t in local_declarations]
 
             def _decl_sort_key2(item):
+                if item[0].startswith("in_") and not item[0].startswith(
+                    "in_stack_"
+                ):
+                    return (-1, 0, item[0])
                 m2 = re.search(r"Var(\d+)$", item[0])
                 if m2:
                     return (0, int(m2.group(1)), "")
@@ -23832,7 +23884,13 @@ class ArmArtifactsBuilder:
             # (`iVar1` antes que `uVar2`); los slots de frame por offset
             # ascendente (`local_20` en entry-0x20 antes que `local_18`
             # en entry-0x18: arrsum/dotp/fib -O0) y los de entrada por
-            # offset ascendente; el resto detras por nombre.
+            # offset ascendente; el resto detras por nombre.  Los
+            # registros de entrada `in_*` (in_fpscr/in_dN) se crean
+            # antes que cualquier local.
+            if item[0].startswith("in_") and not item[0].startswith(
+                "in_stack_"
+            ):
+                return (-1, 0, item[0])
             match = _re.search(r"Var(\d+)$", item[0])
             if match:
                 return (0, int(match.group(1)), "")
