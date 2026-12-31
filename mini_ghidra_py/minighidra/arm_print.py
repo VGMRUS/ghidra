@@ -7186,6 +7186,37 @@ class ArmArtifactsBuilder:
                 for _v in _run:
                     _rset = _mt_roots(_v)
                     _inc_roots |= _rset
+                    # Raices profundas a traves del ZEXT/SEXT de
+                    # traspaso x86: si el entrante lee (via COPY+ZEXT)
+                    # el byte phi de otro grupo, ese grupo muere en
+                    # este phi y no debe fusionarse (nested_if PE:
+                    # merge2 lee el phi de merge1 via ZEXT@59).
+                    _dstack = [_v]
+                    _dseen = set()
+                    while _dstack:
+                        _cur = _dstack.pop()
+                        if _cur in _dseen:
+                            continue
+                        _dseen.add(_cur)
+                        _val = self.ssa.value(_cur)
+                        if (
+                            _val is not None
+                            and _val.kind in ("slice", "snapshot")
+                            and _val.source is not None
+                        ):
+                            _dstack.append(_val.source)
+                            continue
+                        _d = self._defs.get(_cur)
+                        if (
+                            _d is not None
+                            and _d.opcode
+                            in ("COPY", "INT_ZEXT", "INT_SEXT")
+                            and _d.inputs
+                        ):
+                            for _inp in _d.inputs:
+                                _dstack.extend(_inp.values or ())
+                            continue
+                        _inc_roots.add(_cur)
                     for _rt in list(_rset):
                         _d = self._defs.get(_rt)
                         if _d is not None and _d.opcode in (
@@ -19014,8 +19045,64 @@ class ArmArtifactsBuilder:
                 _fdef = self._defs.get(_froot)
                 if _fdef is not None and _fdef.opcode.startswith("FLOAT_"):
                     return "float" if width <= 32 else "double"
+            def _decl_prod_sig(_v):
+                # Sonda sobre _producer_signedness: solo desviar si
+                # la cadena (slices/COPYs) alcanza un INT_ZEXT cuya
+                # fuente arraiga en un byte phi (nested_if PE: el
+                # COPY del merge2 lee el phi de merge1 via ZEXT):
+                # ahi manda el signo de los entrantes del phi en vez
+                # del «sin signo» del ZEXT.  En cualquier otro caso
+                # se delega intacto (popcnt: ZEXT de constante).
+                _seen = set()
+                _cur = _v
+                while _cur not in _seen:
+                    _seen.add(_cur)
+                    _val = self.ssa.value(_cur)
+                    if (
+                        _val is not None
+                        and _val.kind == "slice"
+                        and _val.source is not None
+                    ):
+                        _cur = _val.source
+                        continue
+                    _d = self._defs.get(_cur)
+                    if (
+                        _d is not None
+                        and _d.opcode == "INT_ZEXT"
+                        and _d.inputs
+                        and _d.inputs[0].values
+                    ):
+                        _src = _d.inputs[0].values[0]
+                        _root = _src
+                        _seen2 = set()
+                        while _root not in _seen2:
+                            _seen2.add(_root)
+                            _rv = self.ssa.value(_root)
+                            if (
+                                _rv is not None
+                                and _rv.kind == "slice"
+                                and _rv.source is not None
+                            ):
+                                _root = _rv.source
+                                continue
+                            break
+                        _rv = self.ssa.value(_root)
+                        if _rv is not None and _rv.kind == "phi":
+                            return self._producer_signedness(_root)
+                        return self._producer_signedness(_v)
+                    if (
+                        _d is not None
+                        and _d.opcode == "COPY"
+                        and _d.inputs
+                        and _d.inputs[0].values
+                    ):
+                        _cur = _d.inputs[0].values[0]
+                        continue
+                    break
+                return self._producer_signedness(_v)
+
             results = [
-                self._producer_signedness(v)
+                _decl_prod_sig(v)
                 for run in group["incoming"]
                 for v in run[:1]
             ]
@@ -19510,6 +19597,7 @@ class ArmArtifactsBuilder:
                     seen[tok] = int(m.group(2))
         if len(seen) < 2:
             return {}
+        _win64 = self._cc_name() == "arm64_win"
         rev = getattr(self, "_local_display_reverse", {}) or {}
         keys = {}
         for disp, cur in seen.items():
@@ -19541,7 +19629,23 @@ class ArmArtifactsBuilder:
                 return (1 if space == _u else 0, 0 if written else 1, dt, off, size)
 
             rep = min(insts, key=_pref)
-            if rep[0] != "unique" and any(it[0] == "unique" for it in insts):
+            _uniq_insts = [it for it in insts if it[0] == "unique"]
+            _phi_unique = False
+            if _win64:
+                for _g in list(getattr(self, "_phi_groups", ())):
+                    if _g.get("name") == disp and _g.get("bytes"):
+                        _bv = self.ssa.value(_g["bytes"][0])
+                        _bst = getattr(_bv, "storage", None)
+                        if _bst is not None and _bst.space == "unique":
+                            _phi_unique = True
+                        break
+            if _phi_unique and _uniq_insts:
+                # Phi diamante PE (nested_if/collatz): el byte phi
+                # vive en unique aunque los COPY entrantes escriban
+                # el registro; el representante es el byte phi.
+                # Acotado a arm64_win para no tocar LE/O0/BE/arm32.
+                rep = min(_uniq_insts, key=_pref)
+            elif rep[0] != "unique" and _uniq_insts:
                 return {}
             # linkSymbols itera por espacio: los representantes en el
             # espacio unique se numeran antes que los de registro
@@ -19564,7 +19668,14 @@ class ArmArtifactsBuilder:
                 _eff_size = max(
                     rep[2] or 0, (_grp2.get("size_bits") or 0) // 8
                 )
-            keys[disp] = (0 if rep[0] == "unique" else 1, rep[1], _eff_size, rep[3][0], cur)
+            _desc_unique = rep[0] == "unique" and _phi_unique and _win64
+            keys[disp] = (
+                0 if rep[0] == "unique" else 1,
+                -rep[1] if _desc_unique else rep[1],
+                _eff_size,
+                rep[3][0],
+                cur,
+            )
         if not keys or len(keys) != len(seen):
             return {}
         order = sorted(keys.keys(), key=lambda d: keys[d])

@@ -3762,3 +3762,20 @@ O0 47/47; pytest 680/23/288.
   cada edicion.
 Censo sin cambio: ARM32 55/68, Thumb 53/68, PE 36/47, LE 47/47,
 BE 40/47, O0 47/47 (278; mandato +8 desde 275: +3); pytest 680/23/288.
+
+## Inc.183: nested_if PE exacto (renum phi-unique acotada a arm64_win) (+1)
+
+- `_renumber_loc_temps`: para phis con byte en `unique` en PE
+  (`arm64_win`), el representante es la instancia unique (antes se
+  abortaba toda la renumeracion) y el offset unique ordena
+  descendente solo para esas vars. Acotado a `arm64_win` +
+  phi-unique: LE/BE/O0/ARM32 intactos (la version global regresaba
+  atomic_* en todos los corpus).
+- `_local_decl_type`: sonda `_decl_prod_sig` — el ZEXT de traspaso
+  sobre un byte phi no fuerza «sin signo» solo para el tipo
+  declarado (popcnt conserva su delegacion intacta).
+- Fase 1.5 de mergeType: `_inc_roots` incluye raices profundas a
+  traves de COPY/ZEXT/SEXT; un grupo que alimenta a otro via ZEXT
+  (nested_if: merge2 lee merge1) ya no se fusiona con el.
+Censo: ARM32 55/68, Thumb 53/68, PE 37/47, LE 47/47, BE 40/47,
+O0 47/47; pytest 680/23/288.
