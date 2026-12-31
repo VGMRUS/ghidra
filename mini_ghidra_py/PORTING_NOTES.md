@@ -3640,3 +3640,20 @@ Inc.171 (2026-12-31): PE loadfields exacto (PE 35/47 sig 47/47); ARM32/Thumb/LE/
   backedge (`cVar3` colgante); (4) gate de RuleShift2Mult a traves de
   COPYs (`param_1 * 2`). Censo: ARM32 49/68, Thumb 46/68, PE 35/47,
   LE 47/47, BE 40/47, O0 47/47; pytest 680/23/288 sin cambios.
+
+## Inc.175 (`arm_print.py`): __clzdi2 ARM32 EXACT (+1)
+
+Rescate de `_apply_implied_size_cap`: un `SSAPhi` consumidor se acepta
+si es phi de cabecera de bucle (backedge) o si su salida esta muerta
+(join de salida sin uso: el entrante inlinado no se imprime).  Antes
+el join de salida blk11 bloqueaba el OR187 de `__clzdi2`; aceptar
+cualquier `SSAPhi` rompia LE `arrmax` (acumuladores NEON 128 con
+salida viva), de ahi el discriminante por vivacidad de salida.
+Orden del latch: `_dep_before` extendido a lecturas escalares planas
+(`\bname\b` en RHS sin `*`/`[]`) con chequeo SSA version vieja/nueva
+en el cono de entradas del lector -- el lector del phi viejo precede
+al bump (`param_2 = param_2 << 1 | param_1 >> 0x1f` antes que
+`param_1 = param_1 << 1`).  Sin sort global (por direccion/index
+rompia la cola de `dotp` LE); el orden del plan se conserva salvo
+restricciones topologicas.  Censo: ARM32 50/68, Thumb 46/68,
+PE 35/47, LE 47/47, BE 40/47, O0 47/47; pytest 680/23/288.

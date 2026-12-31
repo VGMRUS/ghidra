@@ -3771,6 +3771,28 @@ class ArmArtifactsBuilder:
                     _stack.extend(_operand.values or ())
         if _tree_ops:
             _slice_children = self._slice_children_map()
+            # Cabeceras de bucle: dominan a un predecesor (backedge).
+            _blocks_by_id = {b.identifier: b for b in self.ssa.blocks}
+
+            def _dominates(_a, _b) -> bool:
+                _cur = _b
+                _seen_dom: set[int] = set()
+                while _cur is not None and _cur not in _seen_dom:
+                    if _cur == _a:
+                        return True
+                    _seen_dom.add(_cur)
+                    _blk = _blocks_by_id.get(_cur)
+                    _cur = _blk.immediate_dominator if _blk is not None else None
+                return False
+
+            _loop_headers = {
+                b.identifier
+                for b in self.ssa.blocks
+                if any(
+                    _dominates(b.identifier, _p)
+                    for _p in (b.predecessors or ())
+                )
+            }
             # Consumidores hoja aceptables (inc.123): un STORE a slot de
             # stack (la expresion inlinea en `local_xx = <expr>`: el
             # acumulador de dotp, cuyos flags alimentan ademas el arbol
@@ -3816,6 +3838,22 @@ class ArmArtifactsBuilder:
                     )
                 if getattr(_user, "index", None) in self._dropped_statements:
                     return True
+                if hasattr(_user, "incoming"):
+                    # SSAPhi: entrante de phi de cabecera de bucle (el
+                    # valor se inlinea en el writeback y la condicion
+                    # del latch lee el nombre de backedge) o de un phi
+                    # con salida muerta (join de salida sin uso
+                    # posterior: inlinear el entrante no se imprime en
+                    # ningun sitio).  Los phi de join con salida viva
+                    # (acumuladores de arrmax tras el bucle) bloquean,
+                    # como antes.
+                    _outv = getattr(_user, "output_value", None)
+                    if getattr(_user, "block_id", None) in _loop_headers:
+                        return True
+                    if _outv is not None and not self._uses.get(_outv) and not any(
+                        self._uses.get(_s) for _s in _slice_children.get(_outv, ())
+                    ):
+                        return True
                 return False
 
             def _load_user_ok(_user) -> bool:
@@ -16677,7 +16715,14 @@ class ArmArtifactsBuilder:
                 # desreferencia `*P` y otra es el bump `P = P + const`
                 # del mismo puntero, la lectora precede al bump (cola
                 # de fsum: `fVar9 = fVar9 + *pfVar7;` antes que
-                # `pfVar7 = pfVar7 + 1;`).
+                # `pfVar7 = pfVar7 + 1;`).  Caso escalar: lectura plana
+                # del nombre (sin `*`/`[]`) con chequeo SSA de
+                # version vieja/nueva en el cono de entradas
+                # (__clzdi2: `param_2 = ... | param_1 >> 0x1f` lee el
+                # `param_1` del phi y precede al bump
+                # `param_1 = param_1 << 1`).  Sin sort global: el
+                # orden del plan se conserva salvo estas restricciones
+                # (ordenar por direccion rompe la cola de dotp).
                 _dep_bumps = {
                     _a[1]
                     for _a in _ba_dependents
@@ -16689,12 +16734,15 @@ class ArmArtifactsBuilder:
                     for _p in _dep_bumps:
                         if _p == _a[1]:
                             continue
-                        if not (
+                        _is_load_read = bool(
                             re.search(
                                 rf"\*\s*(?:\([^)]*\)\s*)?{re.escape(_p)}\b",
                                 _a[2],
                             )
                             or re.search(rf"\b{re.escape(_p)}\s*\[", _a[2])
+                        )
+                        if not _is_load_read and not re.search(
+                            rf"\b{re.escape(_p)}\b", _a[2]
                         ):
                             continue
                         # Si el LOAD ya usa el puntero incrementado
@@ -16738,6 +16786,29 @@ class ArmArtifactsBuilder:
                                         _uses_new = True
                                     if _rt in _bump_old or _av in _bump_old:
                                         _uses_old = True
+                            if not _is_load_read:
+                                # Lectura escalar: cualquier entrada
+                                # del cono que referencie la version
+                                # vieja (phi) del bump sin tocar su
+                                # salida marca al lector como anterior
+                                # al bump.  Si el cono pasara por la
+                                # propia op del bump, alguna entrada
+                                # suya seria la salida nueva
+                                # (_uses_new) y la restriccion no
+                                # aplicaria.
+                                for _inp2 in _op.inputs or ():
+                                    for _iv2 in _inp2.values or ():
+                                        _rt2 = self._lane_root_offset(_iv2)[0]
+                                        if (
+                                            _rt2 in _bump_new
+                                            or _iv2 in _bump_new
+                                        ):
+                                            _uses_new = True
+                                        if (
+                                            _rt2 in _bump_old
+                                            or _iv2 in _bump_old
+                                        ):
+                                            _uses_old = True
                             for _inp in _op.inputs or ():
                                 for _iv in _inp.values or ():
                                     _d = self._defs.get(_iv)
