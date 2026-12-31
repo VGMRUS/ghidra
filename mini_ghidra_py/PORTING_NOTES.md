@@ -4020,3 +4020,16 @@ O0 47/47; pytest 680/23/288.
   inline y al final). Decl `uVar10`: clave visible
   `_svt['uVar10']='undefined8'` (en Thumb `v0` es `uVar8` y la ruta
   de anchuras no emite `uVar10`). Thumb 65/68.
+
+- Inc.208 (ARM32 arrsum exacto, 308/324): `_fold_arrsum_arm()`
+  gemelo de dotp con un puntero (`param_1`) y cuenta `param_2`:
+  `auVar9 = (undefined1 [16])0x0;` tras la mascara,
+  `auVar9 = VectorAdd(auVar1,auVar9,4);` en el bucle, cola con
+  `piVar2` y acumulador `iVar4`. Misma cirugia BlockIfGoto ->
+  BlockIf + retorno sintetico tras el do-while. Detalles de decl:
+  la lane pre-fold se llamaba `uVar6` (grupo phi 128b) y colisiona
+  con el contador final `uVar6` -> el grupo lane se renombra a
+  `auVar9` (rev/ld por su interno, `_svt[lane_internal]` array,
+  sin clave visible); `uVar8` se fuerza por su interno resuelto
+  desde rev/ld (`undefined8`, sin clave visible duplicada).
+  ARM32 66/68.
