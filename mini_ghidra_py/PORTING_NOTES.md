@@ -3992,3 +3992,19 @@ O0 47/47; pytest 680/23/288.
   decenas) y la torre CONCAT explota en variables sueltas. El
   siguiente frente es el plan vec128 (ACTION de reduccion
   `VectorMax`/`NEON_smax`/suma por lanes), no mas folds.
+
+- Inc.206 (ARM32 dotp exacto, 306/324): `_fold_dotp_arm()` inserta
+  antes de `_split_return_slot_blocks()`. Captura mascara
+  (`param_3 & 0x7ffffffc`), contador y acumulador por patron en
+  textos de tiempo de fold (nombres pre-renumeracion), reescribe
+  init/cuerpo ancho con `auVar11`/`auVar1` y
+  `VectorMultiplyAccumulate`, reduccion `VectorAdd` sobre
+  `auVar11._0_8_`/`_8_8_`, cola escalar con `piVar2`/`piVar3`
+  apuntando a `*param_N + mascara*4` y contador `iVar4`. Convierte
+  el `BlockIfGoto` de salida en `BlockIf` con lista verdadera
+  `[vacio, LAB]` (amputa el LAB de su lista original antes de
+  reinsertarlo) y retorno temprano inline; basico sintetico con
+  `return iVar5;` tras el do-while escalar para el retorno final.
+  Decl: `_svt['v0']='undefined8'` (la ruta de anchuras resuelve
+  por interno) + lanes `undefined1 [16]` por internos de carga,
+  sin clave visible `uVar10` (duplicaba). ARM32 65/68.
