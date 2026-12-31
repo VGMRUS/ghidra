@@ -3534,7 +3534,12 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   su entrante de entrada son las slices del diamante blk5 (covers
   solapados); en ARM32 strchr2 si coalesce y es exacto.  (b) torre de flags
   NZCV sin colapsar a compare semantico: fib ARM32/Thumb
-  (`cVar6 && (byte)(byte)(iVar3 != 1)` vs `1 < uVar2`),
+  (`cVar6 && (byte)(byte)(iVar3 != 1)` vs `1 < uVar2`), (probe118: grupo
+  flag de 8 bits cVar6 en la cabecera blk7, inblk (6,12); la cond
+  del latch es BOOL_AND(INT_LESSEQUAL(0,contador),
+  NOTEQUAL(contador,1) con doble zext): colapsarla a SLESS es
+  cover/intersect de flags NZCV, no un rewrite local; y aun asi
+  quedan los temps extra iVar2/iVar5 y el orden de statements),
   __clzsi2/__clzdi2 (condicion + sig uint: probe109, los inputs
   directos de param solo alimentan COPY/INT_LESSEQUAL/INT_SBORROW/
   INT_SUB de la torre; el compare unsigned del latch llega por
