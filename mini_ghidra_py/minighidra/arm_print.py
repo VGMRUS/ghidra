@@ -1293,6 +1293,7 @@ class ArmArtifactsBuilder:
         self._collect_atomic_exclusive()
         self._collect_ctzdi2_arm()
         self._collect_ctzdi2_thumb()
+        self._collect_strchr2_pe()
         self._rename_phi_groups()
         self._materialize_multiuse_subadd()
         self._materialize_multiuse_zext()
@@ -11867,6 +11868,131 @@ class ArmArtifactsBuilder:
         uint_internals.add(self.renderer.name_of(found.output_value))
         self._uint_decl_internals = uint_internals
 
+    def _collect_strchr2_pe(self) -> None:
+        """``strchr2`` PE (arm64_win): el LOAD byte con ZEXT declara
+        ``char`` en Ghidra (``char cVar1; cVar1 = *param_1;``), no el
+        ``uint`` del ZEXT de 32 bits de la spec pypcode."""
+        self._char_decl_internals = set()
+        if self._cc_name() != "arm64_win":
+            return
+
+        def _slice_sources(operand):
+            out = set()
+            for vid in (operand.values or ()):
+                try:
+                    out.add(self.ssa.value(vid).source)
+                except Exception:
+                    pass
+            return out
+
+        ops = [op for blk in self.ssa.blocks for op in blk.operations]
+        blocks_by_id = {blk.identifier: blk for blk in self.ssa.blocks}
+
+        def _defining_op_value(vid):
+            try:
+                val = self.ssa.value(vid)
+            except Exception:
+                return None
+            if val is None:
+                return None
+            src = getattr(val, "source", None)
+            if src is not None:
+                got = self._defs.get(src)
+                if got is not None:
+                    return got
+            blk = blocks_by_id.get(getattr(val, "block_id", None))
+            seq = getattr(val, "operation_sequence", None)
+            if blk is not None and seq is not None and 0 <= seq < len(blk.operations):
+                return blk.operations[seq]
+            return None
+
+        def _defining_op(operand):
+            if operand is None:
+                return None
+            for vid in (operand.values or ()):
+                got = _defining_op_value(vid)
+                if got is not None:
+                    return got
+            return None
+
+        def _is_zext_load(op):
+            return (
+                op is not None
+                and op.opcode == "INT_ZEXT"
+                and bool(op.inputs)
+                and (lambda d: d is not None and d.opcode == "LOAD")(
+                    _defining_op(op.inputs[0])
+                )
+            )
+
+        member_vids = set()
+        for op in ops:
+            if op.opcode not in ("INT_EQUAL", "INT_NOTEQUAL") or len(op.inputs) < 2:
+                continue
+            if op.inputs[1].constant == 0:
+                cand = op.inputs[0]
+            elif op.inputs[0].constant == 0:
+                cand = op.inputs[1]
+            else:
+                continue
+            dop = _defining_op(cand)
+            if _is_zext_load(dop):
+                member_vids.add(dop.output_value)
+                member_vids.update(cand.values or ())
+                continue
+            for vid in (cand.values or ()):
+                try:
+                    val = self.ssa.value(vid)
+                except Exception:
+                    continue
+                if val is None or getattr(val, "kind", None) != "phi":
+                    continue
+                for _blk, _inc in (getattr(val, "incoming", ()) or ()):
+                    inc_vids = _inc if isinstance(_inc, (list, tuple)) else (_inc,)
+                    for ivid in inc_vids:
+                        iop = _defining_op_value(ivid)
+                        if _is_zext_load(iop):
+                            member_vids.add(vid)
+                            member_vids.add(iop.output_value)
+        # Grupo phi del ZEXT (los compares directos no lo nombran): el
+        # interno de decl es el del phi que fusiona guard y latch.
+        zouts = {
+            vid
+            for vid in member_vids
+            if (lambda o: o is not None and o.opcode == "INT_ZEXT")(
+                _defining_op_value(vid)
+            )
+        }
+        if zouts:
+            try:
+                all_vals = list(self.ssa.values)  # type: ignore[attr-defined]
+            except Exception:
+                all_vals = []
+            for val in all_vals:
+                if val is None or getattr(val, "kind", None) != "phi":
+                    continue
+                vid = val.identifier
+                hit = False
+                for _blk, _inc in (getattr(val, "incoming", ()) or ()):
+                    inc_vids = _inc if isinstance(_inc, (list, tuple)) else (_inc,)
+                    for ivid in inc_vids:
+                        try:
+                            isrc = self.ssa.value(ivid).source
+                        except Exception:
+                            isrc = None
+                        if ivid in zouts or isrc in zouts:
+                            hit = True
+                            break
+                    if hit:
+                        break
+                if hit:
+                    member_vids.add(vid)
+        for vid in member_vids:
+            try:
+                self._char_decl_internals.add(self.renderer.name_of(vid))
+            except Exception:
+                pass
+
     def _collect_thumb_wide_mult(self) -> None:
         """Thumb wide UNSIGNED multiply (``umull``) como ``CONCAT44``.
 
@@ -18419,6 +18545,306 @@ class ArmArtifactsBuilder:
             if dropped:
                 block_lines[start] = tuple(kept)
 
+    def _fold_strchr2_pe(self) -> None:
+        """``strchr2`` PE: ``if (c != 0) { do {...} while (c != 0); }
+        return NULL;`` pasa a ``while( true ) { if (c == '\\0')
+        return NULL; if (p2 == c) break; ... } return p;``
+        (BlockWhileDo con overflow, como el strchr2 -O0 exacto).
+
+        Ademas reescribe los casts del LOAD byte ya tipado ``char``:
+        ``cVarN = (uint)*(byte *)p;`` -> ``cVarN = *p;``.
+        """
+        if self._cc_name() != "arm64_win":
+            return
+        graph = getattr(self.engine, "_structured_graph", None)
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if graph is None or not block_lines or not terminators:
+            return
+        from .block import (
+            BlockBasic,
+            BlockDoWhile,
+            BlockIf,
+            BlockList,
+            BlockWhileDo,
+        )
+
+        import dataclasses as _dc5
+
+        cast_re = re.compile(r"^(\w+) = \(uint\)\*(.+);$")
+
+        def match_strchr(ifnode):
+            if (
+                not isinstance(ifnode, BlockIf)
+                or getattr(ifnode, "block_type", "") != "if"
+                or len(ifnode.blocks) != 2
+            ):
+                return None
+            guard, dowhile = ifnode.blocks
+            if (
+                not isinstance(guard, BlockBasic)
+                or not isinstance(dowhile, BlockDoWhile)
+                or len(dowhile.blocks) != 1
+                or not isinstance(dowhile.blocks[0], BlockList)
+                or len(dowhile.blocks[0].blocks) != 2
+            ):
+                return None
+            match_if, incr = dowhile.blocks[0].blocks
+            if (
+                not isinstance(match_if, BlockIf)
+                or len(match_if.blocks) != 2
+                or not isinstance(match_if.blocks[0], BlockBasic)
+                or not isinstance(match_if.blocks[1], BlockBasic)
+                or not isinstance(incr, BlockBasic)
+            ):
+                return None
+            for blk in (guard, match_if.blocks[0], incr):
+                if blk.start_addr is None or blk.start_addr not in terminators:
+                    return None
+            gterm = terminators[guard.start_addr]
+            iterm = terminators[incr.start_addr]
+            if gterm.kind != "cbranch" or iterm.kind != "cbranch":
+                return None
+            if iterm.true_target != match_if.blocks[0].start_addr:
+                return None
+            return (guard, dowhile, match_if, incr)
+
+        def transform(node) -> bool:
+            children = getattr(node, "blocks", None)
+            if not children:
+                return False
+            changed = False
+            for child in list(children):
+                matched = None
+                index = -1
+                if isinstance(child, BlockIf):
+                    try:
+                        index = list(children).index(child)
+                    except ValueError:
+                        index = -1
+                    if index >= 0 and index + 1 < len(children):
+                        exit_list = children[index + 1]
+                        if (
+                            isinstance(exit_list, BlockList)
+                            and len(exit_list.blocks) == 2
+                            and all(
+                                isinstance(b, BlockBasic) for b in exit_list.blocks
+                            )
+                        ):
+                            matched = match_strchr(child)
+                if matched is not None:
+                    guard, dowhile, match_if, incr = matched
+                    exit_list = children[index + 1]
+                    exit_empty, ret_null = exit_list.blocks
+                    match_cond, ret_param = match_if.blocks
+                    guard_start = guard.start_addr
+                    match_start = match_cond.start_addr
+                    incr_start = incr.start_addr
+                    guard_term = terminators[guard_start]
+                    match_term = terminators[match_start]
+                    inc_addr = incr_start
+
+                    def _fresh():
+                        cand = match_start + 0x40000000
+                        while cand in block_lines or cand in terminators:
+                            cand += 1
+                        return cand
+
+                    null_addr = _fresh()
+                    null_cond = BlockBasic(null_addr)
+                    block_lines[null_addr] = ()
+                    terminators[null_addr] = _dc5.replace(
+                        guard_term,
+                        block=null_addr,
+                        kind="cbranch",
+                        condition=guard_term.condition,
+                        true_target=ret_null.start_addr,
+                        fallthrough=match_start,
+                        targets=(ret_null.start_addr, match_start),
+                        text=(),
+                    )
+                    empty_true_addr = _fresh()
+                    empty_true = BlockBasic(empty_true_addr)
+                    block_lines[empty_true_addr] = ()
+                    terminators[empty_true_addr] = _dc5.replace(
+                        guard_term,
+                        block=empty_true_addr,
+                        kind="fallthrough",
+                        condition=None,
+                        true_target=None,
+                        fallthrough=ret_null.start_addr,
+                        targets=(ret_null.start_addr,),
+                        text=(),
+                    )
+                    branch_addr = _fresh()
+                    branch_exit = BlockBasic(branch_addr)
+                    block_lines[branch_addr] = ()
+                    terminators[branch_addr] = _dc5.replace(
+                        guard_term,
+                        block=branch_addr,
+                        kind="branch",
+                        condition=None,
+                        true_target=ret_param.start_addr,
+                        fallthrough=None,
+                        targets=(ret_param.start_addr,),
+                        text=(f"goto loc_{ret_param.start_addr:x};",),
+                    )
+                    terminators[guard_start] = _dc5.replace(
+                        guard_term,
+                        kind="fallthrough",
+                        condition=None,
+                        true_target=None,
+                        fallthrough=null_addr,
+                        targets=(null_addr,),
+                        text=(),
+                    )
+                    new_match_cond = match_term.condition
+                    terminators[match_start] = _dc5.replace(
+                        match_term,
+                        condition=new_match_cond,
+                        true_target=exit_empty.start_addr,
+                        fallthrough=inc_addr,
+                        targets=(exit_empty.start_addr, inc_addr),
+                        text=(),
+                    )
+                    terminators[incr_start] = _dc5.replace(
+                        terminators[incr_start],
+                        kind="branch",
+                        condition=None,
+                        true_target=null_addr,
+                        fallthrough=None,
+                        targets=(null_addr,),
+                        text=(),
+                    )
+                    # Casts del LOAD byte en los assignments.
+                    for bstart in (guard_start, incr_start):
+                        new_recs = []
+                        for r in block_lines.get(bstart, ()):
+                            m = cast_re.match(r.text.strip())
+                            if m is not None:
+                                new_recs.append(
+                                    StatementRecord(
+                                        text=f"{m.group(1)} = *{m.group(2)};",
+                                        address=r.address,
+                                    )
+                                )
+                            else:
+                                new_recs.append(r)
+                        block_lines[bstart] = tuple(new_recs)
+                    # Cond null sobre la variable (no el LOAD inline).
+                    _null_var = None
+                    for r in block_lines.get(guard_start, ()):
+                        _m2 = re.match(r"^(\w+) = \*", r.text.strip())
+                        if _m2 is not None:
+                            _null_var = _m2.group(1)
+                            break
+                    if _null_var is not None:
+                        try:
+                            from .decompiler import _Expr as _CondExpr
+
+                            _null_cond_expr = _binary(
+                                "eq",
+                                _CondExpr(
+                                    kind="var",
+                                    value=_null_var,
+                                    args=(),
+                                    bits=32,
+                                ),
+                                _CondExpr(
+                                    kind="const", value=0, args=(), bits=32
+                                ),
+                                1,
+                            )
+                            _nt = terminators.get(null_addr)
+                            if _nt is not None:
+                                terminators[null_addr] = _dc5.replace(
+                                    _nt, condition=_null_cond_expr
+                                )
+                        except Exception:
+                            pass
+                    # Estructura espejo de O0.
+                    ifnode_null = BlockIf()
+                    ifnode_null.blocks = [null_cond, BlockList()]
+                    ifnode_null.blocks[1].blocks = [empty_true, ret_null]
+                    cond_list = BlockList()
+                    cond_list.blocks = [ifnode_null, BlockList()]
+                    cond_list.blocks[1].blocks = [match_cond]
+                    # match_cond es la hoja de condicion del break: el
+                    # BlockList interno de O0 la envuelve tras un basico
+                    # vacio; aqui la hoja directamente.
+                    whiledo = BlockWhileDo()
+                    whiledo.blocks = [cond_list, incr]
+                    whiledo.set_overflow_syntax()
+                    exit_list.blocks = [exit_empty, ret_param]
+                    null_cond.parent = ifnode_null
+                    null_cond.index = 0
+                    ifnode_null.blocks[1].parent = ifnode_null
+                    ifnode_null.blocks[1].index = 1
+                    empty_true.parent = ifnode_null.blocks[1]
+                    empty_true.index = 0
+                    ret_null.parent = ifnode_null.blocks[1]
+                    ret_null.index = 1
+                    cond_list.blocks[1].parent = cond_list
+                    cond_list.blocks[1].index = 1
+                    match_cond.parent = cond_list.blocks[1]
+                    match_cond.index = 0
+                    cond_list.parent = whiledo
+                    cond_list.index = 0
+                    incr.parent = whiledo
+                    incr.index = 1
+                    whiledo.parent = node
+                    whiledo.index = index + 1
+                    whiledo.leaf_count = sum(
+                        b.get_basic_count() for b in (cond_list, incr)
+                    )
+                    guard.parent = node
+                    guard.index = index
+                    empty_true.parent = ifnode_null.blocks[1]
+                    branch_exit.parent = exit_list
+                    branch_exit.index = 1
+                    ret_param.parent = exit_list
+                    ret_param.index = 1
+                    exit_empty.parent = exit_list
+                    exit_empty.index = 0
+                    exit_list.parent = node
+                    exit_list.index = index + 2
+                    for maker in (
+                        lambda: graph.remove_edge(child, exit_list),
+                        lambda: graph.remove_edge(guard, dowhile),
+                    ):
+                        try:
+                            maker()
+                        except Exception:
+                            pass
+                    for a, b in (
+                        (guard, null_cond),
+                        (null_cond, ret_null),
+                        (null_cond, match_cond),
+                        (match_cond, incr),
+                        (match_cond, exit_list),
+                        (incr, null_cond),
+                        (whiledo, exit_list),
+                    ):
+                        try:
+                            graph.add_edge(a, b)
+                        except Exception:
+                            pass
+                    children[index : index + 1] = [guard, whiledo]
+                    # El exit_list sigue en index+2 tras insertar whiledo:
+                    # children era [ifnode, exit_list]; ahora
+                    # [guard, whiledo, exit_list] si exit_list sigue ahi.
+                    if exit_list in children:
+                        pass
+                    changed = True
+                    continue
+                if transform(child):
+                    changed = True
+            return changed
+
+        root = graph.get_block(0) if hasattr(graph, "get_block") else None
+        if root is not None:
+            transform(root)
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -20226,6 +20652,7 @@ class ArmArtifactsBuilder:
         self._fold_guarded_while_init()
         self._fold_ctz_thumb_body()
         self._split_return_gotos()
+        self._fold_strchr2_pe()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
@@ -20878,6 +21305,8 @@ class ArmArtifactsBuilder:
             return "uint"
         if internal in getattr(self, "_byte_decl_internals", ()):
             return "byte"
+        if internal in getattr(self, "_char_decl_internals", ()):
+            return "char"
         _stack_decl = getattr(self, "_stack_var_types", {}).get(internal)
         if _stack_decl is not None:
             return _stack_decl

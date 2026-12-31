@@ -3943,3 +3943,16 @@ O0 47/47; pytest 680/23/288.
   reescribe la torre `(0 && x) || (1 && ((A & 1) != 0))` a
   `(uVarN != 0)`, retira el preassign muerto `cVarN = cVarM;` y
   ordena el cuerpo (&1, >>1, +1, <<0x1e, torre). Pytest 680/23/288.
+
+- Inc.195 (PE `strchr2` exacto, +1 -> 294): `_collect_strchr2_pe`
+  (arm64_win) fuerza decl `char` para el grupo phi del ZEXT(LOAD)
+  comparado contra 0 (guard/latch; resolucion de slices por
+  (block,sequence) + barrido de phis por incoming).
+  `_fold_strchr2_pe` (tras `_split_return_gotos`) reestructura
+  `if+do-while` a `BlockWhileDo` overflow espejo del strchr2 -O0:
+  preheader con el LOAD, `if (cVarN == '\0') return NULL;` dentro,
+  break sintetizado por printc, salida `return param_1;` sin goto;
+  reescribe casts `(uint)*p` -> `*p` y la cond null como
+  `_binary("eq", var, 0)`. Censo: LE 47/47, ARM32 60/68, Thumb
+  60/68, PE 40/47, BE 40/47, O0 47/47 = 294/324 (sigs 294/294).
+  Pytest 680/23/288.
