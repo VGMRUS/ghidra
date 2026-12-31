@@ -3616,3 +3616,14 @@ Inc.171 (2026-12-31): PE loadfields exacto (PE 35/47 sig 47/47); ARM32/Thumb/LE/
   `d2f` ARM32/Thumb = artefacto de prototipo del corpus (doble en d0,
   params undefined4 en r0:r1 -> Ghidra CONCAT44). `i2f` = userop
   `VectorSignedToFloat` + torre SUB84 de MINI.
+- Inc.173 (HEAD): Thumb `__clzsi2` + `__clzdi2` exactos (Thumb 46/68). El
+  latch `bgt` de `cmp.w x, #-1` se renderizaba `0xffffffff < (int)x`
+  (fiel al SSA) pero Ghidra imprime `x <u 0x80000000`. Discriminador:
+  la constante del `sle` antes de canonicalizar — const -1 (desde
+  `SUB(x,-1)`, fold `_fold_neqv` + `_fold_ne_and_le_to_less`) ->
+  `ult(x, 2^(w-1))`; const 0 (desde `SUB(x,0)`, p.ej. el guard de
+  `__clzdi2` y `absdiff`) -> `_canonicalize_condition` produce
+  `slt(-1, x)` y Ghidra lo conserva. Fix acotado en
+  `_fold_ne_and_le_to_less` (decompiler.py): caso `sle(const(-1@w), x)`
+  -> `ult(x, 1<<(w-1))`. Sin regresiones: ARM32 48/68, PE 35/47,
+  LE 47/47, BE 40/47, O0 47/47; pytest 680/23/288.

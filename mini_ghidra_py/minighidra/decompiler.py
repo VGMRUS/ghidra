@@ -12801,6 +12801,20 @@ def _fold_ne_and_le_to_less(left: _Expr, right: _Expr):
         # de la comparacion estricta es SIEMPRE el del (s)lessequal:
         #   a != b && X <= Y  <=>  X < Y   (con {X, Y} = {a, b}).
         if (same(a, la) and same(b, lb)) or (same(a, lb) and same(b, la)):
+            if (
+                le_node.value == "sle"
+                and la.kind in {"const", "const_unsigned"}
+                and (la.bits or 0) >= 1
+                and (int(la.value or 0) & _mask(la.bits or 0)) == _mask(la.bits or 0)
+            ):
+                # `sle(-1, x) && x != -1` desde un `SUB(x, -1)`: Ghidra
+                # imprime el latch `bgt` como `x <u 2^(w-1)`
+                # (`param_1 < 0x80000000` en Thumb __clzsi2).  El
+                # `-1 < x` firmado de los guards (`SUB(x, 0)`) nace en
+                # `_canonicalize_condition` y no pasa por aqui.
+                return _binary(
+                    "ult", lb, _const(1 << ((la.bits or 0) - 1), la.bits or 0), 1
+                )
             strict = "ult" if le_node.value == "ule" else "slt"
             return _binary(strict, la, lb, le_node.bits or 1)
     return None
