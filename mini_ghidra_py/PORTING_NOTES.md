@@ -3981,3 +3981,14 @@ O0 47/47; pytest 680/23/288.
 - Inc.202 (ARM32 `memcpy_fwd` exacto, +1 -> 303): `_fold_memcpy_arm` (guarda `&&` reconstruida con `_binary`, lanes `uVar8/uVar9`, colas `puVar1/puVar2/iVar3`, casts `(int)` en diferencia; decl de lane forzada por interno `v0`/slices y sin entrada stack duplicada para `uVar8`).
 - Inc.203 (Thumb `memcpy_fwd` exacto, +1 -> 304): puerta de guarda acepta `bVarN != 0`; inserta `uVar6 = 0;` si el diamante no lo imprimio.
 - Inc.204 (PE `memcpy_fwd` exacto, +1 -> 305): `_fold_memcpy_pe` (gemelo de memset PE: escision `uVar9`, borra phi de cola, reordena init ancho y bloque LAB, inserta `uVar3 = 0;`; renombre de claves `_stack_var_types` en dos fases por la cadena uVar8->uVar10->uVar12).
+- Cierre de la hora (22:22 UTC, 305/324): quedan 19 cuerpos, todos
+  de clase vec128/BE-lanes, no resolubles por folds de texto:
+  ARM32/Thumb `arrmax arrsum dotp u16sum`; PE `arrmax arrsum dotp
+  u16sum`; BE `arrmax arrsum dotp fsum memcpy_fwd memset_fwd
+  u16sum`. En `arrmax`/`dotp` LIVE usa `VectorMax`/`NEON_smax` con
+  lanes `auVar[N]` y punteros `pauVar`; mini genera solo la cola
+  escalar (el plan vec128 de mul/max no dispara o no emite el
+  cuerpo). En BE las lanes son de bytes (`undefined1 uVarN`
+  decenas) y la torre CONCAT explota en variables sueltas. El
+  siguiente frente es el plan vec128 (ACTION de reduccion
+  `VectorMax`/`NEON_smax`/suma por lanes), no mas folds.
