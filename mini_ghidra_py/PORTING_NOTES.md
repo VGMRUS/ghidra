@@ -3588,3 +3588,18 @@ Inc.170 (2026-12-31): firmas de __clzsi2/__clzdi2 corregidas en ARM32+Thumb y co
 Lead PE loadfields (probes 134-139, sin fix): el render_catalog del builder es texto bien formado (`*(undefined4 *)param_1 + *(undefined4 *)(param_1 + 4) + (uint)(long)*(undefined2 *)*(param_1 + 8) + ...`); el garble `*param_1 + 4)` nace en la re-renderizacion del ExpressionConverter de printdoc al convertir el _Expr del load#2 (puntero add(param_1,4)): se pierden el cast `(undefined4 *)` y el `(` inicial pero queda el `)` final. Ni printc._dispatch_ast ni op_load intervienen (el statement llega como opaque con text ya renderizado). Aunque se arregle el parentesis, el cuerpo exacto exige ademas `(short)param_1[2]` y `(int)*(char *)((longlong)param_1 + 10)` de LIVE frente a los casts undefined2/1 del builder: trabajo de sesion completa en printdoc (ExpressionConverter._convert/_subscript_address + sintesis de texto), no un one-liner.
 
 Inc.171 (2026-12-31): PE loadfields exacto (PE 35/47 sig 47/47); ARM32/Thumb/LE/BE/-O0 y pytest (680/23) sin cambios. Tres arreglos: (1) el regex de `_strip_typed_pointer_load_anywhere` (arm_print, solo arm64_win) casa ahora puntero entero (`var` o `(var)`) tras el cast undefinedN; antes consumia el `(` de `(param_1 + 4)` y dejaba el texto desbalanceado `*param_1 + 4)`. (2) `_render_expr` registra el texto post-transform (renombres long->longlong y strip, solo en el bloque arm64_win) en el render_catalog: sin esto el texto del statement desincronizaba de la clave del catalogo, `_expr_from_text` caia a opaque con el texto crudo del builder y se saltaba todo el render del conversor (subindices incluidos); con la clave resincronizada salen `param_1[1]`/`(short)param_1[2]` de `_subscript_address`. (3) El conversor colapsa trunc(sext(x)) a sext al ancho del trunc cuando el interior cabe en el (espejo del colapso zext(zext) ya existente; el sext intermedio a 64 bits de AArch64 imprimia `(uint)(longlong)(short)` donde Ghidra imprime el cast unico `(int)(short)`). Sondeo de los PE restantes: nested_if difiere solo en tipo uint del phi mergeado + orden de renumeracion (clave global, no tocar); strlen2/strchr2/collatz_steps/fib son familia structurator (phi de condicion de bucle, latch) ya conocida en ARM32.
+
+- Inc.172 (HEAD): Thumb `divconst` exacto (+1: Thumb 44/68). Causa raiz en dos
+  pasos: (1) `_operand_expr` creaba constantes con `bits=0` cuando el destino
+  no tenia ancho (ramas ZEXT/SEXT/SUBPIECE); `_zero_extend` las enmascaraba
+  con `_mask(0)==0` -> la torre magica (`movw/movt` + SHL16 + OR) colapsaba a
+  `const(0)` y el MULT desaparecia. Fix: la constante conserva su ancho
+  natural del operando SSA (`bits or operand.size_bits`). (2) El gate de
+  `RuleSignShift` (`INT_RIGHT(V,bits-1)` en aritmetica) solo miraba usuarios
+  directos; en Thumb el shift alimenta un COPY antes del ADD final. Nuevo
+  `_output_user_opcodes_through_copies` sigue cadenas COPY (en Ghidra
+  `RuleCopy` lo elimina antes que RuleSignShift). Interaccion: al disparar
+  RuleSignShift en LE/PE/BE, el segundo sumando del patron div7 pasa de
+  `lshr(X,31)` a `mul(ashr(X,31),-1)`; `_magic_div7_operand` acepta ambas
+  formas. Censo: Thumb 44/68, ARM32 48/68, PE 35/47, LE 47/47, BE 40/47,
+  O0 47/47; pytest 680/23/288 sin cambios.

@@ -6961,6 +6961,34 @@ class ArmArtifactsBuilder:
                     codes.add(_oc)
         return codes
 
+    def _output_user_opcodes_through_copies(self, operation) -> set[str]:
+        """Igual que `_output_user_opcodes` pero siguiendo cadenas de
+        COPY: en Ghidra `RuleCopy` propaga el COPY antes de reglas
+        como `RuleSignShift`, asi que el consumidor aritmetico queda
+        directo (divconst Thumb: el `INT_RIGHT` alimenta un COPY del
+        lifting y el ADD final no se ve como usuario directo)."""
+        targets = {operation.output_value}
+        targets.update(operation.output_parts or ())
+        codes: set[str] = set()
+        seen_targets: set[int] = set()
+        frontier = list(targets)
+        while frontier:
+            nxt_frontier: list[int] = []
+            for _t in frontier:
+                if _t in seen_targets:
+                    continue
+                seen_targets.add(_t)
+                for _u in self._uses.get(_t, ()):
+                    _oc = getattr(_u, "opcode", None)
+                    if not _oc:
+                        continue
+                    codes.add(_oc)
+                    if _oc == "COPY" and getattr(_u, "output_value", None) is not None:
+                        nxt_frontier.append(_u.output_value)
+                        nxt_frontier.extend(_u.output_parts or ())
+            frontier = nxt_frontier
+        return codes
+
     def _direct_user_count(self, value_id: int) -> int:
         """Ops distintas que consumen directamente los bytes del valor
         (sin expandir cadenas COPY/slice).  El sub de absdiff tiene 2
@@ -7065,7 +7093,17 @@ class ArmArtifactsBuilder:
 
     def _operand_expr(self, operand, bits: int) -> _Expr:
         if operand.kind == "constant":
-            return _Expr("const", int(operand.constant or 0), (), bits)
+            # Sin ancho destino (`bits=0` en ZEXT/SEXT/SUBPIECE): la
+            # constante conserva su ancho natural del operando SSA.
+            # Con bits=0, `_zero_extend` la enmascaraba a 0
+            # (`_mask(0)==0`) y `_sign_extend` perdia el signo de
+            # origen: la torre magica de divconst Thumb colapsaba a 0.
+            return _Expr(
+                "const",
+                int(operand.constant or 0),
+                (),
+                bits or (operand.size_bits or 0),
+            )
         if operand.kind == "address":
             return _Expr("address", ("ram", int(operand.address or 0)), (), bits)
         if operand.kind == "memory":
@@ -7579,7 +7617,18 @@ class ArmArtifactsBuilder:
         right_p = peel(right)
         if not (is_op(left_p, "ashr") and const_val(left_p.args[1]) == 2):
             return None
-        if not (is_op(right_p, "lshr") and const_val(right_p.args[1]) == 31):
+        # RuleSignShift reescribe el `lshr(X,31)` como
+        # `mul(ashr(X,31), -1)` antes de llegar aqui (divconst LE/PE/BE):
+        # mismo termino de correccion (+1 si X es negativo).
+        if is_op(right_p, "mul"):
+            _mul_args = [peel(a) for a in right_p.args]
+            _neg = [a for a in _mul_args if const_val(a) == -1]
+            _rest = [a for a in _mul_args if a not in _neg]
+            if len(_neg) == 1 and len(_rest) == 1:
+                right_p = _rest[0]
+        if not (
+            is_op(right_p, "lshr") or is_op(right_p, "ashr")
+        ) or const_val(right_p.args[1]) != 31:
             return None
         inner_left = peel(left_p.args[0])
         inner_right = peel(right_p.args[0])
@@ -7890,7 +7939,7 @@ class ArmArtifactsBuilder:
                 and int(right.value or 0) == left.bits - 1
                 and operation.output_value is not None
                 and bool(
-                    self._output_user_opcodes(operation)
+                    self._output_user_opcodes_through_copies(operation)
                     & {"INT_ADD", "INT_MULT", "INT_EQUAL", "INT_NOTEQUAL"}
                 )
             ):
