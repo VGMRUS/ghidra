@@ -13447,6 +13447,11 @@ class ArmArtifactsBuilder:
                 63: "ExclusiveMonitorPass",
                 64: "ExclusiveMonitorsStatus",
                 26: "ClearExclusiveLocal",
+                # Userops ARM32/Thumb (ARM.sinc): barrera de memoria
+                # sin salida y test de acceso exclusivo con salida
+                # bool (`(bool)hasExclusiveAccess(param_1)`).
+                37: "hasExclusiveAccess",
+                44: "DataMemoryBarrier",
             }
             _token = (
                 operation.inputs[0].constant
@@ -13465,7 +13470,7 @@ class ArmArtifactsBuilder:
                 if operation.output_value is not None:
                     _raw_name = self.renderer.name_of(operation.output_value)
                     _output = self._resolve_alias(_raw_name)
-                    _cast = "(bool)" if _token == 63 else ""
+                    _cast = "(bool)" if _token in (63, 37) else ""
                     self._append_statement(
                         block_lines,
                         address,
@@ -19030,6 +19035,20 @@ class ArmArtifactsBuilder:
                     indirect=self._renumber_expr(_term.indirect, renumber_map),
                 )
             self.engine._terminators = _new_terms
+            # El catalogo de render se registro con los nombres
+            # pre-renumeracion: sin reescribir claves y arboles, el
+            # puente de printdoc no re-asocia el texto final y cae a
+            # opaque (el statement largo de __aeabi_ldivmod rompia
+            # tras el cast: `(ulonglong) lVar1` en vez de
+            # `(ulonglong)lVar1`).
+            _render_cat = getattr(self.engine, "_render_catalog", None)
+            if _render_cat:
+                _new_cat: dict = {}
+                for _ck, _cv in _render_cat.items():
+                    _nk = _renum_text(_ck)
+                    _nv = self._renumber_expr(_cv, renumber_map)
+                    _new_cat.setdefault(_nk, _nv)
+                self.engine._render_catalog = _new_cat
         local_declarations = self._local_declarations(statement_texts)
         if renumber_map:
             local_declarations = [(renumber_map.get(_n, _n), _t) for _n, _t in local_declarations]

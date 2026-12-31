@@ -3863,3 +3863,14 @@ O0 47/47; pytest 680/23/288.
   `_pieces_expr` (en condicion, piezas del diamante marcado -> nombre
   del mapa de retroceso, cortocircuitando el fold de grupo).
   LE/PE collatz_steps intactos. Pytest 680/23/288 sin cambios.
+
+- Inc.189 (cast-space resuelto; censo 283 -> 285): el catalogo de
+  render (`engine._render_catalog`) se registraba con nombres
+  pre-renumeracion; tras `_renumber_loc_temps` las claves no casaban
+  con el texto final y el puente caia a `opaque`, rompiendo la linea
+  tras `(ulonglong)` en `__aeabi_ldivmod`/`__aeabi_uldivmod` ARM32.
+  Ahora el bloque de renumeracion reescribe tambien claves y arboles
+  del catalogo (`_renumber_expr`). Ademas, userops exclusivos
+  ARM32/Thumb en el diccionario CALLOTHER: 37 `hasExclusiveAccess`
+  (cast `(bool)`, como el 63) y 44 `DataMemoryBarrier`.
+  Pytest 680/23/288 sin cambios.
