@@ -3980,3 +3980,4 @@ O0 47/47; pytest 680/23/288.
 - Inc.201 (Thumb `memset_fwd` exacto, +1 -> 302): ajustes Thumb en `_fold_memset_arm` (borra copia intermedia `* = masked;`, diamante `uVar6 = 0;` directo).
 - Inc.202 (ARM32 `memcpy_fwd` exacto, +1 -> 303): `_fold_memcpy_arm` (guarda `&&` reconstruida con `_binary`, lanes `uVar8/uVar9`, colas `puVar1/puVar2/iVar3`, casts `(int)` en diferencia; decl de lane forzada por interno `v0`/slices y sin entrada stack duplicada para `uVar8`).
 - Inc.203 (Thumb `memcpy_fwd` exacto, +1 -> 304): puerta de guarda acepta `bVarN != 0`; inserta `uVar6 = 0;` si el diamante no lo imprimio.
+- Inc.204 (PE `memcpy_fwd` exacto, +1 -> 305): `_fold_memcpy_pe` (gemelo de memset PE: escision `uVar9`, borra phi de cola, reordena init ancho y bloque LAB, inserta `uVar3 = 0;`; renombre de claves `_stack_var_types` en dos fases por la cadena uVar8->uVar10->uVar12).

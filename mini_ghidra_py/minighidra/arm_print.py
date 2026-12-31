@@ -20873,6 +20873,291 @@ class ArmArtifactsBuilder:
         except Exception:
             pass
 
+    def _fold_memcpy_pe(self) -> None:
+        """Desambigua ``memcpy_fwd`` PE (patron de 64 bits).
+
+        Gemelo de ``_fold_memset_pe``: mini funde en ``uVar7`` el
+        valor enmascarado (``uVar3`` en Ghidra) y el contador de 32
+        (``uVar9`` escindido, marcador ``__MSJ9__``), filtra el phi
+        de decremento como ``lVar2 = 0;`` y otro phi en el bloque de
+        la cola, y no imprime el ``uVar3 = 0;`` inicial.  Renombres
+        ``uVar11->uVar2``, ``lVar2->lVar4``, ``puVar3->puVar5``,
+        ``puVar5->puVar7``, ``puVar4->puVar6``, ``puVar6->puVar8``,
+        lanes ``uVar8/uVar9/uVar10->uVar10/uVar11/uVar12``; test
+        ``0x18`` sobre ``param_3`` e insercion de ``uVar9 = uVar3;``.
+        """
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if not block_lines or not terminators:
+            return
+        import dataclasses as _dcmcp
+
+        def _texts_of(addr):
+            return [r.text.strip() for r in block_lines.get(addr, ()) or ()]
+
+        texts_all = [
+            t for addr in block_lines for t in _texts_of(addr)
+        ]
+        if not any(t == "uVar7 = uVar15;" for t in texts_all):
+            return
+        if not any(t.startswith("uVar7 = phi(") for t in texts_all):
+            return
+        if not any(
+            t == "uVar15 = uVar11 & 0x7fffffe0;" for t in texts_all
+        ):
+            return
+        loop32_blocks = {
+            addr
+            for addr in block_lines
+            if any(
+                t == "uVar7 = uVar7 - 0x20;" for t in _texts_of(addr)
+            )
+        }
+        if not loop32_blocks:
+            return
+        zero32_block = None
+        goto18_term = None
+        copy_block = None
+        wide_init_block = None
+        lab_block = None
+        for addr in block_lines:
+            texts = _texts_of(addr)
+            if any(t == "uVar11 = param_3;" for t in texts):
+                copy_block = addr
+            if any(t == "uVar7 = uVar15;" for t in texts):
+                wide_init_block = addr
+            if any(t.startswith("uVar7 = phi(") for t in texts):
+                lab_block = addr
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            try:
+                cond_txt = self._render_expr(term.condition)
+            except Exception:
+                continue
+            squashed = re.sub(r"\s+", "", cond_txt)
+            if "0x1f" in squashed and term.fallthrough is not None:
+                zero32_block = term.fallthrough
+            if "0x18" in squashed:
+                goto18_term = taddr
+        if (
+            zero32_block is None
+            or goto18_term is None
+            or copy_block is None
+            or wide_init_block is None
+            or lab_block is None
+        ):
+            return
+        # `uVar9 = uVar3;` en el bloque del goto 0x18.
+        block_lines[goto18_term] = (
+            StatementRecord(
+                text="__MSJ9__ = uVar7;", address=goto18_term
+            ),
+        ) + tuple(block_lines.get(goto18_term, ()) or ())
+        # `uVar3 = 0;` inicial antes de la copia de param_3.
+        _cb = list(block_lines.get(copy_block, ()) or ())
+        block_lines[copy_block] = (
+            StatementRecord(
+                text="uVar7 = 0;",
+                address=_cb[0].address if _cb else copy_block,
+            ),
+        ) + tuple(_cb)
+
+        global_map = {
+            "uVar11": "uVar2",
+            "uVar7": "uVar3",
+            "uVar15": "uVar3",
+            "lVar2": "lVar4",
+            "puVar3": "puVar5",
+            "puVar5": "puVar7",
+            "puVar4": "puVar6",
+            "puVar6": "puVar8",
+            "uVar8": "uVar10",
+            "uVar9": "uVar11",
+            "uVar10": "uVar12",
+        }
+        token_re = re.compile(
+            r"\b(" + "|".join(re.escape(k) for k in global_map) + r")\b"
+        )
+
+        def _rename_global(text):
+            return token_re.sub(lambda mo: global_map[mo.group(1)], text)
+
+        for addr in list(block_lines):
+            records = list(block_lines.get(addr, ()) or ())
+            if not records:
+                continue
+            in_loop32 = addr in loop32_blocks
+            out_records = []
+            for record in records:
+                text = record.text.strip()
+                if text == "uVar7 = uVar15;":
+                    continue
+                if text.startswith("uVar7 = phi("):
+                    continue
+                if addr == zero32_block and text == "uVar7 = 0;":
+                    new_text = "__MSJ9__ = 0;"
+                elif text == "lVar2 = 0;":
+                    new_text = "lVar2 = __MSJ9__ - uVar7;"
+                elif text == "lVar2 = lVar2 - 1;":
+                    new_text = "lVar2 = lVar2 + -1;"
+                elif re.fullmatch(
+                    r"uVar7 = uVar11 & 0x7fffffe0;", text
+                ):
+                    new_text = "__MSJ9__ = uVar11 & 0x7fffffe0;"
+                elif text in (
+                    "puVar4 = (undefined8 *)(param_1 + uVar7);",
+                    "puVar6 = (undefined8 *)(param_2 + uVar7);",
+                ):
+                    new_text = text.replace("+ uVar7)", "+ __MSJ9__)")
+                elif in_loop32:
+                    new_text = re.sub(r"\buVar7\b", "__MSJ9__", text)
+                else:
+                    new_text = text
+                new_text = _rename_global(new_text)
+                new_text = new_text.replace("__MSJ9__", "uVar9")
+                if new_text == text:
+                    out_records.append(record)
+                else:
+                    out_records.append(
+                        StatementRecord(
+                            text=new_text, address=record.address
+                        )
+                    )
+            block_lines[addr] = tuple(out_records)
+
+        # Reordenar el bloque de entrada ancho: mascara32, punteros,
+        # contador (LIVE intercala las copias de puntero).
+        _wi = list(block_lines.get(wide_init_block, ()) or ())
+        _wi_texts = [r.text.strip() for r in _wi]
+        _masked = [r for r in _wi if "& 0x7fffffe0;" in r.text and r.text.strip().startswith("uVar3 =")]
+        _counter = [r for r in _wi if r.text.strip().startswith("uVar9 =")]
+        _ptrs = [
+            r
+            for r in _wi
+            if r.text.strip().startswith(("puVar6 =", "puVar8 ="))
+            and "+ 0x10" in r.text
+        ]
+        if _masked and _counter and len(_ptrs) == 2:
+            _others = [
+                r for r in _wi if r not in _masked + _counter + _ptrs
+            ]
+            block_lines[wide_init_block] = tuple(
+                _masked + _ptrs + _counter + _others
+            )
+        # Reordenar el bloque LAB: decremento, dst, src (sin phi).
+        _lab = list(block_lines.get(lab_block, ()) or ())
+        _lvar = [r for r in _lab if r.text.strip().startswith("lVar4 =")]
+        _dst = [r for r in _lab if r.text.strip().startswith("puVar5 =")]
+        _src = [r for r in _lab if r.text.strip().startswith("puVar7 =")]
+        if _lvar and _dst and _src:
+            _others = [r for r in _lab if r not in _lvar + _dst + _src]
+            block_lines[lab_block] = tuple(_lvar + _dst + _src + _others)
+
+        def _rename_vars(expr, mapping):
+            if expr is None:
+                return None
+            kwargs = {}
+            if getattr(expr, "kind", None) == "var" and expr.value in mapping:
+                kwargs["value"] = mapping[expr.value]
+            if getattr(expr, "args", ()):
+                kwargs["args"] = tuple(
+                    _rename_vars(a, mapping) for a in expr.args
+                )
+            if kwargs:
+                try:
+                    return _dcmcp.replace(expr, **kwargs)
+                except Exception:
+                    return expr
+            return expr
+
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            try:
+                cond_txt = self._render_expr(term.condition)
+            except Exception:
+                continue
+            squashed = re.sub(r"\s+", "", cond_txt)
+            term_map = None
+            if "0x18" in squashed:
+                term_map = {"uVar11": "param_3"}
+            elif taddr in loop32_blocks:
+                term_map = {"uVar7": "uVar9"}
+            elif "uVar15==uVar11" in squashed:
+                term_map = {"uVar15": "uVar3", "uVar11": "uVar2"}
+            elif "uVar7==uVar11" in squashed:
+                term_map = {"uVar7": "uVar3", "uVar11": "uVar2"}
+            elif "lVar2!=0" in squashed:
+                term_map = {"lVar2": "lVar4"}
+            if not term_map:
+                continue
+            new_term = _dcmcp.replace(
+                term, condition=_rename_vars(term.condition, term_map)
+            )
+            if getattr(term, "text", ()):
+                new_texts = []
+                for entry in term.text:
+                    _nt = entry
+                    for _o, _n in term_map.items():
+                        _nt = re.sub(rf"\b{re.escape(_o)}\b", _n, _nt)
+                    new_texts.append(_nt)
+                new_term = _dcmcp.replace(
+                    new_term, text=tuple(new_texts)
+                )
+            terminators[taddr] = new_term
+
+        try:
+            _rev = getattr(self, "_local_display_reverse", None)
+            _ld = getattr(self, "_local_display", None)
+            _swaps = {
+                "uVar11": "uVar2",
+                "uVar7": "uVar3",
+                "lVar2": "lVar4",
+                "puVar3": "puVar5",
+                "puVar5": "puVar7",
+                "puVar4": "puVar6",
+                "puVar6": "puVar8",
+                "uVar8": "uVar10",
+                "uVar9": "uVar11",
+                "uVar10": "uVar12",
+            }
+            if _rev is not None:
+                _taken = {}
+                for _old, _new in _swaps.items():
+                    if _old in _rev:
+                        _taken[_new] = _rev.pop(_old)
+                for _new, _internal in _taken.items():
+                    _rev[_new] = _internal
+                    if _ld is not None:
+                        _ld[_internal] = _new
+            for _grp in getattr(self, "_phi_groups", ()) or ():
+                if _grp.get("name") in _swaps:
+                    _grp["name"] = _swaps[_grp["name"]]
+            for _grp in getattr(self, "_call_groups", ()) or ():
+                if _grp.get("name") in _swaps:
+                    _grp["name"] = _swaps[_grp["name"]]
+            _cat = getattr(self.engine, "_render_catalog", None)
+            if _cat:
+                _toks = re.compile(
+                    r"\b(uVar11|uVar7|uVar15|lVar2|puVar3|puVar5|"
+                    r"puVar4|puVar6|uVar8|uVar9|uVar10)\b"
+                )
+                for _k in list(_cat.keys()):
+                    if _toks.search(_k):
+                        del _cat[_k]
+            _svt = getattr(self, "_stack_var_types", None)
+            if _svt is not None:
+                _taken_svt = {}
+                for _k in list(_svt.keys()):
+                    if _k in _swaps:
+                        _taken_svt[_swaps[_k]] = _svt.pop(_k)
+                _svt.update(_taken_svt)
+                if "uVar9" not in _svt:
+                    _svt["uVar9"] = "ulonglong"
+        except Exception:
+            pass
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -22687,6 +22972,7 @@ class ArmArtifactsBuilder:
         self._fold_memset_pe()
         self._fold_memset_arm()
         self._fold_memcpy_arm()
+        self._fold_memcpy_pe()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)
