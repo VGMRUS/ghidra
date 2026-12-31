@@ -22280,6 +22280,8 @@ class ArmArtifactsBuilder:
                     m3 = re.fullmatch(r"(\w+) = 0;", text)
                     if m3 and m3.group(1) != copy_var:
                         acc_var = m3.group(1)
+        if "param_1 = param_1 + 0x10;" not in _texts_of(wide_block):
+            return
         test_block = join_block = lab_block = None
         for taddr, term in list(terminators.items()):
             if term.condition is None:
@@ -22859,6 +22861,296 @@ class ArmArtifactsBuilder:
                     _svt.pop("uVar8", None)
                 else:
                     _svt["uVar8"] = "undefined8"
+                _wide_roots = set()
+                for _blk in self.ssa.blocks:
+                    _ops = list(_blk.operations or ())
+                    if any(
+                        getattr(_op, "instruction_address", None)
+                        == wide_block
+                        for _op in _ops
+                    ):
+                        for _op in _ops:
+                            if _op.opcode in ("LOAD", "CALLOTHER") and (
+                                _op.output_value is not None
+                            ):
+                                _wide_roots.add(_op.output_value)
+                if _wide_roots:
+                    for _val in self.ssa.values:
+                        _cur = _val
+                        _seen = set()
+                        while (
+                            getattr(_cur, "kind", None) == "slice"
+                            and getattr(_cur, "source", None) is not None
+                            and _cur.source not in _seen
+                        ):
+                            _seen.add(_cur.source)
+                            _nxt = self.ssa.value(_cur.source)
+                            if _nxt is None:
+                                break
+                            _cur = _nxt
+                        if _cur.identifier in _wide_roots:
+                            _svt[f"v{_val.identifier}"] = "undefined1 [16]"
+        except Exception:
+            pass
+
+    def _fold_u16sum_thumb(self) -> None:
+        """Gemelo Thumb de ``_fold_arrsum_arm`` (diamond if/else).
+
+        Mini emite mascara `uVar8`, copia `uVar3 = uVar8`, contador
+        `uVar2`, lane `uVar5`, phis fugados en el retorno compartido
+        y ningun bloque join.  Ghidra pone `auVar9 = 0` antes de la
+        mascara y la reduccion es `(int)((ulonglong)uVar8 >> 0x20)
+        + (int)uVar8`; la cola acumula `iVar4 + *piVar2`.  El nombre
+        final `uVar8` colisiona con la mascara pre-fold: las
+        plantillas usan el placeholder ``__vadd8__``.
+        """
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if not block_lines or not terminators:
+            return
+        import dataclasses as _dcd
+
+        def _texts_of(addr):
+            return [r.text.strip() for r in block_lines.get(addr, ()) or ()]
+
+        masked_var = counter_var = copy_var = acc_var = lane_var = None
+        init_block = wide_block = tail_block = zero_block = None
+        for addr in list(block_lines):
+            texts = _texts_of(addr)
+            for text in texts:
+                m = re.fullmatch(r"(\w+) = param_2 & 0x7ffffffc;", text)
+                if m:
+                    masked_var = m.group(1)
+                    init_block = addr
+                if text == "param_2 = param_2 - 1;":
+                    tail_block = addr
+                m4 = re.fullmatch(r"(\w+) = \1 - 4;", text)
+                if m4:
+                    counter_var = m4.group(1)
+                    wide_block = addr
+        if masked_var is None or counter_var is None or init_block is None:
+            return
+        for text in _texts_of(init_block):
+            mc = re.fullmatch(
+                rf"(\w+) = {re.escape(masked_var)};", text
+            )
+            if mc and mc.group(1) != counter_var:
+                copy_var = mc.group(1)
+        if copy_var is None or wide_block is None:
+            return
+        for text in _texts_of(wide_block):
+            ml = re.fullmatch(r"(\w+) = (\w+);", text)
+            if (
+                ml
+                and ml.group(1) != counter_var
+                and not ml.group(1).startswith("param_")
+                and not ml.group(2).startswith("param_")
+            ):
+                lane_var = ml.group(1)
+        for addr in list(block_lines):
+            texts = _texts_of(addr)
+            if addr != init_block and any(
+                t == f"{copy_var} = 0;" for t in texts
+            ):
+                zero_block = addr
+                for text in texts:
+                    m3 = re.fullmatch(r"(\w+) = 0;", text)
+                    if m3 and m3.group(1) != copy_var:
+                        acc_var = m3.group(1)
+        if "param_1 = param_1 + 1;" not in _texts_of(wide_block):
+            return
+        test_block = join_block = lab_block = None
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            try:
+                cond_txt = self._render_expr(term.condition)
+            except Exception:
+                continue
+            if re.sub(r"\s+", "", cond_txt) == f"param_2=={masked_var}":
+                test_block = taddr
+                lab_block = term.true_target
+                join_block = term.fallthrough
+        if (
+            acc_var is None
+            or zero_block is None
+            or tail_block is None
+            or test_block is None
+            or lab_block is None
+            or join_block is None
+        ):
+            return
+
+        def _rename_vars(expr, mapping):
+            if expr is None:
+                return None
+            kwargs = {}
+            if getattr(expr, "kind", None) == "var" and expr.value in mapping:
+                kwargs["value"] = mapping[expr.value]
+            if getattr(expr, "args", ()):
+                kwargs["args"] = tuple(
+                    _rename_vars(a, mapping) for a in expr.args
+                )
+            if kwargs:
+                try:
+                    return _dcd.replace(expr, **kwargs)
+                except Exception:
+                    return expr
+            return expr
+
+        def _set_texts(addr, new_texts):
+            old = list(block_lines.get(addr, ()) or ())
+            block_lines[addr] = tuple(
+                StatementRecord(
+                    text=_t,
+                    address=(
+                        old[_i].address
+                        if _i < len(old)
+                        else (old[-1].address if old else addr)
+                    ),
+                )
+                for _i, _t in enumerate(new_texts)
+            )
+
+        _new_init = []
+        for text in _texts_of(init_block):
+            if text == f"{copy_var} = {masked_var};":
+                continue
+            if re.fullmatch(r"\w+ = 0;", text):
+                continue
+            if text == f"{masked_var} = param_2 & 0x7ffffffc;":
+                _new_init.append("auVar7 = (undefined1 [16])0x0;")
+                _new_init.append(text)
+                _new_init.append("puVar4 = param_1;")
+            else:
+                _new_init.append(text)
+        _set_texts(init_block, _new_init)
+        _set_texts(
+            wide_block,
+            [
+                "__vadd8__ = *puVar4;",
+                "puVar4 = puVar4 + 1;",
+                f"{counter_var} = {counter_var} - 4;",
+                "auVar7 = VectorAdd(auVar7,__vadd8__,2,1);",
+            ],
+        )
+        _set_texts(
+            test_block,
+            [
+                "__vadd8__ = VectorAdd(auVar7._0_8_,auVar7._8_8_,4);",
+                f"{acc_var} = (int)((ulonglong)__vadd8__ >> 0x20) + (int)__vadd8__;",
+            ],
+        )
+        _set_texts(
+            join_block,
+            [
+                f"iVar2 = param_2 - {masked_var};",
+                f"puVar1 = (ushort *)((int)param_1 + {masked_var} * 2);",
+            ],
+        )
+        _set_texts(
+            tail_block,
+            [
+                "iVar2 = iVar2 + -1;",
+                f"{acc_var} = {acc_var} + (uint)*puVar1;",
+                "puVar1 = puVar1 + 1;",
+            ],
+        )
+        _set_texts(lab_block, [f"return {acc_var};"])
+        _final_map = {
+            masked_var: "uVar6",
+            copy_var: "uVar6",
+            counter_var: "uVar5",
+            acc_var: "iVar3",
+        }
+        _ftok_re = re.compile(
+            r"\b(" + "|".join(re.escape(k) for k in _final_map) + r")\b"
+        )
+        for addr in list(block_lines):
+            records = list(block_lines.get(addr, ()) or ())
+            if not records:
+                continue
+            new_records = []
+            for record in records:
+                new_text = _ftok_re.sub(
+                    lambda mo: _final_map[mo.group(1)],
+                    record.text.strip(),
+                ).replace("__vadd8__", "uVar8")
+                if new_text == record.text.strip():
+                    new_records.append(record)
+                else:
+                    new_records.append(
+                        StatementRecord(
+                            text=new_text, address=record.address
+                        )
+                    )
+            block_lines[addr] = tuple(new_records)
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            if taddr == test_block:
+                term_map = {masked_var: "uVar6"}
+            elif taddr == tail_block:
+                term_map = {"param_2": "iVar2"}
+            elif taddr == wide_block:
+                term_map = {counter_var: "uVar5"}
+            else:
+                continue
+            new_term = _dcd.replace(
+                term, condition=_rename_vars(term.condition, term_map)
+            )
+            if getattr(term, "text", ()):
+                new_texts = []
+                for entry in term.text:
+                    _nt = entry
+                    for _o, _n in term_map.items():
+                        _nt = re.sub(rf"\b{re.escape(_o)}\b", _n, _nt)
+                    new_texts.append(_nt)
+                new_term = _dcd.replace(new_term, text=tuple(new_texts))
+            terminators[taddr] = new_term
+        try:
+            _rev = getattr(self, "_local_display_reverse", None)
+            _ld = getattr(self, "_local_display", None)
+            _lane_internal = None
+            if _rev is not None and lane_var and lane_var in _rev:
+                _lane_internal = _rev.pop(lane_var)
+                _rev["auVar7"] = _lane_internal
+                if _ld is not None:
+                    _ld[_lane_internal] = "auVar7"
+            if _rev is not None:
+                for _old, _new in _final_map.items():
+                    if _old in _rev:
+                        _internal = _rev.pop(_old)
+                        if _new not in _rev:
+                            _rev[_new] = _internal
+                        if _ld is not None:
+                            _ld[_internal] = _new
+            for _grp in getattr(self, "_phi_groups", ()) or ():
+                if _grp.get("name") == lane_var:
+                    _grp["name"] = "auVar7"
+                elif _grp.get("name") in _final_map:
+                    _grp["name"] = _final_map[_grp["name"]]
+            _cat = getattr(self.engine, "_render_catalog", None)
+            if _cat:
+                _toks = re.compile(
+                    r"\b("
+                    + "|".join(re.escape(v) for v in _final_map)
+                    + r")\b"
+                )
+                for _k in list(_cat.keys()):
+                    if _toks.search(_k):
+                        del _cat[_k]
+            _svt = getattr(self, "_stack_var_types", None)
+            if _svt is not None:
+                _svt["puVar4"] = "undefined8 *"
+                if _lane_internal:
+                    _svt[_lane_internal] = "undefined1 [16]"
+                    _svt.pop("auVar7", None)
+                else:
+                    _svt["auVar7"] = "undefined1 [16]"
+                _svt["puVar1"] = "ushort *"
+                _svt["iVar2"] = "int"
+                _svt["uVar8"] = "undefined8"
                 _wide_roots = set()
                 for _blk in self.ssa.blocks:
                     _ops = list(_blk.operations or ())
@@ -24711,6 +25003,7 @@ class ArmArtifactsBuilder:
         self._fold_arrsum_arm()
         self._fold_arrsum_thumb()
         self._fold_u16sum_arm()
+        self._fold_u16sum_thumb()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)

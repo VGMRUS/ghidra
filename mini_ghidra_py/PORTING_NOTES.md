@@ -4051,3 +4051,10 @@ O0 47/47; pytest 680/23/288.
   bucle ancho en el bloque: arrsum exige `param_1 + 0x10`, u16sum
   exige `param_1 + 1` (sin puerta, arrsum disparaba sobre u16sum).
   ARM32 67/68 (solo arrmax).
+
+- Inc.211 (Thumb u16sum exacto, 311/324): `_fold_u16sum_thumb()`
+  clon de `_fold_arrsum_thumb` con plantillas u16 (placeholder
+  `__vadd8__` para la carga/`VectorAdd` final, `auVar7` antes de la
+  mascara, cola `puVar1` ushort). Puerta mutua en thumb por el paso
+  del bucle ancho (`+0x10` arrsum / `+1` u16sum). Thumb 67/68 y
+  ARM32 67/68 (solo arrmax en ambos).
