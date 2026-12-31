@@ -3731,3 +3731,13 @@ Con esto el mandato "sube 4" queda cumplido (+4 sobre inc.177).
   en printc); `_group_entry_text` respellea `-1` en destino firmado.
 Censo: ARM32 55/68, Thumb 52/68, PE 36/47, LE 47/47, BE 40/47,
 O0 47/47; pytest 680/23/288.
+
+## Inc.181: implicar ADD/SUB de latch via COPY de retroceso (+1)
+
+- `_imply_latch_backedge_arith`: ADD/SUB cuyos usuarios son solo el
+  COPY de retroceso a un phi (mismo bloque) y un LOAD/STORE del
+  mismo bloque se marcan implicados (como LE, donde el ADD alimenta
+  el phi directo): `strchr2` Thumb exacto
+  (`param_1 = param_1 + 1;` sin temporal).
+Censo: ARM32 55/68, Thumb 53/68, PE 36/47, LE 47/47, BE 40/47,
+O0 47/47; pytest 680/23/288.

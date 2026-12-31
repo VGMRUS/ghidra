@@ -14912,6 +14912,71 @@ class ArmArtifactsBuilder:
                     if ok:
                         self._implied.discard(vid)
 
+    def _imply_latch_backedge_arith(self) -> None:
+        """ADD/SUB del latch implicado cuando su unico destino es el
+        entrante trasero de un phi (directo o via un COPY en el mismo
+        bloque) mas, como mucho, la direccion de un LOAD/STORE del
+        mismo bloque.
+
+        En LE `strchr2` el ADD alimenta el phi directamente y ya es
+        implicado; en Thumb/ARM32 un COPY intermedio lo sacaba de la
+        lista y el temporal se imprimia (`uVar1 = param_1 + 1;`
+        seguido de `param_1 = uVar1;`).  Implicado, el latch imprime
+        solo `param_1 = param_1 + 1;` y el LOAD lee el nombre del
+        grupo via `_backedge_var_expr`.
+        """
+        from .ssa import SSAPhi
+
+        dropped = getattr(self, "_dropped_statements", set()) or set()
+        phi_whole = self._phi_incoming_whole_vids()
+        for operation in self.ssa.operations:
+            if operation.opcode not in {"INT_ADD", "INT_SUB"}:
+                continue
+            out = operation.output_value
+            if out is None or out in self._implied:
+                continue
+            if getattr(operation, "index", None) in dropped:
+                continue
+            users = []
+            seen_users = set()
+            for vid in (out, *(operation.output_parts or ())):
+                for user in self._uses.get(vid, ()):
+                    key = id(user)
+                    if key in seen_users:
+                        continue
+                    seen_users.add(key)
+                    users.append(user)
+            if not users:
+                continue
+            feeds_phi = False
+            ok = True
+            for user in users:
+                if isinstance(user, SSAPhi):
+                    feeds_phi = True
+                    continue
+                uop = getattr(user, "opcode", None)
+                if uop == "COPY" and (
+                    user.output_value in phi_whole
+                    or any(p in phi_whole for p in (user.output_parts or ()))
+                ):
+                    if user.block_id != operation.block_id:
+                        ok = False
+                        break
+                    feeds_phi = True
+                    continue
+                if uop in {"LOAD", "STORE"} and (
+                    user.block_id == operation.block_id
+                ):
+                    continue
+                ok = False
+                break
+            if not ok or not feeds_phi:
+                continue
+            self._implied.add(out)
+            self._implied.update(operation.output_parts or ())
+            if phi_whole is not None:
+                phi_whole.add(out)
+
     def _loop_back_op(self, run):
         """Op que define el valor de retroceso de un phi de bucle."""
         for vid in run or ():
@@ -17162,6 +17227,7 @@ class ArmArtifactsBuilder:
         # `for (; param_1 != 0; param_1 = param_1 >> 1)`).
         loop_plan = self._loop_phi_plan()
         self._materialize_latch_cond_operands()
+        self._imply_latch_backedge_arith()
         # Roots de entrada phi definidos en otro grupo maquina que el
         # bloque pred: el original los imprime una vez, en su bloque
         # def, con el nombre del grupo (el ZEXT de strchr2 es uVar1 y
