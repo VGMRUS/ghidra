@@ -1289,6 +1289,7 @@ class ArmArtifactsBuilder:
         self._collect_lane_split()
         self._collect_u16_split()
         self._collect_vec128()
+        self._collect_thumb_wide_mult()
         self._rename_phi_groups()
         self._materialize_multiuse_subadd()
         self._materialize_multiuse_zext()
@@ -8721,6 +8722,36 @@ class ArmArtifactsBuilder:
 
                         _expr = _wrap_slt(_expr)
                     return _unary("neg", _expr, 64)
+        _wm_plans = getattr(self, "_wide_mult_plans", None) or {}
+        if operation.index in _wm_plans:
+            _wm_kind, _wm_x, _wm_yhi, _wm_ylo = _wm_plans[operation.index]
+
+            def _wm_var(_vid):
+                _e = self._value_ref(_vid)
+                while (
+                    _e is not None
+                    and _e.kind in ("trunc", "extract")
+                    and _e.args
+                ):
+                    _e = _e.args[0]
+                return _e
+
+            if _wm_kind == "mul":
+                return _binary(
+                    "mul",
+                    _wm_var(_wm_x),
+                    _concat(_wm_var(_wm_yhi), _wm_var(_wm_ylo), 32),
+                    64,
+                )
+            # Palabra alta del producto: `(uint)(prod >> 32)`; el pase
+            # de casts lo reescribe a `(int)((ulonglong)prod >> 0x20)`
+            # (verdad Ghidra 12.2 `__aeabi_ldivmod`).
+            return _Expr(
+                "cast",
+                "uint",
+                (_binary("lshr", _wm_var(_wm_x), _const(32, 64), 64),),
+                32,
+            )
         if opcode == "COPY" and inputs:
             return self._operand_expr(inputs[-1], bits)
         if opcode in {"LZCOUNT", "POPCOUNT"} and inputs:
@@ -11618,6 +11649,221 @@ class ArmArtifactsBuilder:
             _form,
             64,
         )
+
+    def _collect_thumb_wide_mult(self) -> None:
+        """Thumb wide UNSIGNED multiply (``umull``) como ``CONCAT44``.
+
+        La spec Sleigh Thumb de Ghidra 12.2 emite un unico INT_MULT de
+        64 bits sobre CONCATs (`prod = x * CONCAT44(yhi,ylo)`, palabra
+        alta `(int)((ulonglong)prod >> 0x20)`), pero la spec pypcode
+        descompone el producto en `zext(lo)*zext(lo)` mas productos
+        cruzados y sumas (la torre que Ghidra si imprime en ARM32).  Se
+        detecta la constelacion exacta y se sintetiza la forma Thumb:
+        el producto pasa a `x * CONCAT44(yhi,ylo)` (con x aliased al
+        temporal del producto, como en Ghidra), la suma final de la
+        palabra alta pasa a `(int)((ulonglong)prod >> 0x20)`, y las ops
+        cruzadas se caen.  Los params que alimentan el CONCAT quedan
+        `undefined4` en la firma.
+        """
+        self._wide_mult_plans = {}
+        self._wide_mult_decl_groups = []
+        if not any(
+            getattr(i, "thumb", False) for i in self.function.instructions
+        ):
+            return
+
+        def _val(vid):
+            try:
+                return self.ssa.value(vid)
+            except Exception:
+                return None
+
+        def _slice_source(vid):
+            v = _val(vid)
+            return getattr(v, "source", None) if v is not None else None
+
+        def _operand_roots(operand):
+            return {_slice_source(v) for v in (operand.values or ())}
+
+        def _unwrap_var(expr):
+            while expr is not None and expr.kind == "trunc" and expr.args:
+                expr = expr.args[0]
+            return expr if (expr is not None and expr.kind == "var") else None
+
+        ops = [op for blk in self.ssa.blocks for op in blk.operations]
+        _users: dict = {}
+        for op in ops:
+            for operand in op.inputs:
+                for root in _operand_roots(operand):
+                    if root is not None:
+                        _users.setdefault(root, set()).add(op.index)
+        _phi_roots = set()
+        for phi in getattr(self, "_phis", ()):
+            for _bid, vid in phi.incoming:
+                root = _slice_source(vid)
+                if root is not None:
+                    _phi_roots.add(root)
+
+        for op in ops:
+            if op.opcode != "INT_MULT" or len(op.inputs) != 2:
+                continue
+            if len(op.inputs[0].values or ()) != 8 or len(
+                op.inputs[1].values or ()
+            ) != 8:
+                continue
+            defs = []
+            ok = True
+            for operand in op.inputs:
+                root = _slice_source((operand.values or (None,))[0])
+                dop = self._defs.get(root) if root is not None else None
+                if (
+                    dop is None
+                    or dop.opcode != "INT_ZEXT"
+                    or len(dop.inputs[0].values or ()) != 4
+                ):
+                    ok = False
+                    break
+                defs.append(dop)
+            if not ok:
+                continue
+            x_lo = set(defs[0].inputs[0].values or ())
+            y_lo = set(defs[1].inputs[0].values or ())
+            if len(x_lo) != 4 or len(y_lo) != 4:
+                continue
+            subs = {}
+            for sop in ops:
+                if sop.opcode != "SUBPIECE" or not sop.inputs:
+                    continue
+                if _operand_roots(sop.inputs[0]) != {op.output_value}:
+                    continue
+                off = (
+                    sop.inputs[1].constant if len(sop.inputs) > 1 else None
+                )
+                if off in (0, 4):
+                    subs[off] = sop
+            if set(subs) != {0, 4}:
+                continue
+            sub_hi = subs[4]
+            m1 = m2 = a1 = top = None
+            for cand in ops:
+                if (
+                    cand.opcode == "INT_MULT"
+                    and cand is not op
+                    and len(cand.inputs) == 2
+                ):
+                    if set(cand.inputs[0].values or ()) == x_lo and len(
+                        cand.inputs[1].values or ()
+                    ) == 4:
+                        if m1 is not None:
+                            m1 = None
+                            break
+                        m1 = cand
+                    elif set(cand.inputs[1].values or ()) == y_lo and len(
+                        cand.inputs[0].values or ()
+                    ) == 4:
+                        if m2 is not None:
+                            m2 = None
+                            break
+                        m2 = cand
+                elif cand.opcode == "INT_ADD" and len(cand.inputs) == 2:
+                    roots = set()
+                    for operand in cand.inputs:
+                        roots |= _operand_roots(operand)
+                    if (
+                        m1 is not None
+                        and roots == {m1.output_value, sub_hi.output_value}
+                    ):
+                        a1 = cand
+                    elif (
+                        m2 is not None
+                        and a1 is not None
+                        and roots == {m2.output_value, a1.output_value}
+                    ):
+                        top = cand
+            if None in (m1, m2, a1, top):
+                continue
+            if not (
+                _users.get(m1.output_value, set()) <= {a1.index}
+                and _users.get(sub_hi.output_value, set()) <= {a1.index}
+                and _users.get(a1.output_value, set()) <= {top.index}
+                and _users.get(m2.output_value, set()) <= {top.index}
+            ):
+                continue
+            if _phi_roots & {
+                m1.output_value,
+                a1.output_value,
+                m2.output_value,
+                top.output_value,
+            }:
+                continue
+            ylo_first = (defs[1].inputs[0].values or (None,))[0]
+            yhi_first = (m1.inputs[1].values or (None,))[0]
+            ylo_ref = _unwrap_var(self._value_ref(ylo_first))
+            yhi_ref = _unwrap_var(self._value_ref(yhi_first))
+            if None in (ylo_ref, yhi_ref):
+                continue
+            ylo_name, yhi_name = ylo_ref.value, yhi_ref.value
+            if not (
+                ylo_name.startswith("param_")
+                and yhi_name.startswith("param_")
+                and ylo_name != yhi_name
+            ):
+                continue
+            x_lo_first = (defs[0].inputs[0].values or (None,))[0]
+            x_ref = _unwrap_var(self._value_ref(x_lo_first))
+            if x_ref is not None and x_ref.value.startswith("param_"):
+                continue
+            cg = self._call_group_of_byte.get(x_lo_first)
+            if cg is None:
+                continue
+            # El producto y el resultado de la llamada son el mismo
+            # HighVariable en Ghidra (`lVar2 = __aeabi_ldivmod();
+            # lVar2 = lVar2 * CONCAT44(...)`): el temporal del INT_MULT
+            # se aliasa al del grupo de la llamada (nombres internos
+            # `vN`, estables desde el renderer).
+            self._alias[self.renderer.name_of(op.output_value)] = (
+                self.renderer.name_of(x_lo_first)
+            )
+            self._wide_mult_decl_groups.append(cg)
+            self._wide_mult_plans[op.index] = (
+                "mul",
+                x_lo_first,
+                yhi_first,
+                ylo_first,
+            )
+            self._wide_mult_plans[top.index] = (
+                "top",
+                op.output_value,
+                yhi_first,
+                ylo_first,
+            )
+            for _op in (m1, a1, m2):
+                self._dropped_statements.add(_op.index)
+            import dataclasses as _dc
+
+            from .typesys import CType as _CType
+            from .typesys import TypeKind as _TypeKind
+
+            _params = list(self.signature.parameters)
+            _changed = False
+            for _i, _p in enumerate(_params):
+                if _p.name in (ylo_name, yhi_name) and _p.type_name != "undefined4":
+                    _params[_i] = _dc.replace(
+                        _p,
+                        type_name="undefined4",
+                        data_type=_CType(
+                            "undefined4", _TypeKind.UNKNOWN, 4, 1
+                        ),
+                    )
+                    _changed = True
+            if _changed:
+                self.signature = _dc.replace(
+                    self.signature, parameters=tuple(_params)
+                )
+                _rend = getattr(self, "renderer", None)
+                if _rend is not None and hasattr(_rend, "signature"):
+                    _rend.signature = self.signature
+            break
 
     def _collect_vec128(self) -> None:
         """Patron NEON de 128 bits como arrays (arrmax).
@@ -19655,6 +19901,14 @@ class ArmArtifactsBuilder:
                 return self._local_decl_type(
                     _binternal_dt, _bgrp_dt.get("size_bits") or width
                 )
+        _wm_groups_dt = getattr(self, "_wide_mult_decl_groups", None)
+        if _wm_groups_dt and any(
+            internal in (_g.get("internal_name"), _g.get("name"))
+            for _g in _wm_groups_dt
+        ):
+            # Producto Thumb umull fusionado con el grupo de llamada:
+            # declara `longlong` (verdad Ghidra 12.2 __aeabi_ldivmod).
+            return "longlong"
         _stack_decl = getattr(self, "_stack_var_types", {}).get(internal)
         if _stack_decl is not None:
             return _stack_decl

@@ -3888,3 +3888,17 @@ O0 47/47; pytest 680/23/288.
   puro alimentador de phi (el ZEXT de A se inlinea en el ADD);
   el snapshot de la rotacion directa precede a los writebacks
   anclados en ops SSA anteriores. Pytest 680/23/288 sin cambios.
+
+- Inc.191 (Thumb `__aeabi_ldivmod`/`__aeabi_uldivmod` exactos, +2 -> 288):
+  `_collect_thumb_wide_mult()` detecta la constelacion umull Thumb
+  (INT_MULT64 zext(lo)*zext(lo) + SUBPIECE 0/4 + cruzados lo*hi/hi*lo +
+  ADDs de la palabra alta) y sintetiza la forma Ghidra 12.2 Thumb:
+  `prod = x * CONCAT44(yhi,ylo)` (hook en `_operation_expr`), palabra
+  alta `(uint)(prod >> 32)` (el pase de casts lo reescribe a
+  `(int)((ulonglong)prod >> 0x20)`), ops cruzadas caidas, temporal del
+  producto aliased al grupo de la llamada (`v239->v192`, mismo
+  HighVariable), decl del grupo fusionado `longlong`
+  (`_wide_mult_decl_groups` en `_local_decl_type`) y params del CONCAT
+  a `undefined4` en la firma. Gate: `instruction.thumb` (image arch es
+  "arm" tambien en Thumb). Censo 288 (Thumb 58/68, sig 68/68).
+  Pytest 680/23/288 sin cambios.
