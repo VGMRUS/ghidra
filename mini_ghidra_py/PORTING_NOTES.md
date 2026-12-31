@@ -3935,3 +3935,11 @@ O0 47/47; pytest 680/23/288.
   offset de renumber forzado para B, torre `(byte)(src & 1)` ->
   `(byte)src` + `(uint)(bVar & 1)`. Pytest pendiente de verificar
   en el commit (680/23/288 en inc.192).
+
+- Inc.194 (Thumb `__ctzdi2` exacto, +1 -> 293):
+  `_collect_ctzdi2_thumb` des-implica el `AND &1` implicito de la
+  torre BOOL del `lsrs.w` (cadena LEFT31<-ZEXT<-COPY<-BOOL_OR<-
+  BOOL_AND<-NOTEQUAL<-AND&1) con decl `uint`; `_fold_ctz_thumb_body`
+  reescribe la torre `(0 && x) || (1 && ((A & 1) != 0))` a
+  `(uVarN != 0)`, retira el preassign muerto `cVarN = cVarM;` y
+  ordena el cuerpo (&1, >>1, +1, <<0x1e, torre). Pytest 680/23/288.

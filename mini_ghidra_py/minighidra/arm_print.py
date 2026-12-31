@@ -1292,6 +1292,7 @@ class ArmArtifactsBuilder:
         self._collect_thumb_wide_mult()
         self._collect_atomic_exclusive()
         self._collect_ctzdi2_arm()
+        self._collect_ctzdi2_thumb()
         self._rename_phi_groups()
         self._materialize_multiuse_subadd()
         self._materialize_multiuse_zext()
@@ -11756,6 +11757,116 @@ class ArmArtifactsBuilder:
                         self.renderer.name_of(op.output_value)
                     )
 
+    def _collect_ctzdi2_thumb(self) -> None:
+        """Patron ``__ctzdi2`` Thumb: torre BOOL del lsrs.w.
+
+        El ``AND &1`` implicito que alimenta la torre
+        ``(0 && x) || (1 && ((A & 1) != 0))`` bajo el ``<< 0x1f`` se
+        materializa como temporal ``uint`` (``uVarN = A & 1;`` en el
+        cuerpo, como en Ghidra); el fold de texto simplifica la torre.
+        """
+        if not any(
+            getattr(i, "thumb", False) for i in self.function.instructions
+        ):
+            return
+
+        def _slice_sources(operand):
+            out = set()
+            for vid in (operand.values or ()):
+                try:
+                    out.add(self.ssa.value(vid).source)
+                except Exception:
+                    pass
+            return out
+
+        def _one_op(operand):
+            if operand is None:
+                return None
+            srcs = _slice_sources(operand)
+            if len(srcs) == 1:
+                got = self._defs.get(next(iter(srcs)))
+                if got is not None:
+                    return got
+            # Valores byte: ``source`` es None; resolver por output_value
+            # o por (block_id, operation_sequence).
+            found_ops = {
+                id(op)
+                for vid in (operand.values or ())
+                for op in (def_by_output.get(vid),)
+                if op is not None
+            }
+            if len(found_ops) == 1:
+                return next(
+                    op
+                    for vid in (operand.values or ())
+                    for op in (def_by_output.get(vid),)
+                    if op is not None
+                )
+            for vid in (operand.values or ()):
+                try:
+                    val = self.ssa.value(vid)
+                except Exception:
+                    continue
+                blk = blocks_by_id.get(getattr(val, "block_id", None))
+                seq = getattr(val, "operation_sequence", None)
+                if blk is not None and seq is not None and 0 <= seq < len(blk.operations):
+                    cand = blk.operations[seq]
+                    if cand.output_value == vid:
+                        return cand
+            return None
+
+        ops = [op for blk in self.ssa.blocks for op in blk.operations]
+        blocks_by_id = {blk.identifier: blk for blk in self.ssa.blocks}
+        def_by_output = {
+            op.output_value: op for op in ops if op.output_value is not None
+        }
+        found = None
+        for op in ops:
+            if (
+                op.opcode != "INT_LEFT"
+                or len(op.inputs) != 2
+                or op.inputs[1].constant != 31
+            ):
+                continue
+            zext = _one_op(op.inputs[0])
+            if zext is None or zext.opcode != "INT_ZEXT":
+                continue
+            copy_op = _one_op(zext.inputs[0])
+            if copy_op is None or copy_op.opcode != "COPY":
+                continue
+            lor = _one_op(copy_op.inputs[0])
+            if lor is None or lor.opcode != "BOOL_OR":
+                continue
+            for inp in lor.inputs:
+                ba = _one_op(inp)
+                if ba is None or ba.opcode != "BOOL_AND":
+                    continue
+                for inp2 in ba.inputs:
+                    nq = _one_op(inp2)
+                    if nq is None or nq.opcode != "INT_NOTEQUAL":
+                        continue
+                    and_op = _one_op(nq.inputs[0]) if nq.inputs else None
+                    if (
+                        and_op is not None
+                        and and_op.opcode == "INT_AND"
+                        and len(and_op.inputs) == 2
+                        and and_op.inputs[1].constant == 1
+                        and and_op.output_value is not None
+                        and and_op.output_value in self._implied
+                    ):
+                        found = and_op
+                        break
+                if found is not None:
+                    break
+            if found is not None:
+                break
+        if found is None:
+            return
+        self._implied.discard(found.output_value)
+        uint_internals = set(getattr(self, "_uint_decl_internals", ()) or ())
+        uint_internals.add(self.renderer.name_of(found.output_value))
+        self._uint_decl_internals = uint_internals
+
     def _collect_thumb_wide_mult(self) -> None:
         """Thumb wide UNSIGNED multiply (``umull``) como ``CONCAT44``.
 
@@ -18210,6 +18321,104 @@ class ArmArtifactsBuilder:
         if root is not None:
             transform(root)
 
+    def _fold_ctz_thumb_body(self) -> None:
+        """Simplifica la torre BOOL del cuerpo ``__ctzdi2`` Thumb.
+
+        ``(uint)((uchar)(0 && x) || (uchar)(1 && (uchar)((A & 1) != 0)))
+        << 0x1f`` pasa a ``(uint)(uVarN != 0) << 0x1f`` con el temporal
+        materializado por ``_collect_ctzdi2_thumb``; se retiran las
+        copias planas muertas (el preassign ``cVarN = cVarM;``) y el
+        cuerpo se ordena como en Ghidra: ``& 1``, ``>> 1``, ``+ 1``,
+        ``<< 0x1e``, torre.
+        """
+        if not any(
+            getattr(i, "thumb", False) for i in self.function.instructions
+        ):
+            return
+        block_lines = getattr(self.engine, "_block_lines", None)
+        if not block_lines:
+            return
+        and1_re = re.compile(r"^(\w+) = (\w+) & 1;$")
+        tower_pat = re.compile(r"\(uint\)\(.*\)(?= << 0x1f)")
+        changed_any = False
+        for start in list(block_lines):
+            records = list(block_lines[start])
+            texts = [r.text.strip() for r in records]
+            tower_idx = [
+                i for i, t in enumerate(texts) if "<< 0x1f" in t and "&&" in t
+            ]
+            if not tower_idx:
+                continue
+            temp = None
+            for t in texts:
+                m = and1_re.match(t)
+                if m is not None:
+                    temp = m.group(1)
+                    break
+            if temp is None:
+                continue
+            ti = tower_idx[0]
+            new_tower, nsub = tower_pat.subn(f"(uint)({temp} != 0)", texts[ti])
+            if not nsub:
+                continue
+            texts[ti] = new_tower
+
+            def rank(t):
+                if "<< 0x1f" in t:
+                    return 4
+                if and1_re.match(t):
+                    return 0
+                if re.match(r"^(\w+) = \1 >> 1;$", t):
+                    return 1
+                if re.match(r"^(\w+) = \1 \+ 1;$", t):
+                    return 2
+                if "<< 0x1e" in t:
+                    return 3
+                return 5
+
+            order = sorted(range(len(texts)), key=lambda i: (rank(texts[i]), i))
+            new_records = []
+            for oi in order:
+                r = records[oi]
+                if texts[oi] == r.text.strip():
+                    new_records.append(r)
+                else:
+                    new_records.append(
+                        StatementRecord(text=texts[oi], address=r.address)
+                    )
+            block_lines[start] = tuple(new_records)
+            changed_any = True
+        if not changed_any:
+            return
+        # Retirar copias planas muertas: ``X = Y;`` con X e Y solo en esa linea.
+        all_texts = []
+        for recs in block_lines.values():
+            all_texts.extend(r.text for r in recs)
+        for t in (getattr(self.engine, "_terminators", {}) or {}).values():
+            all_texts.extend(getattr(t, "text", ()) or ())
+        copy_re = re.compile(r"^(\w+) = (\w+);$")
+
+        def only_here(name, own):
+            pat = re.compile(rf"\b{re.escape(name)}\b")
+            return sum(1 for tx in all_texts if pat.search(tx)) <= 1
+
+        for start in list(block_lines):
+            kept = []
+            dropped = False
+            for r in block_lines[start]:
+                m = copy_re.match(r.text.strip())
+                if (
+                    m is not None
+                    and m.group(1) != m.group(2)
+                    and only_here(m.group(1), r.text)
+                    and only_here(m.group(2), r.text)
+                ):
+                    dropped = True
+                    continue
+                kept.append(r)
+            if dropped:
+                block_lines[start] = tuple(kept)
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -20015,6 +20224,7 @@ class ArmArtifactsBuilder:
         self._fold_atomic_exclusive_loop()
         self._fold_guarded_while_comma()
         self._fold_guarded_while_init()
+        self._fold_ctz_thumb_body()
         self._split_return_gotos()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
