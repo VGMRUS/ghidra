@@ -3532,7 +3532,13 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   __clzsi2/__clzdi2 (condicion + sig uint: probe109, los inputs
   directos de param solo alimentan COPY/INT_LESSEQUAL/INT_SBORROW/
   INT_SUB de la torre; el compare unsigned del latch llega por
-  slices y _value_is_unsigned (arm_infer:3800) decide signed) y __ctzdi2
+  slices y _value_is_unsigned (arm_infer:3800) decide signed por
+  precedencia de signo (_has_signed_compare_evidence, arm_infer:
+  3961: un INT_SLESS/SLESSEQUAL sobre derivados via SUB/COPY en la
+  torre anula la evidencia uint del latch; en fib el SLESS es
+  directo sobre el parametro y vale int, en __clzsi2 solo sobre
+  derivados de la resta: discriminador candidato para la proxima
+  sesion, con absdiff ARM32 como control de regresion) y __ctzdi2
   (`(uint)(byte)(byte)(param_2 & 1) << 0x1f` + estructura
   if+do-while vs while).  (c) BE solo se mueve con NEON
   (arrmax/arrsum/dotp/fsum/u16sum/memcpy_fwd/memset_fwd).
