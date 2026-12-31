@@ -3526,7 +3526,13 @@ Resultado: **45/47 exactas** (`dotp`). Pendientes: `u16sum`
   definicion dentro del if: `uVar2` queda declarado y sin asignar.
   Arreglo esperado: inlinear en el if la expr del run cuando su op
   definidor vive en la rama, o emitir los statements definidores
-  de la rama dentro del if.  (b) torre de flags
+  de la rama dentro del if. El phi de loop de strchr2 Thumb (uVar2, blk9) tampoco coalesce
+  con param_1: _phi_group_param_coalesce (def 5829) retorna None
+  para phis de bucle (la cabecera alcanza un entrante) y el naming
+  de loop va por _loop_phi_plan (def 13879) mas el merge por
+  storage de _rename_phi_groups (def 6043), que lo rechaza porque
+  su entrante de entrada son las slices del diamante blk5 (covers
+  solapados); en ARM32 strchr2 si coalesce y es exacto.  (b) torre de flags
   NZCV sin colapsar a compare semantico: fib ARM32/Thumb
   (`cVar6 && (byte)(byte)(iVar3 != 1)` vs `1 < uVar2`),
   __clzsi2/__clzdi2 (condicion + sig uint: probe109, los inputs
