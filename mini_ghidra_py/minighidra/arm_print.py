@@ -2283,49 +2283,126 @@ class ArmArtifactsBuilder:
                     return operation
         return None
 
+    def _slot_store_index(self):
+        """Indice por offset de slot para `_reaching_slot_store`:
+        stores (indices/anchos/ops por offset), barreras de
+        control y stores sin trazar.  Antes cada carga escaneaba
+        hacia atras todas las ops precedentes (cuadratico en
+        funciones grandes).  Las listas quedan ordenadas por
+        indice de operacion para busqueda binaria."""
+        cached = getattr(self, "_slot_store_index_cache", None)
+        if cached is not None:
+            return cached
+        by_off: dict = {}
+        barriers: list[int] = []
+        untracked: list[int] = []
+        max_width = 0
+        for operation in self.ssa.operations:
+            opcode = operation.opcode
+            if opcode in ("CALL", "CALLIND", "CALLOTHER", "CBRANCH", "BRANCH", "RETURN"):
+                barriers.append(operation.index)
+            elif opcode == "STORE":
+                key = self._store_slot_key(operation)
+                if key is None:
+                    # Store a memoria no trazada: puede aliasar el slot.
+                    untracked.append(operation.index)
+                else:
+                    off, w = key
+                    ent = by_off.get(off)
+                    if ent is None:
+                        ent = by_off[off] = ([], [], [])
+                    ent[0].append(operation.index)
+                    ent[1].append(w)
+                    ent[2].append(operation)
+                    if w > max_width:
+                        max_width = w
+        for ent in by_off.values():
+            if any(ent[0][i] > ent[0][i + 1] for i in range(len(ent[0]) - 1)):
+                order = sorted(range(len(ent[0])), key=ent[0].__getitem__)
+                ent[0][:] = [ent[0][i] for i in order]
+                ent[1][:] = [ent[1][i] for i in order]
+                ent[2][:] = [ent[2][i] for i in order]
+        barriers.sort()
+        untracked.sort()
+        cached = (by_off, barriers, untracked, max_width)
+        self._slot_store_index_cache = cached
+        return cached
+
+    def _nearest_slot_event(self, load_index, off, width, index_data):
+        """Evento mas cercano estrictamente antes de `load_index`
+        en el escaneo hacia atras: barrera, store sin trazar,
+        store solapante o store al mismo offset.  Devuelve
+        (indice, tipo, payload); tipo None si no hay evento."""
+        by_off, barriers, untracked, max_width = index_data
+        best_idx = -1
+        best_kind = None
+        best_payload = None
+        i = bisect.bisect_left(barriers, load_index)
+        if i > 0:
+            best_idx = barriers[i - 1]
+            best_kind = "barrier"
+        i = bisect.bisect_left(untracked, load_index)
+        if i > 0 and untracked[i - 1] > best_idx:
+            best_idx = untracked[i - 1]
+            best_kind = "untracked"
+        ent = by_off.get(off)
+        if ent is not None:
+            i = bisect.bisect_left(ent[0], load_index)
+            if i > 0 and ent[0][i - 1] > best_idx:
+                best_idx = ent[0][i - 1]
+                best_kind = "store"
+                best_payload = (ent[1][i - 1], ent[2][i - 1])
+        for soff in range(off - max_width + 1, off + width):
+            if soff == off:
+                continue
+            ent = by_off.get(soff)
+            if ent is None:
+                continue
+            i = bisect.bisect_left(ent[0], load_index)
+            if i > 0:
+                idx = ent[0][i - 1]
+                if idx > best_idx and soff < off + width and off < soff + ent[1][i - 1]:
+                    best_idx = idx
+                    best_kind = "overlap"
+        return best_idx, best_kind, best_payload
+
     def _reaching_slot_store(self, load_operation):
         """STORE de slot cuyo valor alcanza la carga siguiendo el orden
         plano de ops hacia atras (sin llamadas, saltos ni stores
         solapantes de por medio), o None. Los micro-bloques IMARK del
         p-code parten store y load en bloques distintos, asi que el
-        alcance no es por bloque SSA sino por el flujo lineal."""
+        alcance no es por bloque SSA sino por el flujo lineal.
+        Resuelto con el indice por offset (`_slot_store_index`):
+        el evento mas cercano antes de la carga decide, y si es un
+        store estrecho lo decide el evento anterior a el."""
         key = self._load_slot_key(load_operation)
         if key is None:
             return None
         off, width = key
-        candidate = None
-        for operation in reversed(self.ssa.operations):
-            if operation.index >= load_operation.index:
-                continue
-            opcode = operation.opcode
-            if opcode in {"CALL", "CALLIND", "CALLOTHER", "CBRANCH", "BRANCH", "RETURN"}:
-                return self._cfg_reaching_slot_store(load_operation)
-            if opcode != "STORE":
-                continue
-            store_key = self._store_slot_key(operation)
-            if store_key is None:
-                # Store a memoria no trazada: puede aliasar el slot.
-                return self._cfg_reaching_slot_store(load_operation)
-            soff, swidth = store_key
-            if soff == off:
-                if candidate is not None:
-                    # Otro store al mismo offset antes del candidato
-                    # estrecho: no se puede plegar con seguridad.
-                    return None
-                if swidth >= width:
-                    # Mismo ancho o store mas ancho (la carga lee los
-                    # bytes bajos del valor guardado).
-                    return operation
-                # Store mas estrecho que la carga: solo pliega si es el
-                # unico store al offset (verdad Ghidra 12.2:
-                # `str w0,[sp,#8]; ldr x0,[sp,#8]; ret` -> `return
-                # param_1;` con retorno undefined4).
-                candidate = operation
-                continue
-            # Solape parcial con el slot buscado invalida el valor.
-            if soff < off + width and off < soff + swidth:
-                return self._cfg_reaching_slot_store(load_operation)
-        return candidate if candidate is not None else self._cfg_reaching_slot_store(load_operation)
+        index_data = self._slot_store_index()
+        _idx, kind, payload = self._nearest_slot_event(
+            load_operation.index, off, width, index_data
+        )
+        if kind != "store":
+            return self._cfg_reaching_slot_store(load_operation)
+        swidth, operation = payload
+        if swidth >= width:
+            # Mismo ancho o store mas ancho (la carga lee los
+            # bytes bajos del valor guardado).
+            return operation
+        # Store mas estrecho que la carga: solo pliega si es el
+        # unico store al offset antes de cualquier barrera (verdad
+        # Ghidra 12.2: `str w0,[sp,#8]; ldr x0,[sp,#8]; ret` ->
+        # `return param_1;` con retorno undefined4); otro store al
+        # mismo offset antes del candidato estrecho invalida.
+        _idx2, kind2, _payload2 = self._nearest_slot_event(
+            operation.index, off, width, index_data
+        )
+        if kind2 is None:
+            return operation
+        if kind2 == "store":
+            return None
+        return self._cfg_reaching_slot_store(load_operation)
 
     def _slot_expr_read_keys(self, value_ids):
         """Claves (offset, ancho) de slots de stack leidos por el arbol

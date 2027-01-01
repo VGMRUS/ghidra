@@ -4487,3 +4487,15 @@ O0 47/47; pytest 680/23/288.
   15s; fn@0x946b0 ~301s (su coste esta en el ~4% de
   llamadas dentro del conjunto, webs densas: abierto).
   Censo 324/324; pytest 692/18.
+- Inc.247 (2027-01-01): funciones grandes (6/6) —
+  `_reaching_slot_store` por indice: antes escaneaba
+  hacia atras la lista plana de ops por carga
+  (cuadratico; clase A documentada).  Ahora indice por
+  offset de slot (stores con anchos, barreras de
+  control, stores sin trazar) + eventos mas cercanos
+  por busqueda binaria, con la misma semantica de
+  eventos (barrera/sin-trazar/solapante caen a
+  `_cfg_reaching_slot_store`; store estrecho unico
+  pliega; segundo store al offset invalida).
+  Medido ICM (bit-identico): fn@0xc8cc0 24s -> 22s;
+  fn@0x7d140 16s -> 13s.  Censo 324/324; pytest 692/18.
