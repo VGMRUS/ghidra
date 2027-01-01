@@ -4222,3 +4222,22 @@ O0 47/47; pytest 680/23/288.
   BE 8.77->3.38s (-61%), O0 5.55->2.24s (-60%), O3 4.04->2.76s
   (-32%); ARM32/Thumb ~1.5-1.9s sin cambio relevante; censo
   324/324 y pytest 680/23/288 intactos.
+- Inc.228 (2027-01-01): registro de rendimiento (doc). Coste por
+  corpus completo (cold, `Analyzer.print_function`, 47/68 funcs;
+  carga+init ~0.3s despreciable frente al print):
+  antes (inc.225): BE 8.77s, O3 4.04s, O0 5.55s, ARM32 1.71s,
+  Thumb 1.58s. Despues (inc.226+227): BE 3.38s (-61%), O3
+  2.76s (-32%), O0 2.24s (-60%), ARM32 1.87s, Thumb 1.53s,
+  PE 1.87s (p50 11.7ms; sin medida pre por bug de filtro del
+  bench). p50 tipico 11-15ms/funcion; outlier restante:
+  `u16sum` BE ~1.06s / O3 ~0.81s (torres CONCAT en
+  `_apply_implied_size_cap`/`_value_ref`; memoizar ahi es
+  arriesgado: el builder muta estado durante el print).
+  Imports evaluados: `multiprocessing` (spawn, un Analyzer
+  por worker, imagen recargada por worker) medido: 1.29x con
+  2 nucleos en BE y salida byte-identica; escala con nucleos
+  en binarios reales, no adoptado como API por defecto.
+  PyPy: no disponible/no verificable (deps nativas capstone/
+  pypcode/lief). numba/Cython: mal encaje (grafos de objetos
+  SSA + strings). Hilos: inseguros (estado compartido del
+  Analyzer y lock global del contexto pypcode serializa).
