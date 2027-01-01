@@ -58,7 +58,7 @@ from .emit import (
 )
 from .merge import Merge, VariablePiece
 from .function_starts import FunctionStartCandidate
-from .image import BinaryImage, LoadError
+from .image import BinaryImage, LoadError, is_pypy_runtime, runtime_mode
 from .marshal import (
     AttributeId,
     Decoder,
@@ -341,6 +341,8 @@ __all__ = [
     "XmlEncoder",
     "build_clang_tree",
     "build_printable_function",
+    "is_pypy_runtime",
+    "runtime_mode",
     "arm_calling_convention",
     "calling_convention_by_name",
     "calling_convention_for",

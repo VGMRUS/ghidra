@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import sys
 import zipfile
 from bisect import bisect_right
 from dataclasses import replace
@@ -21,6 +22,16 @@ from .model import (
 
 class LoadError(ValueError):
     """Raised when a file cannot be loaded as a supported binary image."""
+
+
+def is_pypy_runtime() -> bool:
+    """True cuando se ejecuta bajo PyPy (modo estandar PyPy)."""
+    return sys.implementation.name == "pypy"
+
+
+def runtime_mode() -> str:
+    """'pypy' bajo PyPy; 'cpython' en el modo normal CPython."""
+    return "pypy" if is_pypy_runtime() else "cpython"
 
 
 class BinaryImage:
@@ -171,12 +182,15 @@ class BinaryImage:
 
         try:
             import lief
-        except (
-            ImportError
-        ) as exc:  # pragma: no cover - dependency declared by the package
-            raise LoadError(
-                "Falta LIEF. Instálalo con: python -m pip install lief"
-            ) from exc
+        except ImportError as exc:
+            if not is_pypy_runtime():
+                raise LoadError(
+                    "Falta LIEF. Instálalo con: python -m pip install lief"
+                ) from exc
+            # Modo estandar PyPy: LIEF no publica ruedas para PyPy,
+            # asi que se usa el shim ELF puro del paquete (solo ELF;
+            # PE/Mach-O devuelven None y caen en el LoadError de abajo).
+            from . import _lief_shim as lief
 
         try:
             parsed = lief.parse(raw if container_member is not None else str(path))

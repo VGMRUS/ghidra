@@ -4622,3 +4622,44 @@ O0 47/47; pytest 680/23/288.
   frio compensa.  Uso recomendado del modo PyPy:
   proceso de larga vida/lote, no invocacion unica.
   Sin cambios de codigo: censo y pytest intactos.
+- Inc.253 (2027-01-01): modo estandar PyPy por deteccion
+  de interprete, sin tocar el modo normal.  Se anaden
+  is_pypy_runtime()/runtime_mode() (exportados en
+  minighidra) y, en BinaryImage.load, un fallback solo
+  bajo PyPy cuando falta el paquete lief (LIEF no
+  publica ruedas PyPy): el shim ELF puro pasa de
+  evidencia/pypy a minighidra/_lief_shim.py (copia en
+  evidencia sincronizada) y pyproject marca la
+  dependencia lief como python_implementation !=
+  "PyPy".  Bajo CPython el camino es identico a antes
+  (LIEF real; LoadError si falta).  El shim se endurecio
+  hasta paridad verificada con LIEF real, fijando cada
+  regla con parches binarios: exports = symtab+dynsym
+  definidos GLOBAL/WEAK tipo FUNC/OBJECT/GNU_IFUNC sin
+  deduplicar entre tablas (veto a los simbolos de
+  definicion de version ABS OBJECT valor 0 en dynsym);
+  imports = dynsym indefinidos sin valor GLOBAL/WEAK
+  tipo FUNC/GNU_IFUNC (los alias "@VERSION" que LIEF
+  anade en PIEs recien compilados no se sintetizan);
+  pltgot_relocations desde .rel.plt/.rela.plt en orden
+  (plt_stubs/import_slots identicos); marcador de
+  endian identity_data (bug BE: corpus_be salia
+  aarch64 en vez de aarch64_be); imagebase = minimo
+  vaddr PT_LOAD (indices phdr 32/64 corregidos) y
+  contenido de seccion = slice del fichero si cabe en
+  el EOF, vacio si se sale (regla NOBITS de LIEF).
+  Verificacion: dump completo de imagen identico entre
+  LIEF real (CPython) y shim (PyPy) en ICM, corpus_be,
+  corpus_o3, /bin/true y /bin/ls; exports/imports
+  MATCH en ICM, los 5 corpus ELF, libc.so.6, ls y
+  python3.11.  Censo: CPython 324/324 EXACT y PyPy
+  277/277 EXACT en los corpus ELF (PE fuera del shim,
+  solo ELF; el test de PE salta bajo PyPy).  Pytest:
+  CPython 700/18/288 (8 tests nuevos en
+  test_runtime_pypy.py); PyPy 699/18/1 skipped/286
+  subtests (mismos 18 fallos x86 conocidos).  ICM bajo
+  PyPy sin lief en el venv: carga identica y
+  fn@0x7d140 sha 795debda9dce0e5e.  Uso: venv PyPy con
+  capstone y pypcode (sin lief); el proceso caliente o
+  por lotes captura las ganancias del JIT (inc.252) y
+  el one-shot frio queda a la par del modo normal.

@@ -1,10 +1,16 @@
-"""Shim minimo de LIEF para el prototipo PyPy (SOLO venv de prototipo).
+"""Shim ELF puro de LIEF: fallback del modo estandar PyPy.
 
-parse() para ELF (32/64, LE/BE) con la superficie que
+Solo se activa bajo PyPy cuando el paquete `lief` no esta
+disponible (LIEF no publica ruedas para PyPy); bajo CPython
+`mini_ghidra.image` usa LIEF real y este modulo no interviene.
+
+`parse()` cubre ELF (32/64, LE/BE) con la superficie que
 mini_ghidra.image usa, incluidos imagebase (min PT_LOAD),
 __dt_init/__dt_fini/__dt_init_array/__dt_fini_array sintetizados,
 imported/exported de dynsym y libraries desde DT_NEEDED.
-Sin soporte PE/Mach-O.
+Su carga de ICM es byte-identica a la de LIEF real (verificado
+en evidencia/pypy, inc.251). Sin soporte PE/Mach-O: para esos
+formatos devuelve None y la carga falla como sin LIEF.
 """
 import struct
 from types import SimpleNamespace as _NS
@@ -63,7 +69,12 @@ def parse(source):
     for vals in raw_secs:
         (sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
          sh_link, _info, _align, _entsize) = vals
-        content = b"" if sh_type == 8 else data[sh_offset:sh_offset + sh_size]
+        # Como LIEF: slice del fichero en offset/size (tambien para
+        # NOBITS); si la seccion se sale del EOF, contenido vacio.
+        if sh_offset + sh_size <= len(data):
+            content = data[sh_offset:sh_offset + sh_size]
+        else:
+            content = b""
         sections.append(_NS(
             name=_cstr(shstr, sh_name), content=content,
             virtual_address=sh_addr, virtual_size=sh_size, size=sh_size,
@@ -90,7 +101,8 @@ def parse(source):
     for i in range(e_phnum):
         pv = struct.unpack_from(phfmt, data, e_phoff + i * (e_phentsize or phsize))
         p_type = pv[0]
-        p_vaddr = pv[2] if is64 else pv[3]
+        # Elf64_Phdr: type,flags,offset,vaddr,...; Elf32_Phdr: type,offset,vaddr,...
+        p_vaddr = pv[3] if is64 else pv[2]
         if p_type == 1:
             loads.append(p_vaddr)
     if loads:
@@ -129,6 +141,7 @@ def parse(source):
     # dynsym -> symbols/imported/exported (como lief: symbols incluye
     # definidos e indefinidos; functions sintetiza __dt_*)
     symbols = []
+    dynsym_names = []
     for sec in sections:
         if sec.type not in (2, 11):
             continue
@@ -144,17 +157,46 @@ def parse(source):
             else:
                 n_name, n_value, n_size, n_info, _o, n_shndx = struct.unpack_from(
                     en + "IIIBBH", data, sec.offset + j * entsize)
+            if sec.type == 11:
+                dynsym_names.append(_cstr(strtab2, n_name) if n_name else "")
             if not n_name:
                 continue
             entry = _NS(name=_cstr(strtab2, n_name), value=n_value,
                         address=n_value, size=n_size,
                         type=_SYMT.get(n_info & 0xF, "NONE"))
             symbols.append(entry)
-            if sec.type == 11:  # DYNSYM
-                if n_shndx == 0 and n_value == 0 and (n_info >> 4) != 2:
+            bind = n_info >> 4
+            stype = n_info & 0xF
+            if sec.type == 11:  # DYNSYM: imports de LIEF
+                # Indefinido, sin valor, GLOBAL/WEAK y tipo
+                # FUNC/GNU_IFUNC (los OBJECT de datos y los WEAK
+                # NOTYPE tipo __gmon_start__ quedan fuera, como en
+                # LIEF).  Los alias "@VERSION" que LIEF anade en
+                # algunos PIE no se sintetizan.
+                if (
+                    n_shndx == 0
+                    and n_value == 0
+                    and bind in (1, 2)
+                    and stype in (2, 10)
+                ):
                     imported_functions.append(entry)
-                elif (n_info >> 4) == 1 and (n_info & 0xF) == 1:
-                    exported_symbols.append(entry)
+            # Exports como LIEF: combina symtab y dynsym (sin
+            # deduplicar entre tablas), definido, GLOBAL/WEAK y
+            # tipo FUNC/OBJECT/GNU_IFUNC.  Se excluyen los simbolos
+            # de definicion de version en dynsym (ABS OBJECT con
+            # valor 0, p.ej. GLIBC_2.31), que LIEF no exporta.
+            if (
+                n_shndx != 0
+                and bind in (1, 2)
+                and stype in (1, 2, 10)
+                and not (
+                    sec.type == 11
+                    and n_shndx == 0xFFF1
+                    and n_value == 0
+                    and stype == 1
+                )
+            ):
+                exported_symbols.append(entry)
 
     dt_functions = []
     for sec_name, dt_name in ((".init", "__dt_init"), (".fini", "__dt_fini")):
@@ -178,12 +220,34 @@ def parse(source):
         if t:
             dt_functions.append(_NS(name="__dt_fini_array", address=t, value=t, size=0))
 
+    # pltgot_relocations: entradas de .rel.plt/.rela.plt en orden,
+    # con el nombre del simbolo dynsym referenciado (como LIEF).
+    pltgot_relocations = []
+    for sec in sections:
+        if sec.name == ".rela.plt":
+            entsize, fmt = (24, en + "QQq") if is64 else (12, en + "IIi")
+        elif sec.name == ".rel.plt":
+            entsize, fmt = (16, en + "QQ") if is64 else (8, en + "II")
+        else:
+            continue
+        for off in range(sec.offset, sec.offset + sec.size, entsize):
+            vals = struct.unpack_from(fmt, data, off)
+            r_offset, r_info = vals[0], vals[1]
+            sym_idx = r_info >> 32 if is64 else r_info >> 8
+            sym_name = dynsym_names[sym_idx] if sym_idx < len(dynsym_names) else ""
+            pltgot_relocations.append(
+                _NS(address=r_offset, symbol=_NS(name=sym_name))
+            )
+
     header = _NS(
         machine_type=_MACHINE.get(e_machine, ""),
         processor_flag=e_flags, file_type=e_type,
+        # image._is_big_endian busca el marcador en identity_data
+        identity_data="BIG_ENDIAN" if ei_data == 2 else "LITTLE_ENDIAN",
         identity=_NS(osabi=_NS()),
     )
     return _NS(format="ELF", header=header, entrypoint=e_entry,
                imagebase=imagebase, sections=sections, symbols=symbols,
                functions=dt_functions, imported_functions=imported_functions,
-               exported_symbols=exported_symbols, libraries=libraries)
+               exported_symbols=exported_symbols, libraries=libraries,
+               pltgot_relocations=pltgot_relocations)

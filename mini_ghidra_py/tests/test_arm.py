@@ -22,6 +22,7 @@ from minighidra import (
     ProjectState,
     SleighTranslator,
     calling_convention_for,
+    is_pypy_runtime,
 )
 from minighidra.cli import Console, build_parser, main
 from minighidra.model import Instruction, Section, Symbol
@@ -5850,6 +5851,10 @@ class ArmSupportTests(unittest.TestCase):
                 self.assertTrue(analyzer.functions[0x1000].instructions[-1].is_return)
 
     def test_lief_loads_armnt_pe_as_thumb_and_arm64_pe(self) -> None:
+        if is_pypy_runtime():
+            self.skipTest(
+                "PE requiere LIEF real (sin rueda para PyPy; el shim es solo ELF)"
+            )
         samples = (
             (32, 0x01C4, bytes.fromhex("00bf7047"), "arm_thumb", 0x401000),
             (64, 0xAA64, bytes.fromhex("200080d2c0035fd6"), "aarch64", 0x140001000),
