@@ -4294,3 +4294,18 @@ O0 47/47; pytest 680/23/288.
   _DAT_, __uint128_t, in_rbp), fusion de LOCK atomicos e
   invalidacion de memory-forwarding en heritage. La ruta ARM
   (censo 324/324) no se toca.
+- Inc.232b (2027-01-01): crash ICM en funciones FPC con
+  try/except — `_call_group_declared_width` asumia que todo
+  usuario en `_uses` es una operacion SSA con `.inputs`, pero
+  `_uses` tambien contiene phis (construidos en el mismo bucle):
+  cuando el resultado de una llamada (p.ej. el save-context
+  0x23140) entra directo en el phi de union sin operacion
+  intermedia, moria con "'SSAPhi' object has no attribute
+  'inputs'". Verificado sobre el binario ICM real en 0x943c0 y
+  0x2bba0 (antes: crash; despues: PRINT OK) y con un sintetico
+  minimo (call -> phi de cabecera de bucle) que reproduce el
+  traceback exacto antes del arreglo. El phi consume el valor
+  al ancho de su salida. Los demas sitios `.inputs` ya estaban
+  protegidos por opcode o iteran solo operaciones. Regresion:
+  test_call_result_feeding_loop_phi_prints. Censo 324/324;
+  pytest 686 passed / 18 failed (mismos 18 de x86).

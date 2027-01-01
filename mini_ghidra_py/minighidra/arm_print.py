@@ -6411,6 +6411,8 @@ class ArmArtifactsBuilder:
         se consumen los 4 bytes bajos -> `int iVar1`; LE: el ADD y el
         retorno consumen 8 -> `long lVar1`). Sin usos, el tamano del
         grupo."""
+        from .ssa import SSAPhi
+
         cached = group.get("decl_width")
         if cached is not None:
             return cached
@@ -6425,6 +6427,24 @@ class ArmArtifactsBuilder:
                 continue
             seen.add(vid)
             for user in self._uses.get(vid, ()) or ():
+                if isinstance(user, SSAPhi):
+                    # Un phi que consume el valor lo consume al ancho
+                    # de su salida (sin esto: AttributeError en
+                    # funciones con try/except de FPC, donde el
+                    # resultado del save-context se fusiona via phi
+                    # entre el camino normal y el de excepcion).
+                    _phi_val = (
+                        self.ssa.value(user.output_value)
+                        if user.output_value is not None
+                        else None
+                    )
+                    _phi_bits = (
+                        (_phi_val.size_bits if _phi_val is not None else 0) or 0
+                    )
+                    if _phi_bits:
+                        widths.append(_phi_bits)
+                        consumed.add(vid)
+                    continue
                 for operand in user.inputs or ():
                     if vid in (operand.values or ()) and operand.size_bits:
                         widths.append(operand.size_bits)

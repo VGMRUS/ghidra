@@ -41,6 +41,32 @@ class ArmPrintC(unittest.TestCase):
         # must not leak a self-goto into the output.
         self.assertNotIn("goto code_r0x00001000", printed)
 
+    def test_call_result_feeding_loop_phi_prints(self) -> None:
+        # Regresion ICM (inc.233): el resultado de una llamada que
+        # entra directo en el phi de cabecera de bucle (sin operacion
+        # intermedia en la arista de entrada) crasheaba
+        # _call_group_declared_width con
+        # "'SSAPhi' object has no attribute 'inputs'": _uses mezcla
+        # operaciones SSA y phis, y el pase asumia solo operaciones.
+        words = [
+            0xE92D4800,  # push {fp, lr}
+            0xE1A0B00D,  # mov fp, sp
+            0xEB000006,  # bl helper @0x1028 -> r0 = call result
+            0xE3500003,  # loop: cmp r0, #3
+            0x0A000002,  # bge exit
+            0xE2800001,  # add r0, r0, #1
+            0xEAFFFFFB,  # b loop
+            0xE1A00000,  # nop
+            0xE1A01000,  # exit: mov r1, r0
+            0xE8BD8800,  # pop {fp, pc}
+            0xE12FFF1E,  # helper: bx lr
+        ]
+        code = b"".join(w.to_bytes(4, "little") for w in words)
+        analyzer = self.analyze(code, "arm")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn("for (", printed)
+        self.assertIn("return", printed)
+
     def test_conditional_branch_prints_condition(self) -> None:
         # cmp x0, #0; b.eq L1; mov x0, #1; ret; L1: mov x0, #2; ret
         # (el offset real de b.eq cae sobre el primer ret: el `mov x0, #2`
