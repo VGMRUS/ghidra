@@ -132,6 +132,9 @@ class Instruction:
     _is_conditional_jump: bool = field(
         init=False, default=False, compare=False, repr=False
     )
+    _conditional: bool = field(
+        init=False, default=False, compare=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         # Clasificación calculada una vez: el mnemónico normalizado y las
@@ -174,6 +177,12 @@ class Instruction:
     @property
     def is_conditional_jump(self) -> bool:
         return self._is_conditional_jump
+
+    @property
+    def is_conditional(self) -> bool:
+        # Predicado (codigo de condicion ARM != AL, bloque IT incluido):
+        # un `bx lr` asi no termina el cuerpo recuperado.
+        return self._conditional
 
 
 @dataclass(frozen=True, slots=True)

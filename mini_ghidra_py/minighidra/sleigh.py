@@ -122,6 +122,21 @@ class SleighTranslator:
                 self.language_id,
                 lambda: pypcode.Context(pypcode.ArchLanguage.from_id(self.language_id)),
             )
+            self._be_offset_map: dict[tuple[int, int], int] = {}
+            if big_endian:
+                # En SLEIGH BE los offsets de registro cuentan desde el
+                # byte más significativo (w0 en x0+4, s0 al final de su
+                # slot de 32B): verificado contra pypcode AARCH64:BE.
+                # El heritage del mini numera desde el LSB (como en LE),
+                # así que se traducen los offsets por nombre de registro.
+                # Los mapas son funcion pura de los dicts de registros
+                # (ya cacheados por _cached_context): se calculan una
+                # sola vez por (arquitectura, bits); el calculo de
+                # grupos era O(n^2) por instanciacion.
+                _le_id = self._BUILTIN_LANGUAGES[(architecture, bits, False)]
+                self._be_offset_map, self._be_groups = _cached_be_maps(
+                    (architecture, bits), _le_id, _registers
+                )
         else:
             try:
                 self.language_id, slafile, processorspec = self._LANGUAGES[
@@ -153,6 +168,10 @@ class SleighTranslator:
                     pypcode.ArchLanguage(str(specs_dir), language_definition)
                 ),
             )
+        if not hasattr(self, "_be_offset_map"):
+            self._be_offset_map = {}
+        if not hasattr(self, "_be_groups"):
+            self._be_groups = []
         # Mapa convertido cacheado por lenguaje (SleighVarnode es inmutable);
         # cada instancia recibe su propia copia superficial del diccionario.
         with _CONTEXT_LOCK:
@@ -161,7 +180,10 @@ class SleighTranslator:
                 converted = {
                     name.lower(): SleighVarnode(
                         "register",
-                        int(varnode.offset),
+                        self._be_offset_map.get(
+                            (int(varnode.offset), int(varnode.size)),
+                            int(varnode.offset),
+                        ),
                         int(varnode.size),
                         name,
                     )
@@ -172,6 +194,30 @@ class SleighTranslator:
         # pypcode contexts carry translation state; serialize use in case an
         # Analyzer is shared by concurrent Python callers.
         self._lock = _CONTEXT_LOCK
+
+    def _mirror_be_offset(self, offset: int, size: int) -> int:
+        """Refleja un offset BE dentro de su grupo de registro maximal."""
+        for base, group_size in self._be_groups:
+            if base <= offset and offset + size <= base + group_size:
+                return base + (group_size - (offset - base) - size)
+        return offset
+
+    def _convert_varnode(self, varnode: pypcode.Varnode) -> SleighVarnode:
+        """Copy a native pypcode varnode, normalizing BE register offsets
+        to the LE numbering the heritage uses (see ``_be_offset_map``)."""
+        offset = int(varnode.offset)
+        if str(varnode.space.name) == "register" and (
+            self._be_offset_map or self._be_groups
+        ):
+            offset = self._be_offset_map.get(
+                (offset, int(varnode.size)), self._mirror_be_offset(offset, int(varnode.size))
+            )
+        return SleighVarnode(
+            space=str(varnode.space.name),
+            offset=offset,
+            size=int(varnode.size),
+            display=str(varnode),
+        )
 
     def translate_instruction(
         self,
@@ -221,10 +267,10 @@ class SleighTranslator:
                         sequence=index,
                         opcode=operation.opcode.name,
                         inputs=tuple(
-                            _convert_varnode(varnode) for varnode in operation.inputs
+                            self._convert_varnode(varnode) for varnode in operation.inputs
                         ),
                         output=(
-                            _convert_varnode(operation.output)
+                            self._convert_varnode(operation.output)
                             if operation.output is not None
                             else None
                         ),
@@ -305,11 +351,53 @@ def _cached_context(key: str, factory):
         return entry
 
 
-def _convert_varnode(varnode: pypcode.Varnode) -> SleighVarnode:
-    """Copy a native pypcode varnode without calling unsafe space-specific APIs."""
-    return SleighVarnode(
-        space=str(varnode.space.name),
-        offset=int(varnode.offset),
-        size=int(varnode.size),
-        display=str(varnode),
-    )
+_BE_MAP_CACHE: dict[tuple[str, int], tuple[dict, list]] = {}
+
+
+def _cached_be_maps(key, le_language_id, registers):
+    """Mapas BE->LE de offsets/grupos de registro, calculados una vez.
+
+    Funcion pura de los registros BE/LE (cacheados por ``_cached_context``);
+    cada instancia recibe copias superficiales.  El calculo de grupos
+    (registros maximales LE) era O(n^2) con ``any()`` anidado por cada
+    ``SleighTranslator`` creado (varias veces por funcion en BE).
+    """
+    with _CONTEXT_LOCK:
+        hit = _BE_MAP_CACHE.get(key)
+        if hit is not None:
+            return dict(hit[0]), list(hit[1])
+        _, le_registers = _cached_context(
+            le_language_id,
+            lambda: pypcode.Context(
+                pypcode.ArchLanguage.from_id(le_language_id)
+            ),
+        )
+        le_by_name = {
+            name.lower(): int(v.offset) for name, v in le_registers.items()
+        }
+        offset_map: dict[tuple[int, int], int] = {}
+        for name, var in registers.items():
+            le_off = le_by_name.get(name.lower())
+            if le_off is not None:
+                offset_map[(int(var.offset), int(var.size))] = le_off
+        # Grupos (registros maximales LE) para espejar también las
+        # piezas sin nombre (p. ej. los COPY de cerado de lanes
+        # vectoriales en offsets BE sin registro asociado): sin esto
+        # esas piezas quedan sin normalizar y solapan las lanes
+        # s0/s1 ya reflejadas (verificado en faddf BE).
+        spans = sorted(
+            {(int(v.offset), int(v.size)) for v in le_registers.values()}
+        )
+        groups = [
+            (o, sz)
+            for (o, sz) in spans
+            if not any(
+                o2 <= o and o + sz <= o2 + sz2 and (o2, sz2) != (o, sz)
+                for (o2, sz2) in spans
+            )
+        ]
+        _BE_MAP_CACHE[key] = (offset_map, groups)
+        return dict(offset_map), list(groups)
+
+
+

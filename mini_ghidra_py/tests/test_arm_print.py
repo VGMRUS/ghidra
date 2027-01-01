@@ -63,6 +63,35 @@ class ArmPrintC(unittest.TestCase):
         self.assertNotIn("if (", printed)
         self.assertNotIn("<< 0x38", printed)
 
+    def test_sdiv_guard_phi_structures_to_if(self) -> None:
+        # sdiv w0, w0, w1; ret -- la semantica SLEIGH del sdiv trae su
+        # propio guard (divisor cero -> 0) como CBRANCH interno con phi
+        # en el join.  Ghidra lo estructura como default + if:
+        # `uVar1 = 0; if (param_2 != 0) { uVar1 = param_1 / param_2; }`
+        # (local estilo Ghidra: el phi de w0 se declara `uint uVar1`).
+        analyzer = self.analyze(bytes.fromhex("0008c11ac0035fd6"), "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn("uVar1 = 0;", printed)
+        self.assertIn("if (param_2 != 0)", printed)
+        self.assertIn("param_1 / param_2", printed)
+        self.assertNotIn("phi(", printed)
+
+    def test_bswap32_intermediate_materializes(self) -> None:
+        # rev w0, w0; ret -- la semantica SLEIGH de REV expande a
+        # AND/SHIFT/OR; el OR intermedio alimenta dos shifts (doble
+        # uso).  ActionMarkExplicit::processMultiplier (coreaction.cc:
+        # 3286; max_term_duplication=2) lo fuerza explicito por
+        # terminos duplicados si se inlina, y Ghidra imprime el
+        # temporal materializado en vez de repetir la expresion en
+        # el return (verdad viva: `uVar1 >> 0x10 | uVar1 << 0x10`).
+        analyzer = self.analyze(bytes.fromhex("0008c05ac0035fd6"), "aarch64")
+        printed = analyzer.print_function(analyzer.functions[0x1000])
+        self.assertIn(
+            "uVar1 = (param_1 & 0xff00ff00) >> 8 | (param_1 & 0xff00ff) << 8;",
+            printed,
+        )
+        self.assertIn("return uVar1 >> 0x10 | uVar1 << 0x10;", printed)
+
     def test_stack_frame_stores_reference_parameters(self) -> None:
         # sub sp, sp, #16; str x0, [sp]; ldr x1, [sp]; add sp, sp, #16; ret
         code = bytes.fromhex("ff4300d1e00300f9e10340f9ff430091c0035fd6")
@@ -78,7 +107,11 @@ class ArmPrintC(unittest.TestCase):
         # redundante al stack frame se elimina (delta de sobre-siembra
         # documentado en DIFFERENTIAL.md, backlog); el assert conserva la
         # forma del cast fiel.
-        self.assertIn("*(undefined8 *)(entry_sp - 0x10) = param_1;", printed)
+        # El store->load se pliega y la carga es muerta: Ghidra 12.2
+        # imprime exactamente `void entry(void) { return; }` (sin
+        # parametro ni slot), y el motor ahora tambien.
+        self.assertIn("void entry(void)", printed)
+        self.assertNotIn("local_10", printed)
         self.assertIn("return", printed)
 
     def test_arm32_prints_through_same_engine(self) -> None:
@@ -110,12 +143,23 @@ class ArmPrintC(unittest.TestCase):
         code = bytes.fromhex("00008052810000340004001121040051c1ffff35c0035fd6")
         analyzer = self.analyze(code, "aarch64")
         printed = analyzer.print_function(analyzer.functions[0x1000])
-        self.assertIn("v0 = phi(0,v0 + 1);", printed)
+        # Los phis de cabecera de bucle se pliegan en variables (estilo
+        # Ghidra): init antes del bucle y asignacion de retroceso al
+        # final del cuerpo, sin statements `phi(...)` para el contador;
+        # el parametro contador se coalesce consigo mismo.  La guarda y
+        # el latch duplicados se fusionan (ConditionalJoin) y el bucle
+        # imprime como `for` con el acumulador `int iVar1` de 32 bits
+        # (verdad Ghidra 12.2 sobre a64_loop).
+        self.assertIn("int iVar1;", printed)
+        self.assertIn("iVar1 = 0;", printed)
+        self.assertIn("for (; param_2 != 0; param_2 = param_2 + -1)", printed)
+        self.assertIn("iVar1 = iVar1 + 1;", printed)
+        self.assertNotIn("iVar1 = phi(", printed)
+        self.assertNotIn("phi(param_2,uVar", printed)
         # Ghidra imprime las restas con constante como suma con negativo con
         # signo (`param_2 = param_2 + -1`, verdad Ghidra 12.2 sobre a64_loop:
         # pushConstant tipa como INT la constante de INT_ADD) y sin el cast
         # (uint32_t) sobre el parametro, que ya es `int` con signo.
-        self.assertIn("v4 = phi(param_2,v4 + -1);", printed)
         self.assertNotIn("<< 0x18", printed)
         self.assertNotIn("uint8_t v8", printed)
 
@@ -239,6 +283,209 @@ class GhidraTruthFlagFoldPrintTests(unittest.TestCase):
         # 0; }` -- exacto byte a byte, sin ningun cast.
         self.assertIn("return param_1 < 0;", printed)
         self.assertNotIn("(uint64_t)(uint8_t)", printed)
+
+    def test_pair_load_typed_pointer_and_subscript(self) -> None:
+        # ldr x8,[x0]; ldr x9,[x0,#8]; add x0,x8,x9; ret — verdad
+        # Ghidra 12.2: `long fn(long *param_1) { return *param_1 +
+        # param_1[1]; }` (pointee resuelto a `long` por el uso
+        # aritmetico; subindice solo con puntero tipado).
+        printed = self.analyze("020c40a94000038bc0035fd6")
+        self.assertIn("long *param_1", printed)
+        self.assertIn("return *param_1 + param_1[1];", printed)
+
+    def test_entry_stack_byte_load_is_in_stack_local(self) -> None:
+        # ldrb w0,[sp]; ret — verdad Ghidra 12.2: `undefined1 fn(void)
+        # { undefined1 in_stack_00000000; return
+        # in_stack_00000000; }` (slot local AAPCS64, sin parametros).
+        printed = self.analyze("e0034039c0035fd6")
+        self.assertIn("undefined1 in_stack_00000000;", printed)
+        self.assertIn("return in_stack_00000000;", printed)
+        self.assertNotIn("param_1", printed)
+
+    def test_byte_load_compare_char_pointer_and_char_literal(self) -> None:
+        # ldrb w0,[x0]; cmp w0,#0; cset w0,eq; ret — verdad Ghidra
+        # 12.2: `bool fn(char *param_1) { return *param_1 == '\0'; }`
+        # (pointee `char` por la comparacion; extension implicita sin
+        # cast; literal de caracter para la constante).
+        printed = self.analyze("000040391f000071e0179f1ac0035fd6")
+        self.assertIn("char *param_1", printed)
+        self.assertIn(r"return *param_1 == '\0';", printed)
+
+    def test_stack_slot_type_resolves_by_use(self) -> None:
+        # ldrb w0,[sp]; add w0,w0,#1; ret — verdad Ghidra 12.2:
+        # `int fn(void) { byte in_stack_00000000; return
+        # in_stack_00000000 + 1; }` (tipo del slot resuelto por el uso:
+        # zext+aritmetica -> byte; extension implicita sin cast).
+        printed = self.analyze("e003403900040011c0035fd6")
+        self.assertIn("byte in_stack_00000000;", printed)
+        self.assertIn("return in_stack_00000000 + 1;", printed)
+
+    def test_sext_return_is_signed_wide_with_cast(self) -> None:
+        # ldrsb x0,[x0]; ret — verdad Ghidra 12.2: `long fn(char
+        # *param_1) { return (long)*param_1; }` (el sext de retorno no
+        # es filler de ensanchado: tipo firmado del ancho del sext).
+        printed = self.analyze("00008039c0035fd6")
+        self.assertIn("long entry(char *param_1)", printed)
+        self.assertIn("return (long)*param_1;", printed)
+        # sxtb x0,w0; ret — `long fn(char param_1) { return
+        # (long)param_1; }` (parametro estrechado al ancho del sext).
+        printed = self.analyze("001c4093c0035fd6")
+        self.assertIn("long entry(char param_1)", printed)
+        self.assertIn("return (long)param_1;", printed)
+
+    def test_frame_saved_register_slot_is_unaff(self) -> None:
+        # sub sp,sp,#32; str x30,[sp,#24]; ldr x0,[sp,#24];
+        # add sp,sp,#32; ret — verdad Ghidra 12.2: `undefined8 fn(void)
+        # { undefined8 unaff_x30; return unaff_x30; }` (el store del
+        # registro salvado no se imprime).
+        printed = self.analyze("ff8300d1fe0f00f9e00f40f9ff830091c0035fd6")
+        self.assertIn("undefined8 unaff_x30;", printed)
+        self.assertIn("return unaff_x30;", printed)
+        self.assertNotIn("x30_in", printed)
+
+    def test_slot_fold_across_widths(self) -> None:
+        # str w0,[sp,#8]; ldr x0,[sp,#8]; ret — verdad Ghidra 12.2:
+        # `undefined4 fn(undefined4 param_1) { return param_1; }`
+        # (store estrecho unico: la carga ancha se pliega y el retorno
+        # se estrecha al ancho del store).
+        printed = self.analyze("e00b00b9e00740f9c0035fd6")
+        self.assertIn("undefined4 entry(undefined4 param_1)", printed)
+        self.assertIn("return param_1;", printed)
+        # str x0,[sp,#8]; ldr w0,[sp,#8]; ret — `undefined4
+        # fn(undefined4 param_1) { return param_1; }` (passthrough con
+        # truncacion: parametro undefined4 pese al store de 8 bytes).
+        printed = self.analyze("e00700f9e00b40b9c0035fd6")
+        self.assertIn("undefined4 entry(undefined4 param_1)", printed)
+        self.assertIn("return param_1;", printed)
+
+    def test_ldp_offsets_fold_and_signed_load_cast(self) -> None:
+        # ldp w0,w1,[x0,#16]; add w0,w0,w1; ret — verdad Ghidra 12.2:
+        # `int fn(long param_1) { return *(int *)(param_1 + 0x10) +
+        # *(int *)(param_1 + 0x14); }` (offsets encadenados plegados
+        # en una constante, sin sufijo U por el loneDescend a traves
+        # del ADD intermedio, y cast firmado por el consumidor
+        # aritmetico).
+        printed = self.analyze("000442290000010bc0035fd6")
+        self.assertIn("*(int *)(param_1 + 0x10)", printed)
+        self.assertIn("*(int *)(param_1 + 0x14)", printed)
+        self.assertNotIn("0x10U", printed)
+
+    def test_float_parameters_use_sequential_param_names(self) -> None:
+        # fadd s0,s0,s1; ret — verdad Ghidra 12.2 (firma): `float
+        # fn(float param_1,float param_2)`; los parametros float de
+        # AAPCS64 se numeran param_N secuencial, no float_param_N.
+        # (El cuerpo float tiene brecha conocida: snapshot de retorno
+        # y nombrado de registros vectoriales, ver PORTING_NOTES.)
+        printed = self.analyze("0028211ec0035fd6")
+        self.assertIn("float entry(float param_1,float param_2)", printed)
+        self.assertNotIn("float_param_", printed)
+
+    def test_store_only_parameter_narrows_to_store_width(self) -> None:
+        # strb w1,[x0,#3]; ret — verdad Ghidra 12.2: `void fn(long
+        # param_1,undefined1 param_2) { *(undefined1 *)(param_1 + 3) =
+        # param_2; return; }` (el parametro se recorta al ancho del
+        # store destino).
+        printed = self.analyze("010c0039c0035fd6")
+        self.assertIn("undefined1 param_2", printed)
+        self.assertIn("*(undefined1 *)(param_1 + 3) = param_2;", printed)
+
+    def test_float_conversions_print_explicit_casts(self) -> None:
+        # fcvt s0,d0; ret / scvtf s0,w0; ret / fcvtzs w0,s0; ret —
+        # verdad Ghidra 12.2: `float d2f(double param_1) { return
+        # (float)param_1; }`, `float i2f(int param_1) { return
+        # (float)param_1; }`, `int f2i(float param_1) { return
+        # (int)param_1; }`.  Las conversiones FP se imprimen siempre
+        # como cast, sin elidir por tipo de retorno ni por ancho.
+        printed = self.analyze("0040621ec0035fd6")
+        self.assertIn("float entry(double param_1)", printed)
+        self.assertIn("return (float)param_1;", printed)
+        printed = self.analyze("0000221ec0035fd6")
+        self.assertIn("float entry(int param_1)", printed)
+        self.assertIn("return (float)param_1;", printed)
+        printed = self.analyze("0000381ec0035fd6")
+        self.assertIn("int entry(float param_1)", printed)
+        self.assertIn("return (int)param_1;", printed)
+
+    def test_sub_of_shifted_self_distributes_to_mul(self) -> None:
+        # submix del corpus (a - b*3 compilado a sub/shl): verdad
+        # Ghidra 12.2: `int submix(int param_1,int param_2) { return
+        # param_2 * -3 + param_1; }` — la resta sobre el producto de
+        # factor constante se distribuye a INT_MULT por (1-c).
+        printed = self.analyze("2808014b0001000bc0035fd6")
+        self.assertIn("int entry(int param_1,int param_2)", printed)
+        self.assertIn("return param_2 * -3 + param_1;", printed)
+
+    def test_bool_extension_prints_single_cast_and_ghidra_local_name(self) -> None:
+        # signum del corpus: cmp x0,#0; cset...; csel... — verdad
+        # Ghidra 12.2: `ulong signum(long param_1) { ulong uVar1;
+        # uVar1 = (ulong)(0 < param_1); ... }`.  La extension de un
+        # booleano de 1 bit lleva un solo cast (sin `(uint8_t)` interno)
+        # y el phi de diamante se declara con nombre/tipo Ghidra.
+        printed = self.analyze("1f0000f1e8d79f9a00519fdac0035fd6")
+        self.assertIn("ulong entry(long param_1)", printed)
+        self.assertIn("ulong uVar1;", printed)
+        self.assertIn("uVar1 = (ulong)(0 < param_1);", printed)
+        self.assertNotIn("(uint8_t)(0 <", printed)
+
+    def test_loop_phi_carried_parameter_is_unsigned(self) -> None:
+        # popcnt del corpus: el parametro entra al phi del contador del
+        # bucle y sus consumidores reales (and/lsr) cuelgan de la salida
+        # del phi — verdad Ghidra 12.2: `int popcnt(uint param_1)`.
+        printed = self.analyze(
+            "e8031f2aa000003409000012007c01530801090ba0ffff35e003082ac0035fd6"
+        )
+        self.assertIn("int entry(uint param_1)", printed)
+
+    def test_loop_latch_condition_reads_phi_variable(self) -> None:
+        # popcnt del corpus: la condicion del latch lee el varnode
+        # fusionado del phi del bucle, no la expresion del entrante de
+        # retroceso.  La guarda duplicada se fusiona con el latch
+        # (ConditionalJoin) y el bucle imprime como `for` con la
+        # condicion del phi (verdad Ghidra 12.2:
+        # `for (; param_1 != 0; param_1 = param_1 >> 1)`, no
+        # `while (param_1 >> 1 != 0)`).
+        printed = self.analyze(
+            "e8031f2aa000003409000012007c01530801090ba0ffff35e003082ac0035fd6"
+        )
+        self.assertIn("for (; param_1 != 0; param_1 = param_1 >> 1)", printed)
+        self.assertNotIn("param_1 >> 1 != 0", printed)
+
+    def test_call_results_materialize(self) -> None:
+        # call_fp del corpus (`mov x8,x0; mov x0,x1; blr x8; lsl x0,x0,#1`):
+        # el resultado de la llamada se materializa en un local (los
+        # bytes `call_return` se agrupan como los grupos phi), el
+        # callee indirecto se dereferencia `(*param_1)` y solo el
+        # registro escrito es argumento (verdad Ghidra 12.2).
+        printed = self.analyze(
+            "fd7bbfa9fd030091e80300aae00301aa00013fd600f87fd3fd7bc1a8c0035fd6"
+        )
+        self.assertIn("lVar1 = (*param_1)(param_2);", printed)
+        self.assertIn("return lVar1 << 1;", printed)
+        self.assertNotIn("x2_in", printed)
+        # call_ext del corpus (`bl` sin preparar registros): la llamada
+        # directa imprime sin argumentos y su resultado tampoco se
+        # inlinea en el return.
+        printed = self.analyze("fd7bbfa9fd0300910400009400040091fd7bc1a8c0035fd6")
+        self.assertIn("lVar1 = loc_1018();", printed)
+        self.assertIn("return lVar1 + 1;", printed)
+        self.assertNotIn("x0_in", printed)
+
+    def test_lzcount_is_not_dropped(self) -> None:
+        # clz2 del corpus (`clz x0,x0; ret`): el LZCOUNT se imprime crudo
+        # como en Ghidra 12.2 (`return LZCOUNT(param_1);`), no desaparece
+        # ni baja a __builtin_clzll en la ruta ARM.
+        printed = self.analyze("0010c0dac0035fd6")
+        self.assertIn("return LZCOUNT(param_1);", printed)
+        self.assertNotIn("__builtin_clzll", printed)
+
+    def test_untyped_phi_return_is_undefined8(self) -> None:
+        # early_ret del corpus (`if (!a) return 0; return *p;`): el phi
+        # de retorno mezcla una constante y un LOAD sin tipo — verdad
+        # Ghidra 12.2: `undefined8 early_ret(long,undefined8 *)`, y el
+        # local se declara tambien `undefined8`.
+        printed = self.analyze("400000b4200040f9c0035fd6")
+        self.assertIn("undefined8 entry(long param_1,undefined8 *param_2)", printed)
+        self.assertIn("undefined8 uVar1;", printed)
 
 
 if __name__ == "__main__":
