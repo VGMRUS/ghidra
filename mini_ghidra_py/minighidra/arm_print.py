@@ -12254,6 +12254,7 @@ class ArmArtifactsBuilder:
         """
         self._wide_mult_plans = {}
         self._wide_mult_decl_groups = []
+        self._wide_mult_decl_names = set()
         if not any(
             getattr(i, "thumb", False) for i in self.function.instructions
         ):
@@ -12412,6 +12413,13 @@ class ArmArtifactsBuilder:
                 self.renderer.name_of(x_lo_first)
             )
             self._wide_mult_decl_groups.append(cg)
+            _wm_names = getattr(self, "_wide_mult_decl_names", None)
+            if _wm_names is None:
+                _wm_names = self._wide_mult_decl_names = set()
+            for _wm_key in ("internal_name", "name"):
+                _wm_val = cg.get(_wm_key)
+                if _wm_val:
+                    _wm_names.add(_wm_val)
             self._wide_mult_plans[op.index] = (
                 "mul",
                 x_lo_first,
@@ -30261,6 +30269,29 @@ class ArmArtifactsBuilder:
         return result
 
     def _producer_signedness_compute(self, value_id, seen=None):
+        # Memo con taint: el resultado solo depende del camino
+        # (`seen`) si algun corte de ciclo lo toco (cortes del
+        # wrapper, lectura `current in seen` del ZEXT, topes de los
+        # recorridos internos); sin taint en el subarbol es puro
+        # respecto al SSA y se cachea por valor.
+        _memo = getattr(self, "_signedness_compute_cache", None)
+        if _memo is None:
+            _memo = self._signedness_compute_cache = {}
+        if value_id in _memo:
+            return _memo[value_id]
+        if seen is None:
+            seen = set()
+        if value_id in seen or len(seen) > 24:
+            self._signedness_taint = getattr(self, "_signedness_taint", 0) + 1
+            return None
+        _gen = getattr(self, "_signedness_taint", 0)
+        seen.add(value_id)
+        _result = self._producer_signedness_compute_body(value_id, seen)
+        if getattr(self, "_signedness_taint", 0) == _gen:
+            _memo[value_id] = _result
+        return _result
+
+    def _producer_signedness_compute_body(self, value_id, seen=None):
         """Signo del productor de un valor SSA (True/False/None).
 
         INT_SDIV/INT_SREM/INT_SEXT producen con signo; INT_DIV/INT_REM/
@@ -30269,11 +30300,6 @@ class ArmArtifactsBuilder:
         tipo de declaracion del local (Ghidra declara `int iVar1;` para
         el phi de la guarda de sdiv y `uint uVar1;` para el de udiv).
         """
-        if seen is None:
-            seen = set()
-        if value_id in seen or len(seen) > 24:
-            return None
-        seen.add(value_id)
         value = self.ssa.value(value_id)
         if value is None:
             return None
@@ -30321,6 +30347,8 @@ class ArmArtifactsBuilder:
                     current = defining.inputs[0].values[0]
                     continue
                 break
+            if current is not None and current in seen:
+                self._signedness_taint = getattr(self, "_signedness_taint", 0) + 1
             if current is not None and current not in seen:
                 # ZEXT de una aritmetica cuyo primer operando es el propio
                 # valor en curso (el ADD de retroceso de un phi de bucle):
@@ -30347,6 +30375,8 @@ class ArmArtifactsBuilder:
             while stack:
                 current = stack.pop()
                 if current in seen_right or len(seen_right) > 4096:
+                    if len(seen_right) > 4096:
+                        self._signedness_taint = getattr(self, "_signedness_taint", 0) + 1
                     continue
                 seen_right.add(current)
                 current_value = self.ssa.value(current)
@@ -30411,6 +30441,8 @@ class ArmArtifactsBuilder:
                             or _rv.kind not in ("slice", "snapshot")
                         ):
                             break
+                        if _rv.source in _seen_root:
+                            self._signedness_taint = getattr(self, "_signedness_taint", 0) + 1
                         _root = _rv.source
                     _rdef = self._defs.get(_root)
                     if _rdef is not None and _rdef.opcode == "INT_AND":
@@ -30548,11 +30580,7 @@ class ArmArtifactsBuilder:
                 return self._local_decl_type(
                     _binternal_dt, _bgrp_dt.get("size_bits") or width
                 )
-        _wm_groups_dt = getattr(self, "_wide_mult_decl_groups", None)
-        if _wm_groups_dt and any(
-            internal in (_g.get("internal_name"), _g.get("name"))
-            for _g in _wm_groups_dt
-        ):
+        if internal in getattr(self, "_wide_mult_decl_names", ()):
             # Producto Thumb umull fusionado con el grupo de llamada:
             # declara `longlong` (verdad Ghidra 12.2 __aeabi_ldivmod).
             return "longlong"

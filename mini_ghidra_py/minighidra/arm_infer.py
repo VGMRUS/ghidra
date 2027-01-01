@@ -1116,6 +1116,22 @@ def _sext_only_width(ssa, span, input_bytes, users) -> int | None:
 
 
 def _entry_sp_offset(ssa, defs, operand, sp_span) -> int | None:
+    # Memo por operando (objeto del SSA; el cache vive en el propio
+    # SSA): la funcion es pura respecto a (ssa, defs) y defs siempre
+    # deriva de ssa.operations (_defs_by_output o construccion
+    # equivalente en _infer_return_type).
+    if sp_span is None or operand is None or not operand.values:
+        return None
+    _memo = _infer_cache(ssa).setdefault("sp_offset", {})
+    _key = (id(operand), sp_span.offset, sp_span.size)
+    if _key in _memo:
+        return _memo[_key]
+    _result = _entry_sp_offset_uncached(ssa, defs, operand, sp_span)
+    _memo[_key] = _result
+    return _result
+
+
+def _entry_sp_offset_uncached(ssa, defs, operand, sp_span) -> int | None:
     """Offset neto desde el SP de entrada de un operando de direccion, o
     None. Espejo SSA del tracer del builder (arm_print): slices a su
     source, COPYs y INT_ADD/INT_SUB con constante; la raiz es cualquier
@@ -1413,6 +1429,21 @@ def _integer_register_parameters(
     # su span): un slot final sin ids de entrada pero escrito antes de
     # leerse no es parametro (`mov r2,r0; blx r2`); uno nunca escrito se
     # retiene como hueco ABI (fixture ldr/add/bx: param_4/param_5).
+    # Primer registro (orden del dict) que contiene un offset,
+    # memoizado: los escaneos lineales por valor dominaban el coste.
+    _reg_first_cache: dict[int, str | None] = {}
+
+    def _first_register_at(_off: int):
+        if _off in _reg_first_cache:
+            return _reg_first_cache[_off]
+        _found = None
+        for _rn, _rs in registers.items():
+            if _rs.offset <= _off < _rs.offset + _rs.size:
+                _found = _rn
+                break
+        _reg_first_cache[_off] = _found
+        return _found
+
     written_registers: set[str] = set()
     load_written_registers: set[str] = set()
     if ssa is not None:
@@ -1433,10 +1464,9 @@ def _integer_register_parameters(
                     and _wv.storage is not None
                     and _wv.storage.space == "register"
                 ):
-                    for _reg_name, _reg_span in registers.items():
-                        if _reg_span.offset <= _wv.storage.offset < _reg_span.offset + _reg_span.size:
-                            load_written_registers.add(_reg_name)
-                            break
+                    _lrn = _first_register_at(_wv.storage.offset)
+                    if _lrn is not None:
+                        load_written_registers.add(_lrn)
                 if (
                     _src_v is None
                     or _src_v.kind not in {"operation", "phi"}
@@ -1448,10 +1478,9 @@ def _integer_register_parameters(
             _wst = getattr(_wv, "storage", None)
             if _wst is None or _wst.space != "register":
                 continue
-            for _reg_name, _reg_span in registers.items():
-                if _reg_span.offset <= _wst.offset < _reg_span.offset + _reg_span.size:
-                    written_registers.add(_reg_name)
-                    break
+            _wrn = _first_register_at(_wst.offset)
+            if _wrn is not None:
+                written_registers.add(_wrn)
     defs_by_output = _defs_by_output(ssa) if ssa is not None else {}
     ssa_users = _value_users(ssa) if ssa is not None else {}
     ssa_return_ids: set[int] = set()
@@ -3653,21 +3682,92 @@ def _direct_load_bytes(ssa: SSAFunction, value_ids: set[int], users: dict[int, l
 
 
 
+_SEMANTIC_TAINT = [0]
+
+
+def _infer_cache(ssa: SSAFunction) -> dict:
+    """Cache perezoso por SSA (mapas de inferencia reutilizados)."""
+    cache = ssa._infer_cache
+    if cache is None:
+        cache = {}
+        object.__setattr__(ssa, "_infer_cache", cache)
+    return cache
+
+
+def _phi_users_for(ssa: SSAFunction) -> dict[int, list[int]]:
+    if ssa is None:
+        return {}
+    cache = _infer_cache(ssa)
+    phi_users = cache.get("phi_users")
+    if phi_users is None:
+        phi_users = {}
+        for phi in getattr(ssa, "phis", ()) or ():
+            for _blk, inc in phi.incoming:
+                phi_users.setdefault(inc, []).append(phi.output_value)
+        cache["phi_users"] = phi_users
+    return phi_users
+
+
 def _value_users(ssa: SSAFunction) -> dict[int, list]:
     """Mapa valor -> lista de usuarios (ops que lo consumen + slices que lo
     referencian via source), transitivo a traves de COPYs."""
-    users: dict[int, list] = {}
-    for operation in ssa.operations:
-        for operand in operation.inputs:
-            for value_id in operand.values:
-                users.setdefault(value_id, []).append(operation)
-    for value in ssa.values:
-        if value.source is not None:
-            users.setdefault(value.source, []).append(value)
+    # Cacheado en el SSA: funcion pura de (operations, values)
+    # inmutables; se pedia miles de veces por funcion (incluso en
+    # bucles por valor) y nadie muta el mapa devuelto.
+    cache = _infer_cache(ssa)
+    users = cache.get("users")
+    if users is None:
+        users = {}
+        for operation in ssa.operations:
+            for operand in operation.inputs:
+                for value_id in operand.values:
+                    users.setdefault(value_id, []).append(operation)
+        for value in ssa.values:
+            if value.source is not None:
+                users.setdefault(value.source, []).append(value)
+        cache["users"] = users
     return users
 
 
 def _output_has_semantic_use(
+    value_id: int,
+    users: dict[int, list],
+    return_value_ids: set[int],
+    ssa: SSAFunction,
+    seen: set[int] | None = None,
+    _phi_users: dict[int, list[int]] | None = None,
+) -> bool:
+    # Memo con taint: True es siempre cacheable (alcanzabilidad a una
+    # raiz semantica, independiente del camino); False solo si ningun
+    # corte por `seen` toco el subarbol.  El mapa phi->usuarios se
+    # comparte por SSA (antes se reconstruia en cada llamada raiz).
+    if _phi_users is None:
+        _phi_users = _phi_users_for(ssa)
+    _memo = None
+    _key = None
+    if ssa is not None:
+        _cache = _infer_cache(ssa)
+        if users is _cache.get("users"):
+            _memo = _cache.setdefault("semantic_use", {})
+            _key = (id(return_value_ids), value_id)
+            if _key in _memo:
+                return _memo[_key]
+    if seen is None:
+        seen = set()
+    if value_id in seen:
+        _SEMANTIC_TAINT[0] += 1
+        return False
+    _gen = _SEMANTIC_TAINT[0]
+    seen.add(value_id)
+    _result = _output_has_semantic_use_body(
+        value_id, users, return_value_ids, ssa, seen, _phi_users
+    )
+    if _memo is not None and (_result or _SEMANTIC_TAINT[0] == _gen):
+        _memo[_key] = _result
+    return _result
+
+
+def _output_has_semantic_use_body(
     value_id: int,
     users: dict[int, list],
     return_value_ids: set[int],
@@ -3681,21 +3781,6 @@ def _output_has_semantic_use(
     salida alcanza un uso semantico -- una op real (no COPY) o el return
     site (verdad Ghidra 12.2 sobre 25 fixtures: `cmp x0,x1; cset w0,lt` ->
     `long,long` aunque el INT_LESSEQUAL del flag C exista en el IR)."""
-    if seen is None:
-        seen = set()
-    if _phi_users is None:
-        # Aristas inversas de phis (entrante -> salida del phi): sin
-        # ellas, la cadena se corta en un phi de diamante (p. ej. el
-        # resultado de INT_SDIV alimenta el phi del guard y de ahi un
-        # INT_ZEXT; el uso semantico no se alcanzaba y el parametro
-        # dividendo se tipaba undefined8).
-        _phi_users = {}
-        for phi in getattr(ssa, "phis", ()) or ():
-            for _blk, inc in phi.incoming:
-                _phi_users.setdefault(inc, []).append(phi.output_value)
-    if value_id in seen:
-        return False
-    seen.add(value_id)
     if value_id in return_value_ids:
         return True
     for out_id in _phi_users.get(value_id, ()):
@@ -4701,10 +4786,15 @@ def _live_read_value_ids(
 
 
 def _return_value_ids(ssa: SSAFunction) -> set[int]:
-    ids: set[int] = set()
-    for site in ssa.return_sites:
-        for _family, operand in site.register_values:
-            ids.update(operand.values)
+    # Cacheado en el SSA (nadie muta el conjunto devuelto).
+    cache = _infer_cache(ssa)
+    ids = cache.get("return_ids")
+    if ids is None:
+        ids = set()
+        for site in ssa.return_sites:
+            for _family, operand in site.register_values:
+                ids.update(operand.values)
+        cache["return_ids"] = ids
     return ids
 
 

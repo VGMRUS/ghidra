@@ -4241,3 +4241,16 @@ O0 47/47; pytest 680/23/288.
   pypcode/lief). numba/Cython: mal encaje (grafos de objetos
   SSA + strings). Hilos: inseguros (estado compartido del
   Analyzer y lock global del contexto pypcode serializa).
+- Inc.229 (2027-01-01): perf (3) — caches por SSA en arm_infer
+  (`_value_users`/`_return_value_ids`/phi-users: antes se
+  reconstruian miles de veces por funcion, incluso dentro de
+  bucles por valor), memo con taint en
+  `_output_has_semantic_use` y `_producer_signedness_compute`
+  (True puros y False sin cortes de ciclo), memo por operando en
+  `_entry_sp_offset`, `ssa.value()` sin property en ruta
+  caliente (11M llamadas), set `_wide_mult_decl_names` O(1) en
+  `_local_decl_type`, primer-registro memoizado en
+  `_integer_register_parameters`. Cold tras el lote: BE 3.18s,
+  O3 1.92s, O0 1.06s (vs 8.77/4.04/5.55 originales). Censo
+  324/324 y pytest 680/23/288 intactos. Desglose por def/class
+  en evidence/perf_breakdown.md (antes: perf_breakdown_inc228).

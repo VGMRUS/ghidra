@@ -206,6 +206,9 @@ class SSAFunction:
     _values_by_id: dict[int, SSAValue] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _infer_cache: dict | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def phi_count(self) -> int:
@@ -238,7 +241,12 @@ class SSAFunction:
 
     def value(self, identifier: int) -> SSAValue:
         """Look up a value id, raising ``KeyError`` for an invalid reference."""
-        return self.value_by_id[identifier]
+        # Inline del cache-check del property `value_by_id` (ruta
+        # caliente: millones de llamadas por corpus).
+        cached = self._values_by_id
+        if cached is None:
+            cached = self.value_by_id
+        return cached[identifier]
 
 
 @dataclass(slots=True)
