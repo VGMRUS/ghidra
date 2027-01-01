@@ -4683,3 +4683,40 @@ O0 47/47; pytest 680/23/288.
   CPython pytest 702/18/295 subtests y censo 324/324;
   PyPy pytest 701/18/1 skipped/293 subtests y censo
   ELF 277/277 (auto sin cambios en ambos).
+- Inc.255 (2027-01-01): comparativa cronometrada de
+  ~1h CPython-normal vs PyPy sobre ICM (test-only, sin
+  cambios de libreria).  Metodo: mismo orden en ambos
+  (muestra estratificada por tamano de 792 funciones
+  del pool de 24769 de .text completo, semilla fija),
+  presupuesto de pared 1880s por interprete incluyendo
+  la carga del Analyzer, alarma de 90s por funcion y
+  comparacion por sha256 de la salida pseudo-C.
+  Orquestador iniciado 22:23:09Z.  CPython completo su
+  ventana: carga 602s, 673 funciones (671 ok; timeouts
+  0x117310 y 0x946b0 a la alarma), RSS pico 2386MB.
+  PyPy cargo mas rapido (~426s) pero tras el timeout
+  de 0x117310 acumulo estado hasta 3.8GB RSS (sandbox
+  de 3.9GB) y la siguiente funcion, minuscula
+  (0x4b8fc0, 216 instrs, 0.37s en CPython), quedo
+  colgada >300s sin que la alarma actuara; proceso
+  matado.  Aislada imprime en 1.9s bajo PyPy: es
+  memoria/estado acumulado, no bug por funcion.
+  Continuacion PyPy desde seq127 (salto del par duro,
+  alarma BaseException, guarda RSS 3.4GB): +203
+  funciones y parada limpia por la guarda (3433MB).
+  Sobre 327 funciones comunes ok: 0 mismatches de
+  hash, 0 asimetrias de estado, 0 crashes y 0 llaves
+  descuadradas en ambos interpretes.  Fase de
+  impresion en las comunes: CPython 382.9s vs PyPy
+  275.0s (1.39x), mediana por funcion 1.10x; por
+  tamano >1500 instrs 1.77x, 300-1500 1.30x,
+  100-300 0.98x, <100 0.68x (PyPy pierde en
+  minusculas); primeras 100 comunes 1.32x vs ultimas
+  100 1.68x (curva JIT).  Carga full-text 602s vs
+  426s.  Conclusion: sin bugs de correccion; PyPy
+  gana en medianas/grandes y en carga, pierde en
+  minusculas, y su memoria en proceso largo crece
+  hasta thrash en esta maquina tras timeouts de
+  funciones monstruo.  Ventana cronometrada hasta
+  23:21:13Z (58.0 min desde el orquestador, incluida
+  la reproduccion aislada).  Sin cambios de codigo.
