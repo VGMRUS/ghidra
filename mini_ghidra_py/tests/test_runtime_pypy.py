@@ -8,6 +8,7 @@ un LoadError, como antes.
 
 from __future__ import annotations
 
+import os
 import struct
 import sys
 import tempfile
@@ -16,7 +17,6 @@ from pathlib import Path
 from unittest import mock
 
 from minighidra import _lief_shim
-from minighidra import image as image_module
 from minighidra.image import BinaryImage, LoadError, is_pypy_runtime, runtime_mode
 
 
@@ -61,8 +61,31 @@ def _synthetic_elf32_arm() -> bytes:
 class RuntimeDetectionTests(unittest.TestCase):
     def test_mode_matches_interpreter(self) -> None:
         expected_pypy = sys.implementation.name == "pypy"
-        self.assertEqual(is_pypy_runtime(), expected_pypy)
-        self.assertEqual(runtime_mode(), "pypy" if expected_pypy else "cpython")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("MINGHIDRA_RUNTIME", None)
+            self.assertEqual(is_pypy_runtime(), expected_pypy)
+            self.assertEqual(
+                runtime_mode(), "pypy" if expected_pypy else "cpython"
+            )
+
+    def test_forced_modes_via_env(self) -> None:
+        detected = "pypy" if sys.implementation.name == "pypy" else "cpython"
+        cases = [
+            ("pypy", "pypy"),
+            ("cpython", "cpython"),
+            ("PYPY", "pypy"),
+            (" CPython ", "cpython"),
+            ("auto", detected),
+            ("bogus", detected),
+            ("", detected),
+        ]
+        for value, expected in cases:
+            with (
+                mock.patch.dict(os.environ, {"MINGHIDRA_RUNTIME": value}),
+                self.subTest(value=value),
+            ):
+                self.assertEqual(runtime_mode(), expected)
+                self.assertEqual(is_pypy_runtime(), expected == "pypy")
 
 
 class LiefShimTests(unittest.TestCase):
@@ -175,27 +198,37 @@ class LiefBigEndianTests(unittest.TestCase):
 
 
 class LiefFallbackTests(unittest.TestCase):
-    def _load_with_lief_blocked(self, *, pypy: bool) -> BinaryImage:
+    def _load_with_lief_blocked(self, mode: str) -> BinaryImage:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "synthetic.elf"
             path.write_bytes(_synthetic_elf32_arm())
             with (
                 mock.patch.dict(sys.modules, {"lief": None}),
-                mock.patch.object(
-                    image_module, "is_pypy_runtime", lambda: pypy
-                ),
+                mock.patch.dict(os.environ, {"MINGHIDRA_RUNTIME": mode}),
             ):
                 return BinaryImage.load(path)
 
-    def test_pypy_fallback_uses_shim_without_lief(self) -> None:
-        image = self._load_with_lief_blocked(pypy=True)
+    def test_forced_pypy_uses_shim_without_lief(self) -> None:
+        image = self._load_with_lief_blocked("pypy")
         self.assertEqual(image.format, "ELF")
         self.assertEqual(image.architecture, "arm")
         self.assertIn(".text", [s.name for s in image.sections])
 
-    def test_cpython_without_lief_keeps_load_error(self) -> None:
+    def test_forced_cpython_without_lief_keeps_load_error(self) -> None:
         with self.assertRaisesRegex(LoadError, "Falta LIEF"):
-            self._load_with_lief_blocked(pypy=False)
+            self._load_with_lief_blocked("cpython")
+
+    def test_forced_pypy_rejects_pe(self) -> None:
+        # El shim solo cubre ELF: PE cae en formato no reconocido
+        # aunque haya LIEF real instalado.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fake.pe"
+            path.write_bytes(b"MZ" + b"\x00" * 256)
+            with mock.patch.dict(
+                os.environ, {"MINGHIDRA_RUNTIME": "pypy"}
+            ):
+                with self.assertRaisesRegex(LoadError, "no reconocido"):
+                    BinaryImage.load(path)
 
 
 if __name__ == "__main__":

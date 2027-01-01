@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import sys
 import zipfile
 from bisect import bisect_right
@@ -24,14 +25,25 @@ class LoadError(ValueError):
     """Raised when a file cannot be loaded as a supported binary image."""
 
 
-def is_pypy_runtime() -> bool:
-    """True cuando se ejecuta bajo PyPy (modo estandar PyPy)."""
-    return sys.implementation.name == "pypy"
-
-
 def runtime_mode() -> str:
-    """'pypy' bajo PyPy; 'cpython' en el modo normal CPython."""
-    return "pypy" if is_pypy_runtime() else "cpython"
+    """Modo de ejecucion efectivo: 'pypy' o 'cpython'.
+
+    Por defecto se detecta el interprete actual (auto). Se puede
+    forzar con la variable de entorno ``MINGHIDRA_RUNTIME=pypy``
+    o ``MINGHIDRA_RUNTIME=cpython`` (valores invalidos o
+    ``auto`` equivalen a detectar). Forzar 'pypy' usa el shim ELF
+    del paquete aunque haya LIEF instalado (solo ELF); forzar
+    'cpython' exige LIEF real incluso bajo PyPy.
+    """
+    forced = os.environ.get("MINGHIDRA_RUNTIME", "").strip().lower()
+    if forced in ("pypy", "cpython"):
+        return forced
+    return "pypy" if sys.implementation.name == "pypy" else "cpython"
+
+
+def is_pypy_runtime() -> bool:
+    """True en modo PyPy (detectado o forzado con MINGHIDRA_RUNTIME)."""
+    return runtime_mode() == "pypy"
 
 
 class BinaryImage:
@@ -180,17 +192,19 @@ class BinaryImage:
                 arm_float_abi=selected_float_abi,
             )
 
-        try:
-            import lief
-        except ImportError as exc:
-            if not is_pypy_runtime():
+        if runtime_mode() == "pypy":
+            # Modo PyPy (detectado o forzado con MINGHIDRA_RUNTIME):
+            # shim ELF puro del paquete (LIEF no publica ruedas para
+            # PyPy; PE/Mach-O devuelven None y caen en el LoadError
+            # de abajo).
+            from . import _lief_shim as lief
+        else:
+            try:
+                import lief
+            except ImportError as exc:
                 raise LoadError(
                     "Falta LIEF. Instálalo con: python -m pip install lief"
                 ) from exc
-            # Modo estandar PyPy: LIEF no publica ruedas para PyPy,
-            # asi que se usa el shim ELF puro del paquete (solo ELF;
-            # PE/Mach-O devuelven None y caen en el LoadError de abajo).
-            from . import _lief_shim as lief
 
         try:
             parsed = lief.parse(raw if container_member is not None else str(path))

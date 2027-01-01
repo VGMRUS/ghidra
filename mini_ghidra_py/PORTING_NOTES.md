@@ -4663,3 +4663,23 @@ O0 47/47; pytest 680/23/288.
   capstone y pypcode (sin lief); el proceso caliente o
   por lotes captura las ganancias del JIT (inc.252) y
   el one-shot frio queda a la par del modo normal.
+- Inc.254 (2027-01-01): forzado de modo con
+  MINGHIDRA_RUNTIME=pypy|cpython (estilo
+  MINGHIDRA_PROGRESS).  runtime_mode() lee la variable
+  (auto, vacio o valor invalido = detectar el
+  interprete) e is_pypy_runtime() delega en el; la
+  eleccion lief/shim de BinaryImage.load sigue al modo
+  efectivo: forzado pypy usa siempre el shim ELF del
+  paquete (incluso con LIEF instalado; PE/Mach-O caen
+  en LoadError), forzado cpython exige LIEF real
+  incluso bajo PyPy, y auto conserva el comportamiento
+  de inc.253.  Tests nuevos de forzado por entorno
+  (10 en test_runtime_pypy.py, con subtests) y
+  rechazo de PE en modo pypy forzado.  Verificacion
+  manual en ambos sentidos: CPython forzado a pypy
+  carga ICM identico a LIEF real (dump completo) y
+  censo arm32 exacto por el shim; PyPy forzado a
+  cpython sin lief da el LoadError de siempre.  Gates:
+  CPython pytest 702/18/295 subtests y censo 324/324;
+  PyPy pytest 701/18/1 skipped/293 subtests y censo
+  ELF 277/277 (auto sin cambios en ambos).
