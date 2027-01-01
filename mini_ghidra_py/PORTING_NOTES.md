@@ -4403,3 +4403,26 @@ O0 47/47; pytest 680/23/288.
   bloque.  Nota de entorno: faulthandler revienta al
   volcar pilas profundas en este sandbox; usar cProfile.
   Censo 324/324 y pytest 692/18 intactos.
+- Inc.242 (2027-01-01): funciones grandes (1/4) —
+  perfil cProfile de ICM fn@0xc8cc0 post-inc.241:
+  (a) SSAFunction: `block_by_id` y `phi_by_block`
+  reconstruian el dict en cada acceso (43+8 usos);
+  ahora cacheados como `value_by_id` (campos
+  `_blocks_by_id`/`_phis_by_block`).
+  (b) `_flow_param_name`: phimap, dict de valores,
+  dict de bloques y parametros por nombre elevados al
+  ctx por llamada externa (antes: llamada a
+  `_phi_by_output_map()`, metodo `ssa.value()` y escaneo
+  lineal de parametros por nodo).
+  (c) Indice de grupos `_group_name_index` para
+  `_local_width_for_name`/`_local_decl_type`: los
+  escaneos lineales sobre _phi_groups+_call_groups por
+  llamada (54-60k llamadas) pasan a dict con orden de
+  lista (primer match gana, claves name/internal_name
+  separadas).  Los nombres mutan in-place en 52 sitios
+  de folds: cada asignacion incrementa
+  `_group_names_version` y la clave incluye identidad y
+  longitud de ambas listas.
+  Medido ICM (salidas bit-identicas): fn@0xc8cc0
+  72s -> 63s; fn@0x7d140 ~47s -> 21s.  Censo 324/324;
+  pytest 692/18.

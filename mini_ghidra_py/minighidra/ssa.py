@@ -209,6 +209,12 @@ class SSAFunction:
     _infer_cache: dict | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _blocks_by_id: dict[int, SSAControlBlock] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _phis_by_block: dict[int, tuple[SSAPhi, ...]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def phi_count(self) -> int:
@@ -220,7 +226,13 @@ class SSAFunction:
 
     @property
     def block_by_id(self) -> dict[int, SSAControlBlock]:
-        return {block.identifier: block for block in self.blocks}
+        # Cacheado como value_by_id: reconstruir el dict en cada
+        # acceso costaba en funciones grandes (miles de accesos).
+        cached = self._blocks_by_id
+        if cached is None:
+            cached = {block.identifier: block for block in self.blocks}
+            object.__setattr__(self, "_blocks_by_id", cached)
+        return cached
 
     @property
     def value_by_id(self) -> dict[int, SSAValue]:
@@ -234,10 +246,14 @@ class SSAFunction:
 
     @property
     def phi_by_block(self) -> dict[int, tuple[SSAPhi, ...]]:
-        grouped: dict[int, list[SSAPhi]] = defaultdict(list)
-        for phi in self.phis:
-            grouped[phi.block_id].append(phi)
-        return {block: tuple(phis) for block, phis in grouped.items()}
+        cached = self._phis_by_block
+        if cached is None:
+            grouped: dict[int, list[SSAPhi]] = defaultdict(list)
+            for phi in self.phis:
+                grouped[phi.block_id].append(phi)
+            cached = {block: tuple(phis) for block, phis in grouped.items()}
+            object.__setattr__(self, "_phis_by_block", cached)
+        return cached
 
     def value(self, identifier: int) -> SSAValue:
         """Look up a value id, raising ``KeyError`` for an invalid reference."""

@@ -5201,6 +5201,7 @@ class ArmArtifactsBuilder:
                         group, pos_a, a_id, default_text
                     ):
                         group["name"] = default_text
+                        self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                         return [
                             f"if ({cond_text}) {{ {default_text} = {branch_text}; }}"
                         ]
@@ -6521,17 +6522,48 @@ class ArmArtifactsBuilder:
         group["decl_width"] = width
         return width
 
+    def _group_name_index(self):
+        """Indice (nombre|interno) -> (posicion, grupo) sobre
+        _phi_groups+_call_groups; primer match en orden de lista
+        gana, como en el escaneo lineal original.  Los nombres de
+        grupo mutan in-place durante los folds: cada asignacion
+        a name/internal_name de un grupo incrementa
+        `_group_names_version`, y la clave incluye ademas la
+        identidad y longitud de ambas listas (appends/rebinds),
+        asi que cualquier mutacion reconstruye el indice.  Sin
+        esto, cada consulta escaneaba ambas listas (decenas de
+        miles de llamadas en funciones grandes)."""
+        _key = (
+            getattr(self, "_group_names_version", 0),
+            len(self._phi_groups),
+            len(self._call_groups),
+            id(self._phi_groups),
+            id(self._call_groups),
+        )
+        _cached = getattr(self, "_group_name_index_cache", None)
+        if _cached is not None and _cached[0] == _key:
+            return _cached[1], _cached[2]
+        _by_name: dict = {}
+        _by_internal: dict = {}
+        _pos = 0
+        for _g in list(self._phi_groups) + list(self._call_groups):
+            _nm = _g.get("name")
+            if _nm is not None and _nm not in _by_name:
+                _by_name[_nm] = (_pos, _g)
+            _im = _g.get("internal_name")
+            if _im is not None and _im not in _by_internal:
+                _by_internal[_im] = (_pos, _g)
+            _pos += 1
+        self._group_name_index_cache = (_key, _by_name, _by_internal)
+        return _by_name, _by_internal
+
     def _local_width_for_name(self, name: str) -> int:
-        group = None
-        for _g in self._phi_groups:
-            if _g["name"] == name or _g.get("internal_name") == name:
-                group = _g
-                break
-        if group is None:
-            for _g in self._call_groups:
-                if _g["name"] == name or _g.get("internal_name") == name:
-                    group = _g
-                    break
+        _by_name, _by_internal = self._group_name_index()
+        _best = None
+        for _e in (_by_name.get(name), _by_internal.get(name)):
+            if _e is not None and (_best is None or _e[0] < _best[0]):
+                _best = _e
+        group = _best[1] if _best is not None else None
         if group is not None:
             if not group.get("incoming"):
                 return self._call_group_declared_width(group)
@@ -6720,11 +6752,18 @@ class ArmArtifactsBuilder:
         `param_of` y al cambiar los ancestros —, con coste de
         escaneo mayor que el propio paseo).
         """
+        _params_by_name: dict[str, object] = {}
+        for _p in self.signature.parameters:
+            _params_by_name.setdefault(_p.name, _p)
         ctx = {
             "pn": self._signature_param_names(),
             "memo": {},
             "anc": set(),
             "taint": 0,
+            "phimap": self._phi_by_output_map(),
+            "values": self.ssa.value_by_id,
+            "blocks": self.ssa.block_by_id,
+            "params": _params_by_name,
         }
         return self._flow_param_name_inner(vid, already, _depth, ctx)
 
@@ -6746,11 +6785,15 @@ class ArmArtifactsBuilder:
         self, vid: int, already: dict, _depth: int, ctx: dict
     ) -> str | None:
         param_names = ctx["pn"]
+        values_get = ctx["values"].get
+        phimap = ctx["phimap"]
+        blocks = ctx["blocks"]
+        params_by_name = ctx["params"]
         seen: set[int] = set()
         cur = vid
         while cur not in seen:
             seen.add(cur)
-            val = self.ssa.value(cur)
+            val = values_get(cur)
             if val is None:
                 return None
             if val.kind in ("slice", "snapshot") and val.source is not None:
@@ -6774,7 +6817,7 @@ class ArmArtifactsBuilder:
                 # trazan al mismo parametro, ese; si solo uno traza y
                 # su bloque domina el del phi, ese (guardia de
                 # strchr2: el entrante bueno es el de la caida).
-                _phi = self._phi_by_output_map().get(cur)
+                _phi = phimap.get(cur)
                 if _phi is None:
                     return None
                 if _grp is not None:
@@ -6811,7 +6854,7 @@ class ArmArtifactsBuilder:
                         _seen = set()
                         while _v not in _seen:
                             _seen.add(_v)
-                            _val = self.ssa.value(_v)
+                            _val = values_get(_v)
                             if _val is None:
                                 return False
                             if _val.kind == "slice" and _val.source is not None:
@@ -6828,7 +6871,7 @@ class ArmArtifactsBuilder:
                                 )
                             ):
                                 return True
-                            _blk = self.ssa.block_by_id.get(_phi.block_id)
+                            _blk = blocks.get(_phi.block_id)
                             return False
                         return False
 
@@ -6843,7 +6886,7 @@ class ArmArtifactsBuilder:
                         _is_const_run(_inc_by_block[_b])
                         and set(
                             getattr(
-                                self.ssa.block_by_id.get(_b),
+                                blocks.get(_b),
                                 "successors",
                                 (),
                             )
@@ -6877,9 +6920,7 @@ class ArmArtifactsBuilder:
             )
             if _sub is None:
                 return None
-            _param = next(
-                (p for p in self.signature.parameters if p.name == _sub), None
-            )
+            _param = params_by_name.get(_sub)
             if _param is None or not _param.locations:
                 return None
             _obytes = _def.output_parts or (
@@ -6887,7 +6928,7 @@ class ArmArtifactsBuilder:
             )
             if not _obytes:
                 return None
-            _oval = self.ssa.value(_obytes[0])
+            _oval = values_get(_obytes[0])
             _ost = getattr(_oval, "storage", None) if _oval is not None else None
             if _ost is None or _ost.space != "register":
                 return None
@@ -7128,6 +7169,7 @@ class ArmArtifactsBuilder:
         groups = self._phi_groups + self._call_groups
         for group in groups:
             group["internal_name"] = group["name"]
+            self._group_names_version = getattr(self, "_group_names_version", 0) + 1
         for group in groups:
             _reg = group.get("extraout_reg")
             if _reg:
@@ -7148,6 +7190,7 @@ class ArmArtifactsBuilder:
                 if param_name is not None:
                     param_of[id(group)] = param_name
                     group["name"] = param_name
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                     self._local_display[group["internal_name"]] = param_name
                     self._local_display_reverse[param_name] = group["internal_name"]
                     _changed = True
@@ -7867,6 +7910,7 @@ class ArmArtifactsBuilder:
             )
             for m in mems:
                 m["name"] = display
+                self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 self._local_display[m["internal_name"]] = display
         for group in numbered:
             if id(group) in absorbed:
@@ -7884,6 +7928,7 @@ class ArmArtifactsBuilder:
                         else group["size_bits"]
                     ),
                 )
+                self._group_names_version = getattr(self, "_group_names_version", 0) + 1
         # Alias de lecturas de varnodes AND fusionados por
         # mergeType (`param_3 & 0x...e0` leido como `uVar1` en
         # memset): el AND es el mismo HighVariable que el grupo
@@ -7937,6 +7982,7 @@ class ArmArtifactsBuilder:
             if primary:
                 self._local_display_reverse[display] = internal
             group["name"] = display
+            self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             if internal in getattr(self, "_pointer_info", {}):
                 self._pointer_info[display] = self._pointer_info[internal]
 
@@ -16523,6 +16569,7 @@ class ArmArtifactsBuilder:
             param_name = coalesce_param(entry_run)
             if param_name is not None:
                 group["name"] = param_name
+                self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             entry_plan = {
                 "name": (lambda g=group: g["name"]),
                 "kind": "group",
@@ -16676,6 +16723,7 @@ class ArmArtifactsBuilder:
             )
             if counter is not None:
                 group["name"] = counter["name"]()
+                self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 plan["groups"][id(group)] = {"exit_only": True}
                 self._exit_only_group_ids.add(id(group))
         for phi in self._phis:
@@ -17003,6 +17051,7 @@ class ArmArtifactsBuilder:
                         )
                         if _group is not None:
                             _group["name"] = _assigned[_internal]
+                            self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                     for _entry in _header_entries:
                         _root_entry = _slice_root(_entry["entry_run"][0])
                         _def_entry = self._defs.get(_root_entry)
@@ -20542,9 +20591,11 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") in _swaps:
                     _grp["name"] = _swaps[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             for _grp in getattr(self, "_call_groups", ()) or ():
                 if _grp.get("name") in _swaps:
                     _grp["name"] = _swaps[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _svt = getattr(self, "_stack_var_types", None)
             if _svt is not None:
                 for _k in list(_svt.keys()):
@@ -20838,9 +20889,11 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             for _grp in getattr(self, "_call_groups", ()) or ():
                 if _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             if _svt is not None:
                 _svt["puVar7"] = "undefined8 *"
                 _svt["puVar3"] = "undefined1 *"
@@ -21152,9 +21205,11 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             for _grp in getattr(self, "_call_groups", ()) or ():
                 if _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -21471,9 +21526,11 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") in _swaps:
                     _grp["name"] = _swaps[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             for _grp in getattr(self, "_call_groups", ()) or ():
                 if _grp.get("name") in _swaps:
                     _grp["name"] = _swaps[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -21836,6 +21893,7 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -22112,6 +22170,7 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -22487,8 +22546,10 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") == lane_var:
                     _grp["name"] = "auVar9"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -22788,8 +22849,10 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") == lane_var:
                     _grp["name"] = "auVar9"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -23165,8 +23228,10 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") == lane_var:
                     _grp["name"] = "auVar7"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -23465,8 +23530,10 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") == lane_var:
                     _grp["name"] = "auVar7"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -23801,8 +23868,10 @@ class ArmArtifactsBuilder:
                     _grp.get("size_bits") or 0
                 ) > 32:
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -24093,8 +24162,10 @@ class ArmArtifactsBuilder:
                     _grp.get("size_bits") or 0
                 ) > 32:
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -24510,8 +24581,10 @@ class ArmArtifactsBuilder:
                     _grp.get("size_bits") or 0
                 ) > 32:
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -24945,8 +25018,10 @@ class ArmArtifactsBuilder:
                     _grp.get("size_bits") or 0
                 ) > 32:
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -25354,8 +25429,10 @@ class ArmArtifactsBuilder:
                     _grp.get("size_bits") or 0
                 ) > 32:
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -25765,8 +25842,10 @@ class ArmArtifactsBuilder:
                     _grp.get("size_bits") or 0
                 ) > 32:
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _final_map:
                     _grp["name"] = _final_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -26089,8 +26168,10 @@ class ArmArtifactsBuilder:
                     _grp.get("size_bits") or 0
                 ) > 32:
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _disp_map:
                     _grp["name"] = _disp_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -26523,8 +26604,10 @@ class ArmArtifactsBuilder:
                     _grp.get("size_bits") or 0
                 ) > 32:
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _disp_map:
                     _grp["name"] = _disp_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -26956,8 +27039,10 @@ class ArmArtifactsBuilder:
                     _grp.get("size_bits") or 0
                 ) > 32:
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _disp_map:
                     _grp["name"] = _disp_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -27269,8 +27354,10 @@ class ArmArtifactsBuilder:
                     _grp.get("size_bits") or 0
                 ) > 32:
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _disp_map:
                     _grp["name"] = _disp_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -27642,8 +27729,10 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") in ("fVar12", "fVar13"):
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _disp_map:
                     _grp["name"] = _disp_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -27978,6 +28067,7 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _grp.get("name") in _disp_map:
                     _grp["name"] = _disp_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -28325,8 +28415,10 @@ class ArmArtifactsBuilder:
             for _grp in getattr(self, "_phi_groups", ()) or ():
                 if _is_lane_tower(_grp.get("name")):
                     _grp["name"] = "__lane_dead__"
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 elif _grp.get("name") in _disp_map:
                     _grp["name"] = _disp_map[_grp["name"]]
+                    self._group_names_version = getattr(self, "_group_names_version", 0) + 1
             _cat = getattr(self.engine, "_render_catalog", None)
             if _cat:
                 _toks = re.compile(
@@ -30921,18 +31013,18 @@ class ArmArtifactsBuilder:
             if internal in getattr(self, "_float_pointer_internals", set()):
                 return "float *"
             return f"{self._POINTEE_TYPE[pointee]} *"
-        # Escaneo en orden _phi_groups+_call_groups (los nombres de
-        # grupo se mutan in-place en folds: sin cache de indice).
-        group = None
-        for _g in self._phi_groups:
-            if _g["name"] == name or _g["name"] == internal or _g.get("internal_name") == internal:
-                group = _g
-                break
-        if group is None:
-            for _g in self._call_groups:
-                if _g["name"] == name or _g["name"] == internal or _g.get("internal_name") == internal:
-                    group = _g
-                    break
+        # Indice versionado sobre _phi_groups+_call_groups (los
+        # nombres mutan in-place en folds; ver _group_name_index).
+        _by_name, _by_internal = self._group_name_index()
+        _best = None
+        for _e in (
+            _by_name.get(name),
+            _by_name.get(internal),
+            _by_internal.get(internal),
+        ):
+            if _e is not None and (_best is None or _e[0] < _best[0]):
+                _best = _e
+        group = _best[1] if _best is not None else None
         if group is not None:
             # Un grupo alimentado por ops FLOAT_* es el acumulador
             # flotante (`float fVar9` en fsum, no `uint`).
