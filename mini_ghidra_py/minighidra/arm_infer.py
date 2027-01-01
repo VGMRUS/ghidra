@@ -3937,20 +3937,30 @@ def _value_is_unsigned(
     # cruzan (clampi conservaria su signo por los INT_SLESS).
     blocks_by_id = {bl.identifier: bl for bl in ssa.blocks}
 
+    _reaches_cache_inf: dict[tuple, bool] = {}
+
     def _reaches(src, dst):
+        # Memo por par sobre el grafo de bloques del SSA (estatico).
+        _rkey = (src, dst)
+        _rhit = _reaches_cache_inf.get(_rkey)
+        if _rhit is not None:
+            return _rhit
         seen_blocks = set()
         stack = [src]
+        _found = False
         while stack:
             current = stack.pop()
             if current == dst:
-                return True
+                _found = True
+                break
             if current in seen_blocks:
                 continue
             seen_blocks.add(current)
             block = blocks_by_id.get(current)
             if block is not None:
                 stack.extend(block.successors)
-        return False
+        _reaches_cache_inf[_rkey] = _found
+        return _found
 
     phi_forward: dict[int, list[int]] = {}
     for phi in getattr(ssa, "phis", ()) or ():

@@ -4267,3 +4267,20 @@ O0 47/47; pytest 680/23/288.
   orden sin concatenar ni set por grupo). Censo 324/324 y
   pytest 680/23/288 intactos. Desglose actualizado en
   evidence/perf_breakdown.md.
+- Inc.231 (2027-01-01): perf (5, cierre) — memo de
+  `_artifacts_convention` por builder, memos de `_mt_root`/
+  `_mt_roots` en `_rename_phi_groups`, memo por par en el
+  `_reaches` de arm_infer, escaneo sin concatenar en
+  `_local_width_for_name`, `__slots__` en `emit.TokenSplit`.
+  Tabla final (cold, por corpus completo; antes = inc.225):
+  BE 8.77->2.86s (-67%), O3 4.04->2.08s (-49%), O0 5.55->1.24s
+  (-78%), PE 1.87->1.58s, ARM32 1.71->1.64s, Thumb 1.58->1.25s.
+  Self-time profiled total 40.4s->24.6s. Restan calientes:
+  `_local_decl_type` (cuerpo del builder, 118k llamadas),
+  `SSAFunction.value` (6.4M, overhead de llamada),
+  `_offset_zero_access` (BFS semantico), torres de
+  `_folded_pieces`/`_value_ref` (los _Expr devueltos se mutan:
+  memo inseguro), `EmitPrettyPrint` (puerto fiel de Ghidra) y
+  `SSAHeritage._rename` (construccion SSA). Desglose por
+  def/class actualizado en evidence/perf_breakdown.md.
+  Censo 324/324 y pytest 680/23/288 intactos.

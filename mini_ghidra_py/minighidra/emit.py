@@ -917,6 +917,20 @@ class TagType(IntEnum):
 class TokenSplit:
     """A token/command object in the pretty printing stream."""
 
+    __slots__ = (
+        "count",
+        "delimtype",
+        "hl",
+        "indentbump",
+        "numspaces",
+        "off",
+        "op",
+        "ptr_second",
+        "size",
+        "tagtype",
+        "tok",
+    )
+
     _countbase = 0
 
     def __init__(self) -> None:

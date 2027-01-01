@@ -6454,14 +6454,16 @@ class ArmArtifactsBuilder:
         return width
 
     def _local_width_for_name(self, name: str) -> int:
-        group = next(
-            (
-                g
-                for g in self._phi_groups + self._call_groups
-                if g["name"] == name or g.get("internal_name") == name
-            ),
-            None,
-        )
+        group = None
+        for _g in self._phi_groups:
+            if _g["name"] == name or _g.get("internal_name") == name:
+                group = _g
+                break
+        if group is None:
+            for _g in self._call_groups:
+                if _g["name"] == name or _g.get("internal_name") == name:
+                    group = _g
+                    break
         if group is not None:
             if not group.get("incoming"):
                 return self._call_group_declared_width(group)
@@ -7150,7 +7152,14 @@ class ArmArtifactsBuilder:
         # pre-fusiona con ese grupo (mergeAdjacent upstream).  El
         # resultado para cada AND fusionado se guarda en
         # `_merge_type_virtuals` para el alias de lecturas.
+        _mt_root_cache: dict[int, int] = {}
+        _mt_roots_cache: dict[int, set] = {}
+
         def _mt_root(_vid):
+            _orig = _vid
+            _hit = _mt_root_cache.get(_orig)
+            if _hit is not None:
+                return _hit
             _seen = set()
             while _vid not in _seen:
                 _seen.add(_vid)
@@ -7167,9 +7176,13 @@ class ArmArtifactsBuilder:
                         _vid = _vals[0]
                         continue
                 break
+            _mt_root_cache[_orig] = _vid
             return _vid
 
         def _mt_roots(_vid):
+            _hit_roots = _mt_roots_cache.get(_vid)
+            if _hit_roots is not None:
+                return set(_hit_roots)
             _seen = set()
             _stack = [_vid]
             _out = set()
@@ -7191,6 +7204,7 @@ class ArmArtifactsBuilder:
                         _stack.extend(_vals)
                         continue
                 _out.add(_cur)
+            _mt_roots_cache[_vid] = set(_out)
             return _out
 
         def _mt_cat_of_root(_vid, _depth=0):
@@ -28424,11 +28438,17 @@ class ArmArtifactsBuilder:
         # `processEntry` (print_name=True) y PrintC debe anteponerlo
         # al prototipo (`int processEntry _start(...)`, ARM.cspec:288).
         try:
+            return self._convention_cache
+        except AttributeError:
+            pass
+        try:
             from .abi import calling_convention_for
 
-            return calling_convention_for(self.analyzer, self.function)
+            _conv = calling_convention_for(self.analyzer, self.function)
         except Exception:
-            return self.engine._calling_convention
+            _conv = self.engine._calling_convention
+        self._convention_cache = _conv
+        return _conv
 
     def build(self) -> DecompileArtifacts:
         self._decl_order_override = None
