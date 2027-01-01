@@ -4559,3 +4559,32 @@ O0 47/47; pytest 680/23/288.
   exactamente en las 14 funciones reparadas por
   inc.249 y en ninguna mas (mismo conjunto de 23067
   direcciones, sin cambios de estado).
+- Inc.251 (2027-01-01): prototipo PyPy sin tocar el
+  modo normal (sin cambios en la libreria; censo y
+  pytest no afectados).  El usuario descargo el
+  tarball oficial pypy3.11-v7.3.19-linux64 (su sandbox
+  no llega a downloads.python.org) y lo subio en 3
+  fragmentos base64; reconstruido, verificado (zip
+  integro) y guardado en evidence/pypy/ junto al
+  prototipo (pypy_proto.py) y al shim lief_shim.py.
+  En el sandbox no hay ruedas PyPy para lief (ni
+  abi3 util): el venv PyPy usa capstone (rueda
+  py3-none), pypcode/pytest de PyPI y un shim lief
+  puro en el venv (solo prototipo) cuya carga de ICM
+  es byte-identica a la de LIEF real (secciones,
+  simbolos, imports, exports, libraries, imagen
+  base 0x10000).  Benchmarks con el mismo harness
+  (hash de salida identico en los tres casos):
+  fn@0x946b0 throughput del paseo 90.7M llamadas/60s
+  vs 34.7M en CPython (2.61x) y completa 151s vs
+  ~301s CPython con la misma receta de rangos (sha
+  f62c28c2946b836c, el de referencia); fn@0xc8cc0
+  22.3s vs 30.4s (1.36x, sha 949c4f2772f7eebc);
+  fn@0x7d140 25.8s vs 18.2s (0.71x: su coste es
+  PrintC/renombre, solo 121 llamadas al paseo, y
+  PyPy lo penaliza; sha 795debda9dce0e5e).  Conclusion:
+  PyPy acelera mucho el paseo denso de phis pero
+  ralentiza el resto del pipeline; no es un win
+  universal, exige runtime no-CPython y shim de
+  lief.  Queda como prototipo reproducible en
+  evidence/pypy/, no como modo por defecto.
