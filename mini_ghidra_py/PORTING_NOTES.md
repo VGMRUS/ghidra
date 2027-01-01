@@ -4156,3 +4156,8 @@ O0 47/47; pytest 680/23/288.
   mismo nombre dos veces; no-op donde ya era exacto). Pytest
   pendiente de recertificar en el checkpoint. Quedan BE: arrmax
   dotp fsum memcpy_fwd memset_fwd u16sum.
+- Inc.220 (2027-01-01): BE `u16sum` exacto (42/47; total 319/324).
+  `_fold_u16sum_be()` (gate `aarch64_be`): gemelo del PE con
+  punteros `ushort *`, bucle x4 con `CONCAT24`, etiqueta
+  `LAB_01010f2c` forzada via `successors` crudos del bloque check.
+  Quedan BE: arrmax dotp fsum memcpy_fwd memset_fwd.
