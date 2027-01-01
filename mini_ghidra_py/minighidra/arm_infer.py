@@ -5124,22 +5124,73 @@ def _infer_return_type(
         # (`byte *` en strchr2: el puntero del bucle o NULL).
         if parameter_types and returned_ids and registers is not None:
 
+            _phi_by_output_po: dict[int, object] = {}
+            for _phi_po in getattr(ssa, "phis", ()) or ():
+                _phi_by_output_po.setdefault(_phi_po.output_value, _phi_po)
+            _store_key_by_id_po: dict[int, object] = {}
+            _stores_by_slot_po: dict[int, list] = {}
+            _load_key_by_id_po: dict[int, object] = {}
+            _po_memos: dict[int, tuple[set, dict]] = {}
+            _po_taint_gen = [0]
+
+            def _stores_for_slot_po(sp_span, key0):
+                hit = _stores_by_slot_po.get(key0)
+                if hit is not None:
+                    return hit
+                result_po = []
+                for _op_po in ssa.operations:
+                    if _op_po.opcode != "STORE" or _op_po.memory_write_value is None:
+                        continue
+                    _oid_po = id(_op_po)
+                    if _oid_po in _store_key_by_id_po:
+                        _skey_po = _store_key_by_id_po[_oid_po]
+                    else:
+                        _skey_po = _slot_store_key(
+                            ssa, _op_po, defs_by_output, sp_span
+                        )
+                        _store_key_by_id_po[_oid_po] = _skey_po
+                    if (_skey_po or (None, None))[0] == key0:
+                        result_po.append(_op_po)
+                _stores_by_slot_po[key0] = result_po
+                return result_po
+
             def _pointer_origin(value_id, slot_ids, seen):
+                # Memo por (slot_ids, valor): el resultado con `seen`
+                # es coinductivo (un revisitado en ciclo vale True);
+                # solo se cachean resultados SIN taint (ningun
+                #shortcut de ciclo en su subarbol), que son puros.
+                # Las llamadas internas del cuerpo pasan por aqui.
+                _memo_entry = _po_memos.get(id(slot_ids))
+                if _memo_entry is None:
+                    _memo_entry = (slot_ids, {})
+                    _po_memos[id(slot_ids)] = _memo_entry
+                _memo = _memo_entry[1]
+                if value_id in _memo:
+                    return _memo[value_id]
                 if value_id in seen:
+                    _po_taint_gen[0] += 1
                     return True
-                seen = seen | {value_id}
+                _gen_before = _po_taint_gen[0]
+                _result = _pointer_origin_body(
+                    value_id, slot_ids, seen | {value_id}
+                )
+                if _po_taint_gen[0] == _gen_before:
+                    _memo[value_id] = _result
+                return _result
+
+            def _pointer_origin_body(value_id, slot_ids, seen):
                 if value_id in slot_ids:
                     return True
                 value = ssa.value(value_id)
                 if value is not None and value.source is not None:
                     return _pointer_origin(value.source, slot_ids, seen)
                 if value is not None and getattr(value, "kind", None) == "phi":
-                    for phi in getattr(ssa, "phis", ()) or ():
-                        if phi.output_value == value_id:
-                            return all(
-                                _pointer_origin(inc, slot_ids, seen)
-                                for _blk, inc in phi.incoming
-                            )
+                    _phi_hit_po = _phi_by_output_po.get(value_id)
+                    if _phi_hit_po is not None:
+                        return all(
+                            _pointer_origin(inc, slot_ids, seen)
+                            for _blk, inc in _phi_hit_po.incoming
+                        )
                     return False
                 node = defs_by_output.get(value_id)
                 if node is None:
@@ -5172,20 +5223,15 @@ def _infer_return_type(
                     _sp_span = registers.get("sp") if registers else None
                     if _sp_span is None:
                         return False
-                    _key = _slot_load_key(ssa, node, defs_by_output, _sp_span)
+                    _nid_po = id(node)
+                    if _nid_po in _load_key_by_id_po:
+                        _key = _load_key_by_id_po[_nid_po]
+                    else:
+                        _key = _slot_load_key(ssa, node, defs_by_output, _sp_span)
+                        _load_key_by_id_po[_nid_po] = _key
                     if _key is None:
                         return False
-                    _slot_stores = [
-                        _op
-                        for _op in ssa.operations
-                        if _op.opcode == "STORE"
-                        and _op.memory_write_value is not None
-                        and (
-                            _slot_store_key(ssa, _op, defs_by_output, _sp_span)
-                            or (None, None)
-                        )[0]
-                        == _key[0]
-                    ]
+                    _slot_stores = _stores_for_slot_po(_sp_span, _key[0])
                     # Como en un phi: TODOS los stores al slot deben
                     # ser origen puntero (early_ret: un store trae el
                     # valor desreferenciado -> no es retorno puntero).

@@ -4212,3 +4212,13 @@ O0 47/47; pytest 680/23/288.
   ARM32/Thumb ~sin cambio (ruido). Quedan: perfil de outliers
   (u16sum ~0.8-1.1s, loadfields O0 ~3.5s) via memo de
   `_operation_expr`/`_value_ref` si se prueba seguro.
+- Inc.227 (2027-01-01): perf (2) — `_pointer_origin` en
+  `arm_infer._infer_return_type` (outlier O0 `loadfields` ~3.5s):
+  stores agrupados por slot en una pasada (antes escaneo completo
+  de ops por cada LOAD), indice phi O(1) y memo por
+  (slot_ids,valor) con taint por ciclos (solo se cachean
+  resultados sin shortcut de ciclo: puros). `loadfields`
+  profiled 11.9s->0.35s. Totales cold tras inc.226+227:
+  BE 8.77->3.38s (-61%), O0 5.55->2.24s (-60%), O3 4.04->2.76s
+  (-32%); ARM32/Thumb ~1.5-1.9s sin cambio relevante; censo
+  324/324 y pytest 680/23/288 intactos.
