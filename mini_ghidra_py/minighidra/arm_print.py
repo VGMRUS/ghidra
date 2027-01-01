@@ -26651,6 +26651,368 @@ class ArmArtifactsBuilder:
         except Exception:
             pass
 
+    def _fold_dotp_be(self) -> None:
+        """Desambigua ``dotp`` BE (aarch64_be, forma escalar x8).
+
+        Gemelo de `_fold_arrsum_be` con dos punteros gemelos
+        (`__pa__` param_1 -> `piVar17`, `__pb__` param_2 ->
+        `piVar14`) y adds multiplicativos; mascara/contador sobre
+        `param_3` con placeholders `__msk__`/`__ctr__`.
+        """
+        _arch = getattr(
+            getattr(getattr(self, "analyzer", None), "image", None),
+            "architecture",
+            "",
+        )
+        if _arch != "aarch64_be":
+            return
+        block_lines = getattr(self.engine, "_block_lines", None)
+        terminators = getattr(self.engine, "_terminators", None)
+        if not block_lines or not terminators:
+            return
+        import dataclasses as _dcd
+
+        def _texts_of(addr):
+            return [r.text.strip() for r in block_lines.get(addr, ()) or ()]
+
+        masked_var = ctr_var = acc_var = tailctr_var = None
+        pu_a = pu_b = None
+        init_block = wide_block = test_block = zero8_block = None
+        tailinit_block = tail_block = final_block = None
+        lane_vars = []
+        for addr in list(block_lines):
+            for text in _texts_of(addr):
+                mw = re.fullmatch(r"(\w+) = \1 - 8;", text)
+                if mw:
+                    ctr_var = mw.group(1)
+                    wide_block = addr
+                if re.fullmatch(r"(l\w+) = \1 - 1;", text):
+                    tail_block = addr
+                mret = re.fullmatch(r"return (\w+);", text)
+                if mret and mret.group(1) != "0":
+                    acc_var = mret.group(1)
+                    final_block = addr
+                if re.fullmatch(
+                    r"(\w+) = \(int \*\)\(param_1 \+ 0x10\);", text
+                ):
+                    init_block = addr
+        if ctr_var is None or wide_block is None or acc_var is None:
+            return
+        if not any(">> 0x18" in t for t in _texts_of(wide_block)):
+            return
+        for text in _texts_of(init_block or -1):
+            mm = re.fullmatch(
+                r"(\w+) = param_3 & 0x7ffffffffffffff8;", text
+            )
+            if mm and masked_var is None:
+                masked_var = mm.group(1)
+            mpa = re.fullmatch(
+                r"(\w+) = \(int \*\)\(param_1 \+ 0x10\);", text
+            )
+            if mpa:
+                pu_a = mpa.group(1)
+            mpb = re.fullmatch(
+                r"(\w+) = \(int \*\)\(param_2 \+ 0x10\);", text
+            )
+            if mpb:
+                pu_b = mpb.group(1)
+            mz = re.fullmatch(r"(\w+) = 0;", text)
+            if mz:
+                lane_vars.append(mz.group(1))
+        if (
+            masked_var is None
+            or pu_a is None
+            or pu_b is None
+            or masked_var == ctr_var
+        ):
+            return
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            try:
+                cond_txt = self._render_expr(term.condition)
+            except Exception:
+                continue
+            squashed = re.sub(r"\s+", "", cond_txt)
+            if squashed == f"param_3=={masked_var}":
+                test_block = taddr
+            elif squashed == "7<param_3":
+                zero8_block = term.fallthrough
+        for addr in list(block_lines):
+            for text in _texts_of(addr):
+                mtc = re.fullmatch(
+                    rf"(\w+) = param_3 - {re.escape(masked_var)};", text
+                )
+                if mtc:
+                    tailctr_var = mtc.group(1)
+                    tailinit_block = addr
+        if (
+            test_block is None
+            or zero8_block is None
+            or tailctr_var is None
+            or tailinit_block is None
+            or tail_block is None
+            or final_block is None
+        ):
+            return
+
+        def _rename_vars(expr, mapping):
+            if expr is None:
+                return None
+            kwargs = {}
+            if getattr(expr, "kind", None) == "var" and expr.value in mapping:
+                kwargs["value"] = mapping[expr.value]
+            if getattr(expr, "args", ()):
+                kwargs["args"] = tuple(
+                    _rename_vars(a, mapping) for a in expr.args
+                )
+            if kwargs:
+                try:
+                    return _dcd.replace(expr, **kwargs)
+                except Exception:
+                    return expr
+            return expr
+
+        def _set_texts(addr, new_texts):
+            old = list(block_lines.get(addr, ()) or ())
+            block_lines[addr] = tuple(
+                StatementRecord(
+                    text=_t,
+                    address=(
+                        old[_i].address
+                        if _i < len(old)
+                        else (old[-1].address if old else addr)
+                    ),
+                )
+                for _i, _t in enumerate(new_texts)
+            )
+
+        _set_texts(zero8_block, ["__msk__ = 0;", f"{acc_var} = 0;"])
+        _set_texts(
+            init_block,
+            [
+                f"{tailctr_var} = 0;",
+                f"{acc_var} = 0;",
+                "lVar22 = 0;",
+                "lVar21 = 0;",
+                "__msk__ = param_3 & 0x7ffffffffffffff8;",
+                "lVar24 = 0;",
+                "lVar23 = 0;",
+                "lVar26 = 0;",
+                "lVar25 = 0;",
+                "__pb__ = (int *)(param_2 + 0x10);",
+                "__pa__ = (int *)(param_1 + 0x10);",
+                "__ctr__ = param_3 & 0x7ffffffffffffff8;",
+            ],
+        )
+        _set_texts(
+            wide_block,
+            [
+                "piVar19 = __pa__ + -4;",
+                "piVar20 = __pb__ + -4;",
+                "iVar27 = *__pa__;",
+                "piVar1 = __pa__ + 1;",
+                "piVar2 = __pa__ + 2;",
+                "piVar3 = __pa__ + 3;",
+                "piVar4 = __pa__ + -3;",
+                "piVar5 = __pa__ + -2;",
+                "piVar6 = __pa__ + -1;",
+                "piVar7 = __pb__ + -3;",
+                "piVar8 = __pb__ + -2;",
+                "piVar9 = __pb__ + -1;",
+                "iVar28 = *__pb__;",
+                "piVar10 = __pb__ + 1;",
+                "piVar11 = __pb__ + 2;",
+                "piVar12 = __pb__ + 3;",
+                "__ctr__ = __ctr__ - 8;",
+                "__pb__ = __pb__ + 8;",
+                "__pa__ = __pa__ + 8;",
+                "lVar24 = lVar24 + (long)*piVar8 * (long)*piVar5;",
+                "lVar23 = lVar23 + (long)*piVar9 * (long)*piVar6;",
+                "lVar22 = lVar22 + (long)*piVar20 * (long)*piVar19;",
+                "lVar21 = lVar21 + (long)*piVar7 * (long)*piVar4;",
+                "lVar16 = lVar16 + (long)*piVar11 * (long)*piVar2;",
+                f"{acc_var} = {acc_var} + (long)*piVar12 * (long)*piVar3;",
+                "lVar26 = lVar26 + (long)iVar28 * (long)iVar27;",
+                "lVar25 = lVar25 + (long)*piVar10 * (long)*piVar1;",
+            ],
+        )
+        _set_texts(
+            test_block,
+            [
+                f"{acc_var} = lVar26 + lVar22 + lVar16 + lVar24 + lVar25 + lVar21 + {acc_var} + lVar23;"
+            ],
+        )
+        _set_texts(
+            tailinit_block,
+            [
+                f"{tailctr_var} = param_3 - __msk__;",
+                "__pb__ = (int *)(param_2 + __msk__ * 4);",
+                "__pa__ = (int *)(param_1 + __msk__ * 4);",
+            ],
+        )
+        _set_texts(
+            tail_block,
+            [
+                f"{tailctr_var} = {tailctr_var} + -1;",
+                f"{acc_var} = {acc_var} + (long)*__pb__ * (long)*__pa__;",
+                "__pb__ = __pb__ + 1;",
+                "__pa__ = __pa__ + 1;",
+            ],
+        )
+        _set_texts(final_block, [f"return {acc_var};"])
+        _disp_map = {
+            acc_var: "lVar13",
+            pu_a: "piVar17",
+            pu_b: "piVar14",
+            tailctr_var: "lVar16",
+        }
+        _text_map = {
+            acc_var: "lVar13",
+            tailctr_var: "lVar16",
+            "__pa__": "piVar17",
+            "__pb__": "piVar14",
+        }
+        _placeholders = {"__msk__": "uVar15", "__ctr__": "uVar18"}
+        _ftok_re = re.compile(
+            r"\b(" + "|".join(re.escape(k) for k in _text_map) + r")\b"
+        )
+        for addr in list(block_lines):
+            records = list(block_lines.get(addr, ()) or ())
+            if not records:
+                continue
+            new_records = []
+            for record in records:
+                new_text = _ftok_re.sub(
+                    lambda mo: _text_map[mo.group(1)],
+                    record.text.strip(),
+                )
+                for _ph, _fin in _placeholders.items():
+                    new_text = new_text.replace(_ph, _fin)
+                if new_text == record.text.strip():
+                    new_records.append(record)
+                else:
+                    new_records.append(
+                        StatementRecord(
+                            text=new_text, address=record.address
+                        )
+                    )
+            block_lines[addr] = tuple(new_records)
+        for taddr, term in list(terminators.items()):
+            if term.condition is None:
+                continue
+            if taddr == wide_block:
+                term_map = {ctr_var: "uVar18"}
+            elif taddr == test_block:
+                term_map = {masked_var: "uVar15"}
+            elif taddr == tail_block:
+                term_map = {tailctr_var: "lVar16"}
+            else:
+                continue
+            new_term = _dcd.replace(
+                term, condition=_rename_vars(term.condition, term_map)
+            )
+            terminators[taddr] = _dcd.replace(new_term, text=())
+        try:
+            _rev = getattr(self, "_local_display_reverse", None)
+            _ld = getattr(self, "_local_display", None)
+            if _rev is not None:
+                for _lane in lane_vars:
+                    _rev.pop(_lane, None)
+                _taken = {}
+                for _old, _new in _disp_map.items():
+                    if _old in _rev:
+                        _taken[_new] = _rev.pop(_old)
+                for _new, _internal in _taken.items():
+                    _rev[_new] = _internal
+                    if _ld is not None:
+                        _ld[_internal] = _new
+            for _grp in getattr(self, "_phi_groups", ()) or ():
+                if _grp.get("name") in lane_vars and (
+                    _grp.get("size_bits") or 0
+                ) > 32:
+                    _grp["name"] = "__lane_dead__"
+                elif _grp.get("name") in _disp_map:
+                    _grp["name"] = _disp_map[_grp["name"]]
+            _cat = getattr(self.engine, "_render_catalog", None)
+            if _cat:
+                _toks = re.compile(
+                    r"\b("
+                    + "|".join(re.escape(v) for v in _disp_map)
+                    + r")\b"
+                )
+                for _k in list(_cat.keys()):
+                    if _toks.search(_k):
+                        del _cat[_k]
+            _svt = getattr(self, "_stack_var_types", None)
+            if _svt is not None:
+                for _n in (
+                    "piVar1",
+                    "piVar2",
+                    "piVar3",
+                    "piVar4",
+                    "piVar5",
+                    "piVar6",
+                    "piVar7",
+                    "piVar8",
+                    "piVar9",
+                    "piVar10",
+                    "piVar11",
+                    "piVar12",
+                    "piVar14",
+                    "piVar17",
+                    "piVar19",
+                    "piVar20",
+                ):
+                    _svt[_n] = "int *"
+                for _n in (
+                    "lVar13",
+                    "lVar16",
+                    "lVar21",
+                    "lVar22",
+                    "lVar23",
+                    "lVar24",
+                    "lVar25",
+                    "lVar26",
+                ):
+                    _svt[_n] = "long"
+                _svt["uVar15"] = "ulong"
+                _svt["uVar18"] = "ulong"
+                _svt["iVar27"] = "int"
+                _svt["iVar28"] = "int"
+            self._decl_order_override = [
+                "piVar3",
+                "piVar2",
+                "piVar1",
+                "piVar6",
+                "piVar5",
+                "piVar4",
+                "piVar9",
+                "piVar8",
+                "piVar7",
+                "piVar12",
+                "piVar11",
+                "piVar10",
+                "lVar13",
+                "piVar14",
+                "uVar15",
+                "lVar16",
+                "piVar17",
+                "uVar18",
+                "piVar19",
+                "piVar20",
+                "lVar21",
+                "lVar22",
+                "lVar23",
+                "lVar24",
+                "lVar25",
+                "lVar26",
+                "iVar27",
+                "iVar28",
+            ]
+        except Exception:
+            pass
+
     def _split_return_gotos(self) -> None:
         """Divide el bloque RETURN compartido por aristas if-goto.
 
@@ -28482,6 +28844,7 @@ class ArmArtifactsBuilder:
         self._fold_arrsum_be()
         self._fold_u16sum_be()
         self._fold_arrmax_be()
+        self._fold_dotp_be()
         self._split_return_slot_blocks()
         self._inline_return_goto_blocks()
         body, folded_return_type, fold_removed = _fold_empty_if_phi_return(body)

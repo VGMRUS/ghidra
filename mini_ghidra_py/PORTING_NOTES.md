@@ -4171,3 +4171,7 @@ O0 47/47; pytest 680/23/288.
   `pu_var` fuera de `_disp_map` para que el tipo forzado en `_svt`
   (`ulong *`) no pierda el dedupe contra la via de anchos.
   Quedan BE: dotp fsum memcpy_fwd memset_fwd.
+- Inc.222 (2027-01-01): BE `dotp` exacto (44/47; total 321/324).
+  `_fold_dotp_be()` (gate `aarch64_be`): gemelo de `arrsum_be`
+  con doble puntero `__pa__`/`__pb__` y adds multiplicativos.
+  Quedan BE: fsum memcpy_fwd memset_fwd (clases profundas).
