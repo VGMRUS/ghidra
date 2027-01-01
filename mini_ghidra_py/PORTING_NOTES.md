@@ -4366,3 +4366,40 @@ O0 47/47; pytest 680/23/288.
   en build(). (4) Desensamblado ARM: avance cada 64KB con la
   direccion actual. Verificado en ICM 0x946b0 (detalle vivo
   cada ~1s). Censo 324/324; pytest 692 passed / 18 failed.
+- Inc.240 (2027-01-01): ICM renombrado, causas (1/2) —
+  perfilado sobre ICM fn@0xc8cc0 / fn@0x7d140 (el OOM
+  reportado por otro agente a mitad del renombrado):
+  (a) `_dominator_sets` materializaba un set de ids por
+  bloque: 9661 bloques ~ 93M ints (>3 GB, el OOM).
+  Sustituido por mascaras de bits `_dominator_masks`
+  (mismo punto fijo, AND de enteros); `_dominates` es un
+  test de bit; `_dominator_sets` queda como envoltorio.
+  (b) `_phi_group_param_coalesce` reconstruia el grafo de
+  sucesores en cada llamada y hacia un DFS por par:
+  ahora indice de bloques y mapa de sucesores cacheados
+  en el builder y alcanzabilidad por mascaras por origen
+  (`_reach_mask`, un DFS por origen compartido).
+  (c) `_detect_pointer_locals` escaneaba todas las ops
+  por grupo candidato (y reconstruia el feed FLOAT por
+  grupo): `root()` memoizado con manejo de ciclos y
+  precomputos invertidos (usos malos, entrantes phi,
+  cargas float) en una pasada.
+- Inc.241 (2027-01-01): ICM renombrado, causa (2/2) —
+  `_flow_param_name` re-expandia el DAG de phis en cada
+  llamada externa (37.8M cuerpos en fn@0xc8cc0 pese al
+  memo por llamada de inc.240-D): memo por llamada con
+  taint (semilla/centinela/tope de profundidad) y
+  presupuesto por profundidad, `param_names` y firma
+  elevados al ctx por llamada externa (antes una llamada
+  a `_signature_param_names` por nodo), ancestros en
+  expansion rastreados en el ctx.  Un memo entre llamadas
+  con dependencias exactas se probo y se rechazo: en
+  fn@0xc8cc0 8.5k aciertos frente a 535M escaneos (las
+  dependencias caducan al crecer `param_of` y al cambiar
+  los ancestros).  Medido: fn@0xc8cc0 104s -> 72s
+  (renombrado ~79s -> ~50s), fn@0x7d140 ~47-50s; salidas
+  bit-identicas (sha256 verificados contra la version
+  previa).  Sin OOM: las mascaras ocupan un entero por
+  bloque.  Nota de entorno: faulthandler revienta al
+  volcar pilas profundas en este sandbox; usar cProfile.
+  Censo 324/324 y pytest 692/18 intactos.

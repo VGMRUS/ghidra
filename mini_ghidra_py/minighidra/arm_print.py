@@ -6705,10 +6705,47 @@ class ArmArtifactsBuilder:
         siguiendo slices/snapshots, COPYs, phis ya coalescidos y
         writebacks de registro (salida en el registro del parametro
         alimentada por su valor previo: `subs r0,r0,#0` en signum,
-        `sub r0,r0,r1` en absdiff). None si no hay parametro unico."""
+        `sub r0,r0,r1` en absdiff). None si no hay parametro unico.
+
+        El memo vive solo durante esta llamada externa: se
+        reutilizan resultados de paseos que nunca consultaron
+        `already` (ni una semilla ni un centinela de ancestro) ni
+        el tope de profundidad (sin taint), y solo a profundidad
+        menor o igual a la de calculo (presupuesto mayor o igual).
+        Asi el DAG de phis en diamantes se expande una vez por
+        valor por llamada sin cambiar la semantica (un memo
+        permanente por grupo rompia el censo 324->234, y uno entre
+        llamadas con dependencias registradas casi no acierta en
+        ICM fn@0xc8cc0 — las dependencias caducan al crecer
+        `param_of` y al cambiar los ancestros —, con coste de
+        escaneo mayor que el propio paseo).
+        """
+        ctx = {
+            "pn": self._signature_param_names(),
+            "memo": {},
+            "anc": set(),
+            "taint": 0,
+        }
+        return self._flow_param_name_inner(vid, already, _depth, ctx)
+
+    def _flow_param_name_inner(self, vid, already, _depth, ctx):
         if _depth > 32:
+            ctx["taint"] += 1
             return None
-        param_names = self._signature_param_names()
+        memo = ctx["memo"]
+        hit = memo.get(vid)
+        if hit is not None and _depth <= hit[1]:
+            return hit[0]
+        _t0 = ctx["taint"]
+        result = self._flow_param_name_body(vid, already, _depth, ctx)
+        if ctx["taint"] == _t0:
+            memo[vid] = (result, _depth)
+        return result
+
+    def _flow_param_name_body(
+        self, vid: int, already: dict, _depth: int, ctx: dict
+    ) -> str | None:
+        param_names = ctx["pn"]
         seen: set[int] = set()
         cur = vid
         while cur not in seen:
@@ -6723,8 +6760,14 @@ class ArmArtifactsBuilder:
                 nm = self.renderer.name_of(cur)
                 return nm if nm in param_names else None
             _grp = self._phi_group_of_byte.get(cur)
-            if _grp is not None and id(_grp) in already:
-                return already[id(_grp)]
+            if _grp is not None:
+                _gk = id(_grp)
+                if _gk in ctx["anc"]:
+                    ctx["taint"] += 1
+                    return None
+                if _gk in already:
+                    ctx["taint"] += 1
+                    return already[_gk]
             if val.kind == "phi":
                 # Seguir el phi: entrantes reales (los de bloque None
                 # son el valor de entrada sin definir).  Si todos
@@ -6742,12 +6785,13 @@ class ArmArtifactsBuilder:
                     # depende del contexto (depth/ancestros), y
                     # cachearlo rompe el censo.
                     already[id(_grp)] = None
+                    ctx["anc"].add(id(_grp))
                 _results = {}
                 for _b, _v in _phi.incoming:
                     if _b is None:
                         continue
-                    _results[_b] = self._flow_param_name(
-                        _v, already, _depth + 1
+                    _results[_b] = self._flow_param_name_inner(
+                        _v, already, _depth + 1, ctx
                     )
                 _params = {r for r in _results.values() if r}
                 if len(_params) == 1:
@@ -6755,6 +6799,7 @@ class ArmArtifactsBuilder:
                     if all(r == _only for r in _results.values()):
                         if _grp is not None:
                             already.pop(id(_grp), None)
+                            ctx["anc"].discard(id(_grp))
                         return _only
                     # Mixto: solo si todo entrante no-parametro es una
                     # constante cuyo bloque solo cae en este join
@@ -6810,9 +6855,11 @@ class ArmArtifactsBuilder:
                     ):
                         if _grp is not None:
                             already.pop(id(_grp), None)
+                            ctx["anc"].discard(id(_grp))
                         return _only
                 if _grp is not None:
                     already.pop(id(_grp), None)
+                    ctx["anc"].discard(id(_grp))
                 return None
             _def = self._defs.get(cur)
             if _def is None or not _def.inputs:
@@ -6825,7 +6872,9 @@ class ArmArtifactsBuilder:
             _first = _def.inputs[0].values[0] if _def.inputs[0].values else None
             if _first is None:
                 return None
-            _sub = self._flow_param_name(_first, already, _depth + 1)
+            _sub = self._flow_param_name_inner(
+                _first, already, _depth + 1, ctx
+            )
             if _sub is None:
                 return None
             _param = next(
