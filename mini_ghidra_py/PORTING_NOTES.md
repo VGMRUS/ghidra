@@ -4322,3 +4322,15 @@ O0 47/47; pytest 680/23/288.
   depth/ancestros); solucion = centinela anti-ciclo que se
   retira al salir. Las 7 funciones: 0.4-4.1s tras el arreglo.
   Censo 324/324 y pytest 686/18 intactos.
+- Inc.235 (2027-01-01): barrido ICM (perf) — `_variable_type_map`
+  cacheaba por `len(_local_display)`; como los displays se
+  acuñan perezosamente durante el render, casi cada llamada
+  invalidaba y recomputaba todos los tipos (1939 recomputos en
+  0x94deb0, 271k llamadas a `_local_decl_type`). Ahora el cache
+  es incremental por (interno, display). Salidas identicas:
+  0x94deb0 19.1->4.8s, 0x93e3a0 138->14.4s, 0x436d0 36.8->16s
+  (con contencion del barrido). Censo 324/324; pytest 686/18.
+  Pendiente del barrido: bug del estructurador que emite un
+  `}` de cierre antes del `else` (llaves desbalanceadas,
+  p.ej. ICM 0x351c0) — invalido pero no crashea; sin arreglo
+  todavia por riesgo sobre el censo.

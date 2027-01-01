@@ -15693,23 +15693,32 @@ class ArmArtifactsBuilder:
         # identidad (`(ulong)uVar10 >> 0x20` en fsum: uVar10 es
         # undefined8 y el cast a ulong si se imprime).
         _display_map = getattr(self, "_local_display", None) or {}
-        _cache_key = len(_display_map)
-        _cached = getattr(self, "_var_type_cache", None)
-        if _cached is not None and _cached[0] == _cache_key:
-            result.update(_cached[1])
-            return result
+        # Cache incremental por (interno, display): _local_display
+        # solo crece durante el render (displays perezosos), asi
+        # que la clave por len() invalidaba en cada alta y el mapa
+        # entero se recomputaba O(n^2) (ICM 0x93e3a0: 138s,
+        # 0x94deb0: 19s).  Si el display de un interno cambia, se
+        # recalcula su tipo.
+        _cache = getattr(self, "_var_type_decl_cache", None)
+        if _cache is None:
+            _cache = self._var_type_decl_cache = {}
         _extra: dict[str, str] = {}
         for _internal, _display in _display_map.items():
             if _display in result:
                 continue
-            try:
-                _decl = str(
-                    self._local_decl_type(
-                        _display, self._local_width_for_name(_internal)
+            _hit = _cache.get(_internal)
+            if _hit is not None and _hit[0] == _display:
+                _decl = _hit[1]
+            else:
+                try:
+                    _decl = str(
+                        self._local_decl_type(
+                            _display, self._local_width_for_name(_internal)
+                        )
                     )
-                )
-            except Exception:
-                continue
+                except Exception:
+                    continue
+                _cache[_internal] = (_display, _decl)
             if "*" in _decl or not _decl.startswith("undefined"):
                 continue
             _extra[_display] = _decl
@@ -15722,7 +15731,6 @@ class ArmArtifactsBuilder:
             if "*" in _st or "[" in _st or not _st.startswith("undefined"):
                 continue
             _extra[_sname] = _st
-        self._var_type_cache = (_cache_key, _extra)
         result.update(_extra)
         return result
 
