@@ -3049,6 +3049,21 @@ class PrintC(PrintLanguage):
                     self.set_mod(Modifier.no_branch.value)
                     self.emit_block(cond_block, boolean_flip=boolean_flip)
                     self.pop_mod()
+                    # El retorno anticipado no debe dejar el PendingBrace
+                    # del `else if` sin descargar: si la emision de la
+                    # condicion ya lo descargo (tagLine -> emitPending,
+                    # con indent_id asignado), hay que cerrar su llave
+                    # aqui, como hace el final normal de emitBlockIf; si
+                    # sigue pendiente, se descarga y se cierra al momento.
+                    # Sin esto la llave queda abierta (texto desbalanceado
+                    # y sentencias siguientes dentro del else ajeno) en
+                    # BlockIfElse con false=BlockIf de cuerpo vacio.
+                    if self.emit.has_pending_print(pending_brace):
+                        self.emit.emit_pending()
+                    if pending_brace.get_indent_id() >= 0:
+                        self.emit.close_brace_indent(
+                            self.CLOSE_CURLY, pending_brace.get_indent_id()
+                        )
                     return
         self.push_mod()
         self.set_mod(Modifier.no_branch.value)

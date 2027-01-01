@@ -4526,3 +4526,24 @@ O0 47/47; pytest 680/23/288.
   47/47 EXACT sobre el checkout restaurado.
   Abierto: velocidad extrema de fn@0x946b0 y
   fn@0x117310 (~5-6 min) y el bug de llaves.
+- Inc.249 (2027-01-01): bug de llaves en `emit_block_if`
+  (printc): el retorno anticipado de supresion del `if`
+  sin cuerpo (BlockIf plano con true_block sin statements
+  y pliegue `if (...) {...}` en el documento) salia sin
+  descargar el `PendingBrace` del `else if` cuando la
+  emision de la condicion ya lo habia descargado via
+  tagLine -> emitPending (indent_id asignado): la llave
+  `{` quedaba abierta, las sentencias siguientes caian
+  dentro del else ajeno y aparecia un segundo `else`
+  colgante.  Clase: BlockIfElse con false=BlockIf de
+  cuerpo vacio (a menudo anidado en otro BlockIfElse).
+  Fix: en ese retorno se descarga el pendiente
+  (emitPending si sigue armado) y se cierra su llave si
+  tiene indent_id, como el final normal de emitBlockIf.
+  Verificado en ICM: las 14 funciones con desbalance
+  real del barrido inc.248 quedan balanceadas (fn@0x
+  26d860 +5 -> 0; fn@0x17bb10 sin doble else); fn@0x
+  4f050 y fn@0x542a90 eran falsos positivos de conteo
+  (literales `'}'` y `'{'`).  Censo 324/324 EXACT;
+  pytest 692/18; ICM fn@0x7d140 y fn@0xc8cc0
+  bit-identicos (795debda9dce0e5e / 949c4f2772f7eebc).
