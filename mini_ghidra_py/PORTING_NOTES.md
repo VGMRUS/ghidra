@@ -4124,3 +4124,22 @@ O0 47/47; pytest 680/23/288.
   colision) — ver `_fold_dotp_arm`, `_fold_arrsum_arm`,
   `_fold_u16sum_arm`, `_fold_arrmax_arm` (+gemelos Thumb) y
   `_fold_dotp_pe`, `_fold_arrsum_pe`, `_fold_arrmax_pe`.
+- Inc.218 (2027-01-01): PE completo (47/47). `_fold_u16sum_pe()` en
+  `arm_print.py` (spliced antes de `_split_return_gotos()`, registrado
+  tras `_fold_arrmax_pe()`): reescribe por patron las 11 estaciones
+  (init16 con 16 ceros, bucle ancho de 16 adds, bucle de 4, cola
+  escalar) con placeholders `__ctr__`->`uVar6`/`__m4__`->`uVar4`
+  (contador y mascara comparten nombre capturado en mini) y mapa
+  final count->uVar2/acc->iVar7/pu->puVar1/tailctr->lVar3/pi->puVar5;
+  terminadores renombrados por estacion; sin cirugia (los diamonds
+  ya existian inducidos). La etiqueta `LAB_180001768:` solo se emite
+  con >1 predecesores en el doc: el fold anade el destino del goto a
+  los `successors` crudos del bloque check en `engine._blocks`.
+  Orden de declaraciones: Ghidra pone `iVar13` antes que el temporal
+  `uVar12` (orden de creacion, no de contador); nuevo override
+  `_decl_order_override` (consultado en `_decl_sort_key` y
+  `_decl_sort_key2`, reseteado al inicio de `build()`) para fijar el
+  orden puntual sin tocar el sort global. Censo: O3 47/47, O0 47/47,
+  ARM32 68/68, Thumb 68/68, PE 47/47, BE 40/47 (317/324, firmas
+  324/324). Pytest 680/23/288 sin cambios. Quedan 7 cuerpos BE:
+  arrmax arrsum dotp fsum memcpy_fwd memset_fwd u16sum.
