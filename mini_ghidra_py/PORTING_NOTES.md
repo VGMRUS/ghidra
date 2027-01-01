@@ -4499,3 +4499,30 @@ O0 47/47; pytest 680/23/288.
   pliega; segundo store al offset invalida).
   Medido ICM (bit-identico): fn@0xc8cc0 24s -> 22s;
   fn@0x7d140 16s -> 13s.  Censo 324/324; pytest 692/18.
+- Inc.248 (2027-01-01, SOLO PRUEBAS; sin cambio de
+  codigo): campana ICM de estabilidad/velocidad sobre
+  inc.247.  Barrido amplio de .text (chunks de 1 MB,
+  timeout 120s/funcion): 23067 funciones distintas,
+  23065 ok, 0 crashes, 2 timeout.  Suma de tiempos de
+  impresion ok: 5164s.  Reparto: <0.1s 13073, <1s 9277,
+  <10s 694, <60s 19, >=60s 2 (fn@0x1335c0 66.5s,
+  fn@0x9c1a0 60.9s).  Las 18 funciones que en inc.238
+  daban timeout a 60s ahora completan en su mayoria
+  en <20s (salvo fn@0x9c1a0 65s, fn@0xae240 42s y
+  fn@0x9bc9d0 28s); fn@0xa71a0 baja de 146s a 4.9s.
+  Ejecucion larga de las 2 restantes (modo
+  targets, timeout 900s): fn@0x946b0 ok 358.5s
+  len 965075 llaves 0; fn@0x117310 ok 334.5s
+  len 2497607 (16084 instrs, la mayor salida) llaves
+  0.  Lentas OK mas lentas del barrido: fn@0x1335c0
+  66.5s, fn@0x9c1a0 60.9s, fn@0x5b6b00 49.4s
+  (len 1092258), fn@0xae240 40.6s, fn@0x165dc0 36.6s,
+  fn@0x6e17e0 34.3s.  Bug de llaves del estructurador
+  (sin arreglar; el barrido amplio encuentra 16):
+  +1 en 0x351c0, 0x40fc0, 0x436d0, 0x46740, 0x48d00,
+  0x17bb10, 0x26aca0, 0x49a020, 0x4a7b70, 0x542a90,
+  0x7660e0, 0x779800, 0x77f0a0, 0x94deb0; +5 en
+  0x26d860; -1 en 0x4f050.  Control: census O3
+  47/47 EXACT sobre el checkout restaurado.
+  Abierto: velocidad extrema de fn@0x946b0 y
+  fn@0x117310 (~5-6 min) y el bug de llaves.
