@@ -4180,3 +4180,8 @@ O0 47/47; pytest 680/23/288.
   guardas reconstruidas con swap de targets; grupos torre
   `fVar12`/`fVar13` fold-time marcados muertos. Quedan BE:
   memcpy_fwd memset_fwd.
+- Inc.224 (2027-01-01): BE `memset_fwd` exacto (46/47; total
+  323/324). `_fold_memset_be()` (gate `aarch64_be`): tres niveles
+  (x32/x8/escalar) con stores indexados generados por rangos y
+  etiqueta `LAB_01010a68` via `successors` del bloque check.
+  Queda BE: memcpy_fwd.
