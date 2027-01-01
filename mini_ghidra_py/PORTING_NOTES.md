@@ -4284,3 +4284,13 @@ O0 47/47; pytest 680/23/288.
   `SSAHeritage._rename` (construccion SSA). Desglose por
   def/class actualizado en evidence/perf_breakdown.md.
   Censo 324/324 y pytest 680/23/288 intactos.
+- Inc.232 (2027-01-01): tests — los 5 fallos de switch/default
+  eran un bug del helper `_make_stub` de los tests (no enlazaba
+  `_install_switch_defaults`, que si existe y esta cableado en
+  decompiler.py:7331/7401); corregido en test_install_switch_
+  defaults.py y test_jumptable_model.py. Suite: 685 passed /
+  18 failed. Los 18 restantes son la ruta x86 semantica:
+  convenciones de tipos/nombres vs Ghidra x86 (uint32_t,
+  _DAT_, __uint128_t, in_rbp), fusion de LOCK atomicos e
+  invalidacion de memory-forwarding en heritage. La ruta ARM
+  (censo 324/324) no se toca.

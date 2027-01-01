@@ -53,6 +53,7 @@ def _make_stub(raws, analyzer):
     stub._block_start_for = lambda address: SemanticDecompiler._block_start_for(
         stub, address
     )
+    stub._install_switch_defaults = SemanticDecompiler._install_switch_defaults
     return stub
 
 
