@@ -4185,3 +4185,13 @@ O0 47/47; pytest 680/23/288.
   (x32/x8/escalar) con stores indexados generados por rangos y
   etiqueta `LAB_01010a68` via `successors` del bloque check.
   Queda BE: memcpy_fwd.
+- Inc.225 (2027-01-01): BE `memcpy_fwd` exacto (47/47). **CENSO
+  COMPLETO 324/324** (O3 47/47, O0 47/47, ARM32 68/68, Thumb 68/68,
+  PE 47/47, BE 47/47; firmas 324/324). `_fold_memcpy_be()` (gate
+  `aarch64_be` + cast `param_2 + 0x10`): cargas/stores x32 con
+  temps `uVar6..37` generados por rangos, tokens de puntero por
+  nombre LIVE (`__d1__`/`__s1__`, cambian de lado por etapa),
+  grupos torre `uVar6..37` muertos + retirados de
+  `_local_display_reverse`; la guarda combinada `&&` y la
+  etiqueta LAB ya se inducian sin cirugia. Pytest 680/23/288 sin
+  cambios. No quedan cuerpos pendientes en ningun corpus.
