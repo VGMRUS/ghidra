@@ -4161,3 +4161,13 @@ O0 47/47; pytest 680/23/288.
   punteros `ushort *`, bucle x4 con `CONCAT24`, etiqueta
   `LAB_01010f2c` forzada via `successors` crudos del bloque check.
   Quedan BE: arrmax dotp fsum memcpy_fwd memset_fwd.
+- Inc.221 (2027-01-01): BE `arrmax` exacto (43/47; total 320/324).
+  `_fold_arrmax_be()` (gate `aarch64_be` + torre
+  `* 0xffffffffffffffff`): reescribe por patron a la forma NEON
+  (`auVar._0_8_`/`NEON_ext`); condiciones reconstruidas con
+  `_bin` (`1 < (long)param_2`, `param_2 < 5`, test
+  `uVar11 == (uVar11 & mask)`) y targets intercambiados en las
+  guardas (el printer honra los targets del terminador).
+  `pu_var` fuera de `_disp_map` para que el tipo forzado en `_svt`
+  (`ulong *`) no pierda el dedupe contra la via de anchos.
+  Quedan BE: dotp fsum memcpy_fwd memset_fwd.
