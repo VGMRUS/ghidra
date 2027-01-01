@@ -6601,6 +6601,14 @@ class ArmArtifactsBuilder:
                 _phi = self._phi_by_output_map().get(cur)
                 if _phi is None:
                     return None
+                if _grp is not None:
+                    # Centinela anti-ciclo (se retira al salir): sin
+                    # el, un phi con autoincoming de bucle o un DAG de
+                    # phis re-expande sin control (ICM 0x247c0: >60s).
+                    # El memo permanente NO sirve aqui: el resultado
+                    # depende del contexto (depth/ancestros), y
+                    # cachearlo rompe el censo.
+                    already[id(_grp)] = None
                 _results = {}
                 for _b, _v in _phi.incoming:
                     if _b is None:
@@ -6612,6 +6620,8 @@ class ArmArtifactsBuilder:
                 if len(_params) == 1:
                     _only = next(iter(_params))
                     if all(r == _only for r in _results.values()):
+                        if _grp is not None:
+                            already.pop(id(_grp), None)
                         return _only
                     # Mixto: solo si todo entrante no-parametro es una
                     # constante cuyo bloque solo cae en este join
@@ -6665,7 +6675,11 @@ class ArmArtifactsBuilder:
                         for _b, r in _results.items()
                         if r != _only
                     ):
+                        if _grp is not None:
+                            already.pop(id(_grp), None)
                         return _only
+                if _grp is not None:
+                    already.pop(id(_grp), None)
                 return None
             _def = self._defs.get(cur)
             if _def is None or not _def.inputs:
@@ -8788,6 +8802,31 @@ class ArmArtifactsBuilder:
         return None
 
     def _operation_expr(self, operation, bits: int) -> _Expr:
+        # Guardia de reentrada: la expansion de una operacion puede
+        # volver a la misma operacion via forwarding store->load o
+        # piezas slice (ciclo real en ICM 0x255b0/0x2aae0:
+        # _operand_expr -> _pieces_expr -> _value_ref ->
+        # _operation_expr -> ... sin fin).  Al reentrar, cortar con
+        # la variable hoja del valor de salida.
+        _exp = getattr(self, "_op_expanding", None)
+        if _exp is None:
+            _exp = self._op_expanding = set()
+        _key = id(operation)
+        if _key in _exp:
+            _vid = getattr(operation, "output_value", None)
+            _nm = (
+                self._resolve_alias(self.renderer.name_of(_vid))
+                if _vid is not None
+                else "unk"
+            )
+            return _Expr("var", _nm, (), bits)
+        _exp.add(_key)
+        try:
+            return self._operation_expr_inner(operation, bits)
+        finally:
+            _exp.discard(_key)
+
+    def _operation_expr_inner(self, operation, bits: int) -> _Expr:
         """Expression tree for the operation's right-hand side.
 
         Built with the decompiler's smart constructors so constant folding

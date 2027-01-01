@@ -4309,3 +4309,16 @@ O0 47/47; pytest 680/23/288.
   protegidos por opcode o iteran solo operaciones. Regresion:
   test_call_result_feeding_loop_phi_prints. Censo 324/324;
   pytest 686 passed / 18 failed (mismos 18 de x86).
+- Inc.234 (2027-01-01): barrido ICM (1a pasada) — dos bugs
+  encontrados al imprimir funciones del runtime FPC:
+  (1) `_operation_expr` recursaba sin fin via forwarding
+  store->load + piezas (ICM 0x255b0/0x2aae0: RecursionError
+  incluso con limite 2M; ciclo confirmado por frames) ->
+  guarda de reentrada por operacion que corta con la variable
+  hoja. (2) `_flow_param_name`: el memo `already` se leia pero
+  nunca se escribia -> re-expansion exponencial de phis
+  (ICM 0x247c0/0x29430/0x2eb30/0x2ee10: >60s; 0x2af20: 60s).
+  Un memo permanente rompe el censo (el resultado depende de
+  depth/ancestros); solucion = centinela anti-ciclo que se
+  retira al salir. Las 7 funciones: 0.4-4.1s tras el arreglo.
+  Censo 324/324 y pytest 686/18 intactos.
