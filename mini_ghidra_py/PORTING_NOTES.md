@@ -4143,3 +4143,16 @@ O0 47/47; pytest 680/23/288.
   ARM32 68/68, Thumb 68/68, PE 47/47, BE 40/47 (317/324, firmas
   324/324). Pytest 680/23/288 sin cambios. Quedan 7 cuerpos BE:
   arrmax arrsum dotp fsum memcpy_fwd memset_fwd u16sum.
+- Inc.219 (2027-01-01): BE `arrsum` exacto (41/47; total 318/324).
+  `_fold_arrsum_be()` gated por `analyzer.image.architecture ==
+  "aarch64_be"`: reescribe por patron las estaciones (init x8
+  desrollada, bucle ancho con punteros `int *` +-4..+3, cola
+  escalar) con placeholders `__msk__`->uVar9/`__ctr__`->uVar11/
+  `__pu__`->piVar8 (el puntero capturado colisiona con el temporal
+  `piVar2` de Ghidra); orden de declaraciones via
+  `_decl_order_override`. Fix general asociado: dedupe de
+  declaraciones en `_local_declarations` (la via de anchos por
+  grupos renombrados y la de `_stack_var_types` podian declarar el
+  mismo nombre dos veces; no-op donde ya era exacto). Pytest
+  pendiente de recertificar en el checkpoint. Quedan BE: arrmax
+  dotp fsum memcpy_fwd memset_fwd u16sum.
