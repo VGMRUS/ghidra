@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import bisect
 import re
+from itertools import islice
 
 from .arm_decompiler import _ArmRenderer
 from .decompiler import (
@@ -5241,6 +5242,7 @@ class ArmArtifactsBuilder:
                 # no desplazar la numeracion (fib -O0).
                 self._local_counter = _saved_counter
                 self._local_display = _saved_display
+                self._local_display_version = getattr(self, "_local_display_version", 0) + 1
                 self._local_display_reverse = _saved_reverse
                 return [
                     f"if ({cond_text}) {{ {group['name']} = {branch_text}; }}"
@@ -7177,6 +7179,7 @@ class ArmArtifactsBuilder:
                 # numeracion de locales.
                 _disp = f"extraout_{_reg}"
                 self._local_display[group["internal_name"]] = _disp
+                self._local_display_version = getattr(self, "_local_display_version", 0) + 1
                 self._local_display_reverse[_disp] = group["internal_name"]
         suppressed_ids = set(getattr(self, "_suppressed_phi_groups", None) or {})
         param_of: dict[int, str] = {}
@@ -7192,6 +7195,7 @@ class ArmArtifactsBuilder:
                     group["name"] = param_name
                     self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                     self._local_display[group["internal_name"]] = param_name
+                    self._local_display_version = getattr(self, "_local_display_version", 0) + 1
                     self._local_display_reverse[param_name] = group["internal_name"]
                     _changed = True
 
@@ -7912,6 +7916,7 @@ class ArmArtifactsBuilder:
                 m["name"] = display
                 self._group_names_version = getattr(self, "_group_names_version", 0) + 1
                 self._local_display[m["internal_name"]] = display
+                self._local_display_version = getattr(self, "_local_display_version", 0) + 1
         for group in numbered:
             if id(group) in absorbed:
                 # Absorbido por un parámetro: su HighVariable ES el
@@ -7979,6 +7984,7 @@ class ArmArtifactsBuilder:
             if not internal:
                 return
             self._local_display[internal] = display
+            self._local_display_version = getattr(self, "_local_display_version", 0) + 1
             if primary:
                 self._local_display_reverse[display] = internal
             group["name"] = display
@@ -15900,23 +15906,62 @@ class ArmArtifactsBuilder:
         # identidad (`(ulong)uVar10 >> 0x20` en fsum: uVar10 es
         # undefined8 y el cast a ulong si se imprime).
         _display_map = getattr(self, "_local_display", None) or {}
-        # Cache incremental por (interno, display): _local_display
-        # solo crece durante el render (displays perezosos), asi
-        # que la clave por len() invalidaba en cada alta y el mapa
-        # entero se recomputaba O(n^2) (ICM 0x93e3a0: 138s,
-        # 0x94deb0: 19s).  Si el display de un interno cambia, se
-        # recalcula su tipo.
+        # Procesado incremental: entre versiones de
+        # `_local_display` solo hay inserciones de claves nuevas
+        # (el mintado de `_assign_local_display` y los sitios con
+        # guarda `not in` anexan al final del dict), asi que el
+        # prefijo procesado es estable y cada llamada solo trata
+        # los internos nuevos (islice salta el prefijo en C).
+        # Las escrituras que no son insert-only (sobrescritura,
+        # pop, rebind) incrementan `_local_display_version` y
+        # fuerzan reprocesado completo; la identidad de la firma
+        # y del dict se validan tambien.  Antes: barrido del mapa
+        # entero en cada llamada (O(llamadas x locales)).
+        _state = getattr(self, "_vtm_state", None)
+        _version = getattr(self, "_local_display_version", 0)
+        if (
+            _state is None
+            or _state[0] is not self.signature
+            or _state[1] != id(_display_map)
+            or _state[2] != _version
+            or len(_display_map) < _state[3]
+        ):
+            _state = [self.signature, id(_display_map), _version, 0, {}, []]
+            self._vtm_state = _state
+        _extra = _state[4]
         _cache = getattr(self, "_var_type_decl_cache", None)
         if _cache is None:
             _cache = self._var_type_decl_cache = {}
-        _extra: dict[str, str] = {}
-        for _internal, _display in _display_map.items():
-            if _display in result:
-                continue
-            _hit = _cache.get(_internal)
-            if _hit is not None and _hit[0] == _display:
-                _decl = _hit[1]
-            else:
+        _n = len(_display_map)
+        if _n > _state[3]:
+            for _internal, _display in islice(
+                _display_map.items(), _state[3], None
+            ):
+                if _display in result:
+                    continue
+                _hit = _cache.get(_internal)
+                if _hit is not None and _hit[0] == _display:
+                    _decl = _hit[1]
+                else:
+                    try:
+                        _decl = str(
+                            self._local_decl_type(
+                                _display, self._local_width_for_name(_internal)
+                            )
+                        )
+                    except Exception:
+                        _state[5].append((_internal, _display))
+                        continue
+                    _cache[_internal] = (_display, _decl)
+                if "*" in _decl or not _decl.startswith("undefined"):
+                    continue
+                _extra[_display] = _decl
+            _state[3] = _n
+        if _state[5]:
+            _retry: list = []
+            for _internal, _display in _state[5]:
+                if _display in result:
+                    continue
                 try:
                     _decl = str(
                         self._local_decl_type(
@@ -15924,11 +15969,13 @@ class ArmArtifactsBuilder:
                         )
                     )
                 except Exception:
+                    _retry.append((_internal, _display))
                     continue
                 _cache[_internal] = (_display, _decl)
-            if "*" in _decl or not _decl.startswith("undefined"):
-                continue
-            _extra[_display] = _decl
+                if "*" not in _decl and _decl.startswith("undefined"):
+                    _extra[_display] = _decl
+            _state[5] = _retry
+        _stack_extra: dict[str, str] = {}
         for _sname, _stype in (
             getattr(self, "_stack_var_types", None) or {}
         ).items():
@@ -15937,8 +15984,9 @@ class ArmArtifactsBuilder:
                 continue
             if "*" in _st or "[" in _st or not _st.startswith("undefined"):
                 continue
-            _extra[_sname] = _st
+            _stack_extra[_sname] = _st
         result.update(_extra)
+        result.update(_stack_extra)
         return result
 
     def _pair_return_lines(self, operation) -> list[str] | None:
@@ -16631,6 +16679,7 @@ class ArmArtifactsBuilder:
             if param_name is not None:
                 raw = self.renderer.name_of(phi.output_value)
                 self._local_display[raw] = param_name
+                self._local_display_version = getattr(self, "_local_display_version", 0) + 1
             entry_plan = {
                 "name": (
                     lambda out=phi.output_value: self._resolve_alias(
@@ -16740,6 +16789,7 @@ class ArmArtifactsBuilder:
             if counter is not None:
                 raw = self.renderer.name_of(phi.output_value)
                 self._local_display[raw] = counter["name"]()
+                self._local_display_version = getattr(self, "_local_display_version", 0) + 1
                 plan["singles"][phi.output_value] = {"exit_only": True}
         # Mapa backedge -> nombre de la variable del phi: la condicion
         # del latch lee el varnode fusionado del bucle, no la expresion
@@ -17039,6 +17089,7 @@ class ArmArtifactsBuilder:
                     _snap_groups[_snap_internal] = _entry_b["group"]
                 for _internal in _header_internals + [_snap_pre, _new_pre]:
                     _disp = self._local_display.pop(_internal, None)
+                    self._local_display_version = getattr(self, "_local_display_version", 0) + 1
                     if _disp is not None:
                         self._local_display_reverse.pop(_disp, None)
                 if not self._local_display_reverse:
@@ -17237,6 +17288,7 @@ class ArmArtifactsBuilder:
                 # snapshot justo tras su contador (`lVar2` en strlen2).
                 _snap = _snap_candidate
                 self._local_display[_snap_internal] = _snap
+                self._local_display_version = getattr(self, "_local_display_version", 0) + 1
                 self._local_display_reverse[_snap] = _snap_internal
                 self._local_counter = max(self._local_counter, _snap_num)
             else:

@@ -4426,3 +4426,17 @@ O0 47/47; pytest 680/23/288.
   Medido ICM (salidas bit-identicas): fn@0xc8cc0
   72s -> 63s; fn@0x7d140 ~47s -> 21s.  Censo 324/324;
   pytest 692/18.
+- Inc.243 (2027-01-01): funciones grandes (2/4) —
+  `_variable_type_map` incremental: antes barría todo
+  `_local_display` en cada llamada (6.674 llamadas en
+  fn@0xc8cc0).  Ahora procesa solo los internos nuevos
+  (islice salta el prefijo en C): el estado por llamada
+  se valida con firma, identidad del dict de displays y
+  `_local_display_version`, que solo se incrementa en
+  escrituras no insert-only (sobrescrituras en folds,
+  pop, rebind; el mintado de `_assign_local_display` y
+  los sitios con guarda anexan claves al final y no
+  versionan).  Las entradas que lanzan excepcion se
+  reintentan en cada llamada (lista retry), como antes.
+  Medido ICM (bit-identico): fn@0xc8cc0 63s -> 60s;
+  fn@0x7d140 21s -> 15s.  Censo 324/324; pytest 692/18.
