@@ -2556,6 +2556,20 @@ class ArmArtifactsBuilder:
         return cached
 
     def _load_result_sign(self, operation):
+        # Memo por identidad de operacion: el resultado es funcion
+        # pura del grafo SSA (_uses/mapa de slices), inmutable tras
+        # __init__; se consulta muchas veces por LOAD en torres.
+        cache = getattr(self, "_load_sign_cache", None)
+        if cache is None:
+            cache = self._load_sign_cache = {}
+        key = id(operation)
+        if key in cache:
+            return cache[key]
+        result = self._load_result_sign_compute(operation)
+        cache[key] = result
+        return result
+
+    def _load_result_sign_compute(self, operation):
         """``"signed"``/``"unsigned"``/None: signo del consumidor para
         el cast del LOAD (via COPY/SUBPIECE/ZEXT/SEXT/slices): Ghidra
         propaga el signo al varnode del load (`*(int *)(param_1 +
@@ -2982,6 +2996,20 @@ class ArmArtifactsBuilder:
                     changed = True
 
     def _const_value_of_value(self, value_id: int, seen=None):
+        # Memo de entradas (seen=None): funcion pura del SSA; las
+        # recursiones con `seen` no se cachean (dependen del camino).
+        if seen is not None:
+            return self._const_value_of_value_compute(value_id, seen)
+        cache = getattr(self, "_const_value_cache", None)
+        if cache is None:
+            cache = self._const_value_cache = {}
+        if value_id in cache:
+            return cache[value_id]
+        result = self._const_value_of_value_compute(value_id, None)
+        cache[value_id] = result
+        return result
+
+    def _const_value_of_value_compute(self, value_id: int, seen=None):
         """Valor constante (ya enmascarado a la salida) de un valor SSA
         plano, o None si no es constante evidente.  Solo sigue cadenas
         COPY/ZEXT/SEXT/slices y aritmetica/comparaciones de constantes
@@ -30218,6 +30246,21 @@ class ArmArtifactsBuilder:
         return False
 
     def _producer_signedness(self, value_id, seen=None):
+        # Memo de entradas (seen vacio): el resultado es funcion pura
+        # del SSA (inmutable tras __init__); las llamadas recursivas
+        # con `seen` no se cachean (su resultado depende del camino).
+        if seen is not None:
+            return self._producer_signedness_compute(value_id, seen)
+        cache = getattr(self, "_signedness_cache", None)
+        if cache is None:
+            cache = self._signedness_cache = {}
+        if value_id in cache:
+            return cache[value_id]
+        result = self._producer_signedness_compute(value_id, set())
+        cache[value_id] = result
+        return result
+
+    def _producer_signedness_compute(self, value_id, seen=None):
         """Signo del productor de un valor SSA (True/False/None).
 
         INT_SDIV/INT_SREM/INT_SEXT producen con signo; INT_DIV/INT_REM/
@@ -30236,16 +30279,20 @@ class ArmArtifactsBuilder:
             return None
         if value.kind == "slice" and value.source is not None:
             return self._producer_signedness(value.source, seen)
-        for phi in self._phis:
-            if phi.output_value == value_id:
-                results = [
-                    self._producer_signedness(v, seen) for _b, v in phi.incoming
-                ]
-                if any(r is True for r in results):
-                    return True
-                if any(r is False for r in results):
-                    return False
-                return None
+        _phi_map = getattr(self, "_phi_by_output", None)
+        if _phi_map is None:
+            _phi_map = {p.output_value: p for p in self._phis}
+            self._phi_by_output = _phi_map
+        _phi_hit = _phi_map.get(value_id)
+        if _phi_hit is not None:
+            results = [
+                self._producer_signedness(v, seen) for _b, v in _phi_hit.incoming
+            ]
+            if any(r is True for r in results):
+                return True
+            if any(r is False for r in results):
+                return False
+            return None
         operation = self._defs.get(value_id)
         if operation is None:
             return None

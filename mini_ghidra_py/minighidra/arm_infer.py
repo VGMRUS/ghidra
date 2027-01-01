@@ -797,13 +797,24 @@ def infer_arm_signature(
     return layout.signature
 
 
+_TRANSLATOR_REGISTERS_CACHE: dict[tuple[str, int, bool], dict] = {}
+
+
 def _translator_registers(analyzer, big_endian: bool) -> dict[str, SleighVarnode]:
+    # Los registros son propiedad de la traduccion (arquitectura/bits/
+    # endian), no de la funcion: cache por clave con copia superficial.
     architecture = analyzer.image.architecture.removesuffix("_be")
-    return SleighTranslator(
+    key = (architecture, analyzer.image.bits, bool(big_endian))
+    hit = _TRANSLATOR_REGISTERS_CACHE.get(key)
+    if hit is not None:
+        return dict(hit)
+    registers = SleighTranslator(
         analyzer.image.bits,
         "x86" if architecture == "x86_64" else architecture,
         big_endian=big_endian,
     ).registers
+    _TRANSLATOR_REGISTERS_CACHE[key] = registers
+    return dict(registers)
 
 
 def _span_read(span: SleighVarnode | None, input_bytes: set[int]) -> int:

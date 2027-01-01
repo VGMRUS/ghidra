@@ -4195,3 +4195,20 @@ O0 47/47; pytest 680/23/288.
   `_local_display_reverse`; la guarda combinada `&&` y la
   etiqueta LAB ya se inducian sin cirugia. Pytest 680/23/288 sin
   cambios. No quedan cuerpos pendientes en ningun corpus.
+- Inc.226 (2027-01-01): optimizacion de rendimiento (sin cambio
+  semantico; censo 324/324 y pytest 680/23/288 intactos). Medido
+  con cProfile+benchmark por corpus (antes: BE 8.77s, O3 4.04s,
+  O0 5.55s, ARM32 1.71s, Thumb 1.58s por corpus completo):
+  (1) `sleigh.py`: mapas BE->LE (`_be_offset_map`/`_be_groups`)
+  cacheados por (arch,bits) — el calculo de grupos era O(n^2)
+  con `any()` anidado en CADA `SleighTranslator` (~4/funcion,
+  58M llamadas genexpr en BE); (2) `arm_print.py`: indice
+  `_phi_by_output` O(1) + memo de entrada en
+  `_producer_signedness` y `_const_value_of_value`, y memo por
+  identidad en `_load_result_sign` (funciones puras del SSA);
+  (3) `arm_infer.py`: cache de `_translator_registers` por
+  (arch,bits,endian). Despues (cold): BE 4.40s (-50%), O3 3.13s
+  (-23%), O0 ~5.6s (outlier `loadfields` 3.5s sin tocar),
+  ARM32/Thumb ~sin cambio (ruido). Quedan: perfil de outliers
+  (u16sum ~0.8-1.1s, loadfields O0 ~3.5s) via memo de
+  `_operation_expr`/`_value_ref` si se prueba seguro.
