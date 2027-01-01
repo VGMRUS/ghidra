@@ -273,7 +273,17 @@ def _disassemble(analyzer) -> None:
                     data = b"".join(
                         data[i : i + 4][::-1] for i in range(0, len(data), 4)
                     )
-                _decode_range(analyzer, data, start, start, end, False)
+                _decode_range(
+                    analyzer,
+                    data,
+                    start,
+                    start,
+                    end,
+                    False,
+                    _pb_base=_done_bytes,
+                    _pb_total=_total_bytes,
+                    _pb_label=section.name,
+                )
                 _done_bytes += len(data)
                 _tracker.advance(_done_bytes, _total_bytes, section.name)
             continue
@@ -306,7 +316,17 @@ def _disassemble(analyzer) -> None:
                     continue
                 data = section.data[start - section_start : end - section_start]
                 if data:
-                    _decode_range(analyzer, data, start, start, end, thumb)
+                    _decode_range(
+                        analyzer,
+                        data,
+                        start,
+                        start,
+                        end,
+                        thumb,
+                        _pb_base=_done_bytes,
+                        _pb_total=_total_bytes,
+                        _pb_label=section.name,
+                    )
                     _done_bytes += len(data)
                     _tracker.advance(_done_bytes, _total_bytes, section.name)
 
@@ -1365,7 +1385,16 @@ def _record_arm_xref(analyzer, source: int, target: int, kind: str) -> None:
 
 
 def _decode_range(
-    analyzer, data: bytes, address: int, start: int, end: int, thumb: bool
+    analyzer,
+    data: bytes,
+    address: int,
+    start: int,
+    end: int,
+    thumb: bool,
+    *,
+    _pb_base: int = 0,
+    _pb_total: int = 0,
+    _pb_label: str = "",
 ) -> None:
     md = (
         analyzer._md_thumb
@@ -1393,6 +1422,12 @@ def _decode_range(
                     analyzer.instructions[instruction.address] = instruction
                     _record_xrefs(analyzer, instruction)
             pos = last_end if last_end > pos else pos + _DECODE_CHUNK
+            if _pb_total:
+                _progress_of(analyzer).advance(
+                    _pb_base + pos,
+                    _pb_total,
+                    f"{_pb_label} @{address + pos:#x}",
+                )
     except Exception as exc:
         raise RuntimeError(f"Error desensamblando ARM en {address:#x}: {exc}") from exc
 

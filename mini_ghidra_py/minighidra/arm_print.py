@@ -1179,11 +1179,15 @@ class ArmArtifactsBuilder:
         *,
         ssa=None,
         signature: FunctionSignature | None = None,
+        progress=None,
     ) -> None:
         from .arm_infer import infer_arm_signature
+        from .progress import coerce_progress
 
         self.analyzer = analyzer
         self.function = function
+        self._progress = coerce_progress(progress)
+        self._progress.begin("preparación", f"FUN_{function.address:x}")
         self.ssa = ssa if ssa is not None else analyzer.ssa(function)
         if signature is None:
             signature = (
@@ -1234,6 +1238,7 @@ class ArmArtifactsBuilder:
         self._phi_by_output = None
         self._slot_store_values: dict[str, list[tuple[int, tuple]]] = {}
         self._slot_unresolved: set[str] = set()
+        self._progress.update(0.15, "slots de stack")
         self._collect_stack_slots()
         self._collect_dead_slot_stores()
         self._phis = [
@@ -1299,13 +1304,16 @@ class ArmArtifactsBuilder:
         self._local_display_reverse: dict[str, str] = {}
         self._local_counter = 0
         self._renaming_locals = False
+        self._progress.update(0.3, "valores implícitos")
         self._collect_implied_values()
         self._collect_phi_groups()
         self._compute_suppressed_phi_groups()
         self._collect_call_groups()
+        self._progress.update(0.4, "tamaño implícito")
         self._apply_implied_size_cap()
         # Deteccion de punteros antes del renombrado: el prefijo
         # puVar/piVar del nombre visible sale de `_local_kind`.
+        self._progress.update(0.65, "punteros locales")
         self._detect_pointer_locals()
         self._collect_load_split_addr()
         self._collect_lane_split()
@@ -1317,6 +1325,7 @@ class ArmArtifactsBuilder:
         self._collect_ctzdi2_thumb()
         self._collect_strchr2_pe()
         self._collect_pe_signed_counter()
+        self._progress.update(0.8, "renombrado de grupos phi")
         self._rename_phi_groups()
         self._materialize_multiuse_subadd()
         self._materialize_multiuse_zext()
@@ -3834,9 +3843,23 @@ class ArmArtifactsBuilder:
                     total += node_count(argument)
             return total
 
+        _cap_total = max(1, (len(candidates) + 2) * len(candidates))
+        _cap_prog = getattr(self, "_progress", None)
         for _pass in range(len(candidates) + 2):
             oversized: list[tuple[int, int]] = []
-            for out, operation in candidates:
+            for _ci, (out, operation) in enumerate(candidates):
+                if (
+                    _cap_prog is not None
+                    and _cap_prog.callback is not None
+                    and _ci % 256 == 0
+                ):
+                    _cap_prog.update(
+                        0.4
+                        + 0.25
+                        * ((_pass * len(candidates) + _ci) / _cap_total),
+                        f"pasada {_pass + 1} op {_ci}/{len(candidates)}",
+                        force=True,
+                    )
                 if out not in self._implied:
                     continue
                 defining = self._defs[out]
@@ -28519,6 +28542,9 @@ class ArmArtifactsBuilder:
 
     def build(self) -> DecompileArtifacts:
         self._decl_order_override = None
+        _prog = getattr(self, "_progress", None)
+        if _prog is not None:
+            _prog.begin("emisión", f"FUN_{self.function.address:x}")
         order = self.renderer._rpo_order()
         block_starts = set(self.engine._block_by_start)
         body: list[str] = []
@@ -28737,6 +28763,13 @@ class ArmArtifactsBuilder:
                         _entry_plan["name"]()
                     )
         for position, start in enumerate(ordered_starts):
+            if _prog is not None and _prog.callback is not None:
+                _prog.advance(
+                    position + 1,
+                    len(ordered_starts),
+                    f"bloque {start:#x} ({position + 1}/{len(ordered_starts)})",
+                    force=True,
+                )
             ssa_blocks = sorted(
                 grouped[start],
                 key=lambda item: (

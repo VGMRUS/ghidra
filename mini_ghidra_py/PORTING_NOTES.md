@@ -4348,3 +4348,21 @@ O0 47/47; pytest 680/23/288.
   Observacion: RSS del proceso de barrido crece entre chunks
   (338->730MB en 2 chunks reutilizando el BinaryImage).
   Censo 324/324 y pytest 686/18 intactos en todo momento.
+- Inc.239 (2027-01-01): progreso siempre visible — la
+  maquinaria ya existia (ProgressTracker/StderrProgress, ruta
+  x86 cableada) pero venia muda por defecto, la ruta ARM no
+  avanzaba durante el desensamblado y print_function no tenia
+  progreso. Ahora: (1) Analyzer y print_function resuelven
+  progress=None a StderrProgress por defecto (stderr, barra,
+  % y detalle); MINGHIDRA_PROGRESS=0 o progress=False lo
+  desactivan; coerce_progress(None) sigue mudo. (2)
+  StderrProgress lleva tiempo transcurrido por linea y un hilo
+  heartbeat (5s) que reimprime el estado si no hay novedades:
+  detalle congelado + segundos creciendo = atascado ahi.
+  (3) print_function crea tracker por llamada (preparacion
+  35 / emision 65) cableado al ArmArtifactsBuilder: SSA,
+  slots, valores implicitos, tamano implicito (detalle
+  pasada/op en su bucle), renombrado phi, y avance por bloque
+  en build(). (4) Desensamblado ARM: avance cada 64KB con la
+  direccion actual. Verificado en ICM 0x946b0 (detalle vivo
+  cada ~1s). Censo 324/324; pytest 692 passed / 18 failed.

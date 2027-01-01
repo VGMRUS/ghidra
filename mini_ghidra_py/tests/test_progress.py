@@ -11,8 +11,10 @@ from minighidra.image import BinaryImage
 from minighidra.progress import (
     ProgressTracker,
     StderrProgress,
+    close_progress,
     coerce_progress,
     iter_progress,
+    resolve_progress,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -157,6 +159,81 @@ class AnalyzerProgressTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIn("%", stderr.getvalue())
         self.assertIn("100.0%", stderr.getvalue())
+
+
+class ResolveProgressTests(unittest.TestCase):
+    def test_env_zero_disables_default(self) -> None:
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"MINGHIDRA_PROGRESS": "0"}):
+            tracker, owned = resolve_progress(None)
+        self.assertIsNone(tracker.callback)
+        self.assertFalse(owned)
+
+    def test_default_is_owned_stderr(self) -> None:
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ):
+            os.environ.pop("MINGHIDRA_PROGRESS", None)
+            tracker, owned = resolve_progress(None)
+        self.assertIsInstance(tracker.callback, StderrProgress)
+        self.assertTrue(owned)
+        close_progress(tracker)
+
+    def test_false_disables(self) -> None:
+        tracker, owned = resolve_progress(False)
+        self.assertIsNone(tracker.callback)
+        self.assertFalse(owned)
+
+
+class HeartbeatTests(unittest.TestCase):
+    def test_heartbeat_reprints_frozen_state(self) -> None:
+        import time
+
+        stream = io.StringIO()
+        progress = StderrProgress(stream, heartbeat=0.05)
+        tracker = ProgressTracker(progress, {"fase": 1.0}, min_interval=0.0)
+        tracker.begin("fase", "detalle-fijo")
+        time.sleep(0.35)
+        tracker.finish()
+        progress.close()
+        text = stream.getvalue()
+        self.assertGreaterEqual(text.count("detalle-fijo"), 2)
+        self.assertIn("100.0%", text)
+
+
+class PrintFunctionProgressTests(unittest.TestCase):
+    def test_print_function_reports_phases_to_100(self) -> None:
+        if not ARM_CORPUS.exists():
+            self.skipTest("evidence/arm/corpus.elf no disponible")
+        analyzer = Analyzer(BinaryImage.load(str(ARM_CORPUS)), progress=False)
+        fn = analyzer.functions[sorted(analyzer.functions)[0]]
+        events: list[tuple[float, str, str]] = []
+        out = analyzer.print_function(
+            fn, progress=lambda pct, phase, detail: events.append((pct, phase, detail))
+        )
+        self.assertTrue(out)
+        percents = [event[0] for event in events]
+        self.assertEqual(percents, sorted(percents))
+        self.assertEqual(percents[-1], 100.0)
+        phases = {event[1] for event in events}
+        self.assertIn("preparación", phases)
+        self.assertIn("emisión", phases)
+
+    def test_default_analysis_progress_writes_to_stderr(self) -> None:
+        if not ARM_CORPUS.exists():
+            self.skipTest("evidence/arm/corpus.elf no disponible")
+        import contextlib
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            Analyzer(BinaryImage.load(str(ARM_CORPUS)))
+        text = stderr.getvalue()
+        self.assertIn("%", text)
+        self.assertIn("100.0%", text)
+
 
 
 if __name__ == "__main__":

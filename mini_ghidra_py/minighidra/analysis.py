@@ -45,7 +45,7 @@ from .model import (
 from .noreturn import NoReturnCatalog
 from .ssa import SSAFunction, SSAHeritage
 from .typesys import TypeDatabase, TypeKind
-from .progress import coerce_progress
+from .progress import close_progress, coerce_progress, resolve_progress
 
 # Centinela: ``compiler_hint`` sin valor ⇒ detección automática.
 _COMPILER_HINT_UNSET: object = object()
@@ -274,7 +274,7 @@ class Analyzer:
         progress=None,
     ) -> None:
         self._compiler_hint = compiler_hint
-        self._progress = coerce_progress(progress)
+        self._progress, self._progress_owned = resolve_progress(progress)
         if (
             not isinstance(noreturn_evidence_threshold, int)
             or isinstance(noreturn_evidence_threshold, bool)
@@ -333,7 +333,11 @@ class Analyzer:
             # the x86 semantic lifter.
             from .arm_backend import initialize_arm_analyzer
 
-            initialize_arm_analyzer(self, noreturn_evidence_threshold)
+            try:
+                initialize_arm_analyzer(self, noreturn_evidence_threshold)
+            finally:
+                if getattr(self, "_progress_owned", False):
+                    close_progress(self._progress)
             return
         self.type_database = TypeDatabase(image.bits, image.format)
         self._calling_convention_overrides = {}
@@ -427,6 +431,8 @@ class Analyzer:
         self._infer_stack_purge_sizes()
         self.instruction_addresses = sorted(self.instructions)
         self._progress.finish()
+        if self._progress_owned:
+            close_progress(self._progress)
 
     def _index_names(self) -> None:
         # Prefer user names, then exports/functions, then other symbols.
@@ -2567,6 +2573,7 @@ class Analyzer:
         labels: str = "goto",
         for_loops: bool = True,
         packed: bool = False,
+        progress=None,
         _follow_thunks: bool = True,
         _thunk_depth: int = 0,
     ) -> str | bytes:
@@ -2587,6 +2594,56 @@ class Analyzer:
         ``PackedEncode`` (Ghidra's binary marshaling format) instead of XML and
         returns ``bytes``; it requires ``markup=True``.
         """
+        _tracker, _progress_owned = resolve_progress(
+            progress, {"preparación": 35.0, "emisión": 65.0}
+        )
+        try:
+            _result = self._print_function_body(
+                function,
+                markup=markup,
+                document=document,
+                max_line_size=max_line_size,
+                indent_increment=indent_increment,
+                flat=flat,
+                comment_style=comment_style,
+                integer_format=integer_format,
+                casts=casts,
+                convention=convention,
+                brace=brace,
+                labels=labels,
+                for_loops=for_loops,
+                packed=packed,
+                _follow_thunks=_follow_thunks,
+                _thunk_depth=_thunk_depth,
+                _progress_tracker=_tracker,
+            )
+            _tracker.finish()
+            return _result
+        finally:
+            if _progress_owned:
+                close_progress(_tracker)
+
+    def _print_function_body(
+        self,
+        function: int | Function,
+        *,
+        markup: bool = False,
+        document: bool = True,
+        max_line_size: int = 100,
+        indent_increment: int = 2,
+        flat: bool = False,
+        comment_style: str = "c",
+        integer_format: str = "best",
+        casts: bool = True,
+        convention: bool | None = None,
+        brace: str | None = None,
+        labels: str = "goto",
+        for_loops: bool = True,
+        packed: bool = False,
+        _follow_thunks: bool = True,
+        _thunk_depth: int = 0,
+        _progress_tracker=None,
+    ) -> str | bytes:
         if self.image.architecture not in {
             "x86",
             "x86_64",
@@ -2632,6 +2689,7 @@ class Analyzer:
                     if _target is not None:
                         _own_text = self.print_function(
                             _fn,
+                            progress=False,
                             document=document,
                             max_line_size=max_line_size,
                             indent_increment=indent_increment,
@@ -2647,6 +2705,7 @@ class Analyzer:
                         )
                         _target_text = self.print_function(
                             _target,
+                            progress=False,
                             document=document,
                             max_line_size=max_line_size,
                             indent_increment=indent_increment,
@@ -2721,9 +2780,17 @@ class Analyzer:
         }:
             from .arm_print import ArmArtifactsBuilder
 
-            artifacts = ArmArtifactsBuilder(self, target).build()
+            artifacts = ArmArtifactsBuilder(
+                self, target, progress=_progress_tracker
+            ).build()
         else:
+            if _progress_tracker is not None:
+                _progress_tracker.begin(
+                    "preparación", f"descompilar FUN_{target.address:x}"
+                )
             artifacts = SemanticDecompiler(self).decompile_artifacts(target)
+        if _progress_tracker is not None:
+            _progress_tracker.begin("emisión", "PrintC")
         printable = build_printable_function(artifacts)
 
         printer = PrintC(self)
