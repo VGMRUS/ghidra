@@ -4471,3 +4471,19 @@ O0 47/47; pytest 680/23/288.
   (regresion real en CPython 3.11: +44s en fn@0xc8cc0
   pese a ahorrar 56M frames).  Censo 324/324; pytest
   692/18.
+- Inc.246 (2027-01-01): funciones grandes (5/5) —
+  pre-filtro de alcanzabilidad en `_flow_param_name`:
+  `_flow_can_reach` calcula (BFS inverso cacheado por
+  version de `_phi_group_of_byte` + firma) los valores
+  que pueden llegar a un input-parametro o a un vid con
+  grupo; fuera del conjunto el paseo devuelve None en
+  cualquier contexto/profundidad (superconjunto de las
+  aristas slice/def/phi del paseo).  Aplicado en el
+  wrapper (96-98% de las llamadas externas en ICM) y en
+  los inner taint/deps (poda de subpaseos).  Early-exit
+  en el join phi al aparecer dos parametros distintos
+  (fuerza None sin evaluar el resto).  Medido ICM
+  (bit-identico): fn@0xc8cc0 57s -> 24s; fn@0x7d140
+  15s; fn@0x946b0 ~301s (su coste esta en el ~4% de
+  llamadas dentro del conjunto, webs densas: abierto).
+  Censo 324/324; pytest 692/18.

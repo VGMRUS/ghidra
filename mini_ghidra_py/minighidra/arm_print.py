@@ -6759,6 +6759,60 @@ class ArmArtifactsBuilder:
         ai = self._dominator_index.get(a)
         return ai is not None and bool((mask >> ai) & 1)
 
+    def _flow_can_reach(self):
+        """Valores desde los que el paseo de `_flow_param_name`
+        puede llegar a un input-parametro o a un vid con grupo
+        phi asignado (unicos finales no-None del paseo, incluido
+        el hit de semilla).  BFS inverso sobre las aristas del
+        paseo (slice/snapshot->fuente, def->primer input,
+        phi->entrantes): superconjunto de las aristas reales,
+        asi que fuera del conjunto el paseo devuelve None en
+        cualquier contexto y profundidad.  En ICM fn@0x946b0
+        solo el 8% de los valores (y el 4% de las llamadas
+        externas) estan dentro: el resto exploraba el grafo
+        entero para devolver None.  Cache por version de
+        `_phi_group_of_byte` e identidad de firma."""
+        _key = (
+            getattr(self, "_phi_group_version", 0),
+            id(self.signature),
+        )
+        _cached = getattr(self, "_flow_can_cache", None)
+        if _cached is not None and _cached[0] == _key:
+            return _cached[1]
+        _values = self.ssa.value_by_id
+        _defs = self._defs
+        _phimap = self._phi_by_output_map()
+        _pn = self._signature_param_names()
+        _can = set(self._phi_group_of_byte.keys())
+        _name_of = self.renderer.name_of
+        for _vid, _val in _values.items():
+            if _val.kind == "input" and _name_of(_vid) in _pn:
+                _can.add(_vid)
+        _rev: dict[int, list[int]] = {}
+        for _vid, _val in _values.items():
+            _kind = _val.kind
+            if _kind == "slice" or _kind == "snapshot":
+                if _val.source is not None:
+                    _rev.setdefault(_val.source, []).append(_vid)
+            elif _kind == "phi":
+                _phi = _phimap.get(_vid)
+                if _phi is not None:
+                    for _b, _v in _phi.incoming:
+                        if _b is not None:
+                            _rev.setdefault(_v, []).append(_vid)
+            _d = _defs.get(_vid)
+            if _d is not None and _d.inputs and _d.inputs[0].values:
+                _rev.setdefault(_d.inputs[0].values[0], []).append(_vid)
+        _stack = list(_can)
+        while _stack:
+            _x = _stack.pop()
+            for _p in _rev.get(_x, ()):
+                if _p not in _can:
+                    _can.add(_p)
+                    _stack.append(_p)
+        self._flow_can_cache = (_key, _can)
+        return _can
+
     def _flow_param_name(self, vid: int, already: dict, _depth: int = 0) -> str | None:
         """Parametro cuyo HighVariable continua en el valor `vid`
         siguiendo slices/snapshots, COPYs, phis ya coalescidos y
@@ -6784,6 +6838,9 @@ class ArmArtifactsBuilder:
         entre llamadas casi no acierta en ninguna (las
         dependencias caducan al crecer `param_of`).
         """
+        _can = self._flow_can_reach()
+        if vid not in _can:
+            return None
         _params_by_name: dict[str, object] = {}
         for _p in self.signature.parameters:
             _params_by_name.setdefault(_p.name, _p)
@@ -6804,6 +6861,7 @@ class ArmArtifactsBuilder:
             "blocks": self.ssa.block_by_id,
             "params": _params_by_name,
             "rep": _rep_ent[1],
+            "can": _can,
         }
         if _mode == "deps":
             ctx["dt"] = 0
@@ -6842,6 +6900,8 @@ class ArmArtifactsBuilder:
         hit = memo.get(vid)
         if hit is not None and _depth <= hit[1]:
             return hit[0]
+        if vid not in ctx["can"]:
+            return None
         _t0 = ctx["taint"]
         result = self._flow_param_name_body(vid, already, _depth, ctx)
         if ctx["taint"] == _t0:
@@ -6872,6 +6932,8 @@ class ArmArtifactsBuilder:
                     if _edeps:
                         ctx["obs"].extend(_edeps)
                     return _eres
+        if vid not in ctx["can"]:
+            return None
         _dt0 = ctx["dt"]
         _mark = len(ctx["obs"])
         result = self._flow_param_name_body(vid, already, _depth, ctx)
@@ -6991,12 +7053,26 @@ class ArmArtifactsBuilder:
                     already[id(_grp)] = None
                     ctx["anc"].add(id(_grp))
                 _results = {}
+                _two_params = False
                 for _b, _v in _phi.incoming:
                     if _b is None:
                         continue
-                    _results[_b] = inner(
-                        _v, already, _depth + 1, ctx
-                    )
+                    _r = inner(_v, already, _depth + 1, ctx)
+                    _results[_b] = _r
+                    # Dos parametros distintos entre los entrantes
+                    # fuerzan None (el join exige acuerdo unico):
+                    # salir ya, sin evaluar el resto.
+                    if _r is not None and any(
+                        _o is not None and _o != _r
+                        for _o in _results.values()
+                    ):
+                        _two_params = True
+                        break
+                if _two_params:
+                    if _grp is not None:
+                        already.pop(id(_grp), None)
+                        ctx["anc"].discard(id(_grp))
+                    return None
                 _params = {r for r in _results.values() if r}
                 if len(_params) == 1:
                     _only = next(iter(_params))
