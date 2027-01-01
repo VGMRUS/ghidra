@@ -4440,3 +4440,16 @@ O0 47/47; pytest 680/23/288.
   reintentan en cada llamada (lista retry), como antes.
   Medido ICM (bit-identico): fn@0xc8cc0 63s -> 60s;
   fn@0x7d140 21s -> 15s.  Censo 324/324; pytest 692/18.
+- Inc.244 (2027-01-01): funciones grandes (3/4) —
+  compresion de cadenas slice/snapshot en el paseo de
+  `_flow_param_name`: `_flow_rep_build` calcula el
+  terminal de la cadena (primer vid con grupo, no-slice,
+  sin fuente, invalido o ciclo) y lo cachea por builder
+  con path compression, invalidado por
+  `_phi_group_version` (bumps en los 7 sitios que mutan
+  `_phi_group_of_byte`).  El bucle salta la cadena en un
+  dict.get; los intermedios son vids sin grupo, asi que
+  la semantica (checks de grupo, centinelas, ciclo ->
+  None) se preserva.  Medido ICM (bit-identico):
+  fn@0xc8cc0 60s -> 57s; fn@0x7d140 ~15-16s.  Censo
+  324/324; pytest 692/18.

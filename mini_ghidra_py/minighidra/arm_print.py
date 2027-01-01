@@ -1279,6 +1279,7 @@ class ArmArtifactsBuilder:
                     self._return_uses[value_id] = self._return_uses.get(value_id, 0) + 1
         self._phi_groups: list[dict] = []
         self._phi_group_of_byte: dict[int, dict] = {}
+        self._phi_group_version = getattr(self, "_phi_group_version", 0) + 1
         # Grupos phi que son punteros locales (RulePtrArith de Ghidra):
         # nombre interno -> bytes del pointee.  Se declara
         # `undefinedN *puVar` y las direcciones se imprimen con indice
@@ -4549,6 +4550,7 @@ class ArmArtifactsBuilder:
         """
         self._phi_groups: list[dict] = []
         self._phi_group_of_byte: dict[int, dict] = {}
+        self._phi_group_version = getattr(self, "_phi_group_version", 0) + 1
         registers = getattr(self.renderer, "registers", {})
         by_block: dict[int, list] = {}
         for phi in self._phis:
@@ -4628,6 +4630,7 @@ class ArmArtifactsBuilder:
                 self._phi_groups.append(group)
                 for value_id in group["bytes"]:
                     self._phi_group_of_byte[value_id] = group
+                    self._phi_group_version = getattr(self, "_phi_group_version", 0) + 1
             # Temporales unique de semánticas con rama interna (`csel`):
             # el phi del temporal compartido (``temp = Xn`` en un brazo,
             # ``temp = Xm`` en el otro) se agrupa igual que un registro
@@ -4683,6 +4686,7 @@ class ArmArtifactsBuilder:
                 self._phi_groups.append(group)
                 for value_id in group["bytes"]:
                     self._phi_group_of_byte[value_id] = group
+                    self._phi_group_version = getattr(self, "_phi_group_version", 0) + 1
 
     def _collect_call_groups(self) -> None:
         """Agrupa los bytes `call_return` de cada CALL/CALLIND.
@@ -6757,6 +6761,11 @@ class ArmArtifactsBuilder:
         _params_by_name: dict[str, object] = {}
         for _p in self.signature.parameters:
             _params_by_name.setdefault(_p.name, _p)
+        _rep_ver = getattr(self, "_phi_group_version", 0)
+        _rep_ent = getattr(self, "_flow_rep_cache", None)
+        if _rep_ent is None or _rep_ent[0] != _rep_ver:
+            _rep_ent = (_rep_ver, {})
+            self._flow_rep_cache = _rep_ent
         ctx = {
             "pn": self._signature_param_names(),
             "memo": {},
@@ -6766,6 +6775,7 @@ class ArmArtifactsBuilder:
             "values": self.ssa.value_by_id,
             "blocks": self.ssa.block_by_id,
             "params": _params_by_name,
+            "rep": _rep_ent[1],
         }
         return self._flow_param_name_inner(vid, already, _depth, ctx)
 
@@ -6783,6 +6793,43 @@ class ArmArtifactsBuilder:
             memo[vid] = (result, _depth)
         return result
 
+    def _flow_rep_build(self, vid, rep):
+        """Terminal de la cadena slice/snapshot desde `vid`:
+        primer vid con grupo phi asignado, no-slice, sin
+        fuente, invalido o cierre de ciclo.  Se cachea en
+        `rep` (por builder, invalidado por
+        `_phi_group_version` cuando muta
+        `_phi_group_of_byte`) para que los paseos del
+        renombrado no re-sigan las mismas cadenas en cada
+        llamada."""
+        gob = self._phi_group_of_byte
+        values_get = self.ssa.value_by_id.get
+        chain = []
+        local_seen = set()
+        cur = vid
+        while True:
+            _hit = rep.get(cur)
+            if _hit is not None:
+                term = _hit
+                break
+            if cur in local_seen:
+                term = cur
+                break
+            val = values_get(cur)
+            if val is None or gob.get(cur) is not None:
+                term = cur
+                break
+            if val.kind not in ("slice", "snapshot") or val.source is None:
+                term = cur
+                break
+            local_seen.add(cur)
+            chain.append(cur)
+            cur = val.source
+        for _v in chain:
+            rep[_v] = term
+        rep[vid] = term
+        return term
+
     def _flow_param_name_body(
         self, vid: int, already: dict, _depth: int, ctx: dict
     ) -> str | None:
@@ -6791,10 +6838,19 @@ class ArmArtifactsBuilder:
         phimap = ctx["phimap"]
         blocks = ctx["blocks"]
         params_by_name = ctx["params"]
+        rep = ctx["rep"]
         seen: set[int] = set()
         cur = vid
         while cur not in seen:
             seen.add(cur)
+            _t = rep.get(cur)
+            if _t is None:
+                _t = self._flow_rep_build(cur, rep)
+            if _t != cur:
+                if _t in seen:
+                    break
+                seen.add(_t)
+                cur = _t
             val = values_get(cur)
             if val is None:
                 return None
@@ -10810,6 +10866,7 @@ class ArmArtifactsBuilder:
                             _lsgc.add(id(_synth))
                             for _bv in _byts:
                                 self._phi_group_of_byte[_bv] = _synth
+                                self._phi_group_version = getattr(self, "_phi_group_version", 0) + 1
                             synth_by_st[
                                 (_gst[0], _gst[1] + (0 if _lo else 8))
                             ] = _synth
@@ -11256,6 +11313,7 @@ class ArmArtifactsBuilder:
                         self._u16_pseudo_group_ids.add(id(group))
                         for _bv in byts:
                             self._phi_group_of_byte[_bv] = group
+                            self._phi_group_version = getattr(self, "_phi_group_version", 0) + 1
                         return group
 
                     for (role, half), cop in sorted(half_copies.items()):
@@ -11485,6 +11543,7 @@ class ArmArtifactsBuilder:
                     _synth_ids.add(id(_synth))
                     for _bv in _byts:
                         self._phi_group_of_byte[_bv] = _synth
+                        self._phi_group_version = getattr(self, "_phi_group_version", 0) + 1
                     _synth_by_key[
                         (
                             g["block_id"],
