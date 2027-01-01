@@ -4335,9 +4335,9 @@ O0 47/47; pytest 680/23/288.
   p.ej. ICM 0x351c0) — invalido pero no crashea; sin arreglo
   todavia por riesgo sobre el censo.
 - Inc.236 (2027-01-01): barrido ICM completo (1 h) — resumen:
-  ~2100 funciones impresas de los extremos de .text (runtime
-  FPC inicial y region de aplicacion final; chunk inicial de
-  1MB completado), 0 crashes tras inc.233-235. Clases restantes SIN arreglo (documentadas):
+  5950 funciones impresas de los extremos de .text (runtime
+  FPC inicial y region de aplicacion final; dos chunks de 1MB
+  completados, 5920 ok), 0 crashes tras inc.233-235. Clases restantes SIN arreglo (documentadas):
   (a) estructurador: falta el `}` final de funcion cuando el
   cuerpo termina en if/else con cola goto-fallback (llaves
   desbalanceadas en ~0.4%, p.ej. 0x351c0: falta el cierre tras
