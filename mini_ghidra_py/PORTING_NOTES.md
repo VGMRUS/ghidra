@@ -4588,3 +4588,37 @@ O0 47/47; pytest 680/23/288.
   universal, exige runtime no-CPython y shim de
   lief.  Queda como prototipo reproducible en
   evidence/pypy/, no como modo por defecto.
+- Inc.252 (2027-01-01): investigacion de PrintC bajo PyPy
+  (sin cambios en la libreria).  Correccion de la lectura
+  de inc.251 para fn@0x7d140: en frio de una sola pasada,
+  entrelazado x2, CPython 16.4/17.0s vs PyPy 17.4/17.8s
+  (a la par); el 25.8 frente a 18.2 anterior fue un
+  outlier de una corrida tras la pesada de fn@0x946b0.
+  Fase PrintC aislada en fn@0x7d140 (mismo printable,
+  PrintC fresco por repeticion): CPython estable 3.56s;
+  PyPy rep0 2.02s (compila el JIT durante la pasada) y
+  estable 0.31-0.38s, ~10x; con artefactos frescos por
+  repeticion tambien baja a 0.40-0.50s, o sea es JIT del
+  codigo y no cache del documento.  El perfil CPython
+  de la fase lo dominan emit.py scan/advanceleft/
+  _print_token (480k tokens) con 1.6M llamadas a
+  accesores de una linea (empty, get_size, get_class):
+  patron ideal para el JIT trazador, que los inlinea;
+  TokenSplit ya usa __slots__ y la ruta caliente no
+  usa regex ni generadores.  Lote completo de 9
+  funciones ICM distintas en un proceso: CPython
+  71.1s vs PyPy 57.5s (1.24x) con ventaja creciente
+  (las ultimas funciones a 1.7-2.7x por funcion),
+  hashes cruzados identicos en las 9.  Experimento
+  rechazado en copia aislada: ligar metodos locales y
+  leer atributos de slots en advanceleft; CPython
+  3.86s de media frente a 3.74s (nada) y PyPy estable
+  identico, sha identico, no aplicado.  Conclusion:
+  PrintC si se optimiza con PyPy sin tocar codigo,
+  pero la ganancia exige proceso caliente o por lotes
+  para amortizar la compilacion del JIT (~1.7s extra
+  en la primera funcion grande); en one-shot frio el
+  total queda a la par de CPython porque el build en
+  frio compensa.  Uso recomendado del modo PyPy:
+  proceso de larga vida/lote, no invocacion unica.
+  Sin cambios de codigo: censo y pytest intactos.
