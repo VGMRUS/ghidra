@@ -4453,3 +4453,21 @@ O0 47/47; pytest 680/23/288.
   None) se preserva.  Medido ICM (bit-identico):
   fn@0xc8cc0 60s -> 57s; fn@0x7d140 ~15-16s.  Censo
   324/324; pytest 692/18.
+- Inc.245 (2027-01-01): funciones grandes (4/4) —
+  memo adaptativo en `_flow_param_name`: muestreo
+  determinista de las primeras 200 llamadas externas
+  (intentos/aciertos del memo taint); si la tasa de
+  aciertos es <10% (y hay >=10k intentos), el resto de
+  la funcion usa memo con dependencias exactas
+  (ancestro/ausente/semilla por grupo consultado,
+  reutilizable solo si el contexto actual las reproduce,
+  `_flow_deps_compat`), si no sigue con taint.  Medido:
+  ICM fn@0xc8cc0 tasa ~19% -> taint (57s, sin regresion;
+  el memo deps puro la llevaba a 70s); fn@0x7d140 15s.
+  OJO: fn@0x946b0 (4876 instrs) sigue en ~303s — ni taint
+  ni deps aciertan alli (cada paseo re-explora el DAG);
+  queda como problema abierto (ver inc.246).  Intentado
+  y revertido: fusionar inner+body en una funcion
+  (regresion real en CPython 3.11: +44s en fn@0xc8cc0
+  pese a ahorrar 56M frames).  Censo 324/324; pytest
+  692/18.

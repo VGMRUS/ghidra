@@ -32,6 +32,27 @@ import bisect
 import re
 from itertools import islice
 
+_FLOW_MISS = object()
+_FLOW_ANC = object()
+
+
+def _flow_deps_compat(deps, already, anc) -> bool:
+    """Compatibilidad de dependencias de un paseo memoizado:
+    cada grupo consultado debe reproducir el mismo resultado
+    (ancestro en expansion, ausente, o semilla con el mismo
+    valor) en el contexto actual."""
+    for _gk, _out in deps:
+        if _out is _FLOW_ANC:
+            if _gk not in anc:
+                return False
+        elif _out is _FLOW_MISS:
+            if _gk in anc or _gk in already:
+                return False
+        elif _gk in anc or already.get(_gk) != _out:
+            return False
+    return True
+
+
 from .arm_decompiler import _ArmRenderer
 from .decompiler import (
     CallRecord,
@@ -6745,18 +6766,23 @@ class ArmArtifactsBuilder:
         alimentada por su valor previo: `subs r0,r0,#0` en signum,
         `sub r0,r0,r1` en absdiff). None si no hay parametro unico.
 
-        El memo vive solo durante esta llamada externa: se
-        reutilizan resultados de paseos que nunca consultaron
-        `already` (ni una semilla ni un centinela de ancestro) ni
-        el tope de profundidad (sin taint), y solo a profundidad
-        menor o igual a la de calculo (presupuesto mayor o igual).
-        Asi el DAG de phis en diamantes se expande una vez por
-        valor por llamada sin cambiar la semantica (un memo
-        permanente por grupo rompia el censo 324->234, y uno entre
-        llamadas con dependencias registradas casi no acierta en
-        ICM fn@0xc8cc0 — las dependencias caducan al crecer
-        `param_of` y al cambiar los ancestros —, con coste de
-        escaneo mayor que el propio paseo).
+        El memo vive solo durante esta llamada externa, con dos
+        variantes segun la tasa de aciertos medida en las
+        primeras 200 llamadas externas (determinista): (a) taint
+        — se reutilizan resultados de paseos que nunca
+        consultaron `already` ni el tope de profundidad, a
+        profundidad menor o igual; (b) dependencias — cada
+        entrada guarda los resultados de grupo observados
+        (ancestro/ausente/semilla) y se reutiliza solo si el
+        contexto actual los reproduce (`_flow_deps_compat`),
+        tambien a profundidad menor o igual, y nunca si el
+        paseo toco el tope.  La variante (b) gana en funciones
+        con red densa de phis (ICM fn@0x946b0: hit-rate ~4% con
+        taint) y pierde en las que ya aciertan con (a)
+        (fn@0xc8cc0: ~19%): por eso se elige midiendo.  Un memo
+        permanente por grupo rompia el censo 324->234, y uno
+        entre llamadas casi no acierta en ninguna (las
+        dependencias caducan al crecer `param_of`).
         """
         _params_by_name: dict[str, object] = {}
         for _p in self.signature.parameters:
@@ -6766,18 +6792,47 @@ class ArmArtifactsBuilder:
         if _rep_ent is None or _rep_ent[0] != _rep_ver:
             _rep_ent = (_rep_ver, {})
             self._flow_rep_cache = _rep_ent
+        _mode = getattr(self, "_flow_mode", None)
+        _sampling = _mode is None
+        _counting = _sampling and getattr(self, "_flow_sample_ext", 0) < 200
         ctx = {
             "pn": self._signature_param_names(),
             "memo": {},
             "anc": set(),
-            "taint": 0,
             "phimap": self._phi_by_output_map(),
             "values": self.ssa.value_by_id,
             "blocks": self.ssa.block_by_id,
             "params": _params_by_name,
             "rep": _rep_ent[1],
         }
-        return self._flow_param_name_inner(vid, already, _depth, ctx)
+        if _mode == "deps":
+            ctx["dt"] = 0
+            ctx["obs"] = []
+            ctx["deps"] = True
+            ctx["inner"] = self._flow_param_name_inner_deps
+        else:
+            ctx["taint"] = 0
+            ctx["deps"] = False
+            if _counting:
+                ctx["cnt"] = [0, 0]
+                ctx["inner"] = self._flow_param_name_inner_counting
+            else:
+                ctx["inner"] = self._flow_param_name_inner
+        _result = ctx["inner"](vid, already, _depth, ctx)
+        if _sampling:
+            _n = getattr(self, "_flow_sample_ext", 0) + 1
+            self._flow_sample_ext = _n
+            _cnt = ctx.get("cnt")
+            if _cnt is not None:
+                self._flow_sample_att = getattr(self, "_flow_sample_att", 0) + _cnt[0]
+                self._flow_sample_hits = getattr(self, "_flow_sample_hits", 0) + _cnt[1]
+            if _n >= 200:
+                _att = getattr(self, "_flow_sample_att", 0)
+                _hits = getattr(self, "_flow_sample_hits", 0)
+                self._flow_mode = (
+                    "deps" if _att >= 10000 and _hits * 10 < _att else "taint"
+                )
+        return _result
 
     def _flow_param_name_inner(self, vid, already, _depth, ctx):
         if _depth > 32:
@@ -6791,6 +6846,43 @@ class ArmArtifactsBuilder:
         result = self._flow_param_name_body(vid, already, _depth, ctx)
         if ctx["taint"] == _t0:
             memo[vid] = (result, _depth)
+        return result
+
+    def _flow_param_name_inner_counting(self, vid, already, _depth, ctx):
+        # Solo durante el muestreo inicial (200 llamadas externas):
+        # cuenta intentos y aciertos del memo taint para elegir
+        # la variante de memo del resto de la funcion.
+        _cnt = ctx["cnt"]
+        _cnt[0] += 1
+        if _depth <= 32:
+            _h = ctx["memo"].get(vid)
+            if _h is not None and _depth <= _h[1]:
+                _cnt[1] += 1
+        return self._flow_param_name_inner(vid, already, _depth, ctx)
+
+    def _flow_param_name_inner_deps(self, vid, already, _depth, ctx):
+        if _depth > 32:
+            ctx["dt"] += 1
+            return None
+        entries = ctx["memo"].get(vid)
+        if entries:
+            anc = ctx["anc"]
+            for _edeps, _eres, _edepth in entries:
+                if _depth <= _edepth and _flow_deps_compat(_edeps, already, anc):
+                    if _edeps:
+                        ctx["obs"].extend(_edeps)
+                    return _eres
+        _dt0 = ctx["dt"]
+        _mark = len(ctx["obs"])
+        result = self._flow_param_name_body(vid, already, _depth, ctx)
+        if ctx["dt"] == _dt0:
+            _deps = frozenset(dict(ctx["obs"][_mark:]).items())
+            if len(_deps) <= 512:
+                _lst = ctx["memo"].get(vid)
+                if _lst is None:
+                    ctx["memo"][vid] = [(_deps, result, _depth)]
+                elif len(_lst) < 4:
+                    _lst.append((_deps, result, _depth))
         return result
 
     def _flow_rep_build(self, vid, rep):
@@ -6839,6 +6931,8 @@ class ArmArtifactsBuilder:
         blocks = ctx["blocks"]
         params_by_name = ctx["params"]
         rep = ctx["rep"]
+        _deps = ctx["deps"]
+        inner = ctx["inner"]
         seen: set[int] = set()
         cur = vid
         while cur not in seen:
@@ -6864,11 +6958,20 @@ class ArmArtifactsBuilder:
             if _grp is not None:
                 _gk = id(_grp)
                 if _gk in ctx["anc"]:
-                    ctx["taint"] += 1
+                    if _deps:
+                        ctx["obs"].append((_gk, _FLOW_ANC))
+                    else:
+                        ctx["taint"] += 1
                     return None
                 if _gk in already:
+                    if _deps:
+                        _sv = already[_gk]
+                        ctx["obs"].append((_gk, _sv))
+                        return _sv
                     ctx["taint"] += 1
                     return already[_gk]
+                if _deps:
+                    ctx["obs"].append((_gk, _FLOW_MISS))
             if val.kind == "phi":
                 # Seguir el phi: entrantes reales (los de bloque None
                 # son el valor de entrada sin definir).  Si todos
@@ -6891,7 +6994,7 @@ class ArmArtifactsBuilder:
                 for _b, _v in _phi.incoming:
                     if _b is None:
                         continue
-                    _results[_b] = self._flow_param_name_inner(
+                    _results[_b] = inner(
                         _v, already, _depth + 1, ctx
                     )
                 _params = {r for r in _results.values() if r}
@@ -6973,7 +7076,7 @@ class ArmArtifactsBuilder:
             _first = _def.inputs[0].values[0] if _def.inputs[0].values else None
             if _first is None:
                 return None
-            _sub = self._flow_param_name_inner(
+            _sub = inner(
                 _first, already, _depth + 1, ctx
             )
             if _sub is None:
