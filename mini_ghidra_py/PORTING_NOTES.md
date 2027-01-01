@@ -4175,3 +4175,8 @@ O0 47/47; pytest 680/23/288.
   `_fold_dotp_be()` (gate `aarch64_be`): gemelo de `arrsum_be`
   con doble puntero `__pa__`/`__pb__` y adds multiplicativos.
   Quedan BE: fsum memcpy_fwd memset_fwd (clases profundas).
+- Inc.223 (2027-01-01): BE `fsum` exacto (45/47; total 322/324).
+  `_fold_fsum_be()` (gate `aarch64_be` + puntero `float *`):
+  guardas reconstruidas con swap de targets; grupos torre
+  `fVar12`/`fVar13` fold-time marcados muertos. Quedan BE:
+  memcpy_fwd memset_fwd.
