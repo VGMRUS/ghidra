@@ -4254,3 +4254,16 @@ O0 47/47; pytest 680/23/288.
   O3 1.92s, O0 1.06s (vs 8.77/4.04/5.55 originales). Censo
   324/324 y pytest 680/23/288 intactos. Desglose por def/class
   en evidence/perf_breakdown.md (antes: perf_breakdown_inc228).
+- Inc.230 (2027-01-01): perf (4) — `_signature_param_names`
+  cacheado por identidad de firma (la firma se reemplaza con
+  replace durante el build); memo por par en los helpers
+  `reaches` de arm_print; bisect+spans ordenados en
+  `_first_register_at` (IRP); `phi_forward` cacheado por SSA en
+  `_offset_zero_access`; atributos directos en los memos de
+  `_producer_signedness`; constantes de prefijo en
+  `_local_kind`. OJO: un indice nombre->grupo cacheado en
+  `_local_decl_type` rompio Thumb arrsum/dotp (los nombres de
+  grupo se mutan in-place en 52 sitios: revertido a escaneo en
+  orden sin concatenar ni set por grupo). Censo 324/324 y
+  pytest 680/23/288 intactos. Desglose actualizado en
+  evidence/perf_breakdown.md.

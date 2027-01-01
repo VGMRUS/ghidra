@@ -1151,6 +1151,24 @@ def _fold_float_single_use_return(
     return lines
 
 
+_LOCAL_KIND_PREFIXES = {
+    "int": "iVar",
+    "uint": "uVar",
+    "long": "lVar",
+    "longlong": "lVar",
+    "ulong": "uVar",
+    "ulonglong": "uVar",
+    "short": "sVar",
+    "ushort": "uVar",
+    "char": "cVar",
+    "byte": "bVar",
+    "bool": "bVar",
+    "float": "fVar",
+    "double": "fVar",
+}
+_LOCAL_PTR_PREFIXES = {"int *": "piVar", "float *": "pfVar"}
+
+
 class ArmArtifactsBuilder:
     """Recover one ARM function into printer-ready ``DecompileArtifacts``."""
 
@@ -1210,6 +1228,10 @@ class ArmArtifactsBuilder:
                         self._fwd_copies.setdefault(self._tree_root2(_vid), []).append(_op)
         self._stack_uses: dict[tuple[int, int], str] = {}
         self._stack_var_types: dict[str, str] = {}
+        self._signedness_cache: dict = {}
+        self._signedness_compute_cache: dict = {}
+        self._signedness_taint = 0
+        self._phi_by_output = None
         self._slot_store_values: dict[str, list[tuple[int, tuple]]] = {}
         self._slot_unresolved: set[str] = set()
         self._collect_stack_slots()
@@ -6465,6 +6487,17 @@ class ArmArtifactsBuilder:
         self._local_display_reverse[display] = internal
         return display
 
+    def _signature_param_names(self) -> set:
+        # Nombres de parametro de la firma vigente (la firma se
+        # reemplaza con dataclasses.replace durante el build: la
+        # identidad del objeto invalida la cache).
+        _sig = self.signature
+        _cached = getattr(self, "_signature_param_names_cache", None)
+        if _cached is None or _cached[0] is not _sig:
+            _cached = (_sig, {p.name for p in _sig.parameters})
+            self._signature_param_names_cache = _cached
+        return _cached[1]
+
     def _phi_by_output_map(self) -> dict:
         cached = getattr(self, "_phi_by_output_cache", None)
         if cached is None:
@@ -6520,7 +6553,7 @@ class ArmArtifactsBuilder:
         `sub r0,r0,r1` en absdiff). None si no hay parametro unico."""
         if _depth > 32:
             return None
-        param_names = {p.name for p in self.signature.parameters}
+        param_names = self._signature_param_names()
         seen: set[int] = set()
         cur = vid
         while cur not in seen:
@@ -6664,11 +6697,20 @@ class ArmArtifactsBuilder:
         for block in self.ssa.blocks:
             succ[block.identifier] = list(getattr(block, "successors", ()) or ())
 
+        _reaches_cache: dict[tuple[int, int], bool] = {}
+
         def reaches(src: int, dst: int) -> bool:
+            # Memo por par (src, dst): alcanzabilidad pura sobre el
+            # grafo de bloques (inmutable en este metodo).
             if src == dst:
                 return True
+            _rkey = (src, dst)
+            _rhit = _reaches_cache.get(_rkey)
+            if _rhit is not None:
+                return _rhit
             seen: set[int] = set()
             stack = [src]
+            _found = False
             while stack:
                 current = stack.pop()
                 if current in seen:
@@ -6676,9 +6718,13 @@ class ArmArtifactsBuilder:
                 seen.add(current)
                 for nxt in succ.get(current, ()):
                     if nxt == dst:
-                        return True
+                        _found = True
+                        break
                     stack.append(nxt)
-            return False
+                if _found:
+                    break
+            _reaches_cache[_rkey] = _found
+            return _found
 
         param_names = {p.name for p in self.signature.parameters}
         back = [b for b in blocks if reaches(header, b)]
@@ -16162,11 +16208,20 @@ class ArmArtifactsBuilder:
         for block in self.ssa.blocks:
             succ[block.identifier] = list(getattr(block, "successors", ()) or ())
 
+        _reaches_cache: dict[tuple[int, int], bool] = {}
+
         def reaches(src: int, dst: int) -> bool:
+            # Memo por par (src, dst): alcanzabilidad pura sobre el
+            # grafo de bloques (inmutable en este metodo).
             if src == dst:
                 return True
+            _rkey = (src, dst)
+            _rhit = _reaches_cache.get(_rkey)
+            if _rhit is not None:
+                return _rhit
             seen: set[int] = set()
             stack = [src]
+            _found = False
             while stack:
                 current = stack.pop()
                 if current in seen:
@@ -16174,9 +16229,13 @@ class ArmArtifactsBuilder:
                 seen.add(current)
                 for nxt in succ.get(current, ()):
                     if nxt == dst:
-                        return True
+                        _found = True
+                        break
                     stack.append(nxt)
-            return False
+                if _found:
+                    break
+            _reaches_cache[_rkey] = _found
+            return _found
 
         def split(header: int, blocks: tuple) -> tuple[int, int] | None:
             if len(blocks) != 2:
@@ -30259,9 +30318,7 @@ class ArmArtifactsBuilder:
         # con `seen` no se cachean (su resultado depende del camino).
         if seen is not None:
             return self._producer_signedness_compute(value_id, seen)
-        cache = getattr(self, "_signedness_cache", None)
-        if cache is None:
-            cache = self._signedness_cache = {}
+        cache = self._signedness_cache
         if value_id in cache:
             return cache[value_id]
         result = self._producer_signedness_compute(value_id, set())
@@ -30274,20 +30331,18 @@ class ArmArtifactsBuilder:
         # wrapper, lectura `current in seen` del ZEXT, topes de los
         # recorridos internos); sin taint en el subarbol es puro
         # respecto al SSA y se cachea por valor.
-        _memo = getattr(self, "_signedness_compute_cache", None)
-        if _memo is None:
-            _memo = self._signedness_compute_cache = {}
+        _memo = self._signedness_compute_cache
         if value_id in _memo:
             return _memo[value_id]
         if seen is None:
             seen = set()
         if value_id in seen or len(seen) > 24:
-            self._signedness_taint = getattr(self, "_signedness_taint", 0) + 1
+            self._signedness_taint += 1
             return None
-        _gen = getattr(self, "_signedness_taint", 0)
+        _gen = self._signedness_taint
         seen.add(value_id)
         _result = self._producer_signedness_compute_body(value_id, seen)
-        if getattr(self, "_signedness_taint", 0) == _gen:
+        if self._signedness_taint == _gen:
             _memo[value_id] = _result
         return _result
 
@@ -30305,7 +30360,7 @@ class ArmArtifactsBuilder:
             return None
         if value.kind == "slice" and value.source is not None:
             return self._producer_signedness(value.source, seen)
-        _phi_map = getattr(self, "_phi_by_output", None)
+        _phi_map = self._phi_by_output
         if _phi_map is None:
             _phi_map = {p.output_value: p for p in self._phis}
             self._phi_by_output = _phi_map
@@ -30348,7 +30403,7 @@ class ArmArtifactsBuilder:
                     continue
                 break
             if current is not None and current in seen:
-                self._signedness_taint = getattr(self, "_signedness_taint", 0) + 1
+                self._signedness_taint += 1
             if current is not None and current not in seen:
                 # ZEXT de una aritmetica cuyo primer operando es el propio
                 # valor en curso (el ADD de retroceso de un phi de bucle):
@@ -30376,7 +30431,7 @@ class ArmArtifactsBuilder:
                 current = stack.pop()
                 if current in seen_right or len(seen_right) > 4096:
                     if len(seen_right) > 4096:
-                        self._signedness_taint = getattr(self, "_signedness_taint", 0) + 1
+                        self._signedness_taint += 1
                     continue
                 seen_right.add(current)
                 current_value = self.ssa.value(current)
@@ -30442,7 +30497,7 @@ class ArmArtifactsBuilder:
                         ):
                             break
                         if _rv.source in _seen_root:
-                            self._signedness_taint = getattr(self, "_signedness_taint", 0) + 1
+                            self._signedness_taint += 1
                         _root = _rv.source
                     _rdef = self._defs.get(_root)
                     if _rdef is not None and _rdef.opcode == "INT_AND":
@@ -30608,15 +30663,18 @@ class ArmArtifactsBuilder:
             if internal in getattr(self, "_float_pointer_internals", set()):
                 return "float *"
             return f"{self._POINTEE_TYPE[pointee]} *"
-        group = next(
-            (
-                g
-                for g in self._phi_groups + self._call_groups
-                if g["name"] in {name, internal}
-                or g.get("internal_name") == internal
-            ),
-            None,
-        )
+        # Escaneo en orden _phi_groups+_call_groups (los nombres de
+        # grupo se mutan in-place en folds: sin cache de indice).
+        group = None
+        for _g in self._phi_groups:
+            if _g["name"] == name or _g["name"] == internal or _g.get("internal_name") == internal:
+                group = _g
+                break
+        if group is None:
+            for _g in self._call_groups:
+                if _g["name"] == name or _g["name"] == internal or _g.get("internal_name") == internal:
+                    group = _g
+                    break
         if group is not None:
             # Un grupo alimentado por ops FLOAT_* es el acumulador
             # flotante (`float fVar9` en fsum, no `uint`).
@@ -30753,9 +30811,7 @@ class ArmArtifactsBuilder:
                 # del phi), no el productor (`param_1 + 1` firmado).
                 # Sin compares firmados y sin coalescencia con un
                 # parametro (cuyo tipo manda el prototipo).
-                _param_names_g = {
-                    _p.name for _p in self.signature.parameters
-                }
+                _param_names_g = self._signature_param_names()
                 if group.get("name") not in _param_names_g:
                     _cmp_unsigned = False
                     _cmp_signed = False
@@ -30977,22 +31033,8 @@ class ArmArtifactsBuilder:
         if decl.endswith(" *"):
             # `undefined8 *`/`ushort *` -> puVar; `int *` -> piVar;
             # `float *` -> pfVar.
-            return decl, {"int *": "piVar", "float *": "pfVar"}.get(decl, "puVar")
-        prefix = {
-            "int": "iVar",
-            "uint": "uVar",
-            "long": "lVar",
-            "longlong": "lVar",
-            "ulong": "uVar",
-            "ulonglong": "uVar",
-            "short": "sVar",
-            "ushort": "uVar",
-            "char": "cVar",
-            "byte": "bVar",
-            "bool": "bVar",
-            "float": "fVar",
-            "double": "fVar",
-        }.get(decl, "uVar")
+            return decl, _LOCAL_PTR_PREFIXES.get(decl, "puVar")
+        prefix = _LOCAL_KIND_PREFIXES.get(decl, "uVar")
         return decl, prefix
 
     # -- renumeracion hibrida de temporales sin nombre (inc.133) ----------

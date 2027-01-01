@@ -28,6 +28,7 @@ out of scope.
 from __future__ import annotations
 
 from dataclasses import replace
+from bisect import bisect_right
 
 from .abi import calling_convention_for
 from .arm_abi import ArmPrototypeResolver
@@ -1429,18 +1430,33 @@ def _integer_register_parameters(
     # su span): un slot final sin ids de entrada pero escrito antes de
     # leerse no es parametro (`mov r2,r0; blx r2`); uno nunca escrito se
     # retiene como hueco ABI (fixture ldr/add/bx: param_4/param_5).
-    # Primer registro (orden del dict) que contiene un offset,
-    # memoizado: los escaneos lineales por valor dominaban el coste.
+    # Primer registro (orden del dict) que contiene un offset:
+    # spans ordenados por offset + bisect (ventana acotada por el
+    # tamano maximo) y memo por offset; el escaneo lineal de todo
+    # el banco por valor dominaba el coste.
     _reg_first_cache: dict[int, str | None] = {}
+    _reg_spans_sorted = sorted(
+        (span.offset, _idx, reg_name, span.offset + span.size)
+        for _idx, (reg_name, span) in enumerate(registers.items())
+    )
+    _reg_starts = [_s[0] for _s in _reg_spans_sorted]
+    _reg_max_size = max((span.size for span in registers.values()), default=0)
 
     def _first_register_at(_off: int):
         if _off in _reg_first_cache:
             return _reg_first_cache[_off]
         _found = None
-        for _rn, _rs in registers.items():
-            if _rs.offset <= _off < _rs.offset + _rs.size:
+        _best_idx = len(_reg_spans_sorted)
+        _j = bisect_right(_reg_starts, _off) - 1
+        _limit = _off - _reg_max_size
+        while _j >= 0 and _reg_spans_sorted[_j][0] > _limit:
+            _o, _idx, _rn, _end = _reg_spans_sorted[_j]
+            if _idx < _best_idx and _o <= _off < _end:
                 _found = _rn
-                break
+                _best_idx = _idx
+                if _best_idx == 0:
+                    break
+            _j -= 1
         _reg_first_cache[_off] = _found
         return _found
 
@@ -3587,13 +3603,19 @@ def _offset_zero_access(ssa, value_ids, users, wanted_opcode):
     """
     from collections import deque
 
-    phi_forward: dict[int, list[int]] = {}
-    for phi in getattr(ssa, "phis", ()) or ():
-        for _blk, inc in phi.incoming or ():
-            inc_ids = inc if isinstance(inc, (list, tuple)) else (inc,)
-            for iid in inc_ids:
-                if iid is not None:
-                    phi_forward.setdefault(iid, []).append(phi.output_value)
+    # Mapa phi-forward cacheado por SSA (puro; se reconstruia en
+    # cada llamada).
+    _oz_cache = _infer_cache(ssa)
+    phi_forward = _oz_cache.get("phi_forward")
+    if phi_forward is None:
+        phi_forward = {}
+        for phi in getattr(ssa, "phis", ()) or ():
+            for _blk, inc in phi.incoming or ():
+                inc_ids = inc if isinstance(inc, (list, tuple)) else (inc,)
+                for iid in inc_ids:
+                    if iid is not None:
+                        phi_forward.setdefault(iid, []).append(phi.output_value)
+        _oz_cache["phi_forward"] = phi_forward
 
     def _const_of(operand):
         return (
