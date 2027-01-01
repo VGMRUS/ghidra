@@ -4547,3 +4547,15 @@ O0 47/47; pytest 680/23/288.
   (literales `'}'` y `'{'`).  Censo 324/324 EXACT;
   pytest 692/18; ICM fn@0x7d140 y fn@0xc8cc0
   bit-identicos (795debda9dce0e5e / 949c4f2772f7eebc).
+- Inc.250 (2027-01-01, SOLO PRUEBAS): re-barrido ICM
+  completo tras inc.249 (mismo protocolo que inc.248,
+  timeout 120s/funcion, mas conteo de llaves solo en
+  codigo excluyendo literales/comentarios): 23067
+  funciones, 23065 ok, 0 crashes, 2 timeout (fn@0x
+  946b0, fn@0x117310, ya conocidas).  Desbalance de
+  llaves en codigo: 0 en las 23067; en bruto solo
+  quedan fn@0x4f050 (-1, literal `'}'`) y fn@0x542a90
+  (+1, literal `'{'`).  Cambia la longitud de salida
+  exactamente en las 14 funciones reparadas por
+  inc.249 y en ninguna mas (mismo conjunto de 23067
+  direcciones, sin cambios de estado).
