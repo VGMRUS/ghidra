@@ -4335,9 +4335,9 @@ O0 47/47; pytest 680/23/288.
   p.ej. ICM 0x351c0) — invalido pero no crashea; sin arreglo
   todavia por riesgo sobre el censo.
 - Inc.236 (2027-01-01): barrido ICM completo (1 h) — resumen:
-  ~1900 funciones impresas de los extremos de .text (runtime
-  FPC inicial y region de aplicacion final), 0 crashes tras
-  inc.233-235. Clases restantes SIN arreglo (documentadas):
+  ~2100 funciones impresas de los extremos de .text (runtime
+  FPC inicial y region de aplicacion final; chunk inicial de
+  1MB completado), 0 crashes tras inc.233-235. Clases restantes SIN arreglo (documentadas):
   (a) estructurador: falta el `}` final de funcion cuando el
   cuerpo termina en if/else con cola goto-fallback (llaves
   desbalanceadas en ~0.4%, p.ej. 0x351c0: falta el cierre tras
@@ -4345,4 +4345,6 @@ O0 47/47; pytest 680/23/288.
   (>4000 instrs): `_reaching_slot_store` hace escaneo lineal
   por carga dentro de `_apply_implied_size_cap` (cuadratico;
   0x946b0/0x7d140/0x9c1a0 tardan 75s+ pese a inc.235).
+  Observacion: RSS del proceso de barrido crece entre chunks
+  (338->730MB en 2 chunks reutilizando el BinaryImage).
   Censo 324/324 y pytest 686/18 intactos en todo momento.
