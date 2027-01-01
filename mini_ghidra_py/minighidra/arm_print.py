@@ -5518,19 +5518,40 @@ class ArmArtifactsBuilder:
         if ssa is None or not self._phi_groups:
             return
 
+        _root_memo: dict[int, int] = {}
+
         def root(value_id: int) -> int:
-            value = ssa.value(value_id)
+            hit = _root_memo.get(value_id)
+            if hit is not None:
+                return hit
+            path: list[int] = []
             seen: set[int] = set()
+            cur = value_id
+            value = ssa.value(cur)
             while (
                 value is not None
                 and value.kind == "slice"
                 and value.source is not None
-                and value_id not in seen
+                and cur not in seen
             ):
-                seen.add(value_id)
-                value_id = value.source
-                value = ssa.value(value_id)
-            return value_id
+                seen.add(cur)
+                path.append(cur)
+                cur = value.source
+                value = ssa.value(cur)
+            if cur in seen:
+                # Ciclo de slices: el prefijo resuelve al primer nodo
+                # del ciclo; cada nodo del ciclo, a si mismo (exacto
+                # al bucle original con `seen`).
+                k = path.index(cur)
+                for node in path[:k]:
+                    _root_memo[node] = cur
+                for node in path[k:]:
+                    _root_memo[node] = node
+            else:
+                for node in path:
+                    _root_memo[node] = cur
+            _root_memo[value_id] = _root_memo.get(value_id, cur)
+            return _root_memo[value_id]
 
         def signed_const(operand, bits: int):
             if operand is None or operand.kind != "constant" or operand.constant is None:
@@ -5624,6 +5645,50 @@ class ArmArtifactsBuilder:
                     accesses.setdefault(root_vid, []).append((width, offset))
 
         flag_ops = {"INT_CARRY", "INT_SCARRY", "INT_SBORROW", "INT_BORROW"}
+        # Precomputos invertidos (una pasada sobre las ops, no una
+        # por grupo): raices con algun uso "malo" (op no permitida),
+        # raices de entrantes phi -> salidas phi, y raices de
+        # direccion de LOADs de 32 bits que alimentan ops FLOAT_*.
+        _bad_use_roots: set[int] = set()
+        for _block in ssa.blocks:
+            for _op in _block.operations:
+                _opcode = _op.opcode
+                for _oidx, _operand in enumerate(_op.inputs):
+                    if _opcode in flag_ops or _opcode == "COPY":
+                        continue
+                    if _opcode in ("INT_ADD", "INT_SUB"):
+                        continue
+                    if _opcode in ("LOAD", "STORE") and _oidx == 1:
+                        continue
+                    for _v in _operand.values:
+                        _bad_use_roots.add(root(_v))
+        _phi_incoming_roots: dict[int, set[int]] = {}
+        for _phi in self._phis:
+            for _bid, _vid in _phi.incoming:
+                _phi_incoming_roots.setdefault(root(_vid), set()).add(
+                    _phi.output_value
+                )
+        _float_feed: set[int] = set()
+        for _block in ssa.blocks:
+            for _op in _block.operations:
+                if _op.opcode.startswith("FLOAT_"):
+                    for _inp in _op.inputs:
+                        for _v in getattr(_inp, "values", ()) or ():
+                            _float_feed.add(root(_v))
+        _float_load_addr_roots: list[int] = []
+        for _block in ssa.blocks:
+            for _op in _block.operations:
+                if _op.opcode != "LOAD" or _op.output_value is None:
+                    continue
+                if (ssa.value(_op.output_value).size_bits or 0) != 32:
+                    continue
+                if root(_op.output_value) not in _float_feed:
+                    continue
+                _addr = _op.inputs[1] if len(_op.inputs) > 1 else None
+                if _addr is None or not _addr.values:
+                    continue
+                _aroot, _aoff = trace(_addr.values)
+                _float_load_addr_roots.append(_aroot)
         for group in self._phi_groups:
             if group["size_bits"] != self.bits:
                 continue
@@ -5641,36 +5706,17 @@ class ArmArtifactsBuilder:
                 continue
             if any(off % pointee for _w, off in group_accesses):
                 continue
-            ok = True
-            for block in ssa.blocks:
-                for operation in block.operations:
-                    for operand_index, operand in enumerate(operation.inputs):
-                        if not any(root(v) in group_bytes for v in operand.values):
-                            continue
-                        if operation.opcode in flag_ops or operation.opcode == "COPY":
-                            continue
-                        if operation.opcode in ("INT_ADD", "INT_SUB"):
-                            continue
-                        if operation.opcode in ("LOAD", "STORE") and operand_index == 1:
-                            continue
-                        ok = False
-                        break
-                    if not ok:
-                        break
-                if not ok:
-                    break
-            if not ok:
+            if group_bytes & _bad_use_roots:
                 continue
-            for phi in self._phis:
-                if phi.output_value in group_bytes:
-                    continue
-                for _bid, vid in phi.incoming:
-                    if root(vid) in group_bytes:
-                        ok = False
+            _phi_bad = False
+            for _byte in group_bytes:
+                for _out in _phi_incoming_roots.get(_byte, ()):
+                    if _out not in group_bytes:
+                        _phi_bad = True
                         break
-                if not ok:
+                if _phi_bad:
                     break
-            if not ok:
+            if _phi_bad:
                 continue
             if any(byte_vid in self._return_uses for byte_vid in group_bytes):
                 continue
@@ -5685,36 +5731,15 @@ class ArmArtifactsBuilder:
             if pointee == 4:
                 # Puntero a float: una carga de 4 bytes por este grupo
                 # alimenta una op FLOAT_* (`float *pfVar7` en la cola
-                # de fsum, no `int *`).
-                _float_feed = set()
-                for _block in ssa.blocks:
-                    for _op in _block.operations:
-                        if _op.opcode.startswith("FLOAT_"):
-                            for _inp in _op.inputs:
-                                for _v in getattr(_inp, "values", ()) or ():
-                                    _float_feed.add(root(_v))
-                for _block in ssa.blocks:
-                    for _op in _block.operations:
-                        if _op.opcode != "LOAD" or _op.output_value is None:
-                            continue
-                        if (ssa.value(_op.output_value).size_bits or 0) != 32:
-                            continue
-                        if root(_op.output_value) not in _float_feed:
-                            continue
-                        _addr = _op.inputs[1] if len(_op.inputs) > 1 else None
-                        if _addr is None or not _addr.values:
-                            continue
-                        _aroot, _aoff = trace(_addr.values)
-                        if _aroot in group_bytes:
-                            self._float_pointer_internals.add(group["name"])
-                            if group["bytes"]:
-                                self._float_pointer_internals.add(
-                                    f"v{group['bytes'][0]}"
-                                )
-                            break
-                    else:
-                        continue
-                    break
+                # de fsum, no `int *`); raices precomputadas arriba.
+                if any(
+                    _aroot in group_bytes for _aroot in _float_load_addr_roots
+                ):
+                    self._float_pointer_internals.add(group["name"])
+                    if group["bytes"]:
+                        self._float_pointer_internals.add(
+                            f"v{group['bytes'][0]}"
+                        )
 
     _POINTEE_TYPE = {1: "undefined1", 2: "ushort", 4: "int", 8: "undefined8"}
     _POINTEE_TYPE[16] = "undefined1 (*) [16]"
@@ -6543,6 +6568,59 @@ class ArmArtifactsBuilder:
             self._signature_param_names_cache = _cached
         return _cached[1]
 
+    def _block_index_map(self) -> dict:
+        cached = getattr(self, "_block_index_cache", None)
+        if cached is None:
+            cached = self._block_index_cache = {
+                b.identifier: i for i, b in enumerate(self.ssa.blocks)
+            }
+        return cached
+
+    def _succ_map(self) -> dict:
+        cached = getattr(self, "_succ_map_cache", None)
+        if cached is None:
+            cached = self._succ_map_cache = {
+                b.identifier: list(getattr(b, "successors", ()) or ())
+                for b in self.ssa.blocks
+            }
+        return cached
+
+    def _reach_mask(self, src) -> int:
+        """Bloques alcanzables desde `src` como mascara (cache por
+        origen, compartida entre llamadas: antes el DFS se repetia
+        por par (src, dst) con el grafo reconstruido en cada llamada
+        a `_phi_group_param_coalesce`.)"""
+        cache = getattr(self, "_reach_mask_cache", None)
+        if cache is None:
+            cache = self._reach_mask_cache = {}
+        hit = cache.get(src)
+        if hit is not None:
+            return hit
+        index = self._block_index_map()
+        succ = self._succ_map()
+        mask = 0
+        seen: set = set()
+        stack = [src]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            ci = index.get(cur)
+            if ci is not None:
+                mask |= 1 << ci
+            stack.extend(succ.get(cur, ()))
+        cache[src] = mask
+        return mask
+
+    def _phi_group_by_id(self) -> dict:
+        cached = getattr(self, "_phi_group_by_id_cache", None)
+        groups = getattr(self, "_phi_groups", None)
+        if cached is None or cached[0] is not groups:
+            cached = (groups, {id(g): g for g in groups or ()})
+            self._phi_group_by_id_cache = cached
+        return cached[1]
+
     def _phi_by_output_map(self) -> dict:
         cached = getattr(self, "_phi_by_output_cache", None)
         if cached is None:
@@ -6553,42 +6631,74 @@ class ArmArtifactsBuilder:
             self._phi_by_output_cache = cached
         return cached
 
-    def _dominator_sets(self) -> dict:
-        cached = getattr(self, "_dominator_cache", None)
+    def _dominator_masks(self) -> dict:
+        """Dominadores como mascaras de bits (un entero por bloque).
+
+        Materializar conjuntos cuesta O(bloques^2) enteros: en ICM
+        fn@0x7d140 (9661 bloques SSA) eran ~93M ints (>3 GB, OOM en
+        el renombrado).  Las intersecciones del punto fijo pasan a
+        ser AND de enteros en C, con la misma semantica.
+        """
+        cached = getattr(self, "_dominator_mask_cache", None)
         if cached is not None:
             return cached
         blocks = list(self.ssa.blocks)
         ids = [b.identifier for b in blocks]
+        index = {bid: i for i, bid in enumerate(ids)}
         preds = {i: set() for i in ids}
         for b in blocks:
             for s in getattr(b, "successors", ()) or ():
                 if s in preds:
                     preds[s].add(b.identifier)
-        dom = {i: set(ids) for i in ids}
+        masks = {i: (1 << len(ids)) - 1 for i in ids}
         if ids:
             entry = next(
                 (b.identifier for b in blocks if not preds[b.identifier]),
                 ids[0],
             )
-            dom[entry] = {entry}
+            masks[entry] = 1 << index[entry]
             changed = True
             while changed:
                 changed = False
                 for i in ids:
                     if i == entry:
                         continue
-                    ps = [p for p in preds[i] if p in dom]
+                    ps = [p for p in preds[i] if p in masks]
                     if not ps:
                         continue
-                    new = set.intersection(*(dom[p] for p in ps)) | {i}
-                    if new != dom[i]:
-                        dom[i] = new
+                    new = masks[ps[0]]
+                    for p in ps[1:]:
+                        new &= masks[p]
+                    new |= 1 << index[i]
+                    if new != masks[i]:
+                        masks[i] = new
                         changed = True
-        self._dominator_cache = dom
-        return dom
+        self._dominator_mask_cache = masks
+        self._dominator_index = index
+        return masks
+
+    def _dominator_sets(self) -> dict:
+        """Compatibilidad: conjuntos desde las mascaras (nadie deberia
+        llamarlo para funciones grandes; _dominates usa las mascaras)."""
+        masks = self._dominator_masks()
+        inv = {i: bid for bid, i in self._dominator_index.items()}
+        out = {}
+        for bid, mask in masks.items():
+            members = set()
+            rest = mask
+            while rest:
+                lsb = rest & -rest
+                members.add(inv[lsb.bit_length() - 1])
+                rest ^= lsb
+            out[bid] = members
+        return out
 
     def _dominates(self, a, b) -> bool:
-        return a in self._dominator_sets().get(b, set())
+        mask = self._dominator_masks().get(b)
+        if mask is None:
+            return False
+        ai = self._dominator_index.get(a)
+        return ai is not None and bool((mask >> ai) & 1)
 
     def _flow_param_name(self, vid: int, already: dict, _depth: int = 0) -> str | None:
         """Parametro cuyo HighVariable continua en el valor `vid`
@@ -6752,38 +6862,17 @@ class ArmArtifactsBuilder:
         if not blocks or not incoming or len(blocks) != 2:
             return None
         header = group.get("block_id")
-        succ: dict[int, list] = {}
-        for block in self.ssa.blocks:
-            succ[block.identifier] = list(getattr(block, "successors", ()) or ())
-
-        _reaches_cache: dict[tuple[int, int], bool] = {}
+        _index = self._block_index_map()
 
         def reaches(src: int, dst: int) -> bool:
-            # Memo por par (src, dst): alcanzabilidad pura sobre el
-            # grafo de bloques (inmutable en este metodo).
+            # Alcanzabilidad por mascaras compartidas en el builder
+            # (un DFS por origen, no por par ni por llamada).
             if src == dst:
                 return True
-            _rkey = (src, dst)
-            _rhit = _reaches_cache.get(_rkey)
-            if _rhit is not None:
-                return _rhit
-            seen: set[int] = set()
-            stack = [src]
-            _found = False
-            while stack:
-                current = stack.pop()
-                if current in seen:
-                    continue
-                seen.add(current)
-                for nxt in succ.get(current, ()):
-                    if nxt == dst:
-                        _found = True
-                        break
-                    stack.append(nxt)
-                if _found:
-                    break
-            _reaches_cache[_rkey] = _found
-            return _found
+            _di = _index.get(dst)
+            return _di is not None and bool(
+                (self._reach_mask(src) >> _di) & 1
+            )
 
         param_names = {p.name for p in self.signature.parameters}
         back = [b for b in blocks if reaches(header, b)]
@@ -6813,7 +6902,7 @@ class ArmArtifactsBuilder:
         # (`param_3` mutado en clampi, cadena phi->phi en signum).
         already = already or {}
 
-        _by_id = {id(g): g for g in getattr(self, "_phi_groups", ())}
+        _by_id = self._phi_group_by_id()
 
         def _run_param(run, pos) -> str | None:
             # Encadenar solo desde grupos aciclicos ya coalescidos
