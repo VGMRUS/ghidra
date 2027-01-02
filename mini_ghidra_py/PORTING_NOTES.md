@@ -4720,3 +4720,39 @@ O0 47/47; pytest 680/23/288.
   funciones monstruo.  Ventana cronometrada hasta
   23:21:13Z (58.0 min desde el orquestador, incluida
   la reproduccion aislada).  Sin cambios de codigo.
+- Inc.256 (2027-01-01): fix de robustez/memoria tras
+  inc.255 (1h de trabajo).  Diagnostico medido: tras
+  interrumpir un build monstruo (0x117310 por alarma),
+  CPython retenia 1958895 objetos vivos (baseline
+  705646) hasta un gc.collect() del llamante; los
+  ciclos del grafo SSA quedan enraizados por los
+  frames del traceback, y gc.collect() durante la
+  propagacion no liberaba nada (verificado).  En PyPy
+  los objetos ya volvian a baseline, pero la arena del
+  asignador retiene el RSS (~1.4GB tras un monstruo a
+  pequena escala), y en full-text ese pico llevaba la
+  maquina de 3.9GB sin swap al thrash que retraso la
+  propia alarma en inc.255.  Fix en analysis.py:
+  _release_after_interrupt() severa el __dict__ del
+  builder/decompiler/printer interrumpido, limpia los
+  frames del traceback (frame.clear()) y recolecta,
+  solo en las rutas BaseException de build y emision;
+  ademas el builder se suelta tras un build exitoso
+  para bajar el pico durante PrintC.  Camino normal
+  sin cambios.  Verificacion: sonda de objetos tras
+  interrupcion en CPython 708095 (baseline 705646)
+  sin gc del llamante (antes 1958895); tests nuevos
+  test_interrupt_cleanup.py (2, ambos interpretes).
+  Resistencia PyPy: 80 ciclos [timeout 15s del
+  monstruo + funcion diminuta] sin cuelgues, peor
+  latencia diminuta 0.20s, objetos vivos estables en
+  3052208 y RSS en meseta ~1.64GB.  Gates: CPython
+  pytest 704/18/295 y censo 324/324; PyPy pytest
+  703/18/1 skipped/293 y censo ELF 277/277.
+  Residual documentado: el RSS de arena de PyPy no
+  vuelve al SO desde la libreria, y la carga
+  full-text puede morir por OOM en 3.9GB sin swap
+  (observado en esta sesion a los ~366s de carga);
+  mitigacion operativa en barridos: rangos/lotes por
+  proceso y guarda de RSS.  El heap vivo tras una
+  interrupcion ya no crece en ningun interprete.

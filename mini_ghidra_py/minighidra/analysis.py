@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import re
 import sys
 from bisect import bisect_right
@@ -251,6 +252,39 @@ _X86_ANALYSIS_PHASES = {
     "tablas": 4.0,
     "punto fijo": 8.0,
 }
+
+
+def _release_after_interrupt(*objects: Any) -> None:
+    """Libera los grafos de un build/emision interrumpido.
+
+    En barridos largos, una interrupcion a mitad de un build
+    (p.ej. timeout por alarma sobre una funcion monstruo) deja
+    el grafo SSA y las caches del builder como basura ciclica:
+    en CPython eso retiene >1M de objetos hasta el proximo
+    ``gc.collect()`` generacional, y en PyPy la arena retenida
+    llega a agotar la RAM y a retrasar la propia alarma.
+    Severar las referencias del objeto interrumpido y forzar
+    una recoleccion lo liberan ya; en el camino normal (sin
+    excepcion) no se ejecuta nada de esto.
+    """
+    for obj in objects:
+        if obj is not None:
+            try:
+                obj.__dict__.clear()
+            except Exception:
+                pass
+    # Los frames del traceback enraizan los ciclos (locals con el
+    # grafo SSA a medio construir); limpiarlos antes de recolectar
+    # es lo que realmente libera la basura interrumpida.  Son
+    # frames ya abandonados por la excepcion, no el actual.
+    _tb = sys.exc_info()[2]
+    while _tb is not None:
+        try:
+            _tb.tb_frame.clear()
+        except Exception:
+            pass
+        _tb = _tb.tb_next
+    gc.collect()
 
 
 class Analyzer:
@@ -2770,25 +2804,37 @@ class Analyzer:
                 "La salida empaquetada (PackedEncode) necesita markup=True"
             )
 
-        if self.image.architecture in {
-            "arm",
-            "arm_be",
-            "arm_thumb",
-            "arm_thumb_be",
-            "aarch64",
-            "aarch64_be",
-        }:
-            from .arm_print import ArmArtifactsBuilder
+        _builder = None
+        _decompiler = None
+        try:
+            if self.image.architecture in {
+                "arm",
+                "arm_be",
+                "arm_thumb",
+                "arm_thumb_be",
+                "aarch64",
+                "aarch64_be",
+            }:
+                from .arm_print import ArmArtifactsBuilder
 
-            artifacts = ArmArtifactsBuilder(
-                self, target, progress=_progress_tracker
-            ).build()
-        else:
-            if _progress_tracker is not None:
-                _progress_tracker.begin(
-                    "preparación", f"descompilar FUN_{target.address:x}"
+                _builder = ArmArtifactsBuilder(
+                    self, target, progress=_progress_tracker
                 )
-            artifacts = SemanticDecompiler(self).decompile_artifacts(target)
+                artifacts = _builder.build()
+            else:
+                if _progress_tracker is not None:
+                    _progress_tracker.begin(
+                        "preparación", f"descompilar FUN_{target.address:x}"
+                    )
+                _decompiler = SemanticDecompiler(self)
+                artifacts = _decompiler.decompile_artifacts(target)
+        except BaseException:
+            _release_after_interrupt(_builder, _decompiler)
+            raise
+        # El grafo del builder ya no se necesita: soltarlo ahora
+        # baja el pico de memoria durante la emision PrintC.
+        _builder = None
+        _decompiler = None
         if _progress_tracker is not None:
             _progress_tracker.begin("emisión", "PrintC")
         printable = build_printable_function(artifacts)
@@ -2826,12 +2872,16 @@ class Analyzer:
         printer.set_label_mode(labels)
         printer.set_analyze_for_loops(for_loops)
         printer.attach_document(printable)
-        if document:
-            document_id = printer.emit.begin_document()
-        printer.doc_function(printable)
-        if document:
-            printer.emit.end_document(document_id)
-        printer.emit.flush()
+        try:
+            if document:
+                document_id = printer.emit.begin_document()
+            printer.doc_function(printable)
+            if document:
+                printer.emit.end_document(document_id)
+            printer.emit.flush()
+        except BaseException:
+            _release_after_interrupt(printer)
+            raise
         if packed:
             # The bytes live in the encoder when the caller passed a text
             # stream; a binary stream receives them directly.
